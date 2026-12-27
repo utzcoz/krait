@@ -132,18 +132,21 @@ git config core.hooksPath .githooks
 ./target/debug/krait-run unpack-pkg /path/to/package.xvc --out /path/to/unpacked
 ./target/debug/krait-run unpack-pkg /path/to/package.xvc --out /path/to/unpacked --cik /path/to/title.cik
 
-# Check, authenticate, download, stream-extract, or unpack via Xodus (xodus-cli)
+# Check, authenticate, stream-extract (recommended: decrypts in memory without writing .cik files), or revoke via Xodus
 ./target/debug/krait-run xodus-status
 ./target/debug/krait-run xodus-auth
-./target/debug/krait-run xodus-streaming <product-id> /path/to/unpacked-title
+./target/debug/krait-run xodus-streaming <product-id> ~/.local/share/krait-games/<game-name>
+./target/debug/krait-run xodus-logout --device
 ./target/debug/krait-run xodus-download <product-id>
-./target/debug/krait-run xodus-extract /path/to/package.msixvc /path/to/unpacked-title
+./target/debug/krait-run xodus-extract /path/to/package.msixvc ~/.local/share/krait-games/<game-name>
 
 # Install desktop runner integrations (with optional Gamescope, HDR, and MangoHud)
 ./target/debug/krait-run install-steam-tool --gamescope --hdr --mangohud
 ./target/debug/krait-run install-heroic-tool --gamescope --hdr --mangohud
 ./target/debug/krait-run install-lutris-runner --mangohud
 ```
+
+> **Privacy & Isolation Notes:** `krait-run` scrubs `XODUS_LOG` before invoking `xodus-cli` (unless `KRAIT_ALLOW_XODUS_LOG=1`), refuses to extract packages inside the repository root (`~/.local/share/krait-games/` is recommended), and prefers `xodus-streaming` so `.cik` keys are not written to disk. On initial device provisioning, `xodus-cli` may show a `pkexec` prompt to read SMBIOS data for Microsoft's device registration; cancelling it falls back to zeroed SMBIOS fields.
 
 ### Inspecting PE Binaries (`krait-inspect`)
 
@@ -182,6 +185,7 @@ git config core.hooksPath .githooks
 | `KRAIT_MSA_APP_ID` | *(optional)* | Microsoft account app ID propagated from `MicrosoftGame.config` |
 | `KRAIT_XODUS_TOKEN` | *(optional)* | Online session token supplied by `xodus` when running with `--online` |
 | `KRAIT_XODUS_BIN` | *(optional)* | Explicit path to `xodus-cli` (otherwise searches `PATH`, `~/.local/bin/xodus-cli`, and `third_party/xodus/target/`) |
+| `KRAIT_ALLOW_XODUS_LOG` | `0` (default) / `1` | Preserve `XODUS_LOG` when invoking `xodus-cli` (stripped by default to avoid leaking tokens in trace logs) |
 
 ## Repository Layout
 

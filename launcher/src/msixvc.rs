@@ -202,6 +202,11 @@ pub fn save_xodus_session(data_dir: &Path, session: &XodusSession) -> io::Result
         session.gamertag, session.xuid, session.token, session.store_id
     );
     fs::write(&path, json)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
     Ok(path)
 }
 
@@ -285,12 +290,84 @@ pub fn xodus_submodule_present() -> bool {
     Path::new("third_party/xodus/Cargo.toml").is_file()
 }
 
+fn build_xodus_command(bin: &Path, subcommand: &str, allow_xodus_log: bool) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.arg(subcommand);
+    if !allow_xodus_log {
+        cmd.env_remove("XODUS_LOG");
+    }
+    cmd
+}
+
+fn allow_xodus_log_from_env() -> bool {
+    env::var("KRAIT_ALLOW_XODUS_LOG").ok().as_deref() == Some("1")
+}
+
+fn normalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut suffix = Vec::new();
+    let mut cursor = abs.as_path();
+    while !cursor.exists() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        } else {
+            break;
+        }
+        if let Some(parent) = cursor.parent() {
+            cursor = parent;
+        } else {
+            break;
+        }
+    }
+    let mut resolved = fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn is_path_inside_root(candidate: &Path, root: &Path) -> bool {
+    let norm_root = normalize_with_existing_ancestor(root);
+    let norm_cand = normalize_with_existing_ancestor(candidate);
+    norm_cand.starts_with(&norm_root)
+}
+
+fn detect_krait_repo_root() -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    for ancestor in cwd.ancestors() {
+        if ancestor.join(".git").exists()
+            && ancestor.join("CMakeLists.txt").is_file()
+            && ancestor.join("Cargo.toml").is_file()
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+pub fn ensure_outside_repo(dest: &Path) -> Result<(), String> {
+    if let Some(root) = detect_krait_repo_root() {
+        if is_path_inside_root(dest, &root) {
+            return Err(format!(
+                "refusing to write package data or extracted files inside the repository ({}); use an external directory such as ~/.local/share/krait-games/<game>",
+                dest.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn run_xodus_auth(_data_dir: &Path) -> Result<String, String> {
     let bin = find_xodus_binary().ok_or(
         "xodus-cli binary not found; set KRAIT_XODUS_BIN, place xodus-cli in ~/.local/bin, or build third_party/xodus",
     )?;
-    let status = Command::new(&bin)
-        .arg("login")
+    let status = build_xodus_command(&bin, "login", allow_xodus_log_from_env())
         .status()
         .map_err(|e| format!("failed to execute {}: {e}", bin.display()))?;
     if !status.success() {
@@ -303,8 +380,7 @@ pub fn run_xodus_passthrough(subcommand: &str, extra_args: &[String]) -> Result<
     let bin = find_xodus_binary().ok_or(
         "xodus-cli binary not found; set KRAIT_XODUS_BIN, place xodus-cli in ~/.local/bin, or build third_party/xodus",
     )?;
-    let status = Command::new(&bin)
-        .arg(subcommand)
+    let status = build_xodus_command(&bin, subcommand, allow_xodus_log_from_env())
         .args(extra_args)
         .status()
         .map_err(|e| format!("failed to execute {} {subcommand}: {e}", bin.display()))?;
@@ -426,5 +502,36 @@ mod tests {
         assert_eq!(find_xodus_binary_from(None, &[]), None);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scrubs_xodus_log_unless_explicitly_allowed() {
+        let bin = Path::new("xodus-cli");
+        let scrubbed = build_xodus_command(bin, "login", false);
+        assert!(scrubbed
+            .get_envs()
+            .any(|(k, v)| k == "XODUS_LOG" && v.is_none()));
+
+        let allowed = build_xodus_command(bin, "login", true);
+        assert!(!allowed.get_envs().any(|(k, _)| k == "XODUS_LOG"));
+    }
+
+    #[test]
+    fn detects_paths_inside_repository_root() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("krait_repo_guard_{stamp}"));
+        let repo = base.join("repo");
+        let external = base.join("external_games");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&external).unwrap();
+
+        assert!(is_path_inside_root(&repo, &repo));
+        assert!(is_path_inside_root(&repo.join("nonexistent/game"), &repo));
+        assert!(!is_path_inside_root(&external.join("game"), &repo));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

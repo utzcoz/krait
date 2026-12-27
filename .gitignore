@@ -53,6 +53,7 @@ dumps/
 firmware/
 keys/
 *.key
+*.cik
 
 # Secrets & local environment files
 .env
@@ -64,6 +65,8 @@ keys/
 id_rsa
 id_ed25519
 *.kdbx
+.xodus-keyring.ron
+xodus_session.json
 
 # Python / Tooling
 __pycache__/

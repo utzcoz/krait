@@ -5,9 +5,9 @@ use krait_run::config::{
     default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily,
 };
 use krait_run::msixvc::{
-    detect_xodus_binary, ensure_default_profile, find_xodus_binary, inspect_package_file,
-    load_xodus_session, run_xodus_auth, run_xodus_passthrough, unpack_package,
-    xodus_submodule_present,
+    detect_xodus_binary, ensure_default_profile, ensure_outside_repo, find_xodus_binary,
+    inspect_package_file, load_xodus_session, run_xodus_auth, run_xodus_passthrough,
+    unpack_package, xodus_submodule_present,
 };
 use krait_run::overlay::{
     cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_options, OverlayMode,
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
 }
 
 fn is_steam_verb(arg: &str) -> bool {
@@ -248,6 +248,25 @@ fn handle_install_lutris(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn second_positional_arg(args: &[String]) -> Option<&str> {
+    let mut positionals = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-m" || a == "--market" || a == "-p" || a == "--parallel" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        positionals.push(a);
+        i += 1;
+    }
+    positionals.get(1).copied()
+}
+
 fn run() -> Result<i32, String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
@@ -323,6 +342,7 @@ fn run() -> Result<i32, String> {
             j += 1;
         }
         let dst = out_dir.ok_or("unpack-pkg requires --out <dir>")?;
+        ensure_outside_repo(&dst)?;
         let count = unpack_package(Path::new(pkg), &dst, cik_path.as_deref())?;
         println!("Extracted {count} file(s) to {}", dst.display());
         return Ok(0);
@@ -369,15 +389,25 @@ fn run() -> Result<i32, String> {
         return Ok(0);
     }
 
+    if args[0] == "xodus-logout" {
+        return run_xodus_passthrough("logout", &args[1..]);
+    }
+
     if args[0] == "xodus-download" {
         return run_xodus_passthrough("download", &args[1..]);
     }
 
     if args[0] == "xodus-streaming" {
+        if let Some(dest) = second_positional_arg(&args[1..]) {
+            ensure_outside_repo(Path::new(dest))?;
+        }
         return run_xodus_passthrough("streaming", &args[1..]);
     }
 
     if args[0] == "xodus-extract" {
+        if let Some(dest) = second_positional_arg(&args[1..]) {
+            ensure_outside_repo(Path::new(dest))?;
+        }
         return run_xodus_passthrough("extract", &args[1..]);
     }
 

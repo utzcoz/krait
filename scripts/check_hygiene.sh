@@ -149,7 +149,7 @@ check_forbidden_name() {
     local name="$1"
     local base="${name##*/}"
     case "$base" in
-        *.xvc|*.xvd|*.msixvc|*.msixvc2|*.xblk|*.key|*.pem|*.p12|*.pfx|id_rsa|id_ed25519|*.kdbx)
+        *.xvc|*.xvd|*.msixvc|*.msixvc2|*.xblk|*.key|*.cik|*.pem|*.p12|*.pfx|id_rsa|id_ed25519|*.kdbx|.xodus-keyring.ron|xodus_session.json)
             echo "error: forbidden proprietary or secret file: $name" >&2
             FAIL=1
             ;;
@@ -174,6 +174,7 @@ FORBIDDEN=$(find . -path ./.git -prune -o -path ./target -prune -o -path ./build
     \( -name '*.xvc' -o -name '*.xvd' -o -name '*.msixvc' -o -name '*.msixvc2' -o -name '*.xblk' -o -name '*.key' \
        -o -name '.env' -o \( -name '.env.*' ! -name '.env.example' \) \
        -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' \
+       -o -name '*.cik' -o -name '.xodus-keyring.ron' -o -name 'xodus_session.json' \
        -o -name 'id_rsa' -o -name 'id_ed25519' -o -name '*.kdbx' \) -print)
 if [[ -n "$FORBIDDEN" ]]; then
     echo "error: forbidden proprietary or secret files found:" >&2
