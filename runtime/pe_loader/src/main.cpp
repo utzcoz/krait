@@ -4,11 +4,13 @@
 #include <string>
 
 #include "krait/d3d12_xs.hpp"
+#include "krait/dstorage_xs.hpp"
 #include "krait/gameinput.hpp"
 #include "krait/kernelx.hpp"
 #include "krait/log.hpp"
 #include "krait/pe_loader.hpp"
 #include "krait/telemetry.hpp"
+#include "krait/xaudio2_x.hpp"
 #include "krait/xcurl.hpp"
 #include "krait/xg_xs.hpp"
 #include "krait/xgameruntime.hpp"
@@ -131,6 +133,36 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XWaitFrameEvent", reinterpret_cast<void*>(&D3D12XWaitFrameEvent));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XPresentX", reinterpret_cast<void*>(&D3D12XPresentX));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XGetRuntimeStats", reinterpret_cast<void*>(&D3D12XGetRuntimeStats));
+
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageGetFactory", reinterpret_cast<void*>(&DStorageGetFactory));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageReleaseFactory", reinterpret_cast<void*>(&DStorageReleaseFactory));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageSetStagingBufferSize", reinterpret_cast<void*>(&DStorageSetStagingBufferSize));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageOpenFile", reinterpret_cast<void*>(&DStorageOpenFile));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCloseFile", reinterpret_cast<void*>(&DStorageCloseFile));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCreateQueue", reinterpret_cast<void*>(&DStorageCreateQueue));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageReleaseQueue", reinterpret_cast<void*>(&DStorageReleaseQueue));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCreateStatusArray", reinterpret_cast<void*>(&DStorageCreateStatusArray));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageReleaseStatusArray", reinterpret_cast<void*>(&DStorageReleaseStatusArray));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageIsComplete", reinterpret_cast<void*>(&DStorageIsComplete));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageGetHResult", reinterpret_cast<void*>(&DStorageGetHResult));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageEnqueueRequest", reinterpret_cast<void*>(&DStorageEnqueueRequest));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageEnqueueStatus", reinterpret_cast<void*>(&DStorageEnqueueStatus));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageEnqueueSignal", reinterpret_cast<void*>(&DStorageEnqueueSignal));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCancelRequestsWithTag", reinterpret_cast<void*>(&DStorageCancelRequestsWithTag));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageSubmit", reinterpret_cast<void*>(&DStorageSubmit));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageRetrieveErrorRecord", reinterpret_cast<void*>(&DStorageRetrieveErrorRecord));
+
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2Create", reinterpret_cast<void*>(&XAudio2Create));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2Release", reinterpret_cast<void*>(&XAudio2Release));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2CreateMasteringVoice", reinterpret_cast<void*>(&XAudio2CreateMasteringVoice));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2CreateSubmixVoice", reinterpret_cast<void*>(&XAudio2CreateSubmixVoice));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2CreateSourceVoice", reinterpret_cast<void*>(&XAudio2CreateSourceVoice));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2DestroyVoice", reinterpret_cast<void*>(&XAudio2DestroyVoice));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2SubmitSourceBuffer", reinterpret_cast<void*>(&XAudio2SubmitSourceBuffer));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2StartVoice", reinterpret_cast<void*>(&XAudio2StartVoice));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2StopVoice", reinterpret_cast<void*>(&XAudio2StopVoice));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2SetVoiceVolume", reinterpret_cast<void*>(&XAudio2SetVoiceVolume));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2RenderFrames", reinterpret_cast<void*>(&XAudio2RenderFrames));
 }
 
 } // namespace

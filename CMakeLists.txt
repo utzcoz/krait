@@ -13,6 +13,11 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 find_package(Vulkan REQUIRED)
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec)
+pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil)
+pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
 enable_testing()
 
 find_program(KRAIT_CLANG_PE NAMES clang-22 clang PATHS /usr/bin NO_DEFAULT_PATH)
@@ -179,6 +184,49 @@ add_executable(krait-shader-bake
 set_target_properties(krait-shader-bake PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/shaders/rdna2-spirv")
 target_link_libraries(krait-shader-bake PRIVATE krait_rdna2_shader)
 
+krait_compile_glsl_header(krait_bcpack_decode_spv
+    "${CMAKE_SOURCE_DIR}/dlls/dstorage_xs/shaders/bcpack_decode.comp"
+    comp
+    "bcpack_decode_spv"
+    "kBcpackDecodeSpv"
+)
+
+add_library(krait_dstorage_xs STATIC
+    dlls/dstorage_xs/src/bcpack_codec.cpp
+    dlls/dstorage_xs/src/io_uring_backend.cpp
+    dlls/dstorage_xs/src/dstorage_xs.cpp
+)
+add_dependencies(krait_dstorage_xs krait_bcpack_decode_spv)
+target_include_directories(krait_dstorage_xs PUBLIC
+    "${CMAKE_SOURCE_DIR}/dlls/dstorage_xs/include"
+    "${KRAIT_GEN_SHADER_DIR}"
+)
+target_link_libraries(krait_dstorage_xs PUBLIC
+    krait_abi
+    krait_xmem
+    krait_xg_xs
+    krait_d3d12_xs
+    Vulkan::Vulkan
+    ZLIB::ZLIB
+    Threads::Threads
+)
+
+add_library(krait_xaudio2_x STATIC
+    dlls/xaudio2_x/src/xma2_decoder.cpp
+    dlls/xaudio2_x/src/opus_decoder.cpp
+    dlls/xaudio2_x/src/xaudio2_x.cpp
+)
+target_include_directories(krait_xaudio2_x PUBLIC
+    "${CMAKE_SOURCE_DIR}/dlls/xaudio2_x/include"
+)
+target_link_libraries(krait_xaudio2_x PUBLIC
+    krait_abi
+    PkgConfig::AVCODEC
+    PkgConfig::AVUTIL
+    PkgConfig::OPUS
+    Threads::Threads
+)
+
 add_library(krait_pe_loader STATIC
     runtime/pe_loader/src/pe_loader.cpp
 )
@@ -201,6 +249,8 @@ target_link_libraries(krait-host PRIVATE
     krait_gameinput
     krait_xg_xs
     krait_d3d12_xs
+    krait_dstorage_xs
+    krait_xaudio2_x
 )
 
 add_subdirectory(tests/pe_subsystem)
@@ -208,3 +258,5 @@ add_subdirectory(tests/kernelx_unit)
 add_subdirectory(tests/gdk_unit)
 add_subdirectory(tests/d3d12x_smoke)
 add_subdirectory(tests/shader_corpus)
+add_subdirectory(tests/dstorage_bench)
+add_subdirectory(tests/audio_xma2_opus)

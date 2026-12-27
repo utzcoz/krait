@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+#include "krait/bcpack_codec.hpp"
+#include "krait/d3d12_xs.hpp"
+#include "krait/dstorage_xs.hpp"
+#include "krait/kernelx.hpp"
+#include "krait/xg_xs.hpp"
+#include "krait/xmem.hpp"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+void WriteFile(const fs::path& p, const std::vector<uint8_t>& bytes) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    assert(f.good());
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    assert(f.good());
+}
+
+} // namespace
+
+int main() {
+    krait_kernelx_init_from_env();
+    const fs::path tmp = fs::temp_directory_path() / ("krait_ds_test_" + std::to_string(::getpid()));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    KraitD3D12DeviceXHandle dev_h = nullptr;
+    assert(D3D12XboxCreateDevice(0, KRAIT_CONSOLE_DEVICE_SERIES_X, &dev_h) == KRAIT_STATUS_SUCCESS);
+
+    KraitDStorageFactoryHandle factory = nullptr;
+    assert(DStorageGetFactory(&factory) == KRAIT_STATUS_SUCCESS);
+    assert(DStorageSetStagingBufferSize(factory, 16 * 1024 * 1024) == KRAIT_STATUS_SUCCESS);
+
+    KraitDStorageQueueHandle q_lo = nullptr, q_rt = nullptr;
+    assert(DStorageCreateQueue(factory, KRAIT_DSTORAGE_PRIORITY_LOW, dev_h, &q_lo) == KRAIT_STATUS_SUCCESS);
+    assert(DStorageCreateQueue(factory, KRAIT_DSTORAGE_PRIORITY_REALTIME, dev_h, &q_rt) == KRAIT_STATUS_SUCCESS);
+    KraitDStorageStatusArrayHandle status = nullptr;
+    assert(DStorageCreateStatusArray(factory, 4, &status) == KRAIT_STATUS_SUCCESS);
+    KraitD3D12FenceXHandle fence = nullptr;
+    assert(D3D12XCreateFence(dev_h, 0, &fence) == KRAIT_STATUS_SUCCESS);
+
+    /* 1. Raw read into UMA memory verifying MarkCpuRangeWritableBeforeKernelIo hook. */
+    std::vector<uint8_t> raw_payload(8192);
+    for (size_t i = 0; i < raw_payload.size(); ++i) raw_payload[i] = static_cast<uint8_t>((i * 19u + 7u) & 0xFFu);
+    const fs::path raw_path = tmp / "raw.bin";
+    WriteFile(raw_path, raw_payload);
+
+    KraitDStorageFileHandle raw_file = nullptr;
+    assert(DStorageOpenFile(factory, raw_path.c_str(), &raw_file) == KRAIT_STATUS_SUCCESS);
+
+    void* uma_dst = XMemVirtualAlloc(
+        nullptr, 65536, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS, KRAIT_PAGE_READWRITE);
+    assert(uma_dst != nullptr);
+    uint32_t old_prot = 0;
+    assert(XMemVirtualProtect(uma_dst, 65536, KRAIT_PAGE_READONLY, &old_prot) == 1);
+
+    /* 2. Priority scheduling + cancellation + Zlib decompression. */
+    std::vector<uint8_t> zlib_blob;
+    assert(krait::DStorageZlibCompress(raw_payload.data(), raw_payload.size(), zlib_blob));
+    const fs::path zlib_path = tmp / "zlib.bin";
+    WriteFile(zlib_path, zlib_blob);
+    KraitDStorageFileHandle zlib_file = nullptr;
+    assert(DStorageOpenFile(factory, zlib_path.c_str(), &zlib_file) == KRAIT_STATUS_SUCCESS);
+
+    std::vector<uint8_t> zlib_out(raw_payload.size(), 0);
+    std::vector<uint8_t> cancel_out(raw_payload.size(), 0xCC);
+
+    KraitDStorageRequest req_lo{};
+    req_lo.file = raw_file;
+    req_lo.file_size = static_cast<uint32_t>(raw_payload.size());
+    req_lo.compression = KRAIT_DSTORAGE_COMPRESSION_NONE;
+    req_lo.dst_buffer = uma_dst;
+    req_lo.dst_size = static_cast<uint32_t>(raw_payload.size());
+    req_lo.cancellation_tag = 0x10;
+
+    KraitDStorageRequest req_cancel = req_lo;
+    req_cancel.dst_buffer = cancel_out.data();
+    req_cancel.cancellation_tag = 0xDEAD;
+
+    KraitDStorageRequest req_rt{};
+    req_rt.file = zlib_file;
+    req_rt.file_size = static_cast<uint32_t>(zlib_blob.size());
+    req_rt.compression = KRAIT_DSTORAGE_COMPRESSION_ZLIB;
+    req_rt.dst_buffer = zlib_out.data();
+    req_rt.dst_size = static_cast<uint32_t>(zlib_out.size());
+    req_rt.cancellation_tag = 0x20;
+
+    krait::DStorageResetExecutionOrder();
+    assert(DStorageEnqueueRequest(q_lo, &req_lo) == KRAIT_STATUS_SUCCESS);
+    assert(DStorageEnqueueRequest(q_lo, &req_cancel) == KRAIT_STATUS_SUCCESS);
+    assert(DStorageEnqueueRequest(q_rt, &req_rt) == KRAIT_STATUS_SUCCESS);
+    assert(DStorageEnqueueStatus(q_rt, status, 0) == KRAIT_STATUS_SUCCESS);
+    assert(DStorageEnqueueSignal(q_rt, fence, 7) == KRAIT_STATUS_SUCCESS);
+    DStorageCancelRequestsWithTag(q_lo, 0xFFFF, 0xDEAD);
+    DStorageSubmit(q_rt);
+
+    assert(DStorageIsComplete(status, 0) == 1);
+    assert(DStorageGetHResult(status, 0) == KRAIT_STATUS_SUCCESS);
+    assert(D3D12XGetFenceCompletedValue(fence) == 7);
+    assert(std::memcmp(uma_dst, raw_payload.data(), raw_payload.size()) == 0);
+    assert(zlib_out == raw_payload);
+    assert(cancel_out[0] == 0xCC);
+    const auto order = krait::DStorageGetExecutionOrder();
+    assert(order.size() == 2 && order[0] == 0x20 && order[1] == 0x10);
+    auto snap = krait::UmaRegionRegistry::Instance().Lookup(reinterpret_cast<uint64_t>(uma_dst));
+    assert(snap && snap->pre_io_writable_count >= 1);
+    std::cout << "[OK] dstorage_xs io_uring/fallback, priority ordering, cancel, zlib, fence, and PreKernelIo UMA hook\n";
+
+    /* 3. BCPack GPU Vulkan compute decode parity vs CPU for BC1, BC3, BC4, BC5, BC6H, BC7. */
+    const uint32_t bc_formats[] = {
+        KRAIT_XG_FMT_BC1_UNORM,
+        KRAIT_XG_FMT_BC3_UNORM,
+        KRAIT_XG_FMT_BC4_UNORM,
+        KRAIT_XG_FMT_BC5_UNORM,
+        KRAIT_XG_FMT_BC6H_UF16,
+        KRAIT_XG_FMT_BC7_UNORM,
+    };
+    for (uint32_t fmt : bc_formats) {
+        KraitXgFormatInfo fi{};
+        assert(XGGetFormatInfo(fmt, &fi) == KRAIT_STATUS_SUCCESS);
+        constexpr uint32_t kW = 64, kH = 64;
+        const size_t raw_sz = static_cast<size_t>((kW / 4) * (kH / 4)) * fi.bytes_per_element;
+        std::vector<uint8_t> raw_bc(raw_sz);
+        for (size_t i = 0; i < raw_bc.size(); ++i) {
+            raw_bc[i] = static_cast<uint8_t>((i * 13u + fmt * 29u) & 0xFFu);
+        }
+
+        std::vector<uint8_t> packet;
+        std::string err;
+        assert(krait::BcpackEncode(fmt, kW, kH, raw_bc.data(), raw_bc.size(), packet, err));
+        std::vector<uint8_t> cpu_dec;
+        assert(krait::BcpackDecodeCpu(packet.data(), packet.size(), cpu_dec, err));
+        assert(cpu_dec == raw_bc);
+
+        const fs::path bp_path = tmp / ("bc_" + std::to_string(fmt) + ".bcpk");
+        WriteFile(bp_path, packet);
+        KraitDStorageFileHandle bp_file = nullptr;
+        assert(DStorageOpenFile(factory, bp_path.c_str(), &bp_file) == KRAIT_STATUS_SUCCESS);
+
+        std::vector<uint8_t> gpu_dec(raw_sz, 0);
+        KraitDStorageRequest bp_req{};
+        bp_req.file = bp_file;
+        bp_req.file_size = static_cast<uint32_t>(packet.size());
+        bp_req.compression = KRAIT_DSTORAGE_COMPRESSION_BCPACK;
+        bp_req.dst_buffer = gpu_dec.data();
+        bp_req.dst_size = static_cast<uint32_t>(gpu_dec.size());
+        bp_req.tex_width = kW;
+        bp_req.tex_height = kH;
+        bp_req.tex_format = fmt;
+        bp_req.detile_swizzle_mode = KRAIT_XG_SWIZZLE_LINEAR;
+
+        assert(DStorageEnqueueRequest(q_rt, &bp_req) == KRAIT_STATUS_SUCCESS);
+        DStorageSubmit(q_rt);
+        assert(gpu_dec == raw_bc);
+        DStorageCloseFile(bp_file);
+    }
+    std::cout << "[OK] BCPack Vulkan 1.3 compute decode matches CPU bit-for-bit across BC1/BC3/BC4/BC5/BC6H/BC7\n";
+
+    /* 4. Chained BCPack + GFX10.3 addrlib detiling compute pass. */
+    {
+        constexpr uint32_t kW = 256, kH = 256;
+        KraitXgTexture2DDesc xgd{kW, kH, 1, 1, KRAIT_XG_FMT_BC7_UNORM, KRAIT_XG_SWIZZLE_64KB_S_X, 0, 1};
+        KraitXgTextureLayout layout{};
+        assert(krait::AddrLibGfx10::ComputeSurfaceLayout(xgd, KRAIT_CONSOLE_DEVICE_SERIES_X, layout));
+        KraitXgFormatInfo fi{};
+        assert(XGGetFormatInfo(KRAIT_XG_FMT_BC7_UNORM, &fi) == KRAIT_STATUS_SUCCESS);
+        const uint32_t row_pitch = layout.mips[0].width_elements * fi.bytes_per_element;
+        std::vector<uint8_t> linear_bc(static_cast<size_t>(row_pitch) * layout.mips[0].height_elements);
+        for (size_t i = 0; i < linear_bc.size(); ++i) linear_bc[i] = static_cast<uint8_t>((i * 41u + 3u) & 0xFFu);
+
+        std::vector<uint8_t> tiled_bc(layout.total_size_bytes, 0);
+        assert(krait::AddrLibGfx10::CopyLinearToTiledCpu(
+            xgd, layout, 0, 0, linear_bc.data(), row_pitch, tiled_bc.data(), tiled_bc.size()));
+
+        std::vector<uint8_t> packet;
+        std::string err;
+        assert(krait::BcpackEncode(KRAIT_XG_FMT_BC7_UNORM, kW, kH, tiled_bc.data(), tiled_bc.size(), packet, err));
+        const fs::path chained_path = tmp / "bc7_tiled.bcpk";
+        WriteFile(chained_path, packet);
+        KraitDStorageFileHandle cf = nullptr;
+        assert(DStorageOpenFile(factory, chained_path.c_str(), &cf) == KRAIT_STATUS_SUCCESS);
+
+        std::vector<uint8_t> out_linear(tiled_bc.size(), 0);
+        KraitDStorageRequest req{};
+        req.file = cf;
+        req.file_size = static_cast<uint32_t>(packet.size());
+        req.compression = KRAIT_DSTORAGE_COMPRESSION_BCPACK;
+        req.dst_buffer = out_linear.data();
+        req.dst_size = static_cast<uint32_t>(out_linear.size());
+        req.detile_swizzle_mode = KRAIT_XG_SWIZZLE_64KB_S_X;
+        req.tex_width = kW;
+        req.tex_height = kH;
+        req.tex_format = KRAIT_XG_FMT_BC7_UNORM;
+        assert(DStorageEnqueueRequest(q_rt, &req) == KRAIT_STATUS_SUCCESS);
+        DStorageSubmit(q_rt);
+        assert(std::memcmp(out_linear.data(), linear_bc.data(), linear_bc.size()) == 0);
+        DStorageCloseFile(cf);
+    }
+    std::cout << "[OK] Chained BCPack + GFX10.3 addrlib detile compute pass matches reference bit-for-bit\n";
+
+    XMemVirtualFree(uma_dst, 0, KRAIT_MEM_RELEASE);
+    DStorageCloseFile(zlib_file);
+    DStorageCloseFile(raw_file);
+    D3D12XRelease(fence);
+    DStorageReleaseStatusArray(status);
+    DStorageReleaseQueue(q_rt);
+    DStorageReleaseQueue(q_lo);
+    DStorageReleaseFactory(factory);
+    D3D12XRelease(dev_h);
+    fs::remove_all(tmp);
+    return 0;
+}
