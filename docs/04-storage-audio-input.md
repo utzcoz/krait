@@ -1,6 +1,6 @@
 # 04 — Velocity I/O (`dstorage_xs`), Audio (`XMA2`/`Opus`) & Input (`GameInput`)
 
-> **Back to:** [Design Index](./README.md) | [Master Plan](../PLAN.md)
+> **Back to:** [Design Index](./README.md)
 > **Modules:** `dlls/dstorage_xs/`, `dlls/xaudio2_x/`, `dlls/gameinput_x/`
 > **Target Phases:** Phase 2 (`GameInput` baseline), Phase 5 (`dstorage_xs` + BCPack + `XMA2`/`Opus`)
 

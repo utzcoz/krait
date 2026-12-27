@@ -1,6 +1,6 @@
 # 03 — Dual-Path RDNA2 (GFX10.3) Shader & PSO Translation Pipeline
 
-> **Back to:** [Design Index](./README.md) | [Master Plan](../PLAN.md)
+> **Back to:** [Design Index](./README.md)
 > **Modules:** `shaders/rdna2-spirv/`, `vkd3d-patches/` (**LGPL-2.1+**)
 > **Target Phases:** Phase 4 (HLSL), Phase 6 (Direct SPIR-V)
 > **License Boundary:** HLSL may adapt **GPL-3.0** code from `xvalkyrie` / `OpenEra`. Direct SPIR-V uses **MIT Mesa ACO / Apache-2.0 LLVM AMDGPU** GFX10.3 ISA definitions. **Zero code may be copied from GPL-2.0-only `shadPS4`.**

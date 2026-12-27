@@ -198,7 +198,7 @@ if [[ "${#SCAN_TARGETS[@]}" -gt 0 ]]; then
 fi
 
 STAGE_TARGETS=()
-for path in PLAN.md README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md docs \
+for path in README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md docs \
             include tools launcher dlls runtime shaders tests wine-patches vkd3d-patches CMakeLists.txt Cargo.toml; do
     if [[ -e "$path" ]]; then
         STAGE_TARGETS+=("$path")
@@ -216,7 +216,7 @@ if [[ "${#STAGE_TARGETS[@]}" -gt 0 ]]; then
 fi
 
 PRIVACY_TARGETS=()
-for path in PLAN.md README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md docs scripts .github .githooks \
+for path in README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md docs scripts .github .githooks \
             include tools launcher dlls runtime shaders tests wine-patches vkd3d-patches CMakeLists.txt Cargo.toml; do
     if [[ -e "$path" ]]; then
         PRIVACY_TARGETS+=("$path")

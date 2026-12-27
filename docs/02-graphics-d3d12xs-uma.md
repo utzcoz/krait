@@ -1,6 +1,6 @@
 # 02 — Graphics Subsystem (`d3d12_xs`), UMA Memory Manager & Texture Tiling (`xg_xs`)
 
-> **Back to:** [Design Index](./README.md) | [Master Plan](../PLAN.md)
+> **Back to:** [Design Index](./README.md)
 > **Modules:** `dlls/d3d12_xs/`, `dlls/xg_xs/`
 > **Target Phase:** Phase 3 (with Direct SPIR-V shader injection hook added in Phase 6)
 

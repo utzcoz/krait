@@ -1,6 +1,6 @@
 # 01 — Launcher, Patched Wine Loader & Core Runtime
 
-> **Back to:** [Design Index](./README.md) | [Master Plan](../PLAN.md)
+> **Back to:** [Design Index](./README.md)
 > **Modules:** `launcher/`, `tools/krait-inspect/`, `wine-patches/` (**LGPL-2.1+**), `dlls/kernelx/`, `dlls/xmem/`, `dlls/etwplus/`, `dlls/pixevt/`, `dlls/xgameruntime/`
 > **Target Phases:** Phases 0, 1, and 2
 

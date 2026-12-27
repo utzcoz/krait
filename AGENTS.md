@@ -67,7 +67,7 @@ bash scripts/check_hygiene.sh
 - `include/` — Shared versioned C/C++ ABI headers (`krait_unix_abi.h`, `krait_pe_abi.h`).
 - `tools/krait-inspect/` — Pure-Rust PE32/PE32+ analyzer, `MicrosoftGame.config` parser, import matrix diffing, and C++20 tracing stub generator.
 - `tests/pe_subsystem/` — Synthetic `IMAGE_SUBSYSTEM_XBOX` (`14`) PE32+ verification harness.
-- `launcher/`, `wine-patches/`, `vkd3d-patches/`, `dlls/`, `shaders/`, `runtime/` — Compatibility runtime components (see [PLAN.md](./PLAN.md) and [docs/README.md](./docs/README.md)).
+- `launcher/`, `wine-patches/`, `vkd3d-patches/`, `dlls/`, `shaders/`, `runtime/` — Compatibility runtime components (see [docs/README.md](./docs/README.md)).
 
 ## Commit Discipline
 

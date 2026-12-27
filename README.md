@@ -193,12 +193,11 @@ git config core.hooksPath .githooks
 | `vkd3d-patches/` | Upstreamable `LGPL-2.1-or-later` `vkd3d-proton` header (`vkd3d_proton_xs.h`) and patches |
 | `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`pe_subsystem`, `pe_loader_unit`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`) |
 | `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, `check_format.sh`, and `check_hygiene.sh` |
-| `docs/` | Subsystem design specifications ([docs/README.md](./docs/README.md)) and [PLAN.md](./PLAN.md) |
+| `docs/` | Subsystem design specifications ([docs/README.md](./docs/README.md)) |
 
 ## Documentation & Contributing
 
 - **Design Specs:** [docs/README.md](./docs/README.md)
-- **Engineering Plan:** [PLAN.md](./PLAN.md)
 - **Contributing Guide:** [CONTRIBUTING.md](./CONTRIBUTING.md)
 - **Agent & Repository Rules:** [AGENTS.md](./AGENTS.md)
 - **Third-Party Notices & License Boundaries:** [THIRD-PARTY.md](./THIRD-PARTY.md)

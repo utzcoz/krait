@@ -1,6 +1,5 @@
 # Krait — Design Documentation Index & Review Guide
 
-> **Master Plan:** [PLAN.md](../PLAN.md)
 > **Project License:** GNU General Public License v3.0 ([LICENSE](../LICENSE))
 > **Upstream Patch Exception:** `wine-patches/`, `vkd3d-patches/`, and upstream contributions to `xodus-gaming/xgameruntime` are isolated under **LGPL-2.1+**.
 > **Clean-Room Rule:** Zero Microsoft SDK headers, copyrighted DLLs, firmware blobs, retail keys, or game assets are permitted anywhere in this repository.

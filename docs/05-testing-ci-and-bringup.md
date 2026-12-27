@@ -1,6 +1,6 @@
 # 05 — Synthetic Test Suite, Headless CI, Diagnostics & Title Bring-Up
 
-> **Back to:** [Design Index](./README.md) | [Master Plan](../PLAN.md)
+> **Back to:** [Design Index](./README.md)
 > **Modules:** `tests/`, CI workflows, diagnostics hooks in `launcher/` and `dlls/`
 > **Target Phases:** Phases 0–6 (continuous verification)
 
