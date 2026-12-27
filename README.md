@@ -142,6 +142,8 @@ git config core.hooksPath .githooks
 
 # Wrapper script: auto-uses axel with host CPU threads (falls back to xodus-streaming) into ~/.local/share/krait-games
 bash scripts/download_game.sh <product-id> [US] [--threads N]
+bash scripts/download_game.sh <id1> <id2> --market US
+bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 
 # Install desktop runner integrations (with optional Gamescope, HDR, and MangoHud)
 ./target/debug/krait-run install-steam-tool --gamescope --hdr --mangohud

@@ -24,24 +24,28 @@ usage() {
     cat <<EOF
 Usage:
   bash scripts/download_game.sh <PRODUCT_ID> [MARKET] [OPTIONS]
+  bash scripts/download_game.sh <ID1> <ID2> ... [--market <CODE>] [OPTIONS]
+  bash scripts/download_game.sh <ID1,ID2,...> [MARKET] [OPTIONS]
+  bash scripts/download_game.sh --list <FILE> [--market <CODE>] [OPTIONS]
 
 Arguments:
-  <PRODUCT_ID>                 Microsoft Store product ID (e.g. 9XXXXXXXXXXX)
-  [MARKET]                     Store market/region code (default: US)
+  <PRODUCT_ID>...              One or more Microsoft Store product IDs (comma- or space-separated)
+  [MARKET]                     Optional 2-letter market/region code or 'neutral' (default: US)
 
 Options:
   -m, --market <CODE>          Store market/region code (default: US)
+  -f, --file, --list <FILE>    Read product IDs from a file (repeatable; one '<ID> [MARKET]' per line)
   -t, --threads <N>            Parallel connections/threads (default: ${DEFAULT_THREADS})
   -o, --out <DIR>              Base output directory (default: ${DEFAULT_OUT})
-      --name <DIRNAME>         Subfolder name under output dir (default: <PRODUCT_ID>)
+      --name <DIRNAME>         Subfolder name under output dir (single product only)
       --method <auto|axel|streaming>
                                Download mode (default: auto)
-      --keep-pkg               Keep downloaded .msixvc archive after extraction
+      --keep-pkg               Keep downloaded .msixvc archive(s) after extraction
+      --fail-fast              Stop immediately on the first failed product
   -h, --help                   Show this help message
 EOF
 }
 
-PRODUCT_ID=""
 MARKET="US"
 MARKET_SET=0
 THREADS="$DEFAULT_THREADS"
@@ -49,6 +53,9 @@ OUT_BASE="$DEFAULT_OUT"
 GAME_NAME=""
 METHOD="auto"
 KEEP_PKG=0
+FAIL_FAST=0
+POSITIONALS=()
+LIST_FILES=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -65,6 +72,15 @@ while [[ $# -gt 0 ]]; do
         --market=*)
             MARKET="${1#*=}"
             MARKET_SET=1
+            shift
+            ;;
+        -f|--file|--list)
+            [[ $# -ge 2 ]] || { echo "error: $1 requires a file path" >&2; exit 1; }
+            LIST_FILES+=("$2")
+            shift 2
+            ;;
+        --file=*|--list=*)
+            LIST_FILES+=("${1#*=}")
             shift
             ;;
         -t|--threads)
@@ -107,37 +123,21 @@ while [[ $# -gt 0 ]]; do
             KEEP_PKG=1
             shift
             ;;
+        --fail-fast)
+            FAIL_FAST=1
+            shift
+            ;;
         -*)
             echo "error: unknown option '$1'" >&2
             usage >&2
             exit 1
             ;;
         *)
-            if [[ -z "$PRODUCT_ID" ]]; then
-                PRODUCT_ID="$1"
-            elif [[ "$MARKET_SET" -eq 0 ]]; then
-                MARKET="$1"
-                MARKET_SET=1
-            else
-                echo "error: unexpected argument '$1'" >&2
-                usage >&2
-                exit 1
-            fi
+            POSITIONALS+=("$1")
             shift
             ;;
     esac
 done
-
-if [[ -z "$PRODUCT_ID" ]]; then
-    echo "error: <PRODUCT_ID> is required" >&2
-    usage >&2
-    exit 1
-fi
-
-if [[ "$PRODUCT_ID" == */* || "$PRODUCT_ID" == *\\* || "$PRODUCT_ID" == *".."* ]]; then
-    echo "error: invalid product ID '$PRODUCT_ID'" >&2
-    exit 1
-fi
 
 if ! [[ "$THREADS" =~ ^[1-9][0-9]*$ ]]; then
     echo "error: invalid thread count '$THREADS' (expected positive integer)" >&2
@@ -152,13 +152,105 @@ case "$METHOD" in
         ;;
 esac
 
-if [[ -z "$GAME_NAME" ]]; then
-    GAME_NAME="$PRODUCT_ID"
+QUEUE_PIDS=()
+QUEUE_MARKETS=()
+declare -A SEEN_PAIRS=()
+
+validate_id() {
+    local val="$1"
+    local label="$2"
+    if [[ -z "$val" || "$val" == "." || "$val" == */* || "$val" == *\\* || "$val" == *".."* ]]; then
+        echo "error: invalid ${label} '$val'" >&2
+        exit 1
+    fi
+}
+
+enqueue_product() {
+    local pid="$1"
+    local mkt="$2"
+    validate_id "$pid" "product ID"
+    if [[ -z "$mkt" ]]; then
+        mkt="$MARKET"
+    fi
+    local key="${pid}|${mkt}"
+    if [[ -n "${SEEN_PAIRS[$key]+x}" ]]; then
+        return 0
+    fi
+    SEEN_PAIRS[$key]=1
+    QUEUE_PIDS+=("$pid")
+    QUEUE_MARKETS+=("$mkt")
+}
+
+split_and_enqueue() {
+    local raw="$1"
+    local mkt="$2"
+    local IFS=','
+    local parts=()
+    read -r -a parts <<< "$raw"
+    for part in "${parts[@]}"; do
+        part="${part#"${part%%[![:space:]]*}"}"
+        part="${part%"${part##*[![:space:]]}"}"
+        if [[ -n "$part" ]]; then
+            enqueue_product "$part" "$mkt"
+        fi
+    done
+}
+
+# Preserve '<ID> [MARKET]' shorthand when -m/--market is omitted and 2 args are supplied.
+is_market_token() {
+    local tok="$1"
+    local lower="${tok,,}"
+    [[ "$lower" =~ ^[a-z]{2}$ || "$lower" == "neutral" ]]
+}
+
+if [[ "$MARKET_SET" -eq 0 && "${#POSITIONALS[@]}" -eq 2 ]] && is_market_token "${POSITIONALS[1]}"; then
+    MARKET="${POSITIONALS[1]}"
+    split_and_enqueue "${POSITIONALS[0]}" "$MARKET"
+else
+    for pos in "${POSITIONALS[@]}"; do
+        split_and_enqueue "$pos" "$MARKET"
+    done
 fi
 
-if [[ "$GAME_NAME" == */* || "$GAME_NAME" == *\\* || "$GAME_NAME" == *".."* || "$GAME_NAME" == "." ]]; then
-    echo "error: invalid directory name '$GAME_NAME'" >&2
+for list_file in "${LIST_FILES[@]}"; do
+    if [[ ! -f "$list_file" ]]; then
+        echo "error: product list file not found: $list_file" >&2
+        exit 1
+    fi
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        line="${raw_line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        if [[ -z "$line" || "$line" == \#* ]]; then
+            continue
+        fi
+        # Strip inline comments preceded by whitespace.
+        line="${line%%[[:space:]]#*}"
+        line="${line%"${line##*[![:space:]]}"}"
+        pid=""
+        line_mkt=""
+        extra=""
+        read -r pid line_mkt extra <<< "$line"
+        if [[ -n "$extra" ]]; then
+            echo "error: invalid line in $list_file: '$raw_line' (expected '<PRODUCT_ID> [MARKET]')" >&2
+            exit 1
+        fi
+        split_and_enqueue "$pid" "${line_mkt:-$MARKET}"
+    done < "$list_file"
+done
+
+if [[ "${#QUEUE_PIDS[@]}" -eq 0 ]]; then
+    echo "error: at least one <PRODUCT_ID> or --list <FILE> is required" >&2
+    usage >&2
     exit 1
+fi
+
+if [[ -n "$GAME_NAME" ]]; then
+    if [[ "${#QUEUE_PIDS[@]}" -gt 1 ]]; then
+        echo "error: --name can only be used with a single product; multi-product runs use <OUT>/<PRODUCT_ID>" >&2
+        exit 1
+    fi
+    validate_id "$GAME_NAME" "directory name"
 fi
 
 resolve_abs() {
@@ -172,15 +264,22 @@ resolve_abs() {
 
 REPO_REAL="$(resolve_abs "$ROOT_DIR")"
 OUT_REAL="$(resolve_abs "$OUT_BASE")"
-DEST_DIR="${OUT_REAL}/${GAME_NAME}"
-DEST_REAL="$(resolve_abs "$DEST_DIR")"
 
-if [[ "$OUT_REAL" == "$REPO_REAL" || "$OUT_REAL" == "$REPO_REAL"/* || \
-      "$DEST_REAL" == "$REPO_REAL" || "$DEST_REAL" == "$REPO_REAL"/* ]]; then
-    echo "error: refusing to write game downloads inside repository ($DEST_REAL)" >&2
+if [[ "$OUT_REAL" == "$REPO_REAL" || "$OUT_REAL" == "$REPO_REAL"/* ]]; then
+    echo "error: refusing to write game downloads inside repository ($OUT_REAL)" >&2
     echo "       choose an external directory such as ${DEFAULT_OUT}" >&2
     exit 1
 fi
+
+for idx in "${!QUEUE_PIDS[@]}"; do
+    folder_name="${GAME_NAME:-${QUEUE_PIDS[$idx]}}"
+    dest_check="$(resolve_abs "${OUT_REAL}/${folder_name}")"
+    if [[ "$dest_check" == "$REPO_REAL" || "$dest_check" == "$REPO_REAL"/* ]]; then
+        echo "error: refusing to write game downloads inside repository ($dest_check)" >&2
+        echo "       choose an external directory such as ${DEFAULT_OUT}" >&2
+        exit 1
+    fi
+done
 
 find_krait_run() {
     if [[ -n "${KRAIT_RUN_BIN:-}" && -x "$KRAIT_RUN_BIN" ]]; then
@@ -238,13 +337,7 @@ if [[ "$USE_METHOD" == "axel" ]]; then
     fi
 fi
 
-mkdir -p "$OUT_REAL" "$DEST_REAL"
-
-echo "Product ID:  $PRODUCT_ID"
-echo "Market:      $MARKET"
-echo "Threads:     $THREADS"
-echo "Method:      $USE_METHOD"
-echo "Destination: $DEST_REAL"
+mkdir -p "$OUT_REAL"
 
 DRY_LOG=""
 cleanup() {
@@ -254,57 +347,131 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ "$USE_METHOD" == "axel" ]]; then
-    DRY_LOG="$(mktemp)"
-    CMD_STR=""
-    for arg in "$KRAIT_RUN" xodus-download "$PRODUCT_ID" --market "$MARKET" --dry-run; do
-        printf -v quoted '%q' "$arg"
-        CMD_STR+="${quoted} "
-    done
+download_one_product() {
+    local product_id="$1"
+    local market="$2"
+    local folder_name="$3"
+    local item_num="$4"
+    local item_total="$5"
+    local dest_dir="${OUT_REAL}/${folder_name}"
 
-    echo "Resolving CDN download URL(s)..."
-    script -q -e -c "$CMD_STR" "$DRY_LOG"
+    echo ""
+    echo "=== [${item_num}/${item_total}] Product: ${product_id} (market: ${market}) ==="
+    echo "Threads:     $THREADS"
+    echo "Method:      $USE_METHOD"
+    echo "Destination: $dest_dir"
 
-    CLEAN_URLS="$(sed -E $'s/\x1b\\[[0-9;?]*[ -/]*[@-~]//g; s/\r//g' "$DRY_LOG" \
-        | grep -oE 'https?://[^[:space:]"<>]+' \
-        | awk '!seen[$0]++' || true)"
+    mkdir -p "$dest_dir"
 
-    if [[ -z "$CLEAN_URLS" ]]; then
-        echo "error: no download URLs captured (selection cancelled or package unavailable)" >&2
-        exit 1
-    fi
+    if [[ "$USE_METHOD" == "axel" ]]; then
+        DRY_LOG="$(mktemp)"
+        local cmd_str=""
+        local arg quoted
+        for arg in "$KRAIT_RUN" xodus-download "$product_id" --market "$market" --dry-run; do
+            printf -v quoted '%q' "$arg"
+            cmd_str+="${quoted} "
+        done
 
-    mapfile -t MSIXVC_URLS < <(printf '%s\n' "$CLEAN_URLS" | grep -i '\.msixvc' || true)
-    if [[ "${#MSIXVC_URLS[@]}" -gt 0 ]]; then
-        URLS=("${MSIXVC_URLS[@]}")
-    else
-        mapfile -t URLS < <(printf '%s\n' "$CLEAN_URLS")
-    fi
+        echo "Resolving CDN download URL(s)..."
+        if ! script -q -e -c "$cmd_str" "$DRY_LOG"; then
+            rm -f "$DRY_LOG"
+            DRY_LOG=""
+            echo "error: failed to resolve download URLs for ${product_id}" >&2
+            return 1
+        fi
 
-    TOTAL="${#URLS[@]}"
-    for idx in "${!URLS[@]}"; do
-        URL="${URLS[$idx]}"
-        NUM=$((idx + 1))
-        if [[ "$TOTAL" -eq 1 ]]; then
-            PKG_PATH="${OUT_REAL}/${GAME_NAME}.msixvc"
+        local clean_urls
+        clean_urls="$(sed -E $'s/\x1b\\[[0-9;?]*[ -/]*[@-~]//g; s/\r//g' "$DRY_LOG" \
+            | grep -oE 'https?://[^[:space:]"<>]+' \
+            | awk '!seen[$0]++' || true)"
+        rm -f "$DRY_LOG"
+        DRY_LOG=""
+
+        if [[ -z "$clean_urls" ]]; then
+            echo "error: no download URLs captured for ${product_id} (selection cancelled or unavailable)" >&2
+            return 1
+        fi
+
+        local msixvc_urls=()
+        local urls=()
+        mapfile -t msixvc_urls < <(printf '%s\n' "$clean_urls" | grep -i '\.msixvc' || true)
+        if [[ "${#msixvc_urls[@]}" -gt 0 ]]; then
+            urls=("${msixvc_urls[@]}")
         else
-            PKG_PATH="${OUT_REAL}/${GAME_NAME}_${NUM}.msixvc"
+            mapfile -t urls < <(printf '%s\n' "$clean_urls")
         fi
 
-        echo "Downloading package ${NUM}/${TOTAL} with ${THREADS} connection(s) -> ${PKG_PATH}"
-        axel -a -n "$THREADS" -o "$PKG_PATH" "$URL"
+        local total="${#urls[@]}"
+        local idx url num pkg_path
+        for idx in "${!urls[@]}"; do
+            url="${urls[$idx]}"
+            num=$((idx + 1))
+            if [[ "$total" -eq 1 ]]; then
+                pkg_path="${OUT_REAL}/${folder_name}.msixvc"
+            else
+                pkg_path="${OUT_REAL}/${folder_name}_${num}.msixvc"
+            fi
 
-        echo "Extracting package ${NUM}/${TOTAL} -> ${DEST_REAL}"
-        "$KRAIT_RUN" xodus-extract "$PKG_PATH" "$DEST_REAL" --market "$MARKET"
+            echo "Downloading package ${num}/${total} with ${THREADS} connection(s) -> ${pkg_path}"
+            if ! axel -a -n "$THREADS" -o "$pkg_path" "$url"; then
+                echo "error: axel download failed for ${product_id} (${pkg_path})" >&2
+                return 1
+            fi
 
-        if [[ "$KEEP_PKG" -eq 0 ]]; then
-            rm -f "$PKG_PATH"
+            echo "Extracting package ${num}/${total} -> ${dest_dir}"
+            if ! "$KRAIT_RUN" xodus-extract "$pkg_path" "$dest_dir" --market "$market"; then
+                echo "error: extraction failed for ${product_id} (${pkg_path})" >&2
+                return 1
+            fi
+
+            if [[ "$KEEP_PKG" -eq 0 ]]; then
+                rm -f "$pkg_path"
+            fi
+        done
+    else
+        if ! "$KRAIT_RUN" xodus-streaming "$product_id" "$dest_dir" --market "$market" --parallel "$THREADS"; then
+            echo "error: streaming download failed for ${product_id}" >&2
+            return 1
         fi
-    done
-else
-    "$KRAIT_RUN" xodus-streaming "$PRODUCT_ID" "$DEST_REAL" --market "$MARKET" --parallel "$THREADS"
-fi
+    fi
+
+    return 0
+}
+
+TOTAL_ITEMS="${#QUEUE_PIDS[@]}"
+SUCCEEDED_DIRS=()
+FAILED_IDS=()
+
+echo "Queued ${TOTAL_ITEMS} product(s) -> ${OUT_REAL} (threads: ${THREADS}, method: ${USE_METHOD})"
+
+for idx in "${!QUEUE_PIDS[@]}"; do
+    pid="${QUEUE_PIDS[$idx]}"
+    mkt="${QUEUE_MARKETS[$idx]}"
+    folder_name="${GAME_NAME:-$pid}"
+    num=$((idx + 1))
+
+    if download_one_product "$pid" "$mkt" "$folder_name" "$num" "$TOTAL_ITEMS"; then
+        SUCCEEDED_DIRS+=("${OUT_REAL}/${folder_name}")
+    else
+        FAILED_IDS+=("${pid} (${mkt})")
+        if [[ "$FAIL_FAST" -eq 1 ]]; then
+            echo "error: stopping early due to --fail-fast" >&2
+            break
+        fi
+    fi
+done
 
 KRAIT_INSPECT="$(find_krait_inspect)"
-echo "Done. Extracted game directory: $DEST_REAL"
-echo "Inspect next with: $KRAIT_INSPECT \"$DEST_REAL\""
+echo ""
+echo "=== Summary: ${#SUCCEEDED_DIRS[@]} succeeded, ${#FAILED_IDS[@]} failed ==="
+for dir in "${SUCCEEDED_DIRS[@]}"; do
+    echo "  OK:   $dir"
+    echo "        $KRAIT_INSPECT \"$dir\""
+done
+for fid in "${FAILED_IDS[@]}"; do
+    echo "  FAIL: $fid"
+done
+
+if [[ "${#FAILED_IDS[@]}" -gt 0 ]]; then
+    exit 1
+fi
