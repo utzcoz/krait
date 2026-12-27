@@ -160,6 +160,10 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 # Print PE32/PE32+ headers, subsystem, imports, exports, and MicrosoftGame.config
 ./target/debug/krait-inspect /path/to/game.exe
 
+# Recursively audit an unpacked game directory against Krait's Xbox GDK/console export matrix
+./target/debug/krait-inspect /path/to/unpacked-title --audit
+./target/debug/krait-inspect /path/to/unpacked-title --audit --json
+
 # Emit JSON report, C++20 tracing stubs, or diff against an exported symbol matrix
 ./target/debug/krait-inspect /path/to/unpacked-title --json
 ./target/debug/krait-inspect /path/to/game.exe --emit-stubs /path/to/stubs

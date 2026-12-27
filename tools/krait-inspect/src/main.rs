@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use krait_inspect::audit::{audit_game_dir, format_audit_json, format_audit_text};
 use krait_inspect::manifest::{parse_microsoft_game_config, GameManifest};
-use krait_inspect::pe::{parse_pe, ImportSymbol, PeReport};
+use krait_inspect::pe::{parse_pe, ImportSymbol, ImportedDll, PeReport};
 use krait_inspect::stubgen::write_stubs;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -386,7 +387,7 @@ fn resolve_target(path: &Path) -> Result<(PathBuf, Option<GameManifest>), String
 }
 
 fn usage() -> &'static str {
-    "Usage: krait-inspect <exe-or-dir> [--json] [--emit-stubs <out-dir>] [--diff-matrix <exports-json>]"
+    "Usage: krait-inspect <exe-or-dir> [--audit] [--json] [--emit-stubs <out-dir>] [--diff-matrix <exports-json>]"
 }
 
 fn run() -> Result<(), String> {
@@ -397,6 +398,7 @@ fn run() -> Result<(), String> {
     }
 
     let mut target: Option<PathBuf> = None;
+    let mut audit_mode = false;
     let mut json_mode = false;
     let mut emit_stubs_dir: Option<PathBuf> = None;
     let mut diff_matrix_path: Option<PathBuf> = None;
@@ -404,6 +406,7 @@ fn run() -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--audit" => audit_mode = true,
             "--json" => json_mode = true,
             "--emit-stubs" => {
                 i += 1;
@@ -429,6 +432,49 @@ fn run() -> Result<(), String> {
     }
 
     let target_path = target.ok_or_else(|| usage().to_owned())?;
+    if audit_mode {
+        let audit = audit_game_dir(&target_path)?;
+        if json_mode {
+            print!("{}", format_audit_json(&audit));
+        } else {
+            print!("{}", format_audit_text(&audit));
+        }
+        if let Some(out_dir) = emit_stubs_dir {
+            let missing_imports: Vec<ImportedDll> = audit
+                .dlls
+                .iter()
+                .filter(|d| !d.missing_symbols.is_empty())
+                .map(|d| ImportedDll {
+                    name: d.name.clone(),
+                    symbols: d
+                        .missing_symbols
+                        .iter()
+                        .map(|s| {
+                            if let Some(ord) = s.strip_prefix('#').and_then(|v| v.parse().ok()) {
+                                ImportSymbol::Ordinal(ord)
+                            } else {
+                                ImportSymbol::Named {
+                                    hint: 0,
+                                    name: s.clone(),
+                                }
+                            }
+                        })
+                        .collect(),
+                })
+                .collect();
+            let written = write_stubs(&missing_imports, &out_dir)
+                .map_err(|e| format!("failed to emit stubs: {e}"))?;
+            if !json_mode {
+                println!(
+                    "Generated {} stub files for missing Xbox imports in {}",
+                    written.len(),
+                    out_dir.display()
+                );
+            }
+        }
+        return Ok(());
+    }
+
     let (exe_path, manifest) = resolve_target(&target_path)?;
     let bytes =
         fs::read(&exe_path).map_err(|e| format!("failed to read {}: {e}", exe_path.display()))?;
