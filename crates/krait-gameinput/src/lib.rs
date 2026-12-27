@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+pub mod com;
+pub mod types;
+
+pub use com::*;
+pub use types::*;
+
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NOT_FOUND, KRAIT_STATUS_SUCCESS};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, c_void, CString};
 use std::fs;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -31,6 +37,8 @@ pub const KRAIT_BTN_RIGHT_SHOULDER: u32 = 1 << 11;
 pub const KRAIT_BTN_LEFT_THUMB: u32 = 1 << 12;
 pub const KRAIT_BTN_RIGHT_THUMB: u32 = 1 << 13;
 pub const KRAIT_BTN_SHARE: u32 = 1 << 14;
+
+pub const READING_HISTORY_CAPACITY: usize = 256;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -112,77 +120,246 @@ pub type KraitReadingCallback = extern "win64" fn(
 );
 
 #[derive(Clone, Copy)]
-struct CallbackEntry {
-    token: u64,
-    context: *mut c_void,
-    cb: KraitDeviceStatusCallback,
+pub(crate) struct CallbackEntry {
+    pub(crate) token: u64,
+    pub(crate) context: *mut c_void,
+    pub(crate) cb: KraitDeviceStatusCallback,
 }
 unsafe impl Send for CallbackEntry {}
 
 #[derive(Clone, Copy)]
-struct ReadingCallbackEntry {
-    token: u64,
-    device_id: u32,
-    kind_mask: u32,
-    context: *mut c_void,
-    cb: KraitReadingCallback,
+pub(crate) struct ReadingCallbackEntry {
+    pub(crate) token: u64,
+    pub(crate) device_id: u32,
+    pub(crate) kind_mask: u32,
+    pub(crate) context: *mut c_void,
+    pub(crate) cb: KraitReadingCallback,
 }
 unsafe impl Send for ReadingCallbackEntry {}
 
-struct QueuedReadingEvent {
-    entry: ReadingCallbackEntry,
-    device_id: u32,
-    kind: u32,
-    timestamp_ns: u64,
+#[derive(Clone, Copy)]
+pub(crate) struct ComReadingCallbackEntry {
+    pub(crate) token: u64,
+    pub(crate) device_filter: Option<u32>,
+    pub(crate) kind_mask: u32,
+    pub(crate) context: *mut c_void,
+    pub(crate) cb: GameInputReadingCallback,
+    pub(crate) stopped: bool,
+}
+unsafe impl Send for ComReadingCallbackEntry {}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ComDeviceCallbackEntry {
+    pub(crate) token: u64,
+    pub(crate) device_filter: Option<u32>,
+    pub(crate) kind_mask: u32,
+    pub(crate) status_filter: u32,
+    pub(crate) context: *mut c_void,
+    pub(crate) cb: GameInputDeviceCallback,
+    pub(crate) stopped: bool,
+}
+unsafe impl Send for ComDeviceCallbackEntry {}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ComSystemButtonCallbackEntry {
+    pub(crate) token: u64,
+    pub(crate) device_filter: Option<u32>,
+    pub(crate) context: *mut c_void,
+    pub(crate) cb: GameInputSystemButtonCallback,
+    pub(crate) stopped: bool,
+}
+unsafe impl Send for ComSystemButtonCallbackEntry {}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ComKeyboardLayoutCallbackEntry {
+    pub(crate) token: u64,
+    pub(crate) device_filter: Option<u32>,
+    pub(crate) context: *mut c_void,
+    pub(crate) cb: GameInputKeyboardLayoutCallback,
+    pub(crate) stopped: bool,
+}
+unsafe impl Send for ComKeyboardLayoutCallbackEntry {}
+
+#[derive(Clone)]
+pub(crate) struct RawReportSnapshot {
+    pub(crate) id: u32,
+    pub(crate) kind: u32,
+    pub(crate) data: Vec<u8>,
 }
 
-struct DispatcherInner {
-    queue: Mutex<VecDeque<QueuedReadingEvent>>,
+#[derive(Clone)]
+pub(crate) struct ReadingSnapshot {
+    pub(crate) sequence: u64,
+    pub(crate) timestamp_us: u64,
+    pub(crate) device_id: u32,
+    pub(crate) kind: u32,
+    pub(crate) gamepad: Option<GameInputGamepadState>,
+    pub(crate) keys: Vec<GameInputKeyState>,
+    pub(crate) mouse: Option<GameInputMouseState>,
+    pub(crate) touches: Vec<GameInputTouchState>,
+    pub(crate) motion: Option<GameInputMotionState>,
+    pub(crate) sensors: Option<GameInputSensorsState>,
+    pub(crate) arcade_stick: Option<GameInputArcadeStickState>,
+    pub(crate) flight_stick: Option<GameInputFlightStickState>,
+    pub(crate) racing_wheel: Option<GameInputRacingWheelState>,
+    pub(crate) ui_navigation: Option<GameInputUiNavigationState>,
+    pub(crate) controller_axes: Vec<f32>,
+    pub(crate) controller_buttons: Vec<u8>,
+    pub(crate) controller_switches: Vec<i32>,
+    pub(crate) raw_report: Option<RawReportSnapshot>,
 }
 
-struct GameInputDispatcherObj {
-    inner: Arc<DispatcherInner>,
+pub(crate) enum QueuedEvent {
+    LegacyReading {
+        entry: ReadingCallbackEntry,
+        device_id: u32,
+        kind: u32,
+        timestamp_ns: u64,
+    },
+    ComReading {
+        entry: ComReadingCallbackEntry,
+        snapshot: Box<ReadingSnapshot>,
+        has_overrun: bool,
+    },
+    ComDevice {
+        entry: ComDeviceCallbackEntry,
+        device_id: u32,
+        timestamp_us: u64,
+        current_status: u32,
+        previous_status: u32,
+    },
+    ComSystemButton {
+        entry: ComSystemButtonCallbackEntry,
+        device_id: u32,
+        timestamp_us: u64,
+        current_buttons: u32,
+        previous_buttons: u32,
+    },
+    ComKeyboardLayout {
+        entry: ComKeyboardLayoutCallbackEntry,
+        device_id: u32,
+        timestamp_us: u64,
+        current_layout: u32,
+        previous_layout: u32,
+    },
 }
 
-struct GameInputObj {
-    _ref_count: u32,
+pub(crate) struct DispatcherInner {
+    pub(crate) queue: Mutex<VecDeque<QueuedEvent>>,
+    pub(crate) wait_fds: Mutex<Vec<i32>>,
 }
 
-struct DeviceRecord {
-    connected: bool,
-    info: KraitGameInputDeviceInfo,
-    state: KraitGamepadState,
-    kb_state: KraitKeyboardState,
-    mouse_state: KraitMouseState,
-    rumble: KraitRumbleParams,
+impl DispatcherInner {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            wait_fds: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn push_event(&self, ev: QueuedEvent) {
+        self.queue.lock().unwrap().push_back(ev);
+        let fds = self.wait_fds.lock().unwrap().clone();
+        let val: u64 = 1;
+        for fd in fds {
+            unsafe {
+                let _ = libc::write(
+                    fd,
+                    (&val as *const u64).cast::<c_void>(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn register_wait_fd(&self, fd: i32) {
+        self.wait_fds.lock().unwrap().push(fd);
+    }
 }
 
-struct InputGlobalState {
-    next_device_id: u32,
-    next_token: u64,
-    deadzone: f32,
-    devices: HashMap<u32, DeviceRecord>,
-    callbacks: Vec<CallbackEntry>,
-    reading_callbacks: Vec<ReadingCallbackEntry>,
-    dispatchers: Vec<Arc<DispatcherInner>>,
+impl Drop for DispatcherInner {
+    fn drop(&mut self) {
+        let mut fds = self.wait_fds.lock().unwrap();
+        for fd in fds.drain(..) {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
 }
 
-fn input_state() -> &'static Mutex<InputGlobalState> {
+pub(crate) struct DeviceRecord {
+    pub(crate) connected: bool,
+    pub(crate) is_aggregate: bool,
+    pub(crate) aggregate_kind: u32,
+    pub(crate) info: KraitGameInputDeviceInfo,
+    pub(crate) app_local_id: AppLocalDeviceId,
+    pub(crate) status: u32,
+    pub(crate) family: i32,
+    pub(crate) capabilities: u32,
+    pub(crate) com_supported_input: u32,
+    pub(crate) supported_rumble_motors: u32,
+    pub(crate) supported_system_buttons: u32,
+    pub(crate) battery: GameInputBatteryState,
+    pub(crate) state: KraitGamepadState,
+    pub(crate) kb_state: KraitKeyboardState,
+    pub(crate) mouse_state: KraitMouseState,
+    pub(crate) rumble: KraitRumbleParams,
+    pub(crate) motor_gains: [f32; GAMEINPUT_FEEDBACK_MOTOR_COUNT],
+    pub(crate) motor_powered: [bool; GAMEINPUT_FEEDBACK_MOTOR_COUNT],
+    pub(crate) haptic: [GameInputHapticFeedbackParams; GAMEINPUT_FEEDBACK_MOTOR_COUNT],
+    pub(crate) input_sync_enabled: bool,
+    pub(crate) sync_hint_count: u64,
+    pub(crate) feature_reports: HashMap<u32, Vec<u8>>,
+    pub(crate) last_output_reports: HashMap<u32, Vec<u8>>,
+    pub(crate) keyboard_layout_id: u32,
+    pub(crate) system_buttons: u32,
+    pub(crate) history: VecDeque<ReadingSnapshot>,
+    pub(crate) evicted_before_seq: u64,
+}
+
+pub(crate) struct InputGlobalState {
+    pub(crate) next_device_id: u32,
+    pub(crate) next_token: u64,
+    pub(crate) next_sequence: u64,
+    pub(crate) deadzone: f32,
+    pub(crate) focus_policy: u32,
+    pub(crate) oem_devices: Vec<(u16, u16, u8, u8)>,
+    pub(crate) devices: HashMap<u32, DeviceRecord>,
+    pub(crate) live_device_objects: HashSet<usize>,
+    pub(crate) callbacks: Vec<CallbackEntry>,
+    pub(crate) reading_callbacks: Vec<ReadingCallbackEntry>,
+    pub(crate) com_reading_callbacks: Vec<ComReadingCallbackEntry>,
+    pub(crate) com_device_callbacks: Vec<ComDeviceCallbackEntry>,
+    pub(crate) com_system_button_callbacks: Vec<ComSystemButtonCallbackEntry>,
+    pub(crate) com_keyboard_layout_callbacks: Vec<ComKeyboardLayoutCallbackEntry>,
+    pub(crate) dispatchers: Vec<Arc<DispatcherInner>>,
+}
+
+pub(crate) fn input_state() -> &'static Mutex<InputGlobalState> {
     static STATE: OnceLock<Mutex<InputGlobalState>> = OnceLock::new();
     STATE.get_or_init(|| {
         Mutex::new(InputGlobalState {
             next_device_id: 1,
             next_token: 1,
+            next_sequence: 1,
             deadzone: 0.08,
+            focus_policy: GAMEINPUT_DEFAULT_FOCUS_POLICY,
+            oem_devices: Vec::new(),
             devices: HashMap::new(),
+            live_device_objects: HashSet::new(),
             callbacks: Vec::new(),
             reading_callbacks: Vec::new(),
+            com_reading_callbacks: Vec::new(),
+            com_device_callbacks: Vec::new(),
+            com_system_button_callbacks: Vec::new(),
+            com_keyboard_layout_callbacks: Vec::new(),
             dispatchers: Vec::new(),
         })
     })
 }
 
-fn monotonic_now_ns() -> u64 {
+pub(crate) fn monotonic_now_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -195,7 +372,11 @@ fn monotonic_now_ns() -> u64 {
         .saturating_add(ts.tv_nsec as u64)
 }
 
-fn clamp_unit(v: f32) -> f32 {
+pub(crate) fn monotonic_now_us() -> u64 {
+    monotonic_now_ns() / 1000
+}
+
+pub(crate) fn clamp_unit(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
 
@@ -213,7 +394,7 @@ fn apply_radial_deadzone(x: &mut f32, y: &mut f32, deadzone: f32) {
     *y *= scale;
 }
 
-fn copy_c_string(dst: &mut [c_char], src: &str) {
+pub(crate) fn copy_c_string(dst: &mut [c_char], src: &str) {
     let bytes = src.as_bytes();
     let n = bytes.len().min(dst.len().saturating_sub(1));
     for (slot, &b) in dst[..n].iter_mut().zip(&bytes[..n]) {
@@ -224,21 +405,211 @@ fn copy_c_string(dst: &mut [c_char], src: &str) {
     }
 }
 
-fn notify_device_callbacks(device_id: u32, connected: u32) {
-    let snapshot: Vec<CallbackEntry> = input_state().lock().unwrap().callbacks.clone();
-    for entry in snapshot {
+pub(crate) fn c_char_slice_to_string(src: &[c_char]) -> String {
+    let bytes: Vec<u8> = src
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+pub(crate) fn make_app_local_id(device_id: u32) -> AppLocalDeviceId {
+    let mut id = AppLocalDeviceId::default();
+    let tag = b"KRAIT-GI";
+    id.value[..tag.len()].copy_from_slice(tag);
+    id.value[8..12].copy_from_slice(&device_id.to_le_bytes());
+    id
+}
+
+pub(crate) fn legacy_kind_from_com_kind(kind: u32) -> u32 {
+    let mut out = 0u32;
+    if (kind & GAMEINPUT_KIND_GAMEPAD) != 0 {
+        out |= KRAIT_GAMEINPUT_KIND_GAMEPAD;
+    }
+    if (kind & GAMEINPUT_KIND_KEYBOARD) != 0 {
+        out |= KRAIT_GAMEINPUT_KIND_KEYBOARD;
+    }
+    if (kind & GAMEINPUT_KIND_MOUSE) != 0 {
+        out |= KRAIT_GAMEINPUT_KIND_MOUSE;
+    }
+    out
+}
+
+pub(crate) fn notify_device_callbacks(device_id: u32, connected: u32) {
+    let previous_status = if connected != 0 {
+        GAMEINPUT_DEVICE_NO_STATUS
+    } else {
+        GAMEINPUT_DEVICE_CONNECTED
+            | GAMEINPUT_DEVICE_INPUT_ENABLED
+            | GAMEINPUT_DEVICE_OUTPUT_ENABLED
+    };
+    let current_status = if connected != 0 {
+        GAMEINPUT_DEVICE_CONNECTED
+            | GAMEINPUT_DEVICE_INPUT_ENABLED
+            | GAMEINPUT_DEVICE_OUTPUT_ENABLED
+    } else {
+        GAMEINPUT_DEVICE_NO_STATUS
+    };
+    notify_device_status_change(device_id, current_status, previous_status);
+}
+
+pub(crate) fn notify_device_status_change(
+    device_id: u32,
+    current_status: u32,
+    previous_status: u32,
+) {
+    let timestamp_us = monotonic_now_us();
+    let connected = u32::from((current_status & GAMEINPUT_DEVICE_CONNECTED) != 0);
+    let (legacy_cbs, com_cbs, com_supported_input, dispatchers) = {
+        let st = input_state().lock().unwrap();
+        let supported = st
+            .devices
+            .get(&device_id)
+            .map_or(GAMEINPUT_KIND_ANY, |r| r.com_supported_input);
+        let legacy = st.callbacks.clone();
+        let com: Vec<ComDeviceCallbackEntry> = st
+            .com_device_callbacks
+            .iter()
+            .copied()
+            .filter(|e| {
+                !e.stopped
+                    && e.device_filter.is_none_or(|f| f == device_id)
+                    && (e.kind_mask & supported) != 0
+                    && ((e.status_filter == GAMEINPUT_DEVICE_ANY_STATUS)
+                        || ((current_status ^ previous_status) & e.status_filter) != 0)
+            })
+            .collect();
+        (legacy, com, supported, st.dispatchers.clone())
+    };
+    let _ = com_supported_input;
+
+    for entry in legacy_cbs {
         (entry.cb)(entry.token, entry.context, device_id, connected);
+    }
+
+    if !com_cbs.is_empty() {
+        if !dispatchers.is_empty() {
+            for disp in dispatchers {
+                for &entry in &com_cbs {
+                    disp.push_event(QueuedEvent::ComDevice {
+                        entry,
+                        device_id,
+                        timestamp_us,
+                        current_status,
+                        previous_status,
+                    });
+                }
+            }
+        } else {
+            for entry in com_cbs {
+                com::invoke_com_device_callback(
+                    entry,
+                    device_id,
+                    timestamp_us,
+                    current_status,
+                    previous_status,
+                );
+            }
+        }
     }
 }
 
-fn notify_reading_callbacks(device_id: u32, kind: u32, timestamp_ns: u64) {
-    let (matched, dispatchers) = {
+fn push_reading_snapshot(
+    rec: &mut DeviceRecord,
+    mut snap: ReadingSnapshot,
+    seq: u64,
+) -> ReadingSnapshot {
+    snap.sequence = seq;
+    snap.device_id = rec.info.device_id;
+    if snap.timestamp_us == 0 {
+        snap.timestamp_us = monotonic_now_us();
+    }
+    if rec.history.len() >= READING_HISTORY_CAPACITY {
+        if let Some(evicted) = rec.history.pop_front() {
+            rec.evicted_before_seq = rec.evicted_before_seq.max(evicted.sequence);
+        }
+    }
+    rec.history.push_back(snap.clone());
+    snap
+}
+
+fn dispatch_reading_notifications(snap: ReadingSnapshot, legacy_kind: u32, timestamp_ns: u64) {
+    let (legacy_matched, com_matched, dispatchers) = {
         let st = input_state().lock().unwrap();
-        let matched: Vec<ReadingCallbackEntry> = st
-            .reading_callbacks
+        let legacy: Vec<ReadingCallbackEntry> = if legacy_kind != 0 {
+            st.reading_callbacks
+                .iter()
+                .copied()
+                .filter(|e| {
+                    (e.device_id == 0 || e.device_id == snap.device_id)
+                        && (e.kind_mask & legacy_kind) != 0
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let com: Vec<ComReadingCallbackEntry> = st
+            .com_reading_callbacks
             .iter()
             .copied()
-            .filter(|e| (e.device_id == 0 || e.device_id == device_id) && (e.kind_mask & kind) != 0)
+            .filter(|e| {
+                !e.stopped
+                    && e.device_filter.is_none_or(|f| f == snap.device_id)
+                    && (e.kind_mask & snap.kind) != 0
+            })
+            .collect();
+        (legacy, com, st.dispatchers.clone())
+    };
+
+    if legacy_matched.is_empty() && com_matched.is_empty() {
+        return;
+    }
+
+    if !dispatchers.is_empty() {
+        for disp in dispatchers {
+            for &entry in &legacy_matched {
+                disp.push_event(QueuedEvent::LegacyReading {
+                    entry,
+                    device_id: snap.device_id,
+                    kind: legacy_kind,
+                    timestamp_ns,
+                });
+            }
+            for &entry in &com_matched {
+                disp.push_event(QueuedEvent::ComReading {
+                    entry,
+                    snapshot: Box::new(snap.clone()),
+                    has_overrun: false,
+                });
+            }
+        }
+        return;
+    }
+
+    for entry in legacy_matched {
+        (entry.cb)(
+            entry.token,
+            entry.context,
+            snap.device_id,
+            legacy_kind,
+            timestamp_ns,
+        );
+    }
+    for entry in com_matched {
+        com::invoke_com_reading_callback(entry, snap.clone(), false);
+    }
+}
+
+fn notify_system_buttons(device_id: u32, current_buttons: u32, previous_buttons: u32) {
+    let timestamp_us = monotonic_now_us();
+    let (matched, dispatchers) = {
+        let st = input_state().lock().unwrap();
+        let matched: Vec<ComSystemButtonCallbackEntry> = st
+            .com_system_button_callbacks
+            .iter()
+            .copied()
+            .filter(|e| !e.stopped && e.device_filter.is_none_or(|f| f == device_id))
             .collect();
         (matched, st.dispatchers.clone())
     };
@@ -247,20 +618,89 @@ fn notify_reading_callbacks(device_id: u32, kind: u32, timestamp_ns: u64) {
     }
     if !dispatchers.is_empty() {
         for disp in dispatchers {
-            let mut q = disp.queue.lock().unwrap();
             for &entry in &matched {
-                q.push_back(QueuedReadingEvent {
+                disp.push_event(QueuedEvent::ComSystemButton {
                     entry,
                     device_id,
-                    kind,
-                    timestamp_ns,
+                    timestamp_us,
+                    current_buttons,
+                    previous_buttons,
                 });
             }
         }
         return;
     }
     for entry in matched {
-        (entry.cb)(entry.token, entry.context, device_id, kind, timestamp_ns);
+        com::invoke_com_system_button_callback(
+            entry,
+            device_id,
+            timestamp_us,
+            current_buttons,
+            previous_buttons,
+        );
+    }
+}
+
+fn notify_keyboard_layout(device_id: u32, current_layout: u32, previous_layout: u32) {
+    let timestamp_us = monotonic_now_us();
+    let (matched, dispatchers) = {
+        let st = input_state().lock().unwrap();
+        let matched: Vec<ComKeyboardLayoutCallbackEntry> = st
+            .com_keyboard_layout_callbacks
+            .iter()
+            .copied()
+            .filter(|e| !e.stopped && e.device_filter.is_none_or(|f| f == device_id))
+            .collect();
+        (matched, st.dispatchers.clone())
+    };
+    if matched.is_empty() {
+        return;
+    }
+    if !dispatchers.is_empty() {
+        for disp in dispatchers {
+            for &entry in &matched {
+                disp.push_event(QueuedEvent::ComKeyboardLayout {
+                    entry,
+                    device_id,
+                    timestamp_us,
+                    current_layout,
+                    previous_layout,
+                });
+            }
+        }
+        return;
+    }
+    for entry in matched {
+        com::invoke_com_keyboard_layout_callback(
+            entry,
+            device_id,
+            timestamp_us,
+            current_layout,
+            previous_layout,
+        );
+    }
+}
+
+fn empty_snapshot(kind: u32, timestamp_us: u64) -> ReadingSnapshot {
+    ReadingSnapshot {
+        sequence: 0,
+        timestamp_us,
+        device_id: 0,
+        kind,
+        gamepad: None,
+        keys: Vec::new(),
+        mouse: None,
+        touches: Vec::new(),
+        motion: None,
+        sensors: None,
+        arcade_stick: None,
+        flight_stick: None,
+        racing_wheel: None,
+        ui_navigation: None,
+        controller_axes: Vec::new(),
+        controller_buttons: Vec::new(),
+        controller_switches: Vec::new(),
+        raw_report: None,
     }
 }
 
@@ -283,15 +723,52 @@ impl VirtualGamepad {
                 ..Default::default()
             };
             copy_c_string(&mut info.display_name, "Krait Virtual Xbox Controller");
+            let status = GAMEINPUT_DEVICE_CONNECTED
+                | GAMEINPUT_DEVICE_INPUT_ENABLED
+                | GAMEINPUT_DEVICE_OUTPUT_ENABLED
+                | GAMEINPUT_DEVICE_RAW_IO_ENABLED;
             st.devices.insert(
                 id,
                 DeviceRecord {
                     connected: true,
+                    is_aggregate: false,
+                    aggregate_kind: GAMEINPUT_KIND_UNKNOWN,
                     info,
+                    app_local_id: make_app_local_id(id),
+                    status,
+                    family: GAMEINPUT_FAMILY_XBOX_ONE,
+                    capabilities: GAMEINPUT_DEVICE_CAPABILITY_POWER_OFF
+                        | GAMEINPUT_DEVICE_CAPABILITY_SYNCHRONIZATION,
+                    com_supported_input: GAMEINPUT_KIND_ANY,
+                    supported_rumble_motors: GAMEINPUT_RUMBLE_LOW_FREQUENCY
+                        | GAMEINPUT_RUMBLE_HIGH_FREQUENCY
+                        | GAMEINPUT_RUMBLE_LEFT_TRIGGER
+                        | GAMEINPUT_RUMBLE_RIGHT_TRIGGER,
+                    supported_system_buttons: GAMEINPUT_SYSTEM_BUTTON_GUIDE
+                        | GAMEINPUT_SYSTEM_BUTTON_SHARE,
+                    battery: GameInputBatteryState {
+                        charge_rate: 0.0,
+                        max_charge_rate: 0.0,
+                        remaining_capacity: 1.0,
+                        full_charge_capacity: 1.0,
+                        status: GAMEINPUT_BATTERY_IDLE,
+                    },
                     state: KraitGamepadState::default(),
                     kb_state: KraitKeyboardState::default(),
                     mouse_state: KraitMouseState::default(),
                     rumble: KraitRumbleParams::default(),
+                    motor_gains: [1.0; GAMEINPUT_FEEDBACK_MOTOR_COUNT],
+                    motor_powered: [true; GAMEINPUT_FEEDBACK_MOTOR_COUNT],
+                    haptic: [GameInputHapticFeedbackParams::default();
+                        GAMEINPUT_FEEDBACK_MOTOR_COUNT],
+                    input_sync_enabled: false,
+                    sync_hint_count: 0,
+                    feature_reports: HashMap::new(),
+                    last_output_reports: HashMap::new(),
+                    keyboard_layout_id: 0x0409,
+                    system_buttons: GAMEINPUT_SYSTEM_BUTTON_NONE,
+                    history: VecDeque::with_capacity(READING_HISTORY_CAPACITY),
+                    evicted_before_seq: 0,
                 },
             );
             id
@@ -321,12 +798,15 @@ impl VirtualGamepad {
     }
 
     pub fn inject_state(device_id: u32, mut state: KraitGamepadState) {
-        let ts = {
+        let (snap, ts_ns) = {
             let mut st = input_state().lock().unwrap();
             let deadzone = st.deadzone;
-            let Some(rec) = st.devices.get_mut(&device_id) else {
+            if !st.devices.contains_key(&device_id) {
                 return;
-            };
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
             state.left_trigger = clamp_unit(state.left_trigger);
             state.right_trigger = clamp_unit(state.right_trigger);
             apply_radial_deadzone(
@@ -342,35 +822,298 @@ impl VirtualGamepad {
             if state.timestamp_ns == 0 {
                 state.timestamp_ns = monotonic_now_ns();
             }
-            let ts = state.timestamp_ns;
+            let ts_ns = state.timestamp_ns;
             rec.state = state;
-            ts
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_GAMEPAD, ts_ns / 1000);
+            snap.gamepad = Some(GameInputGamepadState {
+                buttons: state.buttons,
+                left_trigger: state.left_trigger,
+                right_trigger: state.right_trigger,
+                left_thumbstick_x: state.left_thumbstick_x,
+                left_thumbstick_y: state.left_thumbstick_y,
+                right_thumbstick_x: state.right_thumbstick_x,
+                right_thumbstick_y: state.right_thumbstick_y,
+            });
+            let snap = push_reading_snapshot(rec, snap, seq);
+            (snap, ts_ns)
         };
-        notify_reading_callbacks(device_id, KRAIT_GAMEINPUT_KIND_GAMEPAD, ts);
+        dispatch_reading_notifications(snap, KRAIT_GAMEINPUT_KIND_GAMEPAD, ts_ns);
     }
 
     pub fn inject_keyboard_state(device_id: u32, state: KraitKeyboardState) {
-        let ts = monotonic_now_ns();
-        {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
             let mut st = input_state().lock().unwrap();
-            let Some(rec) = st.devices.get_mut(&device_id) else {
+            if !st.devices.contains_key(&device_id) {
                 return;
-            };
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
             rec.kb_state = state;
-        }
-        notify_reading_callbacks(device_id, KRAIT_GAMEINPUT_KIND_KEYBOARD, ts);
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_KEYBOARD, ts_ns / 1000);
+            for (vk, &pressed) in state.keys.iter().enumerate() {
+                if pressed != 0 {
+                    snap.keys.push(GameInputKeyState {
+                        scan_code: vk as u32,
+                        code_point: vk as u32,
+                        virtual_key: vk as u8,
+                        is_dead_key: 0,
+                    });
+                }
+            }
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, KRAIT_GAMEINPUT_KIND_KEYBOARD, ts_ns);
+    }
+
+    pub fn inject_key_states(device_id: u32, keys: &[GameInputKeyState]) {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            rec.kb_state = KraitKeyboardState::default();
+            for k in keys {
+                rec.kb_state.keys[k.virtual_key as usize] = 1;
+            }
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_KEYBOARD, ts_ns / 1000);
+            snap.keys = keys.to_vec();
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, KRAIT_GAMEINPUT_KIND_KEYBOARD, ts_ns);
     }
 
     pub fn inject_mouse_state(device_id: u32, state: KraitMouseState) {
-        let ts = monotonic_now_ns();
-        {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            rec.mouse_state = state;
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_MOUSE, ts_ns / 1000);
+            snap.mouse = Some(GameInputMouseState {
+                buttons: state.buttons,
+                position_x: state.position_x,
+                position_y: state.position_y,
+                wheel_x: state.wheel_x,
+                wheel_y: state.wheel_y,
+            });
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, KRAIT_GAMEINPUT_KIND_MOUSE, ts_ns);
+    }
+
+    pub fn inject_touch_states(device_id: u32, touches: &[GameInputTouchState]) {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_TOUCH, ts_ns / 1000);
+            snap.touches = touches.to_vec();
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, 0, ts_ns);
+    }
+
+    pub fn inject_motion_state(device_id: u32, motion: GameInputMotionState) {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_MOTION, ts_ns / 1000);
+            snap.motion = Some(motion);
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, 0, ts_ns);
+    }
+
+    pub fn inject_sensors_state(device_id: u32, sensors: GameInputSensorsState) {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_SENSORS, ts_ns / 1000);
+            snap.sensors = Some(sensors);
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, 0, ts_ns);
+    }
+
+    pub fn inject_arcade_stick_state(device_id: u32, state: GameInputArcadeStickState) {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_ARCADE_STICK, ts_ns / 1000);
+            snap.arcade_stick = Some(state);
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, 0, ts_ns);
+    }
+
+    pub fn inject_flight_stick_state(device_id: u32, state: GameInputFlightStickState) {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_FLIGHT_STICK, ts_ns / 1000);
+            snap.flight_stick = Some(state);
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, 0, ts_ns);
+    }
+
+    pub fn inject_racing_wheel_state(device_id: u32, state: GameInputRacingWheelState) {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_RACING_WHEEL, ts_ns / 1000);
+            snap.racing_wheel = Some(state);
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, 0, ts_ns);
+    }
+
+    pub fn inject_ui_navigation_state(device_id: u32, state: GameInputUiNavigationState) {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_UI_NAVIGATION, ts_ns / 1000);
+            snap.ui_navigation = Some(state);
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, 0, ts_ns);
+    }
+
+    pub fn inject_controller_state(device_id: u32, axes: &[f32], buttons: &[u8], switches: &[i32]) {
+        let ts_ns = monotonic_now_ns();
+        let mut kind = 0u32;
+        if !axes.is_empty() {
+            kind |= GAMEINPUT_KIND_CONTROLLER_AXIS;
+        }
+        if !buttons.is_empty() {
+            kind |= GAMEINPUT_KIND_CONTROLLER_BUTTON;
+        }
+        if !switches.is_empty() {
+            kind |= GAMEINPUT_KIND_CONTROLLER_SWITCH;
+        }
+        if kind == 0 {
+            kind = GAMEINPUT_KIND_CONTROLLER;
+        }
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            let mut snap = empty_snapshot(kind, ts_ns / 1000);
+            snap.controller_axes = axes.to_vec();
+            snap.controller_buttons = buttons.to_vec();
+            snap.controller_switches = switches.to_vec();
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, 0, ts_ns);
+    }
+
+    pub fn inject_raw_report(device_id: u32, report_id: u32, report_kind: u32, data: &[u8]) {
+        let ts_ns = monotonic_now_ns();
+        let snap = {
+            let mut st = input_state().lock().unwrap();
+            if !st.devices.contains_key(&device_id) {
+                return;
+            }
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
+            let rec = st.devices.get_mut(&device_id).unwrap();
+            let mut snap = empty_snapshot(GAMEINPUT_KIND_RAW_DEVICE_REPORT, ts_ns / 1000);
+            snap.raw_report = Some(RawReportSnapshot {
+                id: report_id,
+                kind: report_kind,
+                data: data.to_vec(),
+            });
+            push_reading_snapshot(rec, snap, seq)
+        };
+        dispatch_reading_notifications(snap, 0, ts_ns);
+    }
+
+    pub fn inject_system_buttons(device_id: u32, buttons: u32) {
+        let prev = {
             let mut st = input_state().lock().unwrap();
             let Some(rec) = st.devices.get_mut(&device_id) else {
                 return;
             };
-            rec.mouse_state = state;
+            let prev = rec.system_buttons;
+            rec.system_buttons = buttons;
+            prev
+        };
+        notify_system_buttons(device_id, buttons, prev);
+    }
+
+    pub fn inject_keyboard_layout(device_id: u32, layout_id: u32) {
+        let prev = {
+            let mut st = input_state().lock().unwrap();
+            let Some(rec) = st.devices.get_mut(&device_id) else {
+                return;
+            };
+            let prev = rec.keyboard_layout_id;
+            rec.keyboard_layout_id = layout_id;
+            prev
+        };
+        notify_keyboard_layout(device_id, layout_id, prev);
+    }
+
+    pub fn set_battery_state(device_id: u32, battery: GameInputBatteryState) {
+        if let Some(rec) = input_state().lock().unwrap().devices.get_mut(&device_id) {
+            rec.battery = battery;
         }
-        notify_reading_callbacks(device_id, KRAIT_GAMEINPUT_KIND_MOUSE, ts);
     }
 
     pub fn last_rumble(device_id: u32) -> KraitRumbleParams {
@@ -380,6 +1123,72 @@ impl VirtualGamepad {
             .devices
             .get(&device_id)
             .map_or_else(KraitRumbleParams::default, |r| r.rumble)
+    }
+
+    pub fn last_haptic(device_id: u32, motor_index: u32) -> GameInputHapticFeedbackParams {
+        let idx = motor_index as usize;
+        if idx >= GAMEINPUT_FEEDBACK_MOTOR_COUNT {
+            return GameInputHapticFeedbackParams::default();
+        }
+        input_state()
+            .lock()
+            .unwrap()
+            .devices
+            .get(&device_id)
+            .map_or_else(GameInputHapticFeedbackParams::default, |r| r.haptic[idx])
+    }
+
+    pub fn motor_gain(device_id: u32, motor_index: u32) -> f32 {
+        let idx = motor_index as usize;
+        if idx >= GAMEINPUT_FEEDBACK_MOTOR_COUNT {
+            return 0.0;
+        }
+        input_state()
+            .lock()
+            .unwrap()
+            .devices
+            .get(&device_id)
+            .map_or(0.0, |r| r.motor_gains[idx])
+    }
+
+    pub fn focus_policy() -> u32 {
+        input_state().lock().unwrap().focus_policy
+    }
+
+    pub fn app_local_device_id(device_id: u32) -> Option<AppLocalDeviceId> {
+        input_state()
+            .lock()
+            .unwrap()
+            .devices
+            .get(&device_id)
+            .map(|r| r.app_local_id)
+    }
+
+    pub fn sync_hint_count(device_id: u32) -> u64 {
+        input_state()
+            .lock()
+            .unwrap()
+            .devices
+            .get(&device_id)
+            .map_or(0, |r| r.sync_hint_count)
+    }
+
+    pub fn is_input_sync_enabled(device_id: u32) -> bool {
+        input_state()
+            .lock()
+            .unwrap()
+            .devices
+            .get(&device_id)
+            .is_some_and(|r| r.input_sync_enabled)
+    }
+
+    pub fn last_raw_output(device_id: u32, report_id: u32) -> Option<Vec<u8>> {
+        input_state()
+            .lock()
+            .unwrap()
+            .devices
+            .get(&device_id)
+            .and_then(|r| r.last_output_reports.get(&report_id).cloned())
     }
 
     pub fn set_deadzone(radius: f32) {
@@ -392,14 +1201,14 @@ pub unsafe extern "win64" fn GameInputCreate(out_input: *mut KraitGameInputHandl
     if out_input.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_input = Box::into_raw(Box::new(GameInputObj { _ref_count: 1 })).cast();
+    *out_input = com::create_game_input_ptr().cast();
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameInputRelease(input: KraitGameInputHandle) {
     if !input.is_null() {
-        drop(Box::from_raw(input.cast::<GameInputObj>()));
+        com::release_game_input_ptr(input.cast());
     }
 }
 
@@ -588,15 +1397,7 @@ pub unsafe extern "win64" fn GameInputCreateDispatcher(
     if input.is_null() || out_dispatcher.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let inner = Arc::new(DispatcherInner {
-        queue: Mutex::new(VecDeque::new()),
-    });
-    input_state()
-        .lock()
-        .unwrap()
-        .dispatchers
-        .push(Arc::clone(&inner));
-    *out_dispatcher = Box::into_raw(Box::new(GameInputDispatcherObj { inner })).cast();
+    *out_dispatcher = com::create_dispatcher_ptr().cast();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -609,31 +1410,7 @@ pub unsafe extern "win64" fn GameInputDispatchEvents(
     if dispatcher.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let disp = &*dispatcher.cast::<GameInputDispatcherObj>();
-    let start_ns = monotonic_now_ns();
-    let deadline_ns = if quota_us > 0 {
-        start_ns.saturating_add(quota_us.saturating_mul(1000))
-    } else {
-        u64::MAX
-    };
-    let mut dispatched = 0u32;
-    loop {
-        let ev = disp.inner.queue.lock().unwrap().pop_front();
-        let Some(ev) = ev else {
-            break;
-        };
-        (ev.entry.cb)(
-            ev.entry.token,
-            ev.entry.context,
-            ev.device_id,
-            ev.kind,
-            ev.timestamp_ns,
-        );
-        dispatched += 1;
-        if monotonic_now_ns() >= deadline_ns {
-            break;
-        }
-    }
+    let (dispatched, _more) = com::dispatch_events_inner(dispatcher.cast(), quota_us);
     if !out_dispatched_count.is_null() {
         *out_dispatched_count = dispatched;
     }
@@ -647,12 +1424,7 @@ pub unsafe extern "win64" fn GameInputReleaseDispatcher(
     if dispatcher.is_null() {
         return;
     }
-    let disp = Box::from_raw(dispatcher.cast::<GameInputDispatcherObj>());
-    input_state()
-        .lock()
-        .unwrap()
-        .dispatchers
-        .retain(|d| !Arc::ptr_eq(d, &disp.inner));
+    com::release_dispatcher_ptr(dispatcher.cast());
 }
 
 #[no_mangle]
