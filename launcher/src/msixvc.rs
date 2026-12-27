@@ -90,6 +90,25 @@ fn is_safe_rel_path(rel: &str) -> bool {
         && !rel.contains('\0')
 }
 
+pub fn unpack_package(
+    pkg_path: &Path,
+    out_dir: &Path,
+    cik_path: Option<&Path>,
+) -> Result<usize, String> {
+    let mut file =
+        File::open(pkg_path).map_err(|e| format!("failed to open {}: {e}", pkg_path.display()))?;
+    let mut probe = vec![0u8; XVD_PAYLOAD_OFFSET + 8];
+    let n = file
+        .read(&mut probe)
+        .map_err(|e| format!("failed to read {}: {e}", pkg_path.display()))?;
+    if n >= XVD_PAYLOAD_OFFSET + 8
+        && &probe[XVD_PAYLOAD_OFFSET..XVD_PAYLOAD_OFFSET + 8] == XVD_PAYLOAD_MAGIC
+    {
+        return unpack_unencrypted_xvd(pkg_path, out_dir);
+    }
+    crate::xvc::unpack_xvc_file(pkg_path, out_dir, cik_path)
+}
+
 pub fn unpack_unencrypted_xvd(pkg_path: &Path, out_dir: &Path) -> Result<usize, String> {
     let bytes =
         fs::read(pkg_path).map_err(|e| format!("failed to read {}: {e}", pkg_path.display()))?;

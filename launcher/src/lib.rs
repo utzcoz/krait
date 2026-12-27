@@ -5,3 +5,4 @@ pub mod msixvc;
 pub mod overlay;
 pub mod runners;
 pub mod steam;
+pub mod xvc;

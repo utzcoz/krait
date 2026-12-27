@@ -16,6 +16,7 @@ Krait is a GPL-3.0 Linux compatibility layer for Xbox Series X|S (Scarlett / Gam
 - Patches targeting upstream Wine/Proton (`wine-patches/`) and `vkd3d-proton` (`vkd3d-patches/`) must remain isolated under **`LGPL-2.1-or-later`**.
 - **Strict no-copy rule:** Do not copy, translate, or adapt source code from GPL-2.0-only `shadPS4` or closed-source `XWine1`.
 - **Clean-room rule:** Never commit Microsoft SDK headers, copyrighted DLLs, firmware blobs, retail keys, `.xvc`, `.xvd`, `.msixvc`, `.msixvc2`, or game assets.
+- **Third-party submodule rule:** Never modify files inside `third_party/` submodules directly; isolate any upstream changes as patches in dedicated `*-patches/` directories.
 
 ## Privacy & No Local/Personal Information Policy (Mandatory)
 

@@ -127,9 +127,10 @@ git config core.hooksPath .githooks
 # Ahead-of-time shader pre-translation into the persistent SHA-256 disk cache
 ./target/debug/krait-run bake /path/to/unpacked-title --backend=spirv
 
-# Inspect or unpack an unencrypted .xvd / .msixvc package
-./target/debug/krait-run inspect-pkg /path/to/package.xvd
-./target/debug/krait-run unpack-pkg /path/to/package.xvd --out /path/to/unpacked
+# Inspect or extract .xvd / .xvc / .msixvc packages (unencrypted, or with a user-supplied .cik key/dir)
+./target/debug/krait-run inspect-pkg /path/to/package.xvc
+./target/debug/krait-run unpack-pkg /path/to/package.xvc --out /path/to/unpacked
+./target/debug/krait-run unpack-pkg /path/to/package.xvc --out /path/to/unpacked --cik /path/to/title.cik
 
 # Check, authenticate, download, stream-extract, or unpack via Xodus (xodus-cli)
 ./target/debug/krait-run xodus-status

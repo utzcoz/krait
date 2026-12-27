@@ -6,7 +6,7 @@ use krait_run::config::{
 };
 use krait_run::msixvc::{
     detect_xodus_binary, ensure_default_profile, find_xodus_binary, inspect_package_file,
-    load_xodus_session, run_xodus_auth, run_xodus_passthrough, unpack_unencrypted_xvd,
+    load_xodus_session, run_xodus_auth, run_xodus_passthrough, unpack_package,
     xodus_submodule_present,
 };
 use krait_run::overlay::{
@@ -14,13 +14,14 @@ use krait_run::overlay::{
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
+use krait_run::xvc::{format_xvc_report, inspect_xvc_file};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-msixvc>\n  krait-run unpack-pkg <xvd-or-msixvc> --out <dir>\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
 }
 
 fn is_steam_verb(arg: &str) -> bool {
@@ -277,13 +278,19 @@ fn run() -> Result<i32, String> {
         let pkg = args
             .get(1)
             .ok_or("inspect-pkg requires a package file path")?;
-        let info = inspect_package_file(Path::new(pkg))?;
-        println!("Magic:          {}", info.magic);
-        println!("Format Version: {}", info.format_version);
-        println!("Volume Flags:   0x{:08x}", info.volume_flags);
-        println!("Content ID:     {}", info.content_id_hex);
-        println!("Volume Size:    {} bytes", info.volume_size);
-        println!("Xodus On PATH:  {}", detect_xodus_binary());
+        let pkg_path = Path::new(pkg);
+        if let Ok(report) = inspect_xvc_file(pkg_path) {
+            print!("{}", format_xvc_report(&report));
+            println!("Xodus On PATH:  {}", detect_xodus_binary());
+        } else {
+            let info = inspect_package_file(pkg_path)?;
+            println!("Magic:          {}", info.magic);
+            println!("Format Version: {}", info.format_version);
+            println!("Volume Flags:   0x{:08x}", info.volume_flags);
+            println!("Content ID:     {}", info.content_id_hex);
+            println!("Volume Size:    {} bytes", info.volume_size);
+            println!("Xodus On PATH:  {}", detect_xodus_binary());
+        }
         return Ok(0);
     }
 
@@ -292,6 +299,7 @@ fn run() -> Result<i32, String> {
             .get(1)
             .ok_or("unpack-pkg requires a package file path")?;
         let mut out_dir: Option<PathBuf> = None;
+        let mut cik_path: Option<PathBuf> = None;
         let mut j = 2;
         while j < args.len() {
             if args[j] == "--out" {
@@ -301,13 +309,21 @@ fn run() -> Result<i32, String> {
                 ));
             } else if let Some(v) = args[j].strip_prefix("--out=") {
                 out_dir = Some(PathBuf::from(v));
+            } else if args[j] == "--cik" {
+                j += 1;
+                cik_path = Some(PathBuf::from(
+                    args.get(j)
+                        .ok_or("--cik requires a file or directory path")?,
+                ));
+            } else if let Some(v) = args[j].strip_prefix("--cik=") {
+                cik_path = Some(PathBuf::from(v));
             } else {
                 return Err(format!("unknown argument for unpack-pkg: {}", args[j]));
             }
             j += 1;
         }
         let dst = out_dir.ok_or("unpack-pkg requires --out <dir>")?;
-        let count = unpack_unencrypted_xvd(Path::new(pkg), &dst)?;
+        let count = unpack_package(Path::new(pkg), &dst, cik_path.as_deref())?;
         println!("Extracted {count} file(s) to {}", dst.display());
         return Ok(0);
     }
