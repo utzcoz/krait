@@ -498,6 +498,119 @@ int main(int argc, char** argv) {
         std::cout << "[OK] Raw GFX10.3 binary ISA decode (no GFX1 magic) + HLSL Vulkan execution parity\n";
     }
 
+    /* 2c-iv. Direct SPIR-V structured loop (sum 1..10 = 55). */
+    {
+        Gfx10Assembler lp;
+        lp.Emit(Gfx10Opcode::S_MOV_B32, Gfx10Operand::Sgpr(0), Gfx10Operand::Int(0)); /* sum = 0 */
+        lp.Emit(Gfx10Opcode::S_MOV_B32, Gfx10Operand::Sgpr(1), Gfx10Operand::Int(1)); /* i = 1 */
+        const uint32_t hdr = lp.InstructionCount();
+        lp.Emit(Gfx10Opcode::S_ADD_U32, Gfx10Operand::Sgpr(0), Gfx10Operand::Sgpr(0), Gfx10Operand::Sgpr(1));
+        lp.Emit(Gfx10Opcode::S_ADD_U32, Gfx10Operand::Sgpr(1), Gfx10Operand::Sgpr(1), Gfx10Operand::Int(1));
+        lp.Emit(Gfx10Opcode::S_CMP_LT_U32, {}, Gfx10Operand::Sgpr(1), Gfx10Operand::Int(11));
+        lp.Emit(Gfx10Opcode::S_CBRANCH_SCC1, {}, {}, {}, {}, static_cast<int32_t>(hdr));
+        lp.Emit(Gfx10Opcode::V_LSHLREV_B32, Gfx10Operand::Vgpr(2), Gfx10Operand::Int(2), Gfx10Operand::Vgpr(0));
+        lp.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Vgpr(2), Gfx10Operand::Sgpr(0), {}, 0);
+        lp.Emit(Gfx10Opcode::S_ENDPGM);
+        const uint32_t wg[3] = {1, 1, 1};
+        const auto lp_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 0, wg, {}, lp.Encode());
+        const auto lp_s2 = pipe2.TranslateContainer(lp_krsh.data(), lp_krsh.size(), true);
+        if (!lp_s2.ok) {
+            std::cerr << "Direct SPIR-V loop error: " << lp_s2.error << "\n";
+            return 16;
+        }
+        const auto lp_res = RunComputeShader(dev, lp_s2.spirv_words, {0u}, 1);
+        assert(lp_res[0] == 55u);
+        std::cout << "[OK] Direct SPIR-V OpLoopMerge structured loop sum(1..10) = 55\n";
+    }
+
+    /* 2c-v. Direct SPIR-V extended ALU opcodes + IR compaction check. */
+    {
+        Gfx10Assembler alu;
+        alu.Emit(Gfx10Opcode::S_NOP);
+        alu.Emit(Gfx10Opcode::S_WAITCNT);
+        alu.Emit(Gfx10Opcode::S_CMP_EQ_U32, {}, Gfx10Operand::Int(1), Gfx10Operand::Int(2)); /* dead compare */
+        alu.Emit(Gfx10Opcode::S_CMP_LT_I32, {}, Gfx10Operand::Int(-3), Gfx10Operand::Int(5));
+        alu.Emit(Gfx10Opcode::S_CSELECT_B32, Gfx10Operand::Sgpr(0), Gfx10Operand::Int(42), Gfx10Operand::Int(99));
+        alu.Emit(Gfx10Opcode::V_ADD3_U32, Gfx10Operand::Vgpr(1), Gfx10Operand::Sgpr(0), Gfx10Operand::Int(10),
+                 Gfx10Operand::Int(3)); /* 55 */
+        alu.Emit(Gfx10Opcode::V_LSHL_ADD_U32, Gfx10Operand::Vgpr(2), Gfx10Operand::Int(5), Gfx10Operand::Int(2),
+                 Gfx10Operand::Int(7)); /* 27 */
+        alu.Emit(Gfx10Opcode::V_MOV_B32, Gfx10Operand::Vgpr(3), Gfx10Operand::FloatBits(FloatToBits(1.0f)));
+        alu.Emit(Gfx10Opcode::V_FMAC_F32, Gfx10Operand::Vgpr(3), Gfx10Operand::FloatBits(FloatToBits(2.0f)),
+                 Gfx10Operand::FloatBits(FloatToBits(3.0f))); /* 7.0f */
+        alu.Emit(Gfx10Opcode::V_MIN_F32, Gfx10Operand::Vgpr(4), Gfx10Operand::Vgpr(3),
+                 Gfx10Operand::FloatBits(FloatToBits(5.0f))); /* 5.0f */
+        alu.Emit(Gfx10Opcode::V_MAX_F32, Gfx10Operand::Vgpr(4), Gfx10Operand::Vgpr(4),
+                 Gfx10Operand::FloatBits(FloatToBits(6.0f))); /* 6.0f */
+        alu.Emit(Gfx10Opcode::V_MED3_F32, Gfx10Operand::Vgpr(5), Gfx10Operand::FloatBits(FloatToBits(2.0f)),
+                 Gfx10Operand::FloatBits(FloatToBits(9.0f)), Gfx10Operand::FloatBits(FloatToBits(4.0f)));    /* 4.0f */
+        alu.Emit(Gfx10Opcode::V_SIN_F32, Gfx10Operand::Vgpr(6), Gfx10Operand::FloatBits(FloatToBits(0.0f))); /* 0.0f */
+        alu.Emit(Gfx10Opcode::V_DOT4_I32_I8, Gfx10Operand::Vgpr(7), Gfx10Operand::Lit(0x01020304u),
+                 Gfx10Operand::Lit(0x010101FEu), Gfx10Operand::Int(10)); /* 1 + 2 + 3 - 8 + 10 = 8 */
+        alu.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Int(0), Gfx10Operand::Vgpr(1), {}, 0);
+        alu.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Int(4), Gfx10Operand::Vgpr(2), {}, 0);
+        alu.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Int(8), Gfx10Operand::Vgpr(4), {}, 0);
+        alu.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Int(12), Gfx10Operand::Vgpr(5), {}, 0);
+        alu.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Int(16), Gfx10Operand::Vgpr(6), {}, 0);
+        alu.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Int(20), Gfx10Operand::Vgpr(7), {}, 0);
+        alu.Emit(Gfx10Opcode::S_ENDPGM);
+
+        ParsedShaderContainer pc{};
+        pc.stage = ShaderStage::Compute;
+        pc.wave_size = 32;
+        pc.workgroup_size[0] = 1;
+        pc.workgroup_size[1] = 1;
+        pc.workgroup_size[2] = 1;
+        std::vector<Gfx10Instruction> decoded;
+        std::string derr;
+        const auto enc = alu.Encode();
+        assert(Gfx10Decoder::Decode(enc.data(), enc.size(), decoded, derr));
+        IrModule ir{};
+        assert(SsaIrBuilder::Build(pc, decoded, ir, derr));
+        assert(ir.insts.size() < decoded.size());
+        assert(ir.opt_stats.eliminated_dead_ops >= 3);
+
+        const uint32_t wg[3] = {1, 1, 1};
+        const auto alu_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 0, wg, {}, enc);
+        const auto alu_s2 = pipe2.TranslateContainer(alu_krsh.data(), alu_krsh.size(), true);
+        if (!alu_s2.ok) {
+            std::cerr << "Direct SPIR-V ALU error: " << alu_s2.error << "\n";
+            return 17;
+        }
+        const auto alu_res = RunComputeShader(dev, alu_s2.spirv_words, std::vector<uint32_t>(6, 0), 1);
+        assert(alu_res[0] == 55u);
+        assert(alu_res[1] == 27u);
+        assert(std::fabs(BitsToFloat(alu_res[2]) - 6.0f) < 1e-4f);
+        assert(std::fabs(BitsToFloat(alu_res[3]) - 4.0f) < 1e-4f);
+        assert(std::fabs(BitsToFloat(alu_res[4]) - 0.0f) < 1e-4f);
+        assert(alu_res[5] == 8u);
+        std::cout << "[OK] Direct SPIR-V ALU opcodes and IR compaction (" << decoded.size() << " -> " << ir.insts.size()
+                  << " insts) verified\n";
+    }
+
+    /* 2c-vi. KRSG push-constant root signature + MIMG + subgroup shuffle validation. */
+    {
+        std::vector<uint8_t> krsg(16, 0);
+        const uint32_t hdr[4] = {0x4753524Bu, 4u, 0u, 0u};
+        std::memcpy(krsg.data(), hdr, sizeof(hdr));
+        Gfx10Assembler mimg;
+        mimg.Emit(Gfx10Opcode::V_MOV_B32, Gfx10Operand::Vgpr(4), Gfx10Operand::Sgpr(0));
+        mimg.Emit(Gfx10Opcode::V_READLANE_B32, Gfx10Operand::Sgpr(4), Gfx10Operand::Vgpr(4), Gfx10Operand::Int(0));
+        mimg.Emit(Gfx10Opcode::V_PERMLANE16_B32, Gfx10Operand::Vgpr(5), Gfx10Operand::Vgpr(4), Gfx10Operand::Int(1));
+        mimg.Emit(Gfx10Opcode::IMAGE_LOAD, Gfx10Operand::Vgpr(8), Gfx10Operand::Vgpr(0), {}, {}, 0);
+        mimg.Emit(Gfx10Opcode::IMAGE_STORE, {}, Gfx10Operand::Vgpr(0), Gfx10Operand::Vgpr(8), {}, 1);
+        mimg.Emit(Gfx10Opcode::IMAGE_SAMPLE, Gfx10Operand::Vgpr(12), Gfx10Operand::Vgpr(0), {}, {}, 2);
+        mimg.Emit(Gfx10Opcode::S_ENDPGM);
+        const uint32_t wg[3] = {8, 1, 1};
+        const auto m_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 4, wg, krsg, mimg.Encode());
+        const auto m_s2 = pipe2.TranslateContainer(m_krsh.data(), m_krsh.size(), true);
+        if (!m_s2.ok) {
+            std::cerr << "Direct SPIR-V MIMG/KRSG validation error: " << m_s2.error << "\n";
+            return 18;
+        }
+        std::cout << "[OK] Direct SPIR-V KRSG push constants, MIMG load/store/sample, and shuffle validated\n";
+    }
+
     /* 2d. VS + PS rendering pair via both HLSL and Direct SPIR-V. */
     TestVertexPixelPair(dev, pipe);
     TestVertexPixelPair(dev, pipe2);

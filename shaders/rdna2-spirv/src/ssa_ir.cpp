@@ -2,9 +2,74 @@
 #include "krait/shader/ssa_ir.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <unordered_map>
 
 namespace krait::shader {
+
+namespace {
+
+uint32_t ReadLeU32(const uint8_t* p) {
+    uint32_t v = 0;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+bool IsBranchOpcode(Gfx10Opcode op) {
+    switch (op) {
+    case Gfx10Opcode::S_BRANCH:
+    case Gfx10Opcode::S_CBRANCH_SCC0:
+    case Gfx10Opcode::S_CBRANCH_SCC1:
+    case Gfx10Opcode::S_CBRANCH_VCCZ:
+    case Gfx10Opcode::S_CBRANCH_VCCNZ:
+    case Gfx10Opcode::S_CBRANCH_EXECZ:
+    case Gfx10Opcode::S_CBRANCH_EXECNZ:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void RecomputeControlFlowRegions(IrModule& mod) {
+    mod.selection_regions.clear();
+    mod.loop_regions.clear();
+    for (size_t i = 0; i < mod.insts.size(); ++i) {
+        const auto& ins = mod.insts[i];
+        if (ins.opcode == Gfx10Opcode::S_CBRANCH_EXECZ && ins.imm > static_cast<int32_t>(i)) {
+            mod.selection_regions.push_back(IrRegion{
+                .branch_inst = static_cast<uint32_t>(i),
+                .merge_inst = static_cast<uint32_t>(ins.imm),
+            });
+        } else if (IsBranchOpcode(ins.opcode) && ins.imm >= 0 && ins.imm <= static_cast<int32_t>(i)) {
+            mod.loop_regions.push_back(IrLoopRegion{
+                .header_inst = static_cast<uint32_t>(ins.imm),
+                .latch_inst = static_cast<uint32_t>(i),
+                .merge_inst = static_cast<uint32_t>(i + 1),
+            });
+        }
+    }
+}
+
+void ParseRootSignature(const std::vector<uint8_t>& bytes, IrRootSignature& out) {
+    /* Compact KRSG header: magic(4) push_dwords(4) srv_count(4) uav_count(4) srv_slots[] uav_slots[] */
+    constexpr uint32_t kKrsgMagic = 0x4753524Bu;
+    if (bytes.size() < 16 || ReadLeU32(bytes.data()) != kKrsgMagic) {
+        return;
+    }
+    const uint32_t push_dw = std::min<uint32_t>(ReadLeU32(bytes.data() + 4), 32u);
+    const uint32_t srv_count = ReadLeU32(bytes.data() + 8);
+    const uint32_t uav_count = ReadLeU32(bytes.data() + 12);
+    out.push_constant_dwords = push_dw;
+    size_t pos = 16;
+    for (uint32_t i = 0; i < srv_count && pos + 4 <= bytes.size(); ++i, pos += 4) {
+        out.srv_slots.push_back(ReadLeU32(bytes.data() + pos));
+    }
+    for (uint32_t i = 0; i < uav_count && pos + 4 <= bytes.size(); ++i, pos += 4) {
+        out.uav_slots.push_back(ReadLeU32(bytes.data() + pos));
+    }
+}
+
+} // namespace
 
 bool SsaIrBuilder::Build(const ParsedShaderContainer& container, const std::vector<Gfx10Instruction>& insts,
                          IrModule& out, std::string& error) {
@@ -17,8 +82,15 @@ bool SsaIrBuilder::Build(const ParsedShaderContainer& container, const std::vect
     out.workgroup_size[2] = container.workgroup_size[2];
     out.insts = insts;
 
-    for (size_t i = 0; i < insts.size(); ++i) {
-        const auto& ins = insts[i];
+    ParseRootSignature(container.root_sig_bytes, out.root_sig);
+    for (uint32_t slot : out.root_sig.srv_slots) {
+        out.srv_bindings.insert(static_cast<int32_t>(slot));
+    }
+    for (uint32_t slot : out.root_sig.uav_slots) {
+        out.uav_bindings.insert(static_cast<int32_t>(slot));
+    }
+
+    for (const auto& ins : insts) {
         if (ins.format == Gfx10Format::MUBUF) {
             out.uav_bindings.insert(ins.imm);
         } else if (ins.format == Gfx10Format::SMEM) {
@@ -26,18 +98,28 @@ bool SsaIrBuilder::Build(const ParsedShaderContainer& container, const std::vect
         } else if (ins.format == Gfx10Format::DS) {
             out.uses_lds = true;
         }
+        if (ins.opcode == Gfx10Opcode::IMAGE_LOAD || ins.opcode == Gfx10Opcode::IMAGE_STORE) {
+            out.storage_image_bindings.insert(ins.imm);
+        } else if (ins.opcode == Gfx10Opcode::IMAGE_SAMPLE) {
+            out.sampled_image_bindings.insert(ins.imm);
+        }
         if (ins.opcode == Gfx10Opcode::V_READFIRSTLANE_B32 || ins.opcode == Gfx10Opcode::V_READLANE_B32 ||
-            ins.opcode == Gfx10Opcode::V_PERMLANE16_B32 || ins.opcode == Gfx10Opcode::V_MBCNT_LO_U32_B32) {
+            ins.opcode == Gfx10Opcode::V_PERMLANE16_B32 || ins.opcode == Gfx10Opcode::V_MBCNT_LO_U32_B32 ||
+            ins.opcode == Gfx10Opcode::DS_SWIZZLE_B32) {
             out.uses_subgroup = true;
+        }
+        if (ins.opcode == Gfx10Opcode::V_PERMLANE16_B32 || ins.opcode == Gfx10Opcode::DS_SWIZZLE_B32) {
+            out.uses_shuffle = true;
         }
         if (ins.opcode == Gfx10Opcode::IMAGE_BVH_INTERSECT_RAY) {
             out.uses_ray_query = true;
         }
-        if (ins.opcode == Gfx10Opcode::S_CBRANCH_EXECZ && ins.imm > static_cast<int32_t>(i)) {
-            out.selection_regions.push_back(IrRegion{
-                .branch_inst = static_cast<uint32_t>(i),
-                .merge_inst = static_cast<uint32_t>(ins.imm),
-            });
+        if (ins.opcode == Gfx10Opcode::EXP_MRT1) {
+            out.uses_mrt1 = true;
+        } else if (ins.opcode == Gfx10Opcode::EXP_MRTZ) {
+            out.uses_mrtz = true;
+        } else if (ins.opcode == Gfx10Opcode::EXP_PARAM1) {
+            out.uses_param1 = true;
         }
     }
 
@@ -76,19 +158,26 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
         }
     }
 
-    /* Pass 2: eliminate redundant S_NOP / S_WAITCNT instructions in the IR stream. */
-    std::vector<bool> keep(mod.insts.size(), true);
-    for (size_t i = 0; i < mod.insts.size(); ++i) {
+    const size_t old_size = mod.insts.size();
+    std::vector<bool> keep(old_size, true);
+
+    /* Pass 2: eliminate redundant S_NOP / S_WAITCNT instructions from the IR stream. */
+    bool has_backedge = false;
+    for (size_t i = 0; i < old_size; ++i) {
+        if (IsBranchOpcode(mod.insts[i].opcode) && mod.insts[i].imm >= 0 &&
+            mod.insts[i].imm <= static_cast<int32_t>(i)) {
+            has_backedge = true;
+        }
         if (mod.insts[i].opcode == Gfx10Opcode::S_NOP || mod.insts[i].opcode == Gfx10Opcode::S_WAITCNT) {
             keep[i] = false;
             mod.opt_stats.eliminated_dead_ops += 1;
         }
     }
 
-    /* Pass 3: count dead flag writes (SCC/VCC overwritten without intervening reader). */
+    /* Pass 3: backward flag liveness for SCC/VCC (removes dead compares when acyclic). */
     bool scc_live = false;
     bool vcc_live = false;
-    for (int i = static_cast<int>(mod.insts.size()) - 1; i >= 0; --i) {
+    for (int i = static_cast<int>(old_size) - 1; i >= 0; --i) {
         const auto& ins = mod.insts[static_cast<size_t>(i)];
         if (ins.opcode == Gfx10Opcode::S_CSELECT_B32 || ins.opcode == Gfx10Opcode::S_CBRANCH_SCC0 ||
             ins.opcode == Gfx10Opcode::S_CBRANCH_SCC1) {
@@ -99,17 +188,50 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
             ins.opcode == Gfx10Opcode::S_AND_SAVEEXEC_B64) {
             vcc_live = true;
         }
-        if (ins.format == Gfx10Format::SOPC) {
-            if (!scc_live)
+        if (ins.format == Gfx10Format::SOPC || ins.opcode == Gfx10Opcode::S_CMPK_EQ_I32 ||
+            ins.opcode == Gfx10Opcode::S_CMPK_LT_I32) {
+            if (!scc_live) {
                 mod.opt_stats.eliminated_flags += 1;
+                if (!has_backedge && keep[static_cast<size_t>(i)]) {
+                    keep[static_cast<size_t>(i)] = false;
+                    mod.opt_stats.eliminated_dead_ops += 1;
+                }
+            }
             scc_live = false;
         }
         if (ins.format == Gfx10Format::VOPC) {
-            if (!vcc_live)
+            if (!vcc_live) {
                 mod.opt_stats.eliminated_flags += 1;
+                if (!has_backedge && keep[static_cast<size_t>(i)]) {
+                    keep[static_cast<size_t>(i)] = false;
+                    mod.opt_stats.eliminated_dead_ops += 1;
+                }
+            }
             vcc_live = false;
         }
     }
+
+    /* Pass 4: compact eliminated instructions and remap branch target indices. */
+    std::vector<uint32_t> old_to_new(old_size + 1, 0u);
+    std::vector<Gfx10Instruction> compacted;
+    compacted.reserve(old_size);
+    for (size_t i = 0; i < old_size; ++i) {
+        old_to_new[i] = static_cast<uint32_t>(compacted.size());
+        if (keep[i]) {
+            Gfx10Instruction ins = mod.insts[i];
+            ins.pc_index = static_cast<uint32_t>(compacted.size());
+            compacted.push_back(ins);
+        }
+    }
+    old_to_new[old_size] = static_cast<uint32_t>(compacted.size());
+
+    for (auto& ins : compacted) {
+        if (IsBranchOpcode(ins.opcode) && ins.imm >= 0 && static_cast<size_t>(ins.imm) <= old_size) {
+            ins.imm = static_cast<int32_t>(old_to_new[static_cast<size_t>(ins.imm)]);
+        }
+    }
+    mod.insts = std::move(compacted);
+    RecomputeControlFlowRegions(mod);
 }
 
 } // namespace krait::shader
