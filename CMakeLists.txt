@@ -269,6 +269,7 @@ target_link_libraries(krait-host PRIVATE
     krait_xaudio2_x
 )
 
+add_subdirectory(dlls/pe_shims)
 add_subdirectory(tests/pe_subsystem)
 add_subdirectory(tests/pe_loader_unit)
 add_subdirectory(tests/kernelx_unit)

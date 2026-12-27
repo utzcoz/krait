@@ -1,0 +1,28 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY kernel32.dll
+EXPORTS
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    CreateDirectoryA
+    CreateFileA
+    ReadFile
+    WriteFile
+    GetFileSizeEx
+    CloseHandle
+    GetEnvironmentVariableA
+    OutputDebugStringA
+    QueryPerformanceCounter
+    QueryPerformanceFrequency
+    Sleep
+    GetTickCount64
+    InitializeCriticalSection
+    EnterCriticalSection
+    LeaveCriticalSection
+    DeleteCriticalSection
+    CreateEventA
+    SetEvent
+    WaitForSingleObject
+    CreateThread
+    GetLastError
+    SetLastError

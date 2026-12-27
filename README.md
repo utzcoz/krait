@@ -48,7 +48,7 @@ Krait operates strictly within clean-room boundaries: it contains **zero** Micro
 - **Console Audio (`dlls/xaudio2_x/`):** `XAudio2` mastering/submix/source voice mixing with FFmpeg `AV_CODEC_ID_XMA2` (`0x0166`), `libopus` Xbox Opus (`0x704F`), sample-accurate `PlayBegin`/`PlayLength`/`LoopBegin`/`LoopLength`/`LoopCount` windowing, and 5.1/7.1 spatial downmix to stereo.
 
 ### Xbox Services, Input & Linux Runner UX
-- **Shared GDK Stack:** Offline-first `dlls/xgameruntime/` (`XUser`, `XGameSave`, `XStore`, `XTaskQueue`, `XNetworking`), OpenSSL-backed `dlls/xcurl/`, and `dlls/gameinput_x/` (gamepad state, rumble, impulse triggers, hot-plug callbacks, evdev enumeration).
+- **Shared GDK Stack:** Offline-first `dlls/xgameruntime/` (`XUser`, `XGameSave`, `XStore`, `XTaskQueue`, `XNetworking`), freestanding cross-compiled Wine/Proton PE32+ overrides in `dlls/pe_shims/` (`xgameruntime.dll`, `etwplus.dll`, `pixevt.dll`), OpenSSL-backed `dlls/xcurl/`, and `dlls/gameinput_x/` (gamepad state, rumble, impulse triggers, hot-plug callbacks, evdev enumeration).
 - **Launcher & Prefix Isolation (`launcher/`):** Parses `MicrosoftGame.config`, isolates writes via `fuse-overlayfs` or symlink overlays (`G:\`, `T:\`, `D:\`), inspects `.xvd`/`.msixvc` headers, and generates drop-in **Steam** (`Proton-Krait`), **Heroic**, and **Lutris** runners with `--gamescope`, `--hdr`, and `--mangohud` presets.
 - **Static Inspection (`tools/krait-inspect/`):** Pure-Rust PE32/PE32+ analyzer, `MicrosoftGame.config` parser, JSON export diffing, and C++20 tracing stub generator.
 
@@ -206,7 +206,7 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `tools/krait-inspect/` | Pure-Rust PE32/PE32+ analyzer, manifest parser, export diffing, and stub generator |
 | `launcher/` | `krait-run` CLI, overlay prefix manager, `MSIXVC` inspector, and Steam/Heroic/Lutris installers |
 | `runtime/pe_loader/` | Native PE32+ host loader (`krait-host`) and chained `SIGSEGV`/`SIGBUS` crash handler |
-| `dlls/` | Compatibility modules: `kernelx`, `xmem`, `d3d12_xs`, `xg_xs`, `dstorage_xs`, `xaudio2_x`, `xgameruntime`, `xcurl`, `gameinput_x`, `etwplus`, `pixevt` |
+| `dlls/` | Compatibility modules: `kernelx`, `xmem`, `d3d12_xs`, `xg_xs`, `dstorage_xs`, `xaudio2_x`, `xgameruntime`, `xcurl`, `gameinput_x`, `etwplus`, `pixevt`, and freestanding PE32+ overrides in `pe_shims/` |
 | `shaders/rdna2-spirv/` | Container parser, GFX10.3 ISA decoder/assembler, SSA IR, direct SPIR-V 1.6 emitter, HLSL lifter, disk cache, and `krait-shader-bake` |
 | `wine-patches/` | Upstreamable `LGPL-2.1-or-later` Wine/Proton loader and API-set patches |
 | `vkd3d-patches/` | Upstreamable `LGPL-2.1-or-later` `vkd3d-proton` header (`vkd3d_proton_xs.h`) and patches |
