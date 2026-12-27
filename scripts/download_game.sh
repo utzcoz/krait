@@ -41,6 +41,8 @@ Options:
       --method <auto|axel|streaming>
                                Download mode (default: auto)
       --keep-pkg               Keep downloaded .msixvc archive(s) after extraction
+      --all-files              Auto-select all package files (requires patched xodus-cli)
+      --interactive            Prompt interactively to pick files instead of auto-selecting
       --fail-fast              Stop immediately on the first failed product
   -h, --help                   Show this help message
 EOF
@@ -53,6 +55,8 @@ OUT_BASE="$DEFAULT_OUT"
 GAME_NAME=""
 METHOD="auto"
 KEEP_PKG=0
+ALL_FILES=0
+INTERACTIVE=0
 FAIL_FAST=0
 POSITIONALS=()
 LIST_FILES=()
@@ -121,6 +125,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --keep-pkg)
             KEEP_PKG=1
+            shift
+            ;;
+        --all-files)
+            ALL_FILES=1
+            shift
+            ;;
+        --interactive)
+            INTERACTIVE=1
             shift
             ;;
         --fail-fast)
@@ -300,6 +312,31 @@ if ! KRAIT_RUN="$(find_krait_run)"; then
     exit 1
 fi
 
+find_xodus_cli() {
+    if [[ -n "${KRAIT_XODUS_BIN:-}" && -x "$KRAIT_XODUS_BIN" ]]; then
+        echo "$KRAIT_XODUS_BIN"
+    elif command -v xodus-cli >/dev/null 2>&1; then
+        command -v xodus-cli
+    elif [[ -x "$HOME/.local/bin/xodus-cli" ]]; then
+        echo "$HOME/.local/bin/xodus-cli"
+    elif [[ -x "$ROOT_DIR/third_party/xodus/target/release/xodus-cli" ]]; then
+        echo "$ROOT_DIR/third_party/xodus/target/release/xodus-cli"
+    elif [[ -x "$ROOT_DIR/third_party/xodus/target/debug/xodus-cli" ]]; then
+        echo "$ROOT_DIR/third_party/xodus/target/debug/xodus-cli"
+    else
+        return 1
+    fi
+}
+
+xodus_supports_download_flag() {
+    local flag="$1"
+    local xbin
+    if ! xbin="$(find_xodus_cli)"; then
+        return 1
+    fi
+    "$xbin" download --help 2>/dev/null | grep -q -- "$flag"
+}
+
 find_krait_inspect() {
     if [[ -x "$ROOT_DIR/target/release/krait-inspect" ]]; then
         echo "$ROOT_DIR/target/release/krait-inspect"
@@ -365,9 +402,19 @@ download_one_product() {
 
     if [[ "$USE_METHOD" == "axel" ]]; then
         DRY_LOG="$(mktemp)"
+        local cmd_args=("$KRAIT_RUN" xodus-download "$product_id" --market "$market" --dry-run)
+        if [[ "$INTERACTIVE" -eq 0 ]]; then
+            if [[ "$ALL_FILES" -eq 1 ]]; then
+                if xodus_supports_download_flag "--all"; then
+                    cmd_args+=(--all)
+                fi
+            elif xodus_supports_download_flag "--msixvc-only"; then
+                cmd_args+=(--msixvc-only)
+            fi
+        fi
         local cmd_str=""
         local arg quoted
-        for arg in "$KRAIT_RUN" xodus-download "$product_id" --market "$market" --dry-run; do
+        for arg in "${cmd_args[@]}"; do
             printf -v quoted '%q' "$arg"
             cmd_str+="${quoted} "
         done
@@ -394,38 +441,54 @@ download_one_product() {
 
         local msixvc_urls=()
         local urls=()
-        mapfile -t msixvc_urls < <(printf '%s\n' "$clean_urls" | grep -i '\.msixvc' || true)
-        if [[ "${#msixvc_urls[@]}" -gt 0 ]]; then
-            urls=("${msixvc_urls[@]}")
-        else
+        if [[ "$ALL_FILES" -eq 1 ]]; then
             mapfile -t urls < <(printf '%s\n' "$clean_urls")
+        else
+            mapfile -t msixvc_urls < <(printf '%s\n' "$clean_urls" | grep -i '\.msixvc' || true)
+            if [[ "${#msixvc_urls[@]}" -gt 0 ]]; then
+                urls=("${msixvc_urls[@]}")
+            else
+                mapfile -t urls < <(printf '%s\n' "$clean_urls")
+            fi
         fi
 
         local total="${#urls[@]}"
-        local idx url num pkg_path
+        local idx url num pkg_path base_name
         for idx in "${!urls[@]}"; do
             url="${urls[$idx]}"
             num=$((idx + 1))
-            if [[ "$total" -eq 1 ]]; then
-                pkg_path="${OUT_REAL}/${folder_name}.msixvc"
+            if [[ "$url" == *".msixvc"* || "$url" == *".MSIXVC"* ]]; then
+                if [[ "$total" -eq 1 ]]; then
+                    pkg_path="${OUT_REAL}/${folder_name}.msixvc"
+                else
+                    pkg_path="${OUT_REAL}/${folder_name}_${num}.msixvc"
+                fi
+                echo "Downloading package ${num}/${total} with ${THREADS} connection(s) -> ${pkg_path}"
+                if ! axel -a -n "$THREADS" -o "$pkg_path" "$url"; then
+                    echo "error: axel download failed for ${product_id} (${pkg_path})" >&2
+                    return 1
+                fi
+
+                echo "Extracting package ${num}/${total} -> ${dest_dir}"
+                if ! "$KRAIT_RUN" xodus-extract "$pkg_path" "$dest_dir" --market "$market"; then
+                    echo "error: extraction failed for ${product_id} (${pkg_path})" >&2
+                    return 1
+                fi
+
+                if [[ "$KEEP_PKG" -eq 0 ]]; then
+                    rm -f "$pkg_path"
+                fi
             else
-                pkg_path="${OUT_REAL}/${folder_name}_${num}.msixvc"
-            fi
-
-            echo "Downloading package ${num}/${total} with ${THREADS} connection(s) -> ${pkg_path}"
-            if ! axel -a -n "$THREADS" -o "$pkg_path" "$url"; then
-                echo "error: axel download failed for ${product_id} (${pkg_path})" >&2
-                return 1
-            fi
-
-            echo "Extracting package ${num}/${total} -> ${dest_dir}"
-            if ! "$KRAIT_RUN" xodus-extract "$pkg_path" "$dest_dir" --market "$market"; then
-                echo "error: extraction failed for ${product_id} (${pkg_path})" >&2
-                return 1
-            fi
-
-            if [[ "$KEEP_PKG" -eq 0 ]]; then
-                rm -f "$pkg_path"
+                base_name="$(basename "${url%%\?*}")"
+                if [[ -z "$base_name" || "$base_name" == "." || "$base_name" == "/" ]]; then
+                    base_name="${folder_name}_${num}.bin"
+                fi
+                pkg_path="${dest_dir}/${base_name}"
+                echo "Downloading asset ${num}/${total} with ${THREADS} connection(s) -> ${pkg_path}"
+                if ! axel -a -n "$THREADS" -o "$pkg_path" "$url"; then
+                    echo "error: axel download failed for ${product_id} (${pkg_path})" >&2
+                    return 1
+                fi
             fi
         done
     else

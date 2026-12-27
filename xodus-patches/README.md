@@ -1,0 +1,25 @@
+# Xodus Patchset (`GPL-3.0-only`)
+
+Patches in this directory target the `third_party/xodus` submodule (`xodus-gaming/xodus`) without modifying files inside `third_party/` directly. All patches are licensed under **GPL-3.0-only** to match upstream `xodus`.
+
+## Patches
+
+| Patch | Target Modules | Purpose |
+| :--- | :--- | :--- |
+| `0001-xodus-cli-add-non-interactive-download-flags.patch` | `crates/xodus-cli/src/main.rs`, `crates/xodus-cli/src/commands/download.rs` | Add `--all` and `--msixvc-only` flags to `xodus-cli download` for non-interactive batch selection |
+
+## Building Patched `xodus-cli`
+
+Use the repository build helper (builds in an isolated temporary copy and installs into `~/.local/bin/`):
+
+```bash
+bash scripts/build_xodus.sh --cli-only
+```
+
+To build manually against an external clone of `xodus`:
+
+```bash
+cd /path/to/xodus
+git apply /path/to/krait/xodus-patches/*.patch
+cargo build --release --workspace
+```

@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SUBMODULE_DIR="${ROOT_DIR}/third_party/xodus"
+PATCH_DIR="${ROOT_DIR}/xodus-patches"
+
+MODE="auto"
+CLI_ONLY=0
+DEST_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+
+usage() {
+    cat <<EOF
+Usage:
+  bash scripts/build_xodus.sh [OPTIONS]
+
+Build third_party/xodus in an isolated temporary copy with xodus-patches/*.patch
+applied (never modifying third_party/xodus directly) and install the binary(ies).
+
+Options:
+      --docker                 Build inside ubuntu:24.04 Docker container
+      --native                 Build on host with local cargo (requires GTK3/WebKit2GTK -dev)
+      --cli-only               Build only xodus-cli (skip xodus-service)
+      --dest <DIR>             Install directory (default: ${DEST_DIR})
+  -h, --help                   Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --docker)
+            MODE="docker"
+            shift
+            ;;
+        --native)
+            MODE="native"
+            shift
+            ;;
+        --cli-only)
+            CLI_ONLY=1
+            shift
+            ;;
+        --dest)
+            [[ $# -ge 2 ]] || { echo "error: $1 requires a directory path" >&2; exit 1; }
+            DEST_DIR="$2"
+            shift 2
+            ;;
+        --dest=*)
+            DEST_DIR="${1#*=}"
+            shift
+            ;;
+        *)
+            echo "error: unknown option '$1'" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ ! -f "${SUBMODULE_DIR}/Cargo.toml" ]]; then
+    echo "error: third_party/xodus is not initialized; run: git submodule update --init third_party/xodus" >&2
+    exit 1
+fi
+
+resolve_abs() {
+    local target="$1"
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m "$target"
+    else
+        readlink -f -m "$target"
+    fi
+}
+
+REPO_REAL="$(resolve_abs "$ROOT_DIR")"
+DEST_REAL="$(resolve_abs "$DEST_DIR")"
+if [[ "$DEST_REAL" == "$REPO_REAL" || "$DEST_REAL" == "$REPO_REAL"/* ]]; then
+    echo "error: refusing to install binaries inside repository ($DEST_REAL)" >&2
+    exit 1
+fi
+
+if [[ "$MODE" == "auto" ]]; then
+    if command -v pkg-config >/dev/null 2>&1 \
+       && pkg-config --exists gtk+-3.0 webkit2gtk-4.1 libsoup-3.0 2>/dev/null \
+       && command -v cargo >/dev/null 2>&1; then
+        MODE="native"
+    elif command -v docker >/dev/null 2>&1; then
+        MODE="docker"
+    else
+        echo "error: neither GTK3/WebKit2GTK -dev packages nor docker are available" >&2
+        exit 1
+    fi
+fi
+
+mkdir -p "$DEST_REAL"
+
+if [[ "$MODE" == "native" ]]; then
+    TMP_BUILD="$(mktemp -d)"
+    trap 'rm -rf "$TMP_BUILD"' EXIT
+    cp -a "${SUBMODULE_DIR}/." "${TMP_BUILD}/"
+    for p in "${PATCH_DIR}"/*.patch; do
+        [[ -f "$p" ]] || continue
+        echo "Applying $(basename "$p")..."
+        git -C "$TMP_BUILD" apply "$p"
+    done
+    if [[ "$CLI_ONLY" -eq 1 ]]; then
+        (cd "$TMP_BUILD" && cargo build --release --bin xodus-cli)
+        install -m 755 "${TMP_BUILD}/target/release/xodus-cli" "${DEST_REAL}/xodus-cli"
+        echo "Installed ${DEST_REAL}/xodus-cli"
+    else
+        (cd "$TMP_BUILD" && cargo build --release --workspace)
+        for bin in xodus-cli xodus-service; do
+            if [[ -f "${TMP_BUILD}/target/release/${bin}" ]]; then
+                install -m 755 "${TMP_BUILD}/target/release/${bin}" "${DEST_REAL}/${bin}"
+                echo "Installed ${DEST_REAL}/${bin}"
+            fi
+        done
+    fi
+else
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "error: --docker requested, but docker is not installed" >&2
+        exit 1
+    fi
+    docker run --rm \
+        -e HOST_UID="$(id -u)" \
+        -e HOST_GID="$(id -g)" \
+        -e CLI_ONLY="$CLI_ONLY" \
+        -v "${SUBMODULE_DIR}:/src:ro" \
+        -v "${PATCH_DIR}:/patches:ro" \
+        -v "${DEST_REAL}:/out" \
+        ubuntu:24.04 bash -euo pipefail -c '
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
+  build-essential cmake pkg-config git ca-certificates curl \
+  libssl-dev protobuf-compiler \
+  libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
+  libxdo-dev libdbus-1-dev >/dev/null
+mkdir -p /tmp/xodus
+cp -a /src/. /tmp/xodus/
+cd /tmp/xodus
+for p in /patches/*.patch; do
+  [ -f "$p" ] || continue
+  echo "Applying $(basename "$p")..."
+  git apply "$p"
+done
+curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal >/dev/null
+source "$HOME/.cargo/env"
+rustc --version
+if [ "$CLI_ONLY" = "1" ]; then
+  cargo build --release --bin xodus-cli
+  cp target/release/xodus-cli /out/xodus-cli
+  chmod 755 /out/xodus-cli
+  chown "$HOST_UID:$HOST_GID" /out/xodus-cli
+  echo "Installed /out/xodus-cli"
+else
+  cargo build --release --workspace
+  for bin in xodus-cli xodus-service; do
+    if [ -f "target/release/$bin" ]; then
+      cp "target/release/$bin" "/out/$bin"
+      chmod 755 "/out/$bin"
+      chown "$HOST_UID:$HOST_GID" "/out/$bin"
+      echo "Installed /out/$bin"
+    fi
+  done
+fi
+'
+fi

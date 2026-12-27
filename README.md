@@ -140,8 +140,9 @@ git config core.hooksPath .githooks
 ./target/debug/krait-run xodus-download <product-id>
 ./target/debug/krait-run xodus-extract /path/to/package.msixvc ~/.local/share/krait-games/<game-name>
 
-# Wrapper script: auto-uses axel with host CPU threads (falls back to xodus-streaming) into ~/.local/share/krait-games
-bash scripts/download_game.sh <product-id> [US] [--threads N]
+# Wrapper script: auto-uses axel with host CPU threads (auto-selects .msixvc with patched xodus-cli) into ~/.local/share/krait-games
+bash scripts/build_xodus.sh --cli-only
+bash scripts/download_game.sh <product-id> [US] [--threads N] [--all-files|--interactive]
 bash scripts/download_game.sh <id1> <id2> --market US
 bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 
@@ -205,9 +206,10 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `shaders/rdna2-spirv/` | Container parser, GFX10.3 ISA decoder/assembler, SSA IR, direct SPIR-V 1.6 emitter, HLSL lifter, disk cache, and `krait-shader-bake` |
 | `wine-patches/` | Upstreamable `LGPL-2.1-or-later` Wine/Proton loader and API-set patches |
 | `vkd3d-patches/` | Upstreamable `LGPL-2.1-or-later` `vkd3d-proton` header (`vkd3d_proton_xs.h`) and patches |
+| `xodus-patches/` | `GPL-3.0-only` patches applied when building `third_party/xodus` via `scripts/build_xodus.sh` |
 | `third_party/xodus/` | Optional `GPL-3.0` git submodule (`xodus-gaming/xodus`, initialize with `git submodule update --init --recursive`) |
 | `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`pe_subsystem`, `pe_loader_unit`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`) |
-| `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, `download_game.sh`, `check_format.sh`, and `check_hygiene.sh` |
+| `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, `build_xodus.sh`, `download_game.sh`, `check_format.sh`, and `check_hygiene.sh` |
 | `docs/` | Subsystem design specifications ([docs/README.md](./docs/README.md)) |
 
 ## Documentation & Contributing

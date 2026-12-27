@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Krait Contributors <krait@example.org>
+Date: Sun, 27 Dec 2026 20:08:03 +0800
+Subject: [PATCH] xodus-cli: add --all and --msixvc-only flags to download
+
+SPDX-License-Identifier: GPL-3.0-only
+
+Allow non-interactive file selection in xodus-cli download so batch
+scripts and launchers can resolve or download package URLs without an
+interactive MultiSelect prompt.
+---
+ crates/xodus-cli/src/commands/download.rs | 49 ++++++++++++++++-------
+ crates/xodus-cli/src/main.rs              | 13 +++++-
+ 2 files changed, 46 insertions(+), 16 deletions(-)
+
+diff --git a/crates/xodus-cli/src/commands/download.rs b/crates/xodus-cli/src/commands/download.rs
+index a1358b9..64485f5 100644
+--- a/crates/xodus-cli/src/commands/download.rs
++++ b/crates/xodus-cli/src/commands/download.rs
+@@ -16,6 +16,8 @@ pub async fn run(
+     product: String,
+     market: Option<String>,
+     dry_run: bool,
++    all: bool,
++    msixvc_only: bool,
+ ) -> ExitCode {
+     let content_id_task = get_content_id(client, product, market).await;
+     let Ok(content_id) = content_id_task else {
+@@ -37,21 +39,38 @@ pub async fn run(
+         return ExitCode::FAILURE;
+     };
+ 
+-    let Ok(files) = MultiSelect::new("Select files to download", package.package_files)
+-        .with_page_size(30)
+-        .with_validator(|input: &[inquire::list_option::ListOption<&PackageFile>]| {
+-            if !input.is_empty() {
+-                Ok(Validation::Valid)
+-            } else {
+-                Ok(Validation::Invalid(
+-                    "At least one item has to be selected".into(),
+-                ))
+-            }
+-        })
+-        .prompt()
+-    else {
+-        tracing::error!("Selection failed");
+-        return ExitCode::FAILURE;
++    let files: Vec<PackageFile> = if msixvc_only {
++        let filtered: Vec<PackageFile> = package
++            .package_files
++            .iter()
++            .filter(|f| f.file_name.to_ascii_lowercase().ends_with(".msixvc"))
++            .cloned()
++            .collect();
++        if filtered.is_empty() {
++            package.package_files
++        } else {
++            filtered
++        }
++    } else if all {
++        package.package_files
++    } else {
++        let Ok(selected) = MultiSelect::new("Select files to download", package.package_files)
++            .with_page_size(30)
++            .with_validator(|input: &[inquire::list_option::ListOption<&PackageFile>]| {
++                if !input.is_empty() {
++                    Ok(Validation::Valid)
++                } else {
++                    Ok(Validation::Invalid(
++                        "At least one item has to be selected".into(),
++                    ))
++                }
++            })
++            .prompt()
++        else {
++            tracing::error!("Selection failed");
++            return ExitCode::FAILURE;
++        };
++        selected
+     };
+     println!();
+     for file in files {
+diff --git a/crates/xodus-cli/src/main.rs b/crates/xodus-cli/src/main.rs
+index b01ecf8..9999640 100644
+--- a/crates/xodus-cli/src/main.rs
++++ b/crates/xodus-cli/src/main.rs
+@@ -21,6 +21,12 @@ enum SubCommand {
+         /// Display download URLs instead of downloading
+         #[arg(long, default_value_t = false)]
+         dry_run: bool,
++        /// Select all package files without interactive prompt
++        #[arg(long, default_value_t = false)]
++        all: bool,
++        /// Select only .msixvc package files without interactive prompt
++        #[arg(long, default_value_t = false)]
++        msixvc_only: bool,
+     },
+     /// Dump CIKs for use with XvdTool
+     License {
+@@ -160,7 +166,12 @@ async fn main() -> ExitCode {
+             product,
+             market,
+             dry_run,
+-        } => commands::download::run(&client, &tokens, product, market, dry_run).await,
++            all,
++            msixvc_only,
++        } => {
++            commands::download::run(&client, &tokens, product, market, dry_run, all, msixvc_only)
++                .await
++        }
+         SubCommand::License {
+             content_id,
+             market,
+-- 
+2.55.0
+
