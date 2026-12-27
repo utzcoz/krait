@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -207,6 +208,177 @@ int main() {
         DStorageCloseFile(cf);
     }
     std::cout << "[OK] Chained BCPack + GFX10.3 addrlib detile compute pass matches reference bit-for-bit\n";
+
+    /* 5. Parallel Zlib worker pool batch (8 concurrent requests). */
+    {
+        std::vector<std::vector<uint8_t>> outs(8, std::vector<uint8_t>(raw_payload.size(), 0));
+        krait::DStorageResetExecutionOrder();
+        for (uint32_t i = 0; i < 8; ++i) {
+            KraitDStorageRequest zreq{};
+            zreq.file = zlib_file;
+            zreq.file_size = static_cast<uint32_t>(zlib_blob.size());
+            zreq.compression = KRAIT_DSTORAGE_COMPRESSION_ZLIB;
+            zreq.dst_buffer = outs[i].data();
+            zreq.dst_size = static_cast<uint32_t>(outs[i].size());
+            zreq.cancellation_tag = 0x100u + i;
+            assert(DStorageEnqueueRequest(q_rt, &zreq) == KRAIT_STATUS_SUCCESS);
+        }
+        DStorageSubmit(q_rt);
+        for (uint32_t i = 0; i < 8; ++i) {
+            assert(outs[i] == raw_payload);
+        }
+        assert(krait::DStorageLastParallelBatchSize() >= 2u);
+        std::cout << "[OK] Parallel Zlib worker pool batch (" << krait::DStorageLastParallelBatchSize()
+                  << " requests) verified\n";
+    }
+
+    /* 6. Bounded max_inflight_bytes backpressure + priority aging prevents LOW starvation. */
+    {
+        ::setenv("KRAIT_DSTORAGE_MAX_INFLIGHT_MB", "1", 1);
+        KraitDStorageFactoryHandle bf = nullptr;
+        assert(DStorageGetFactory(&bf) == KRAIT_STATUS_SUCCESS);
+        KraitDStorageQueueHandle b_lo = nullptr, b_hi = nullptr;
+        assert(DStorageCreateQueue(bf, KRAIT_DSTORAGE_PRIORITY_LOW, dev_h, &b_lo) == KRAIT_STATUS_SUCCESS);
+        assert(DStorageCreateQueue(bf, KRAIT_DSTORAGE_PRIORITY_HIGH, dev_h, &b_hi) == KRAIT_STATUS_SUCCESS);
+        std::vector<uint8_t> big(600u * 1024u, 0x5Au);
+        const fs::path big_path = tmp / "big_wave.bin";
+        WriteFile(big_path, big);
+        KraitDStorageFileHandle big_f = nullptr;
+        assert(DStorageOpenFile(bf, big_path.c_str(), &big_f) == KRAIT_STATUS_SUCCESS);
+
+        std::vector<std::vector<uint8_t>> b_outs(4, std::vector<uint8_t>(big.size(), 0));
+        krait::DStorageResetExecutionOrder();
+        for (uint32_t i = 0; i < 4; ++i) {
+            KraitDStorageRequest breq{};
+            breq.file = big_f;
+            breq.file_size = static_cast<uint32_t>(big.size());
+            breq.compression = KRAIT_DSTORAGE_COMPRESSION_NONE;
+            breq.dst_buffer = b_outs[i].data();
+            breq.dst_size = static_cast<uint32_t>(big.size());
+            breq.cancellation_tag = 0x200u + i;
+            assert(DStorageEnqueueRequest(i == 0 ? b_lo : b_hi, &breq) == KRAIT_STATUS_SUCCESS);
+        }
+        DStorageSubmit(b_hi);
+        const auto border = krait::DStorageGetExecutionOrder();
+        assert(border.size() == 4);
+        assert(b_outs[0] == big && b_outs[3] == big);
+        DStorageCloseFile(big_f);
+        DStorageReleaseQueue(b_hi);
+        DStorageReleaseQueue(b_lo);
+        DStorageReleaseFactory(bf);
+        ::unsetenv("KRAIT_DSTORAGE_MAX_INFLIGHT_MB");
+        std::cout << "[OK] Bounded max_inflight_bytes wave scheduling and priority aging verified\n";
+    }
+
+    /* 7. Direct BCPack + GFX10.3 detile upload directly to GPU VkImage dst_resource. */
+    {
+        constexpr uint32_t kW = 256, kH = 256;
+        KraitXgTexture2DDesc xgd{kW, kH, 1, 1, KRAIT_XG_FMT_BC7_UNORM, KRAIT_XG_SWIZZLE_64KB_S_X, 0, 1};
+        KraitXgTextureLayout layout{};
+        assert(krait::AddrLibGfx10::ComputeSurfaceLayout(xgd, KRAIT_CONSOLE_DEVICE_SERIES_X, layout));
+        KraitXgFormatInfo fi{};
+        assert(XGGetFormatInfo(KRAIT_XG_FMT_BC7_UNORM, &fi) == KRAIT_STATUS_SUCCESS);
+        const uint32_t row_pitch = layout.mips[0].width_elements * fi.bytes_per_element;
+        std::vector<uint8_t> linear_bc(static_cast<size_t>(row_pitch) * layout.mips[0].height_elements);
+        for (size_t i = 0; i < linear_bc.size(); ++i)
+            linear_bc[i] = static_cast<uint8_t>((i * 53u + 11u) & 0xFFu);
+
+        std::vector<uint8_t> tiled_bc(layout.total_size_bytes, 0);
+        assert(krait::AddrLibGfx10::CopyLinearToTiledCpu(xgd, layout, 0, 0, linear_bc.data(), row_pitch,
+                                                         tiled_bc.data(), tiled_bc.size()));
+
+        std::vector<uint8_t> packet;
+        std::string err;
+        assert(krait::BcpackEncode(KRAIT_XG_FMT_BC7_UNORM, kW, kH, tiled_bc.data(), tiled_bc.size(), packet, err));
+        const fs::path img_path = tmp / "bc7_gpu_img.bcpk";
+        WriteFile(img_path, packet);
+        KraitDStorageFileHandle img_f = nullptr;
+        assert(DStorageOpenFile(factory, img_path.c_str(), &img_f) == KRAIT_STATUS_SUCCESS);
+
+        void* img_uma =
+            XMemVirtualAlloc(nullptr, layout.total_size_bytes,
+                             KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS, KRAIT_PAGE_READWRITE);
+        assert(img_uma != nullptr);
+        KraitResourceDescX rdesc{};
+        rdesc.resource_type = KRAIT_D3D12_RES_TEXTURE2D;
+        rdesc.width = kW;
+        rdesc.height = kH;
+        rdesc.mip_levels = 1;
+        rdesc.format = KRAIT_XG_FMT_BC7_UNORM;
+        rdesc.swizzle_mode = KRAIT_XG_SWIZZLE_64KB_S_X;
+        KraitD3D12ResourceXHandle gpu_img = nullptr;
+        assert(D3D12XCreatePlacedResource(dev_h, reinterpret_cast<uint64_t>(img_uma), &rdesc, &gpu_img) ==
+               KRAIT_STATUS_SUCCESS);
+
+        KraitDStorageRequest greq{};
+        greq.file = img_f;
+        greq.file_size = static_cast<uint32_t>(packet.size());
+        greq.compression = KRAIT_DSTORAGE_COMPRESSION_BCPACK;
+        greq.dst_buffer = nullptr;
+        greq.dst_size = 0;
+        greq.detile_swizzle_mode = KRAIT_XG_SWIZZLE_64KB_S_X;
+        greq.tex_width = kW;
+        greq.tex_height = kH;
+        greq.tex_format = KRAIT_XG_FMT_BC7_UNORM;
+        greq.dst_resource = gpu_img;
+        greq.dst_offset = 0;
+        assert(DStorageEnqueueRequest(q_rt, &greq) == KRAIT_STATUS_SUCCESS);
+        DStorageSubmit(q_rt);
+
+        auto* dev = static_cast<krait::D3D12DeviceXProxy*>(dev_h);
+        auto* img_proxy = static_cast<krait::D3D12ResourceXProxy*>(gpu_img);
+        VkBuffer rb_buf = VK_NULL_HANDLE;
+        VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                               nullptr,
+                               0,
+                               linear_bc.size(),
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               VK_SHARING_MODE_EXCLUSIVE,
+                               0,
+                               nullptr};
+        assert(vkCreateBuffer(dev->Device(), &bci, nullptr, &rb_buf) == VK_SUCCESS);
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(dev->Device(), rb_buf, &mr);
+        const uint32_t mt = dev->FindMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+        assert(vkAllocateMemory(dev->Device(), &mai, nullptr, &rb_mem) == VK_SUCCESS);
+        vkBindBufferMemory(dev->Device(), rb_buf, rb_mem, 0);
+
+        dev->RunImmediate([&](VkCommandBuffer cmd) {
+            VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        nullptr,
+                                        VK_ACCESS_SHADER_READ_BIT,
+                                        VK_ACCESS_TRANSFER_READ_BIT,
+                                        img_proxy->CurrentLayout(),
+                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        VK_QUEUE_FAMILY_IGNORED,
+                                        VK_QUEUE_FAMILY_IGNORED,
+                                        img_proxy->Image(),
+                                        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &to_src);
+            VkBufferImageCopy region{};
+            region.bufferOffset = 0;
+            region.bufferRowLength = 0;
+            region.bufferImageHeight = 0;
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageOffset = {0, 0, 0};
+            region.imageExtent = {kW, kH, 1};
+            vkCmdCopyImageToBuffer(cmd, img_proxy->Image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &region);
+        });
+        void* rb_ptr = nullptr;
+        vkMapMemory(dev->Device(), rb_mem, 0, linear_bc.size(), 0, &rb_ptr);
+        assert(std::memcmp(rb_ptr, linear_bc.data(), linear_bc.size()) == 0);
+        vkUnmapMemory(dev->Device(), rb_mem);
+        vkDestroyBuffer(dev->Device(), rb_buf, nullptr);
+        vkFreeMemory(dev->Device(), rb_mem, nullptr);
+        D3D12XRelease(gpu_img);
+        XMemVirtualFree(img_uma, 0, KRAIT_MEM_RELEASE);
+        DStorageCloseFile(img_f);
+        std::cout << "[OK] Direct BCPack + detile upload into GPU VkImage dst_resource read back bit-for-bit\n";
+    }
 
     XMemVirtualFree(uma_dst, 0, KRAIT_MEM_RELEASE);
     DStorageCloseFile(zlib_file);

@@ -5,10 +5,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <mutex>
+#include <queue>
+#include <thread>
 #include <unistd.h>
 
 #include "krait/xmem.hpp"
@@ -19,6 +23,73 @@ namespace {
 
 std::mutex g_order_mu;
 std::vector<uint64_t> g_exec_order;
+std::atomic<uint32_t> g_last_parallel_batch_size{0};
+
+class WorkerPool {
+  public:
+    explicit WorkerPool(size_t num_threads) {
+        threads_.reserve(num_threads);
+        for (size_t i = 0; i < num_threads; ++i) {
+            threads_.emplace_back([this]() {
+                for (;;) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lock(mu_);
+                        cv_.wait(lock, [this]() { return stopping_ || !tasks_.empty(); });
+                        if (stopping_ && tasks_.empty()) {
+                            return;
+                        }
+                        task = std::move(tasks_.front());
+                        tasks_.pop();
+                    }
+                    task();
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        if (--pending_ == 0) {
+                            done_cv_.notify_all();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    ~WorkerPool() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : threads_) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+
+    void Enqueue(std::function<void()> fn) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            tasks_.push(std::move(fn));
+            ++pending_;
+        }
+        cv_.notify_one();
+    }
+
+    void WaitAll() {
+        std::unique_lock<std::mutex> lock(mu_);
+        done_cv_.wait(lock, [this]() { return pending_ == 0; });
+    }
+
+  private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::queue<std::function<void()>> tasks_;
+    size_t pending_ = 0;
+    bool stopping_ = false;
+    std::vector<std::thread> threads_;
+};
 
 struct DStorageFactory;
 struct DStorageFile {
@@ -73,8 +144,10 @@ struct DStorageFactory {
     uint64_t max_inflight_bytes = 256ull * 1024ull * 1024ull;
     std::atomic<uint64_t> next_seq{1};
     IoUringBackend io;
+    WorkerPool workers{4};
     std::mutex scheduler_mu;
     std::vector<DStorageQueue*> queues;
+    std::vector<std::pair<DStorageQueue*, QueueItem>> pending_pool;
     BcpackGpuDecoder bcpack_gpu;
     VkDevice bcpack_device = VK_NULL_HANDLE;
 
@@ -98,6 +171,95 @@ struct DStorageFactory {
     }
 };
 
+void RecordBufferToImageUpload(VkCommandBuffer cmd, VkBuffer src_buf, VkDeviceSize src_off, D3D12ResourceXProxy* res,
+                               uint32_t width, uint32_t height) {
+    const VkImageLayout old_layout = res->CurrentLayout();
+    VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                nullptr,
+                                0,
+                                VK_ACCESS_TRANSFER_WRITE_BIT,
+                                old_layout,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                VK_QUEUE_FAMILY_IGNORED,
+                                VK_QUEUE_FAMILY_IGNORED,
+                                res->Image(),
+                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &to_dst);
+
+    VkBufferImageCopy region{};
+    region.bufferOffset = src_off;
+    region.bufferRowLength = 0;
+    region.bufferImageHeight = 0;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageOffset = {0, 0, 0};
+    region.imageExtent = {width, height, 1};
+    vkCmdCopyBufferToImage(cmd, src_buf, res->Image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    VkImageMemoryBarrier to_srv{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                nullptr,
+                                VK_ACCESS_TRANSFER_WRITE_BIT,
+                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_QUEUE_FAMILY_IGNORED,
+                                VK_QUEUE_FAMILY_IGNORED,
+                                res->Image(),
+                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &to_srv);
+    res->SetCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+bool UploadBytesToResource(D3D12DeviceXProxy* dev, D3D12ResourceXProxy* res, uint64_t dst_offset, const void* data,
+                           size_t size, uint32_t tex_w, uint32_t tex_h) {
+    if (!dev || !res || !data || size == 0) {
+        return false;
+    }
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                           nullptr,
+                           0,
+                           size,
+                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           VK_SHARING_MODE_EXCLUSIVE,
+                           0,
+                           nullptr};
+    VkBuffer stg = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* ptr = nullptr;
+    if (vkCreateBuffer(dev->Device(), &bci, nullptr, &stg) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements mr{};
+    vkGetBufferMemoryRequirements(dev->Device(), stg, &mr);
+    const uint32_t mt = dev->FindMemoryType(mr.memoryTypeBits,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
+    if (vkAllocateMemory(dev->Device(), &mai, nullptr, &mem) != VK_SUCCESS) {
+        vkDestroyBuffer(dev->Device(), stg, nullptr);
+        return false;
+    }
+    vkBindBufferMemory(dev->Device(), stg, mem, 0);
+    vkMapMemory(dev->Device(), mem, 0, size, 0, &ptr);
+    std::memcpy(ptr, data, size);
+    vkUnmapMemory(dev->Device(), mem);
+
+    const uint32_t w = tex_w > 0 ? tex_w : res->Desc().width;
+    const uint32_t h = tex_h > 0 ? tex_h : res->Desc().height;
+    dev->RunImmediate([&](VkCommandBuffer cmd) {
+        if (res->Image() != VK_NULL_HANDLE) {
+            RecordBufferToImageUpload(cmd, stg, 0, res, w, h);
+        } else if (res->Buffer() != VK_NULL_HANDLE) {
+            VkBufferCopy copy{0, res->BufferOffset() + dst_offset, size};
+            vkCmdCopyBuffer(cmd, stg, res->Buffer(), 1, &copy);
+        }
+    });
+
+    vkDestroyBuffer(dev->Device(), stg, nullptr);
+    vkFreeMemory(dev->Device(), mem, nullptr);
+    return true;
+}
+
 void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const KraitDStorageRequest& req) {
     auto record_err = [&](int32_t code, const std::string& msg) {
         queue->last_status = code;
@@ -108,7 +270,8 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
     };
 
     auto* file = static_cast<DStorageFile*>(req.file);
-    if (!file || file->fd < 0 || !req.dst_buffer || req.file_size == 0) {
+    auto* dst_res = static_cast<D3D12ResourceXProxy*>(req.dst_resource);
+    if (!file || file->fd < 0 || (!req.dst_buffer && !dst_res) || req.file_size == 0) {
         record_err(KRAIT_STATUS_INVALID_PARAMETER, "invalid DStorage request parameters");
         return;
     }
@@ -116,10 +279,24 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
     if (req.compression == KRAIT_DSTORAGE_COMPRESSION_NONE) {
         bool used_direct = false;
         std::string err;
-        if (!factory->io.ReadAt(file->fd, file->direct_fd, req.file_offset, req.dst_buffer, req.file_size, used_direct,
-                                err)) {
-            record_err(KRAIT_STATUS_NOT_SUPPORTED, err);
-            return;
+        if (dst_res && !req.dst_buffer) {
+            std::vector<uint8_t> staging(req.file_size);
+            if (!factory->io.ReadAt(file->fd, file->direct_fd, req.file_offset, staging.data(), req.file_size,
+                                    used_direct, err)) {
+                record_err(KRAIT_STATUS_NOT_SUPPORTED, err);
+                return;
+            }
+            if (!UploadBytesToResource(queue->device, dst_res, req.dst_offset, staging.data(), staging.size(),
+                                       req.tex_width, req.tex_height)) {
+                record_err(KRAIT_STATUS_NOT_SUPPORTED, "GPU resource upload failed");
+                return;
+            }
+        } else {
+            if (!factory->io.ReadAt(file->fd, file->direct_fd, req.file_offset, req.dst_buffer, req.file_size,
+                                    used_direct, err)) {
+                record_err(KRAIT_STATUS_NOT_SUPPORTED, err);
+                return;
+            }
         }
         KraitRuntimeStats::Instance().RecordDstorageBytes(req.file_size);
         return;
@@ -135,12 +312,25 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
     }
 
     if (req.compression == KRAIT_DSTORAGE_COMPRESSION_ZLIB) {
-        UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(reinterpret_cast<uint64_t>(req.dst_buffer),
-                                                                         req.dst_size);
-        if (!DStorageZlibDecompress(compressed.data(), compressed.size(), static_cast<uint8_t*>(req.dst_buffer),
-                                    req.dst_size)) {
-            record_err(KRAIT_STATUS_INVALID_PARAMETER, "zlib decompression failed");
-            return;
+        if (dst_res && !req.dst_buffer) {
+            std::vector<uint8_t> decoded(req.dst_size);
+            if (!DStorageZlibDecompress(compressed.data(), compressed.size(), decoded.data(), decoded.size())) {
+                record_err(KRAIT_STATUS_INVALID_PARAMETER, "zlib decompression failed");
+                return;
+            }
+            if (!UploadBytesToResource(queue->device, dst_res, req.dst_offset, decoded.data(), decoded.size(),
+                                       req.tex_width, req.tex_height)) {
+                record_err(KRAIT_STATUS_NOT_SUPPORTED, "GPU resource upload failed");
+                return;
+            }
+        } else {
+            UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(reinterpret_cast<uint64_t>(req.dst_buffer),
+                                                                             req.dst_size);
+            if (!DStorageZlibDecompress(compressed.data(), compressed.size(), static_cast<uint8_t*>(req.dst_buffer),
+                                        req.dst_size)) {
+                record_err(KRAIT_STATUS_INVALID_PARAMETER, "zlib decompression failed");
+                return;
+            }
         }
         KraitRuntimeStats::Instance().RecordDstorageBytes(req.dst_size);
         return;
@@ -201,6 +391,7 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
                     std::memset(d_ptr, 0, raw_sz);
                 }
 
+                const VkBuffer out_buf = (do_detile && d_buf != VK_NULL_HANDLE) ? d_buf : r_buf;
                 dev->RunImmediate([&](VkCommandBuffer cmd) {
                     factory->bcpack_gpu.RecordDecode(cmd, s_buf, 0, src_sz, r_buf, 0, raw_sz, hdr);
                     if (do_detile && d_buf != VK_NULL_HANDLE) {
@@ -221,12 +412,37 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
                         dev->GpuDetiler().RecordConvert(cmd, r_buf, 0, raw_sz, d_buf, 0, raw_sz, xg_desc, xg_layout, 0,
                                                         0, row_pitch, false);
                     }
+                    if (dst_res) {
+                        VkBufferMemoryBarrier xfer_bmb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                                       nullptr,
+                                                       VK_ACCESS_SHADER_WRITE_BIT,
+                                                       VK_ACCESS_TRANSFER_READ_BIT,
+                                                       VK_QUEUE_FAMILY_IGNORED,
+                                                       VK_QUEUE_FAMILY_IGNORED,
+                                                       out_buf,
+                                                       0,
+                                                       raw_sz};
+                        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             0, 0, nullptr, 1, &xfer_bmb, 0, nullptr);
+                        if (dst_res->Image() != VK_NULL_HANDLE) {
+                            const uint32_t w = req.tex_width > 0 ? req.tex_width : dst_res->Desc().width;
+                            const uint32_t h = req.tex_height > 0 ? req.tex_height : dst_res->Desc().height;
+                            RecordBufferToImageUpload(cmd, out_buf, 0, dst_res, w, h);
+                        } else if (dst_res->Buffer() != VK_NULL_HANDLE) {
+                            const uint64_t copy_sz =
+                                req.dst_size > 0 ? std::min<uint64_t>(req.dst_size, raw_sz) : raw_sz;
+                            VkBufferCopy copy{0, dst_res->BufferOffset() + req.dst_offset, copy_sz};
+                            vkCmdCopyBuffer(cmd, out_buf, dst_res->Buffer(), 1, &copy);
+                        }
+                    }
                 });
 
-                const uint64_t copy_sz = std::min<uint64_t>(req.dst_size, raw_sz);
-                UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(
-                    reinterpret_cast<uint64_t>(req.dst_buffer), copy_sz);
-                std::memcpy(req.dst_buffer, do_detile && d_ptr ? d_ptr : r_ptr, copy_sz);
+                if (req.dst_buffer) {
+                    const uint64_t copy_sz = std::min<uint64_t>(req.dst_size, raw_sz);
+                    UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(
+                        reinterpret_cast<uint64_t>(req.dst_buffer), copy_sz);
+                    std::memcpy(req.dst_buffer, do_detile && d_ptr ? d_ptr : r_ptr, copy_sz);
+                }
                 decoded = true;
             }
             if (d_ptr)
@@ -254,9 +470,15 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
                 record_err(KRAIT_STATUS_INVALID_PARAMETER, err);
                 return;
             }
-            UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(
-                reinterpret_cast<uint64_t>(req.dst_buffer), std::min<uint64_t>(req.dst_size, raw_blocks.size()));
-            std::memcpy(req.dst_buffer, raw_blocks.data(), std::min<uint64_t>(req.dst_size, raw_blocks.size()));
+            if (req.dst_buffer) {
+                UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(
+                    reinterpret_cast<uint64_t>(req.dst_buffer), std::min<uint64_t>(req.dst_size, raw_blocks.size()));
+                std::memcpy(req.dst_buffer, raw_blocks.data(), std::min<uint64_t>(req.dst_size, raw_blocks.size()));
+            }
+            if (dst_res) {
+                UploadBytesToResource(queue->device, dst_res, req.dst_offset, raw_blocks.data(), raw_blocks.size(),
+                                      req.tex_width, req.tex_height);
+            }
         }
         KraitRuntimeStats::Instance().RecordDstorageBytes(hdr.raw_size);
         return;
@@ -291,6 +513,105 @@ void DStorageResetExecutionOrder() {
 std::vector<uint64_t> DStorageGetExecutionOrder() {
     std::lock_guard<std::mutex> lock(g_order_mu);
     return g_exec_order;
+}
+
+uint32_t DStorageLastParallelBatchSize() {
+    return g_last_parallel_batch_size.load(std::memory_order_relaxed);
+}
+
+[[gnu::noinline]] static void SubmitQueueImpl(DStorageQueue* q) {
+    auto* f = q->factory;
+    std::vector<std::pair<DStorageQueue*, QueueItem>> all_items;
+    {
+        std::lock_guard<std::mutex> sched_lock(f->scheduler_mu);
+        all_items.swap(f->pending_pool);
+        for (auto* other : f->queues) {
+            std::lock_guard<std::mutex> q_lock(other->mutex);
+            for (auto& item : other->pending) {
+                all_items.emplace_back(other, item);
+            }
+            other->pending.clear();
+        }
+    }
+
+    while (!all_items.empty()) {
+        std::stable_sort(all_items.begin(), all_items.end(), [](const auto& a, const auto& b) {
+            const int32_t pa = a.second.effective_priority + static_cast<int32_t>(a.second.age);
+            const int32_t pb = b.second.effective_priority + static_cast<int32_t>(b.second.age);
+            if (pa != pb)
+                return pa > pb;
+            return a.second.seq < b.second.seq;
+        });
+
+        /* Select a bounded wave within max_inflight_bytes; always admit at least one item. */
+        std::vector<std::pair<DStorageQueue*, QueueItem>> wave;
+        std::vector<std::pair<DStorageQueue*, QueueItem>> deferred;
+        uint64_t inflight = 0;
+        for (auto& entry : all_items) {
+            const uint64_t cost = (entry.second.kind == QueueItemKind::Request)
+                                      ? std::max<uint64_t>(entry.second.req.file_size, entry.second.req.dst_size)
+                                      : 0u;
+            if (wave.empty() || inflight + cost <= f->max_inflight_bytes) {
+                inflight += cost;
+                wave.push_back(std::move(entry));
+            } else {
+                entry.second.age += 1u;
+                deferred.push_back(std::move(entry));
+            }
+        }
+        all_items.swap(deferred);
+
+        for (size_t i = 0; i < wave.size();) {
+            if (wave[i].second.canceled) {
+                ++i;
+                continue;
+            }
+            /* Dispatch consecutive same-priority Zlib CPU requests in parallel on the worker pool. */
+            if (wave[i].second.kind == QueueItemKind::Request &&
+                wave[i].second.req.compression == KRAIT_DSTORAGE_COMPRESSION_ZLIB &&
+                wave[i].second.req.dst_buffer != nullptr && wave[i].second.req.dst_resource == nullptr) {
+                const int32_t prio = wave[i].second.effective_priority;
+                size_t j = i + 1;
+                while (j < wave.size() && !wave[j].second.canceled && wave[j].second.kind == QueueItemKind::Request &&
+                       wave[j].second.effective_priority == prio &&
+                       wave[j].second.req.compression == KRAIT_DSTORAGE_COMPRESSION_ZLIB &&
+                       wave[j].second.req.dst_buffer != nullptr && wave[j].second.req.dst_resource == nullptr) {
+                    ++j;
+                }
+                const size_t batch_len = j - i;
+                if (batch_len >= 2) {
+                    g_last_parallel_batch_size.store(static_cast<uint32_t>(batch_len), std::memory_order_relaxed);
+                    for (size_t k = i; k < j; ++k) {
+                        auto* owner = wave[k].first;
+                        const KraitDStorageRequest req_copy = wave[k].second.req;
+                        f->workers.Enqueue([f, owner, req_copy]() { ExecuteSingleRequest(f, owner, req_copy); });
+                    }
+                    f->workers.WaitAll();
+                    std::lock_guard<std::mutex> lock(g_order_mu);
+                    for (size_t k = i; k < j; ++k) {
+                        g_exec_order.push_back(wave[k].second.req.cancellation_tag);
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+
+            auto& [owner, item] = wave[i];
+            if (item.kind == QueueItemKind::Request) {
+                ExecuteSingleRequest(f, owner, item.req);
+                std::lock_guard<std::mutex> lock(g_order_mu);
+                g_exec_order.push_back(item.req.cancellation_tag);
+            } else if (item.kind == QueueItemKind::Status && item.status_arr) {
+                if (item.status_idx < item.status_arr->completed.size()) {
+                    item.status_arr->results[item.status_idx].store(owner->last_status, std::memory_order_release);
+                    item.status_arr->completed[item.status_idx].store(1, std::memory_order_release);
+                }
+            } else if (item.kind == QueueItemKind::Signal && item.fence) {
+                item.fence->MarkCompleted(item.fence_val);
+            }
+            ++i;
+        }
+    }
 }
 
 } // namespace krait
@@ -467,47 +788,7 @@ KRAIT_MS_ABI void DStorageCancelRequestsWithTag(KraitDStorageQueueHandle queue, 
 KRAIT_MS_ABI void DStorageSubmit(KraitDStorageQueueHandle queue) {
     if (!queue)
         return;
-    auto* q = static_cast<krait::DStorageQueue*>(queue);
-    auto* f = q->factory;
-
-    /* Collect all pending items across all factory queues ordered by priority + aging. */
-    std::vector<std::pair<krait::DStorageQueue*, krait::QueueItem>> batch;
-    {
-        std::lock_guard<std::mutex> sched_lock(f->scheduler_mu);
-        for (auto* other : f->queues) {
-            std::lock_guard<std::mutex> q_lock(other->mutex);
-            for (auto& item : other->pending) {
-                batch.emplace_back(other, item);
-            }
-            other->pending.clear();
-        }
-    }
-
-    std::stable_sort(batch.begin(), batch.end(), [](const auto& a, const auto& b) {
-        const int32_t pa = a.second.effective_priority + static_cast<int32_t>(a.second.age / 4u);
-        const int32_t pb = b.second.effective_priority + static_cast<int32_t>(b.second.age / 4u);
-        if (pa != pb)
-            return pa > pb;
-        return a.second.seq < b.second.seq;
-    });
-
-    for (auto& [owner, item] : batch) {
-        if (item.canceled) {
-            continue;
-        }
-        if (item.kind == krait::QueueItemKind::Request) {
-            krait::ExecuteSingleRequest(f, owner, item.req);
-            std::lock_guard<std::mutex> lock(krait::g_order_mu);
-            krait::g_exec_order.push_back(item.req.cancellation_tag);
-        } else if (item.kind == krait::QueueItemKind::Status && item.status_arr) {
-            if (item.status_idx < item.status_arr->completed.size()) {
-                item.status_arr->results[item.status_idx].store(owner->last_status, std::memory_order_release);
-                item.status_arr->completed[item.status_idx].store(1, std::memory_order_release);
-            }
-        } else if (item.kind == krait::QueueItemKind::Signal && item.fence) {
-            item.fence->MarkCompleted(item.fence_val);
-        }
-    }
+    krait::SubmitQueueImpl(static_cast<krait::DStorageQueue*>(queue));
 }
 
 KRAIT_MS_ABI void DStorageRetrieveErrorRecord(KraitDStorageQueueHandle queue,

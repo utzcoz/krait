@@ -3,12 +3,14 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/io_uring.h>
 #include <mutex>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include "krait/xmem.hpp"
@@ -18,6 +20,7 @@ namespace krait {
 namespace {
 
 std::atomic<bool> g_last_used_io_uring{false};
+std::atomic<bool> g_last_used_fixed_buffers{false};
 
 inline uint32_t LoadAcquireU32(const void* ptr) {
     return __atomic_load_n(static_cast<const uint32_t*>(ptr), __ATOMIC_ACQUIRE);
@@ -35,6 +38,14 @@ bool IsAligned4K(uint64_t v) {
 
 bool DStorageLastReadUsedIoUring() {
     return g_last_used_io_uring.load(std::memory_order_relaxed);
+}
+
+bool DStorageLastReadUsedFixedBuffers() {
+    return g_last_used_fixed_buffers.load(std::memory_order_relaxed);
+}
+
+bool IoUringBackend::LastReadUsedFixedBuffers() const {
+    return g_last_used_fixed_buffers.load(std::memory_order_relaxed);
 }
 
 IoUringBackend::IoUringBackend() {
@@ -98,10 +109,41 @@ bool IoUringBackend::InitRing(uint32_t entries) {
     off_cq_tail_ = params.cq_off.tail;
     off_cq_mask_ = params.cq_off.ring_mask;
     off_cq_cqes_ = params.cq_off.cqes;
+
+    iovec iovs[kFixedBufferCount]{};
+    bool alloc_ok = true;
+    for (uint32_t i = 0; i < kFixedBufferCount; ++i) {
+        if (::posix_memalign(&fixed_bufs_[i], 4096u, kFixedBufferSize) != 0 || !fixed_bufs_[i]) {
+            alloc_ok = false;
+            break;
+        }
+        iovs[i].iov_base = fixed_bufs_[i];
+        iovs[i].iov_len = kFixedBufferSize;
+    }
+    if (alloc_ok &&
+        ::syscall(__NR_io_uring_register, ring_fd_, IORING_REGISTER_BUFFERS, iovs, kFixedBufferCount) == 0) {
+        fixed_buffers_registered_ = true;
+    } else {
+        fixed_buffers_registered_ = false;
+        for (uint32_t i = 0; i < kFixedBufferCount; ++i) {
+            std::free(fixed_bufs_[i]);
+            fixed_bufs_[i] = nullptr;
+        }
+    }
     return true;
 }
 
 void IoUringBackend::ShutdownRing() {
+    if (ring_fd_ >= 0 && fixed_buffers_registered_) {
+        ::syscall(__NR_io_uring_register, ring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+        fixed_buffers_registered_ = false;
+    }
+    for (uint32_t i = 0; i < kFixedBufferCount; ++i) {
+        if (fixed_bufs_[i]) {
+            std::free(fixed_bufs_[i]);
+            fixed_bufs_[i] = nullptr;
+        }
+    }
     if (sqes_)
         ::munmap(sqes_, sqes_sz_);
     if (cq_ring_ && cq_ring_ != sq_ring_)
@@ -134,7 +176,8 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
     const bool can_direct =
         direct_fd >= 0 && IsAligned4K(offset) && IsAligned4K(size) && IsAligned4K(reinterpret_cast<uint64_t>(dst));
 
-    auto try_uring = [&](int use_fd) -> ssize_t {
+    auto try_uring = [&](int use_fd, bool& used_fixed) -> ssize_t {
+        used_fixed = false;
         if (ring_fd_ < 0)
             return -ENOSYS;
         static std::mutex ring_mu;
@@ -146,13 +189,15 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
         const uint32_t sq_mask = *reinterpret_cast<const uint32_t*>(sq_base + off_sq_mask_);
         const uint32_t index = tail & sq_mask;
 
+        const bool use_fixed = fixed_buffers_registered_ && size <= kFixedBufferSize && fixed_bufs_[0] != nullptr;
         auto* sqe = reinterpret_cast<struct io_uring_sqe*>(sqes_) + index;
         std::memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = IORING_OP_READ;
+        sqe->opcode = use_fixed ? IORING_OP_READ_FIXED : IORING_OP_READ;
         sqe->fd = use_fd;
         sqe->off = offset;
-        sqe->addr = reinterpret_cast<uint64_t>(dst);
+        sqe->addr = use_fixed ? reinterpret_cast<uint64_t>(fixed_bufs_[0]) : reinterpret_cast<uint64_t>(dst);
         sqe->len = static_cast<uint32_t>(size);
+        sqe->buf_index = 0u;
         sqe->user_data = 1u;
 
         auto* sq_array = reinterpret_cast<uint32_t*>(sq_base + off_sq_array_);
@@ -172,14 +217,20 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
         const auto* cqes = reinterpret_cast<const struct io_uring_cqe*>(cq_base + off_cq_cqes_);
         const int32_t res = cqes[cq_head & cq_mask].res;
         StoreReleaseU32(cq_base + off_cq_head_, cq_head + 1u);
+        if (use_fixed && res > 0) {
+            std::memcpy(dst, fixed_bufs_[0], static_cast<size_t>(res));
+            used_fixed = true;
+        }
         return res;
     };
 
     if (can_direct) {
-        const ssize_t ur = try_uring(direct_fd);
+        bool used_fixed = false;
+        const ssize_t ur = try_uring(direct_fd, used_fixed);
         if (ur == static_cast<ssize_t>(size)) {
             out_used_direct = true;
             g_last_used_io_uring.store(true, std::memory_order_relaxed);
+            g_last_used_fixed_buffers.store(used_fixed, std::memory_order_relaxed);
             return true;
         }
         if (ur == -ENOSYS || ur == -EPERM) {
@@ -187,15 +238,18 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
             if (pr == static_cast<ssize_t>(size)) {
                 out_used_direct = true;
                 g_last_used_io_uring.store(false, std::memory_order_relaxed);
+                g_last_used_fixed_buffers.store(false, std::memory_order_relaxed);
                 return true;
             }
         }
         /* Fall back transparently to buffered I/O (e.g. tmpfs/fuse-overlayfs returning EINVAL). */
     }
 
-    const ssize_t ur = try_uring(fd);
+    bool used_fixed = false;
+    const ssize_t ur = try_uring(fd, used_fixed);
     if (ur == static_cast<ssize_t>(size)) {
         g_last_used_io_uring.store(true, std::memory_order_relaxed);
+        g_last_used_fixed_buffers.store(used_fixed, std::memory_order_relaxed);
         return true;
     }
     size_t done = 0;
@@ -209,6 +263,7 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
         done += static_cast<size_t>(n);
     }
     g_last_used_io_uring.store(false, std::memory_order_relaxed);
+    g_last_used_fixed_buffers.store(false, std::memory_order_relaxed);
     return true;
 }
 

@@ -46,6 +46,8 @@ struct KraitDStorageRequest {
     uint32_t tex_format;
     uint32_t reserved;
     uint64_t cancellation_tag;
+    KraitD3D12ResourceXHandle dst_resource;
+    uint64_t dst_offset;
 };
 
 struct KraitDStorageErrorRecord {
@@ -95,10 +97,15 @@ class IoUringBackend {
     ~IoUringBackend();
 
     bool UsingIoUring() const { return ring_fd_ >= 0; }
+    bool HasFixedBuffers() const { return fixed_buffers_registered_; }
+    bool LastReadUsedFixedBuffers() const;
     bool ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, size_t size, bool& out_used_direct,
                 std::string& error);
 
   private:
+    static constexpr uint32_t kFixedBufferCount = 4u;
+    static constexpr size_t kFixedBufferSize = 256u * 1024u;
+
     bool InitRing(uint32_t entries);
     void ShutdownRing();
 
@@ -118,6 +125,8 @@ class IoUringBackend {
     uint32_t off_cq_tail_ = 0;
     uint32_t off_cq_mask_ = 0;
     uint32_t off_cq_cqes_ = 0;
+    void* fixed_bufs_[kFixedBufferCount]{};
+    bool fixed_buffers_registered_ = false;
 };
 
 /* Helpers for direct testing of scheduling and zlib/BCPack codecs. */
@@ -126,6 +135,8 @@ bool DStorageZlibDecompress(const uint8_t* src, size_t src_len, uint8_t* dst, si
 void DStorageResetExecutionOrder();
 std::vector<uint64_t> DStorageGetExecutionOrder();
 bool DStorageLastReadUsedIoUring();
+bool DStorageLastReadUsedFixedBuffers();
+uint32_t DStorageLastParallelBatchSize();
 
 } // namespace krait
 #endif
