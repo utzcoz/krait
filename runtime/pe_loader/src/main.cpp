@@ -3,12 +3,14 @@
 #include <iostream>
 #include <string>
 
+#include "krait/d3d12_xs.hpp"
 #include "krait/gameinput.hpp"
 #include "krait/kernelx.hpp"
 #include "krait/log.hpp"
 #include "krait/pe_loader.hpp"
 #include "krait/telemetry.hpp"
 #include "krait/xcurl.hpp"
+#include "krait/xg_xs.hpp"
 #include "krait/xgameruntime.hpp"
 #include "krait/xmem.hpp"
 
@@ -91,6 +93,44 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("gameinput.dll", "GameInputRegisterDeviceCallback", reinterpret_cast<void*>(&GameInputRegisterDeviceCallback));
     symbols.RegisterNamed("gameinput.dll", "GameInputUnregisterDeviceCallback", reinterpret_cast<void*>(&GameInputUnregisterDeviceCallback));
     symbols.RegisterNamed("gameinput.dll", "GameInputEnumerateEvdevDevices", reinterpret_cast<void*>(&GameInputEnumerateEvdevDevices));
+
+    symbols.RegisterNamed("xg_xs.dll", "XGGetFormatInfo", reinterpret_cast<void*>(&XGGetFormatInfo));
+    symbols.RegisterNamed("xg_xs.dll", "XGCreateTexture2DComputer", reinterpret_cast<void*>(&XGCreateTexture2DComputer));
+    symbols.RegisterNamed("xg_xs.dll", "XGReleaseTextureComputer", reinterpret_cast<void*>(&XGReleaseTextureComputer));
+    symbols.RegisterNamed("xg_xs.dll", "XGSuggestSwizzleMode", reinterpret_cast<void*>(&XGSuggestSwizzleMode));
+    symbols.RegisterNamed("xg_xs.dll", "XGComputeTexture2DLayout", reinterpret_cast<void*>(&XGComputeTexture2DLayout));
+    symbols.RegisterNamed("xg_xs.dll", "XGCopyTexture2DLinearToTiled", reinterpret_cast<void*>(&XGCopyTexture2DLinearToTiled));
+    symbols.RegisterNamed("xg_xs.dll", "XGCopyTexture2DTiledToLinear", reinterpret_cast<void*>(&XGCopyTexture2DTiledToLinear));
+
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XboxCreateDevice", reinterpret_cast<void*>(&D3D12XboxCreateDevice));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XQueryInterface", reinterpret_cast<void*>(&D3D12XQueryInterface));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XAddRef", reinterpret_cast<void*>(&D3D12XAddRef));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XRelease", reinterpret_cast<void*>(&D3D12XRelease));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XGetCaps", reinterpret_cast<void*>(&D3D12XGetCaps));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XConfigureVirtualMemory", reinterpret_cast<void*>(&D3D12XConfigureVirtualMemory));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreatePlacedResource", reinterpret_cast<void*>(&D3D12XCreatePlacedResource));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateCommandQueue", reinterpret_cast<void*>(&D3D12XCreateCommandQueue));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateCommandList", reinterpret_cast<void*>(&D3D12XCreateCommandList));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateFence", reinterpret_cast<void*>(&D3D12XCreateFence));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XResetCommandList", reinterpret_cast<void*>(&D3D12XResetCommandList));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCloseCommandList", reinterpret_cast<void*>(&D3D12XCloseCommandList));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XClearRenderTarget", reinterpret_cast<void*>(&D3D12XClearRenderTarget));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XUploadTiledTexture", reinterpret_cast<void*>(&D3D12XUploadTiledTexture));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XWriteBufferImmediate", reinterpret_cast<void*>(&D3D12XWriteBufferImmediate));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCopyBuffer", reinterpret_cast<void*>(&D3D12XCopyBuffer));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XFlushCpuCache", reinterpret_cast<void*>(&D3D12XFlushCpuCache));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XInsertWaitUntilIdle", reinterpret_cast<void*>(&D3D12XInsertWaitUntilIdle));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XKickOff", reinterpret_cast<void*>(&D3D12XKickOff));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XSuspend", reinterpret_cast<void*>(&D3D12XSuspend));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XResume", reinterpret_cast<void*>(&D3D12XResume));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XExecuteCommandLists", reinterpret_cast<void*>(&D3D12XExecuteCommandLists));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XSignalFence", reinterpret_cast<void*>(&D3D12XSignalFence));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XGetFenceCompletedValue", reinterpret_cast<void*>(&D3D12XGetFenceCompletedValue));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XWaitForFence", reinterpret_cast<void*>(&D3D12XWaitForFence));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XRegisterFrameEvents", reinterpret_cast<void*>(&D3D12XRegisterFrameEvents));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XWaitFrameEvent", reinterpret_cast<void*>(&D3D12XWaitFrameEvent));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XPresentX", reinterpret_cast<void*>(&D3D12XPresentX));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XGetRuntimeStats", reinterpret_cast<void*>(&D3D12XGetRuntimeStats));
 }
 
 } // namespace

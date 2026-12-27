@@ -86,6 +86,74 @@ target_include_directories(krait_gameinput PUBLIC
 )
 target_link_libraries(krait_gameinput PUBLIC krait_abi Threads::Threads)
 
+set(KRAIT_GEN_SHADER_DIR "${CMAKE_BINARY_DIR}/generated_shaders")
+file(MAKE_DIRECTORY "${KRAIT_GEN_SHADER_DIR}")
+
+function(krait_compile_glsl_header TARGET_NAME INPUT_SRC STAGE HEADER_NAME SYMBOL_NAME)
+    set(SPV_OUT "${KRAIT_GEN_SHADER_DIR}/${HEADER_NAME}.spv")
+    set(HPP_OUT "${KRAIT_GEN_SHADER_DIR}/${HEADER_NAME}.hpp")
+    add_custom_command(
+        OUTPUT "${SPV_OUT}" "${HPP_OUT}"
+        COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V --target-env vulkan1.3 -S "${STAGE}" "${INPUT_SRC}" -o "${SPV_OUT}"
+        COMMAND spirv-val --target-env vulkan1.3 "${SPV_OUT}"
+        COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/bin_to_header.py" "${SPV_OUT}" "${HPP_OUT}" "${SYMBOL_NAME}"
+        DEPENDS "${INPUT_SRC}" "${CMAKE_SOURCE_DIR}/scripts/bin_to_header.py"
+        VERBATIM
+    )
+    add_custom_target("${TARGET_NAME}" DEPENDS "${HPP_OUT}")
+endfunction()
+
+krait_compile_glsl_header(krait_xg_detile_spv
+    "${CMAKE_SOURCE_DIR}/dlls/xg_xs/shaders/xg_detile.comp"
+    comp
+    "xg_detile_spv"
+    "kXgDetileSpv"
+)
+
+krait_compile_glsl_header(krait_present_vert_spv
+    "${CMAKE_SOURCE_DIR}/dlls/d3d12_xs/shaders/present_quad.vert"
+    vert
+    "present_quad_vert_spv"
+    "kPresentQuadVertSpv"
+)
+
+krait_compile_glsl_header(krait_present_frag_spv
+    "${CMAKE_SOURCE_DIR}/dlls/d3d12_xs/shaders/present_quad.frag"
+    frag
+    "present_quad_frag_spv"
+    "kPresentQuadFragSpv"
+)
+
+add_library(krait_xg_xs STATIC
+    dlls/xg_xs/src/addrlib_gfx10.cpp
+    dlls/xg_xs/src/xg_xs.cpp
+)
+add_dependencies(krait_xg_xs krait_xg_detile_spv)
+target_include_directories(krait_xg_xs PUBLIC
+    "${CMAKE_SOURCE_DIR}/dlls/xg_xs/include"
+    "${KRAIT_GEN_SHADER_DIR}"
+)
+target_link_libraries(krait_xg_xs PUBLIC krait_abi Vulkan::Vulkan)
+
+add_library(krait_d3d12_xs STATIC
+    dlls/d3d12_xs/src/uma_manager.cpp
+    dlls/d3d12_xs/src/d3d12_xs.cpp
+)
+add_dependencies(krait_d3d12_xs krait_present_vert_spv krait_present_frag_spv)
+target_include_directories(krait_d3d12_xs PUBLIC
+    "${CMAKE_SOURCE_DIR}/dlls/d3d12_xs/include"
+    "${KRAIT_GEN_SHADER_DIR}"
+)
+target_link_libraries(krait_d3d12_xs PUBLIC
+    krait_abi
+    krait_xmem
+    krait_kernelx
+    krait_telemetry
+    krait_xg_xs
+    Vulkan::Vulkan
+    Threads::Threads
+)
+
 add_library(krait_pe_loader STATIC
     runtime/pe_loader/src/pe_loader.cpp
 )
@@ -106,8 +174,11 @@ target_link_libraries(krait-host PRIVATE
     krait_xgameruntime
     krait_xcurl
     krait_gameinput
+    krait_xg_xs
+    krait_d3d12_xs
 )
 
 add_subdirectory(tests/pe_subsystem)
 add_subdirectory(tests/kernelx_unit)
 add_subdirectory(tests/gdk_unit)
+add_subdirectory(tests/d3d12x_smoke)

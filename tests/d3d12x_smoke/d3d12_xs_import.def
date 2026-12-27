@@ -1,0 +1,6 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY d3d12_xs.dll
+EXPORTS
+    D3D12XboxCreateDevice
+    D3D12XGetCaps
+    D3D12XRelease
