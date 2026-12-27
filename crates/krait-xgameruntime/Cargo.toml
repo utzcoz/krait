@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "krait-xgameruntime"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+krait-abi = { path = "../krait-abi" }
+
+[dev-dependencies]
+krait-gameinput = { path = "../krait-gameinput" }
+krait-xcurl = { path = "../krait-xcurl" }

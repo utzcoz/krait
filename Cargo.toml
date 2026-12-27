@@ -5,6 +5,9 @@ members = [
     "crates/krait-xmem",
     "crates/krait-telemetry",
     "crates/krait-kernelx",
+    "crates/krait-xgameruntime",
+    "crates/krait-gameinput",
+    "crates/krait-xcurl",
     "tools/krait-inspect",
     "launcher",
 ]
