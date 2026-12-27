@@ -183,7 +183,7 @@ if [[ -n "$FORBIDDEN" ]]; then
 fi
 
 SCAN_TARGETS=()
-for path in README.md include tools launcher dlls runtime shaders tests wine-patches vkd3d-patches xodus-patches CMakeLists.txt Cargo.toml; do
+for path in README.md include crates tools launcher dlls runtime shaders tests wine-patches vkd3d-patches xodus-patches CMakeLists.txt Cargo.toml; do
     if [[ -e "$path" ]]; then
         SCAN_TARGETS+=("$path")
     fi
@@ -201,7 +201,7 @@ fi
 
 STAGE_TARGETS=()
 for path in README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md docs \
-            include tools launcher dlls runtime shaders tests wine-patches vkd3d-patches xodus-patches CMakeLists.txt Cargo.toml; do
+            include crates tools launcher dlls runtime shaders tests wine-patches vkd3d-patches xodus-patches CMakeLists.txt Cargo.toml; do
     if [[ -e "$path" ]]; then
         STAGE_TARGETS+=("$path")
     fi
@@ -219,7 +219,7 @@ fi
 
 PRIVACY_TARGETS=()
 for path in README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md docs scripts .github .githooks \
-            include tools launcher dlls runtime shaders tests wine-patches vkd3d-patches xodus-patches CMakeLists.txt Cargo.toml; do
+            include crates tools launcher dlls runtime shaders tests wine-patches vkd3d-patches xodus-patches CMakeLists.txt Cargo.toml; do
     if [[ -e "$path" ]]; then
         PRIVACY_TARGETS+=("$path")
     fi

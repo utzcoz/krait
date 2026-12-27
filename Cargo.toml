@@ -1,4 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [workspace]
-members = ["tools/krait-inspect", "launcher"]
+members = [
+    "crates/krait-abi",
+    "crates/krait-xmem",
+    "crates/krait-telemetry",
+    "crates/krait-kernelx",
+    "tools/krait-inspect",
+    "launcher",
+]
 resolver = "2"

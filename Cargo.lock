@@ -3,8 +3,22 @@
 version = 4
 
 [[package]]
+name = "krait-abi"
+version = "0.1.0"
+
+[[package]]
 name = "krait-inspect"
 version = "0.1.0"
+
+[[package]]
+name = "krait-kernelx"
+version = "0.1.0"
+dependencies = [
+ "krait-abi",
+ "krait-telemetry",
+ "krait-xmem",
+ "libc",
+]
 
 [[package]]
 name = "krait-run"
@@ -12,3 +26,24 @@ version = "0.1.0"
 dependencies = [
  "krait-inspect",
 ]
+
+[[package]]
+name = "krait-telemetry"
+version = "0.1.0"
+dependencies = [
+ "krait-abi",
+]
+
+[[package]]
+name = "krait-xmem"
+version = "0.1.0"
+dependencies = [
+ "krait-abi",
+ "libc",
+]
+
+[[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
