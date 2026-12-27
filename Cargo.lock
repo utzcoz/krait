@@ -133,6 +133,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "krait-libhttpclient"
+version = "0.1.0"
+dependencies = [
+ "krait-xcurl",
+ "krait-xgameruntime",
+]
+
+[[package]]
 name = "krait-run"
 version = "0.1.0"
 dependencies = [

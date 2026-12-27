@@ -8,6 +8,7 @@ members = [
     "crates/krait-xgameruntime",
     "crates/krait-gameinput",
     "crates/krait-xcurl",
+    "crates/krait-libhttpclient",
     "crates/krait-xg",
     "crates/krait-d3d12",
     "tools/krait-inspect",

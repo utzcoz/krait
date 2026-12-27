@@ -1,0 +1,999 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use crate::{complete_async_block, E_FAIL, E_INVALIDARG, S_OK};
+use krait_xgameruntime::KraitAsyncBlock;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+pub type HCWebSocketMessageFunction =
+    extern "win64" fn(websocket: *mut c_void, incoming_message: *const c_char, ctx: *mut c_void);
+pub type HCWebSocketBinaryMessageFunction = extern "win64" fn(
+    websocket: *mut c_void,
+    incoming_message: *const u8,
+    incoming_message_size: u32,
+    ctx: *mut c_void,
+);
+pub type HCWebSocketBinaryMessageFragmentFunction = extern "win64" fn(
+    websocket: *mut c_void,
+    incoming_message: *const u8,
+    incoming_message_size: u32,
+    is_last_fragment: bool,
+    ctx: *mut c_void,
+);
+pub type HCWebSocketCloseEventFunction =
+    extern "win64" fn(websocket: *mut c_void, close_status: u32, ctx: *mut c_void);
+
+pub type HCWebSocketRoutedHandler = extern "win64" fn(websocket: *mut c_void, ctx: *mut c_void);
+
+pub type HCWebSocketConnectFunction = extern "win64" fn(
+    uri: *const c_char,
+    sub_protocol: *const c_char,
+    websocket: *mut c_void,
+    async_block: *mut KraitAsyncBlock,
+    context: *mut c_void,
+) -> i32;
+pub type HCWebSocketSendMessageFunction = extern "win64" fn(
+    websocket: *mut c_void,
+    message: *const c_char,
+    async_block: *mut KraitAsyncBlock,
+    context: *mut c_void,
+) -> i32;
+pub type HCWebSocketSendBinaryMessageFunction = extern "win64" fn(
+    websocket: *mut c_void,
+    payload_bytes: *const u8,
+    payload_size: u32,
+    async_block: *mut KraitAsyncBlock,
+    context: *mut c_void,
+) -> i32;
+pub type HCWebSocketDisconnectFunction =
+    extern "win64" fn(websocket: *mut c_void, close_status: u32, context: *mut c_void) -> i32;
+
+#[derive(Clone, Copy)]
+struct RoutedWsEntry {
+    id: i32,
+    handler: HCWebSocketRoutedHandler,
+    context: usize,
+}
+
+#[derive(Default)]
+struct WsGlobals {
+    routed: Vec<RoutedWsEntry>,
+    connect_fn: Option<HCWebSocketConnectFunction>,
+    send_msg_fn: Option<HCWebSocketSendMessageFunction>,
+    send_bin_fn: Option<HCWebSocketSendBinaryMessageFunction>,
+    disconnect_fn: Option<HCWebSocketDisconnectFunction>,
+    custom_ctx: usize,
+}
+
+fn ws_globals() -> &'static Mutex<WsGlobals> {
+    static G: OnceLock<Mutex<WsGlobals>> = OnceLock::new();
+    G.get_or_init(|| Mutex::new(WsGlobals::default()))
+}
+
+static NEXT_WS_ROUTED_ID: AtomicI32 = AtomicI32::new(1);
+static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
+
+// Minimal FIPS 180-4 SHA-1 for RFC 6455 Sec-WebSocket-Accept verification.
+pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (chunks, _) = msg.as_chunks::<64>();
+    for chunk in chunks {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, &word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn compute_ws_accept_key(client_key: &str) -> String {
+    let mut combined = String::with_capacity(client_key.len() + 36);
+    combined.push_str(client_key.trim());
+    combined.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64_encode(&sha1_digest(combined.as_bytes()))
+}
+
+fn encode_client_frame(opcode: u8, payload: &[u8], mask_key: [u8; 4]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(14 + payload.len());
+    frame.push(0x80 | (opcode & 0x0F));
+    let len = payload.len();
+    if len <= 125 {
+        frame.push(0x80 | (len as u8));
+    } else if len <= 65_535 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask_key);
+    for (i, &b) in payload.iter().enumerate() {
+        frame.push(b ^ mask_key[i & 3]);
+    }
+    frame
+}
+
+fn read_exact_opt(stream: &mut TcpStream, buf: &mut [u8]) -> Option<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => return None,
+            Ok(n) => filled += n,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}
+
+fn read_ws_frame(stream: &mut TcpStream, stop: &AtomicBool) -> Option<(u8, bool, Vec<u8>)> {
+    let mut hdr = [0u8; 2];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        match stream.read(&mut hdr[..1]) {
+            Ok(0) => return None,
+            Ok(1) => break,
+            Ok(_) => break,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+    read_exact_opt(stream, &mut hdr[1..2])?;
+    let fin = (hdr[0] & 0x80) != 0;
+    let opcode = hdr[0] & 0x0F;
+    let masked = (hdr[1] & 0x80) != 0;
+    let mut len = u64::from(hdr[1] & 0x7F);
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        read_exact_opt(stream, &mut ext)?;
+        len = u64::from(u16::from_be_bytes(ext));
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        read_exact_opt(stream, &mut ext)?;
+        len = u64::from_be_bytes(ext);
+    }
+    let mask_key = if masked {
+        let mut m = [0u8; 4];
+        read_exact_opt(stream, &mut m)?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len as usize];
+    if !payload.is_empty() {
+        read_exact_opt(stream, &mut payload)?;
+    }
+    if let Some(m) = mask_key {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    Some((opcode, fin, payload))
+}
+
+fn parse_ws_uri(uri: &str) -> Option<(String, u16, String)> {
+    let (default_port, rest) = if let Some(r) = uri.strip_prefix("ws://") {
+        (80u16, r)
+    } else {
+        (443u16, uri.strip_prefix("wss://")?)
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].to_owned()),
+        None => (rest, "/".to_owned()),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, ps)) => (h.to_owned(), ps.parse::<u16>().ok()?),
+        None => (hostport.to_owned(), default_port),
+    };
+    Some((host, port, path))
+}
+
+pub struct HcWebSocketObj {
+    pub id: u64,
+    pub headers: Vec<(CString, CString)>,
+    pub proxy_uri: CString,
+    pub max_recv_buf: usize,
+    pub msg_fn: Option<HCWebSocketMessageFunction>,
+    pub bin_fn: Option<HCWebSocketBinaryMessageFunction>,
+    pub bin_frag_fn: Option<HCWebSocketBinaryMessageFragmentFunction>,
+    pub close_fn: Option<HCWebSocketCloseEventFunction>,
+    pub ctx: usize,
+    pub writer: Option<Arc<Mutex<TcpStream>>>,
+    pub stop: Arc<AtomicBool>,
+    pub reader_thread: Option<JoinHandle<()>>,
+    pub last_connect_hr: i32,
+    pub last_send_hr: i32,
+    pub last_platform_err: u32,
+}
+
+impl Default for HcWebSocketObj {
+    fn default() -> Self {
+        Self {
+            id: NEXT_WS_ID.fetch_add(1, Ordering::Relaxed),
+            headers: Vec::new(),
+            proxy_uri: CString::default(),
+            max_recv_buf: 64 * 1024,
+            msg_fn: None,
+            bin_fn: None,
+            bin_frag_fn: None,
+            close_fn: None,
+            ctx: 0,
+            writer: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            reader_thread: None,
+            last_connect_hr: S_OK,
+            last_send_hr: S_OK,
+            last_platform_err: 0,
+        }
+    }
+}
+
+pub struct HcWebSocketHandle {
+    pub inner: Arc<Mutex<HcWebSocketObj>>,
+}
+
+impl HcWebSocketObj {
+    fn disconnect_internal(&mut self, close_status: u32, emit_close: bool) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(writer) = self.writer.take() {
+            let payload = (close_status as u16).to_be_bytes();
+            let frame = encode_client_frame(0x8, &payload, [0x11, 0x22, 0x33, 0x44]);
+            if let Ok(mut sock) = writer.lock() {
+                let _ = sock.write_all(&frame);
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        if let Some(jh) = self.reader_thread.take() {
+            let _ = jh.join();
+        }
+        if emit_close {
+            if let Some(cb) = self.close_fn {
+                cb(
+                    self.id as *mut c_void,
+                    close_status,
+                    self.ctx as *mut c_void,
+                );
+            }
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HCWebSocketConnectResult {
+    pub error_code: i32,
+    pub platform_error_code: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HCWebSocketSendMessageResult {
+    pub error_code: i32,
+    pub platform_error_code: u32,
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCAddWebSocketRoutedHandler(
+    handler: Option<HCWebSocketRoutedHandler>,
+    context: *mut c_void,
+) -> i32 {
+    let Some(h) = handler else {
+        return 0;
+    };
+    let id = NEXT_WS_ROUTED_ID.fetch_add(1, Ordering::Relaxed);
+    ws_globals().lock().unwrap().routed.push(RoutedWsEntry {
+        id,
+        handler: h,
+        context: context as usize,
+    });
+    id
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCRemoveWebSocketRoutedHandler(handler_context: i32) {
+    ws_globals()
+        .lock()
+        .unwrap()
+        .routed
+        .retain(|e| e.id != handler_context);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCGetWebSocketFunctions(
+    connect_func: *mut Option<HCWebSocketConnectFunction>,
+    send_msg_func: *mut Option<HCWebSocketSendMessageFunction>,
+    send_bin_func: *mut Option<HCWebSocketSendBinaryMessageFunction>,
+    disconnect_func: *mut Option<HCWebSocketDisconnectFunction>,
+    context: *mut *mut c_void,
+) -> i32 {
+    let g = ws_globals().lock().unwrap();
+    if !connect_func.is_null() {
+        *connect_func = g.connect_fn;
+    }
+    if !send_msg_func.is_null() {
+        *send_msg_func = g.send_msg_fn;
+    }
+    if !send_bin_func.is_null() {
+        *send_bin_func = g.send_bin_fn;
+    }
+    if !disconnect_func.is_null() {
+        *disconnect_func = g.disconnect_fn;
+    }
+    if !context.is_null() {
+        *context = g.custom_ctx as *mut c_void;
+    }
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCSetWebSocketFunctions(
+    connect_func: Option<HCWebSocketConnectFunction>,
+    send_msg_func: Option<HCWebSocketSendMessageFunction>,
+    send_bin_func: Option<HCWebSocketSendBinaryMessageFunction>,
+    disconnect_func: Option<HCWebSocketDisconnectFunction>,
+    context: *mut c_void,
+) -> i32 {
+    let mut g = ws_globals().lock().unwrap();
+    g.connect_fn = connect_func;
+    g.send_msg_fn = send_msg_func;
+    g.send_bin_fn = send_bin_func;
+    g.disconnect_fn = disconnect_func;
+    g.custom_ctx = context as usize;
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketCreate(
+    websocket: *mut *mut c_void,
+    message_func: Option<HCWebSocketMessageFunction>,
+    binary_message_func: Option<HCWebSocketBinaryMessageFunction>,
+    close_func: Option<HCWebSocketCloseEventFunction>,
+    function_context: *mut c_void,
+) -> i32 {
+    if websocket.is_null() {
+        return E_INVALIDARG;
+    }
+    let obj = HcWebSocketObj {
+        msg_fn: message_func,
+        bin_fn: binary_message_func,
+        close_fn: close_func,
+        ctx: function_context as usize,
+        ..Default::default()
+    };
+    *websocket = Box::into_raw(Box::new(HcWebSocketHandle {
+        inner: Arc::new(Mutex::new(obj)),
+    }))
+    .cast();
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketDuplicateHandle(websocket: *mut c_void) -> *mut c_void {
+    if websocket.is_null() {
+        return ptr::null_mut();
+    }
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    Box::into_raw(Box::new(HcWebSocketHandle {
+        inner: Arc::clone(&h.inner),
+    }))
+    .cast()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketCloseHandle(websocket: *mut c_void) -> i32 {
+    if websocket.is_null() {
+        return E_INVALIDARG;
+    }
+    let handle = Box::from_raw(websocket.cast::<HcWebSocketHandle>());
+    if Arc::strong_count(&handle.inner) == 1 {
+        handle
+            .inner
+            .lock()
+            .unwrap()
+            .disconnect_internal(1000, false);
+    }
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketSetHeader(
+    websocket: *mut c_void,
+    header_name: *const c_char,
+    header_value: *const c_char,
+) -> i32 {
+    if websocket.is_null() || header_name.is_null() || header_value.is_null() {
+        return E_INVALIDARG;
+    }
+    let name = CString::new(CStr::from_ptr(header_name).to_bytes()).unwrap_or_default();
+    let val = CString::new(CStr::from_ptr(header_value).to_bytes()).unwrap_or_default();
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    let mut ws = h.inner.lock().unwrap();
+    let nstr = name.to_string_lossy().into_owned();
+    if let Some(slot) = ws
+        .headers
+        .iter_mut()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(&nstr))
+    {
+        slot.1 = val;
+    } else {
+        ws.headers.push((name, val));
+    }
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketGetHeader(
+    websocket: *mut c_void,
+    header_name: *const c_char,
+    header_value: *mut *const c_char,
+) -> i32 {
+    if websocket.is_null() || header_name.is_null() || header_value.is_null() {
+        return E_INVALIDARG;
+    }
+    let name = CStr::from_ptr(header_name).to_string_lossy();
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    let ws = h.inner.lock().unwrap();
+    *header_value = ws
+        .headers
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(&name))
+        .map_or(ptr::null(), |(_, v)| v.as_ptr());
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketGetHeaderAtIndex(
+    websocket: *mut c_void,
+    header_index: u32,
+    header_name: *mut *const c_char,
+    header_value: *mut *const c_char,
+) -> i32 {
+    if websocket.is_null() || header_name.is_null() || header_value.is_null() {
+        return E_INVALIDARG;
+    }
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    let ws = h.inner.lock().unwrap();
+    let Some((k, v)) = ws.headers.get(header_index as usize) else {
+        *header_name = ptr::null();
+        *header_value = ptr::null();
+        return E_INVALIDARG;
+    };
+    *header_name = k.as_ptr();
+    *header_value = v.as_ptr();
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketGetNumHeaders(
+    websocket: *mut c_void,
+    num_headers: *mut u32,
+) -> i32 {
+    if websocket.is_null() || num_headers.is_null() {
+        return E_INVALIDARG;
+    }
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    *num_headers = h.inner.lock().unwrap().headers.len() as u32;
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketSetProxyUri(
+    websocket: *mut c_void,
+    proxy_uri: *const c_char,
+) -> i32 {
+    if websocket.is_null() {
+        return E_INVALIDARG;
+    }
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    h.inner.lock().unwrap().proxy_uri = if proxy_uri.is_null() {
+        CString::default()
+    } else {
+        CString::new(CStr::from_ptr(proxy_uri).to_bytes()).unwrap_or_default()
+    };
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketGetProxyUri(
+    websocket: *mut c_void,
+    proxy_uri: *mut *const c_char,
+) -> i32 {
+    if websocket.is_null() || proxy_uri.is_null() {
+        return E_INVALIDARG;
+    }
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    *proxy_uri = h.inner.lock().unwrap().proxy_uri.as_ptr();
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketSetMaxReceiveBufferSize(
+    websocket: *mut c_void,
+    buffer_size_in_bytes: usize,
+) -> i32 {
+    if websocket.is_null() {
+        return E_INVALIDARG;
+    }
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    h.inner.lock().unwrap().max_recv_buf = buffer_size_in_bytes;
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketGetEventFunctions(
+    websocket: *mut c_void,
+    message_func: *mut Option<HCWebSocketMessageFunction>,
+    binary_message_func: *mut Option<HCWebSocketBinaryMessageFunction>,
+    close_func: *mut Option<HCWebSocketCloseEventFunction>,
+    function_context: *mut *mut c_void,
+) -> i32 {
+    if websocket.is_null() {
+        return E_INVALIDARG;
+    }
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    let ws = h.inner.lock().unwrap();
+    if !message_func.is_null() {
+        *message_func = ws.msg_fn;
+    }
+    if !binary_message_func.is_null() {
+        *binary_message_func = ws.bin_fn;
+    }
+    if !close_func.is_null() {
+        *close_func = ws.close_fn;
+    }
+    if !function_context.is_null() {
+        *function_context = ws.ctx as *mut c_void;
+    }
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketGetBinaryMessageFragmentEventFunction(
+    websocket: *mut c_void,
+    binary_message_fragment_func: *mut Option<HCWebSocketBinaryMessageFragmentFunction>,
+    function_context: *mut *mut c_void,
+) -> i32 {
+    if websocket.is_null() || binary_message_fragment_func.is_null() {
+        return E_INVALIDARG;
+    }
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    let ws = h.inner.lock().unwrap();
+    *binary_message_fragment_func = ws.bin_frag_fn;
+    if !function_context.is_null() {
+        *function_context = ws.ctx as *mut c_void;
+    }
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketSetBinaryMessageFragmentEventFunction(
+    websocket: *mut c_void,
+    binary_message_fragment_func: Option<HCWebSocketBinaryMessageFragmentFunction>,
+) -> i32 {
+    if websocket.is_null() {
+        return E_INVALIDARG;
+    }
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    h.inner.lock().unwrap().bin_frag_fn = binary_message_fragment_func;
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketConnectAsync(
+    uri: *const c_char,
+    sub_protocol: *const c_char,
+    websocket: *mut c_void,
+    async_block: *mut KraitAsyncBlock,
+) -> i32 {
+    if uri.is_null() || websocket.is_null() {
+        return E_INVALIDARG;
+    }
+    let (custom_cb, custom_ctx, routed) = {
+        let g = ws_globals().lock().unwrap();
+        (g.connect_fn, g.custom_ctx, g.routed.clone())
+    };
+    if let Some(cb) = custom_cb {
+        return cb(
+            uri,
+            sub_protocol,
+            websocket,
+            async_block,
+            custom_ctx as *mut c_void,
+        );
+    }
+
+    let uri_str = CStr::from_ptr(uri).to_string_lossy().into_owned();
+    let sub_str = if sub_protocol.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(sub_protocol).to_string_lossy().into_owned()
+    };
+
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    let connect_res = (|| -> Result<TcpStream, i32> {
+        let (host, port, path) = parse_ws_uri(&uri_str).ok_or(E_INVALIDARG)?;
+        let mut stream = TcpStream::connect(format!("{host}:{port}")).map_err(|_| E_FAIL)?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+        let client_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let expected_accept = compute_ws_accept_key(client_key);
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\n\
+Host: {host}:{port}\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: {client_key}\r\n\
+Sec-WebSocket-Version: 13\r\n"
+        );
+        if !sub_str.is_empty() {
+            req.push_str(&format!("Sec-WebSocket-Protocol: {sub_str}\r\n"));
+        }
+        {
+            let ws = h.inner.lock().unwrap();
+            for (k, v) in &ws.headers {
+                req.push_str(&format!(
+                    "{}: {}\r\n",
+                    k.to_string_lossy(),
+                    v.to_string_lossy()
+                ));
+            }
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).map_err(|_| E_FAIL)?;
+
+        let mut resp = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => return Err(E_FAIL),
+                Ok(1) => {
+                    resp.push(byte[0]);
+                    if resp.len() >= 4 && &resp[resp.len() - 4..] == b"\r\n\r\n" {
+                        break;
+                    }
+                    if resp.len() > 8192 {
+                        return Err(E_FAIL);
+                    }
+                }
+                Ok(_) => {}
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(E_FAIL),
+            }
+        }
+        let resp_str = String::from_utf8_lossy(&resp);
+        if !resp_str.contains("101") || !resp_str.contains(&expected_accept) {
+            return Err(E_FAIL);
+        }
+        Ok(stream)
+    })();
+
+    let mut status = S_OK;
+    match connect_res {
+        Ok(stream) => {
+            let reader_sock = stream.try_clone().map_err(|_| E_FAIL).unwrap_or(stream);
+            let writer_sock = Arc::new(Mutex::new(reader_sock.try_clone().unwrap()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let writer_bg = Arc::clone(&writer_sock);
+            let (msg_fn, bin_fn, bin_frag_fn, close_fn, ctx, ws_id) = {
+                let mut ws = h.inner.lock().unwrap();
+                ws.stop = Arc::clone(&stop);
+                ws.writer = Some(writer_sock);
+                ws.last_connect_hr = S_OK;
+                ws.last_platform_err = 0;
+                (
+                    ws.msg_fn,
+                    ws.bin_fn,
+                    ws.bin_frag_fn,
+                    ws.close_fn,
+                    ws.ctx,
+                    ws.id,
+                )
+            };
+            let jh = thread::spawn(move || {
+                let mut rx = reader_sock;
+                while let Some((opcode, fin, payload)) = read_ws_frame(&mut rx, &stop_bg) {
+                    match opcode {
+                        0x1 => {
+                            if let Some(cb) = msg_fn {
+                                let cstr = CString::new(String::from_utf8_lossy(&payload).as_ref())
+                                    .unwrap_or_default();
+                                cb(ws_id as *mut c_void, cstr.as_ptr(), ctx as *mut c_void);
+                            }
+                        }
+                        0x2 => {
+                            if let Some(cb) = bin_frag_fn {
+                                cb(
+                                    ws_id as *mut c_void,
+                                    payload.as_ptr(),
+                                    payload.len() as u32,
+                                    fin,
+                                    ctx as *mut c_void,
+                                );
+                            }
+                            if let Some(cb) = bin_fn {
+                                cb(
+                                    ws_id as *mut c_void,
+                                    payload.as_ptr(),
+                                    payload.len() as u32,
+                                    ctx as *mut c_void,
+                                );
+                            }
+                        }
+                        0x9 => {
+                            let pong = encode_client_frame(0xA, &payload, [0x55, 0x66, 0x77, 0x88]);
+                            if let Ok(mut tx) = writer_bg.lock() {
+                                let _ = tx.write_all(&pong);
+                            }
+                        }
+                        0x8 => {
+                            let close_code = if payload.len() >= 2 {
+                                u32::from(u16::from_be_bytes([payload[0], payload[1]]))
+                            } else {
+                                1000
+                            };
+                            if let Some(cb) = close_fn {
+                                cb(ws_id as *mut c_void, close_code, ctx as *mut c_void);
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            h.inner.lock().unwrap().reader_thread = Some(jh);
+            for r in routed {
+                (r.handler)(websocket, r.context as *mut c_void);
+            }
+        }
+        Err(hr) => {
+            status = hr;
+            let mut ws = h.inner.lock().unwrap();
+            ws.last_connect_hr = hr;
+            ws.last_platform_err = 1;
+        }
+    }
+
+    complete_async_block(async_block, status);
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCGetWebSocketConnectResult(
+    async_block: *mut KraitAsyncBlock,
+    result: *mut HCWebSocketConnectResult,
+) -> i32 {
+    if async_block.is_null() || result.is_null() {
+        return E_INVALIDARG;
+    }
+    let hr = (*async_block).status;
+    *result = HCWebSocketConnectResult {
+        error_code: hr,
+        platform_error_code: u32::from(hr != S_OK),
+    };
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketSendMessageAsync(
+    websocket: *mut c_void,
+    message: *const c_char,
+    async_block: *mut KraitAsyncBlock,
+) -> i32 {
+    if websocket.is_null() || message.is_null() {
+        return E_INVALIDARG;
+    }
+    let (custom_cb, custom_ctx) = {
+        let g = ws_globals().lock().unwrap();
+        (g.send_msg_fn, g.custom_ctx)
+    };
+    if let Some(cb) = custom_cb {
+        return cb(websocket, message, async_block, custom_ctx as *mut c_void);
+    }
+    let payload = CStr::from_ptr(message).to_bytes();
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    let writer_opt = h.inner.lock().unwrap().writer.clone();
+    let status = if let Some(writer) = writer_opt {
+        let frame = encode_client_frame(0x1, payload, [0x12, 0x34, 0x56, 0x78]);
+        if writer.lock().unwrap().write_all(&frame).is_ok() {
+            S_OK
+        } else {
+            E_FAIL
+        }
+    } else {
+        E_FAIL
+    };
+    let mut ws = h.inner.lock().unwrap();
+    ws.last_send_hr = status;
+    ws.last_platform_err = u32::from(status != S_OK);
+    drop(ws);
+    complete_async_block(async_block, status);
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketSendBinaryMessageAsync(
+    websocket: *mut c_void,
+    payload_bytes: *const u8,
+    payload_size: u32,
+    async_block: *mut KraitAsyncBlock,
+) -> i32 {
+    if websocket.is_null() || (payload_size > 0 && payload_bytes.is_null()) {
+        return E_INVALIDARG;
+    }
+    let (custom_cb, custom_ctx) = {
+        let g = ws_globals().lock().unwrap();
+        (g.send_bin_fn, g.custom_ctx)
+    };
+    if let Some(cb) = custom_cb {
+        return cb(
+            websocket,
+            payload_bytes,
+            payload_size,
+            async_block,
+            custom_ctx as *mut c_void,
+        );
+    }
+    let payload = if payload_size > 0 {
+        core::slice::from_raw_parts(payload_bytes, payload_size as usize)
+    } else {
+        &[]
+    };
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    let writer_opt = h.inner.lock().unwrap().writer.clone();
+    let status = if let Some(writer) = writer_opt {
+        let frame = encode_client_frame(0x2, payload, [0x9A, 0xBC, 0xDE, 0xF0]);
+        if writer.lock().unwrap().write_all(&frame).is_ok() {
+            S_OK
+        } else {
+            E_FAIL
+        }
+    } else {
+        E_FAIL
+    };
+    let mut ws = h.inner.lock().unwrap();
+    ws.last_send_hr = status;
+    ws.last_platform_err = u32::from(status != S_OK);
+    drop(ws);
+    complete_async_block(async_block, status);
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCGetWebSocketSendMessageResult(
+    async_block: *mut KraitAsyncBlock,
+    result: *mut HCWebSocketSendMessageResult,
+) -> i32 {
+    if async_block.is_null() || result.is_null() {
+        return E_INVALIDARG;
+    }
+    let hr = (*async_block).status;
+    *result = HCWebSocketSendMessageResult {
+        error_code: hr,
+        platform_error_code: u32::from(hr != S_OK),
+    };
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn HCWebSocketDisconnect(
+    websocket: *mut c_void,
+    close_status: u32,
+) -> i32 {
+    if websocket.is_null() {
+        return E_INVALIDARG;
+    }
+    let (custom_cb, custom_ctx) = {
+        let g = ws_globals().lock().unwrap();
+        (g.disconnect_fn, g.custom_ctx)
+    };
+    if let Some(cb) = custom_cb {
+        return cb(websocket, close_status, custom_ctx as *mut c_void);
+    }
+    let h = &*websocket.cast::<HcWebSocketHandle>();
+    h.inner
+        .lock()
+        .unwrap()
+        .disconnect_internal(close_status, true);
+    S_OK
+}

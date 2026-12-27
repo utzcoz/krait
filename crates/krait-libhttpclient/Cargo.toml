@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "krait-libhttpclient"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+krait-xgameruntime = { path = "../krait-xgameruntime" }
+krait-xcurl = { path = "../krait-xcurl" }
