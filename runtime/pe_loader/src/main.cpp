@@ -249,14 +249,16 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    if (const char* report_path = std::getenv("KRAIT_IMPORT_REPORT")) {
-        krait::PeLoader::WriteImportReport(image, report_path);
-    }
+    krait::SetCrashImageRange(reinterpret_cast<uint64_t>(image.mapped_base), image.image_size);
 
     krait::KraitLogger::Instance().Log(krait::LogChannel::Loader, krait::LogLevel::Info,
                                        std::string("executing PE32+ image subsystem=") +
                                            std::to_string(image.subsystem));
 
     const int32_t rc = krait::PeLoader::Execute(image);
+    if (const char* report_path = std::getenv("KRAIT_IMPORT_REPORT")) {
+        krait::PeLoader::WriteImportReport(image, report_path);
+    }
+    krait::PeLoader::LogMissingImportSummary(image);
     return rc;
 }

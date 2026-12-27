@@ -3,6 +3,7 @@
 #define KRAIT_PE_LOADER_HPP
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -13,6 +14,15 @@ namespace krait {
 struct UnresolvedImport {
     std::string dll;
     std::string symbol;
+    uint64_t call_count = 0;
+    uint64_t first_caller_rva = 0;
+};
+
+struct StubTableState {
+    uint64_t image_base = 0;
+    uint64_t image_size = 0;
+    std::mutex mutex;
+    std::vector<UnresolvedImport> entries;
 };
 
 struct LoadedPe {
@@ -23,6 +33,10 @@ struct LoadedPe {
     uint16_t subsystem = 0;
     std::vector<UnresolvedImport> unresolved_imports;
     size_t resolved_import_count = 0;
+    std::vector<uint64_t> tls_callbacks;
+    uint8_t* stub_page = nullptr;
+    size_t stub_page_size = 0;
+    StubTableState* stub_state = nullptr;
 
     ~LoadedPe();
     LoadedPe() = default;
@@ -52,7 +66,9 @@ class PeLoader {
     static bool LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& symbols, LoadedPe& out,
                            std::string& error);
     static int32_t Execute(const LoadedPe& image);
-    static bool WriteImportReport(const LoadedPe& image, const std::string& output_path);
+    static void SyncUnresolvedStats(LoadedPe& image);
+    static bool WriteImportReport(LoadedPe& image, const std::string& output_path);
+    static void LogMissingImportSummary(LoadedPe& image);
 };
 
 } // namespace krait

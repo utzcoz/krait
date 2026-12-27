@@ -23,6 +23,8 @@ constexpr uint16_t kSubsystemCui = 3;
 
 constexpr uint32_t kDirImport = 1;
 constexpr uint32_t kDirBaseReloc = 5;
+constexpr uint32_t kDirTls = 9;
+constexpr size_t kStubSlotSize = 64;
 
 constexpr uint32_t kScnMemExecute = 0x20000000u;
 constexpr uint32_t kScnMemRead = 0x40000000u;
@@ -31,6 +33,80 @@ constexpr uint32_t kScnMemWrite = 0x80000000u;
 constexpr uint16_t kRelBasedAbsolute = 0;
 constexpr uint16_t kRelBasedHighLow = 3;
 constexpr uint16_t kRelBasedDir64 = 10;
+
+[[gnu::noinline]] void RecordMissingImportCallImpl(void* state_ptr, uint32_t slot_idx, uint64_t caller_rip) {
+    auto* state = static_cast<StubTableState*>(state_ptr);
+    if (!state) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (slot_idx >= state->entries.size()) {
+        return;
+    }
+    auto& entry = state->entries[slot_idx];
+    entry.call_count += 1;
+    if (entry.first_caller_rva == 0 && caller_rip != 0) {
+        if (caller_rip >= state->image_base && caller_rip < state->image_base + state->image_size) {
+            entry.first_caller_rva = caller_rip - state->image_base;
+        } else {
+            entry.first_caller_rva = caller_rip;
+        }
+    }
+}
+
+extern "C" KRAIT_MS_ABI void KraitRecordMissingImportCall(void* state_ptr, uint32_t slot_idx, uint64_t caller_rip) {
+    RecordMissingImportCallImpl(state_ptr, slot_idx, caller_rip);
+}
+
+void EmitMsAbiStub(uint8_t* dst, void* state_ptr, uint32_t slot_idx, void* helper_fn) {
+#if defined(__x86_64__)
+    size_t pos = 0;
+    /* mov r8, [rsp] */
+    dst[pos++] = 0x4C;
+    dst[pos++] = 0x8B;
+    dst[pos++] = 0x04;
+    dst[pos++] = 0x24;
+    /* mov rcx, imm64(state_ptr) */
+    dst[pos++] = 0x48;
+    dst[pos++] = 0xB9;
+    const uint64_t st_val = reinterpret_cast<uint64_t>(state_ptr);
+    std::memcpy(dst + pos, &st_val, 8);
+    pos += 8;
+    /* mov edx, imm32(slot_idx) */
+    dst[pos++] = 0xBA;
+    std::memcpy(dst + pos, &slot_idx, 4);
+    pos += 4;
+    /* mov rax, imm64(helper_fn) */
+    dst[pos++] = 0x48;
+    dst[pos++] = 0xB8;
+    const uint64_t fn_val = reinterpret_cast<uint64_t>(helper_fn);
+    std::memcpy(dst + pos, &fn_val, 8);
+    pos += 8;
+    /* sub rsp, 0x28 */
+    dst[pos++] = 0x48;
+    dst[pos++] = 0x83;
+    dst[pos++] = 0xEC;
+    dst[pos++] = 0x28;
+    /* call rax */
+    dst[pos++] = 0xFF;
+    dst[pos++] = 0xD0;
+    /* add rsp, 0x28 */
+    dst[pos++] = 0x48;
+    dst[pos++] = 0x83;
+    dst[pos++] = 0xC4;
+    dst[pos++] = 0x28;
+    /* xor eax, eax */
+    dst[pos++] = 0x31;
+    dst[pos++] = 0xC0;
+    /* ret */
+    dst[pos++] = 0xC3;
+#else
+    (void)dst;
+    (void)state_ptr;
+    (void)slot_idx;
+    (void)helper_fn;
+#endif
+}
 
 KRAIT_MS_ABI int64_t MissingImportStub(void) {
     return 0;
@@ -82,6 +158,10 @@ struct SectionHeader {
 } // namespace
 
 LoadedPe::~LoadedPe() {
+    if (stub_page && stub_page_size > 0) {
+        ::munmap(stub_page, stub_page_size);
+    }
+    delete stub_state;
     if (mapped_base && image_size > 0) {
         ::munmap(mapped_base, image_size);
     }
@@ -90,13 +170,22 @@ LoadedPe::~LoadedPe() {
 LoadedPe::LoadedPe(LoadedPe&& other) noexcept
     : mapped_base(other.mapped_base), image_size(other.image_size), preferred_image_base(other.preferred_image_base),
       entry_point_rva(other.entry_point_rva), subsystem(other.subsystem),
-      unresolved_imports(std::move(other.unresolved_imports)), resolved_import_count(other.resolved_import_count) {
+      unresolved_imports(std::move(other.unresolved_imports)), resolved_import_count(other.resolved_import_count),
+      tls_callbacks(std::move(other.tls_callbacks)), stub_page(other.stub_page), stub_page_size(other.stub_page_size),
+      stub_state(other.stub_state) {
     other.mapped_base = nullptr;
     other.image_size = 0;
+    other.stub_page = nullptr;
+    other.stub_page_size = 0;
+    other.stub_state = nullptr;
 }
 
 LoadedPe& LoadedPe::operator=(LoadedPe&& other) noexcept {
     if (this != &other) {
+        if (stub_page && stub_page_size > 0) {
+            ::munmap(stub_page, stub_page_size);
+        }
+        delete stub_state;
         if (mapped_base && image_size > 0) {
             ::munmap(mapped_base, image_size);
         }
@@ -107,8 +196,15 @@ LoadedPe& LoadedPe::operator=(LoadedPe&& other) noexcept {
         subsystem = other.subsystem;
         unresolved_imports = std::move(other.unresolved_imports);
         resolved_import_count = other.resolved_import_count;
+        tls_callbacks = std::move(other.tls_callbacks);
+        stub_page = other.stub_page;
+        stub_page_size = other.stub_page_size;
+        stub_state = other.stub_state;
         other.mapped_base = nullptr;
         other.image_size = 0;
+        other.stub_page = nullptr;
+        other.stub_page_size = 0;
+        other.stub_state = nullptr;
     }
     return *this;
 }
@@ -304,6 +400,7 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
     }
 
     const ImageDataDirectory imp_dir = get_dir(kDirImport);
+    std::vector<std::pair<uint32_t, uint32_t>> pending_stubs; /* (iat_rva, unresolved_idx) */
     if (imp_dir.rva != 0 && imp_dir.size >= 20) {
         if (static_cast<size_t>(imp_dir.rva) + imp_dir.size > size_of_image) {
             error = "import directory out of bounds";
@@ -337,7 +434,10 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                     const uint16_t ordinal = static_cast<uint16_t>(entry & 0xFFFFu);
                     resolved = symbols.LookupOrdinal(dll_name, ordinal);
                     if (!resolved) {
-                        image.unresolved_imports.push_back(UnresolvedImport{dll_name, "#" + std::to_string(ordinal)});
+                        const uint32_t slot = static_cast<uint32_t>(image.unresolved_imports.size());
+                        image.unresolved_imports.push_back(
+                            UnresolvedImport{dll_name, "#" + std::to_string(ordinal), 0, 0});
+                        pending_stubs.emplace_back(static_cast<uint32_t>(iat_rva + idx * 8), slot);
                     }
                 } else {
                     const uint32_t ibn_rva = static_cast<uint32_t>(entry & 0x7FFFFFFFu);
@@ -348,7 +448,9 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                     const char* sym_name = reinterpret_cast<const char*>(image.mapped_base + ibn_rva + 2);
                     resolved = symbols.LookupNamed(dll_name, sym_name);
                     if (!resolved) {
-                        image.unresolved_imports.push_back(UnresolvedImport{dll_name, sym_name});
+                        const uint32_t slot = static_cast<uint32_t>(image.unresolved_imports.size());
+                        image.unresolved_imports.push_back(UnresolvedImport{dll_name, sym_name, 0, 0});
+                        pending_stubs.emplace_back(static_cast<uint32_t>(iat_rva + idx * 8), slot);
                     }
                 }
                 if (resolved) {
@@ -359,6 +461,46 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                 const uint64_t ptr_val = reinterpret_cast<uint64_t>(resolved);
                 std::memcpy(image.mapped_base + iat_rva + idx * 8, &ptr_val, sizeof(ptr_val));
                 idx += 1;
+            }
+        }
+    }
+
+    if (!pending_stubs.empty()) {
+        const size_t raw_sz = pending_stubs.size() * kStubSlotSize;
+        const size_t page_sz = (raw_sz + 4095u) & ~4095ULL;
+        void* stub_mem = ::mmap(nullptr, page_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (stub_mem != MAP_FAILED) {
+            image.stub_page = static_cast<uint8_t*>(stub_mem);
+            image.stub_page_size = page_sz;
+            image.stub_state = new StubTableState();
+            image.stub_state->image_base = reinterpret_cast<uint64_t>(image.mapped_base);
+            image.stub_state->image_size = image.image_size;
+            image.stub_state->entries = image.unresolved_imports;
+            for (const auto& [iat_off, slot] : pending_stubs) {
+                uint8_t* slot_ptr = image.stub_page + static_cast<size_t>(slot) * kStubSlotSize;
+                EmitMsAbiStub(slot_ptr, image.stub_state, slot, reinterpret_cast<void*>(&KraitRecordMissingImportCall));
+                const uint64_t ptr_val = reinterpret_cast<uint64_t>(slot_ptr);
+                std::memcpy(image.mapped_base + iat_off, &ptr_val, sizeof(ptr_val));
+            }
+            ::mprotect(image.stub_page, image.stub_page_size, PROT_READ | PROT_EXEC);
+        }
+    }
+
+    const ImageDataDirectory tls_dir = get_dir(kDirTls);
+    if (tls_dir.rva != 0 && tls_dir.size >= 40 && static_cast<size_t>(tls_dir.rva) + 40 <= size_of_image) {
+        const uint64_t cb_array_va = ReadU64(image.mapped_base + tls_dir.rva + 24);
+        const uint64_t img_lo = reinterpret_cast<uint64_t>(image.mapped_base);
+        const uint64_t img_hi = img_lo + size_of_image;
+        if (cb_array_va >= img_lo && cb_array_va + 8 <= img_hi) {
+            const uint64_t max_cbs = std::min<uint64_t>(64u, (img_hi - cb_array_va) / 8u);
+            for (uint64_t i = 0; i < max_cbs; ++i) {
+                const uint64_t fn_va = ReadU64(reinterpret_cast<const uint8_t*>(cb_array_va + i * 8u));
+                if (fn_va == 0) {
+                    break;
+                }
+                if (fn_va >= img_lo && fn_va < img_hi) {
+                    image.tls_callbacks.push_back(fn_va);
+                }
             }
         }
     }
@@ -388,12 +530,26 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
 }
 
 int32_t PeLoader::Execute(const LoadedPe& image) {
+    using TlsCallbackFn = void(KRAIT_MS_ABI*)(void* dll_handle, uint32_t reason, void* reserved);
+    for (uint64_t cb_va : image.tls_callbacks) {
+        auto cb = reinterpret_cast<TlsCallbackFn>(cb_va);
+        cb(image.mapped_base, 1u /* DLL_PROCESS_ATTACH */, nullptr);
+    }
     using EntryFn = int32_t(KRAIT_MS_ABI*)(void);
     auto entry = reinterpret_cast<EntryFn>(image.mapped_base + image.entry_point_rva);
     return entry();
 }
 
-bool PeLoader::WriteImportReport(const LoadedPe& image, const std::string& output_path) {
+void PeLoader::SyncUnresolvedStats(LoadedPe& image) {
+    if (!image.stub_state) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(image.stub_state->mutex);
+    image.unresolved_imports = image.stub_state->entries;
+}
+
+bool PeLoader::WriteImportReport(LoadedPe& image, const std::string& output_path) {
+    SyncUnresolvedStats(image);
     std::ofstream out(output_path);
     if (!out) {
         return false;
@@ -406,11 +562,29 @@ bool PeLoader::WriteImportReport(const LoadedPe& image, const std::string& outpu
         if (i > 0) {
             out << ", ";
         }
-        out << "{\"dll\": \"" << JsonEscape(image.unresolved_imports[i].dll) << "\", \"symbol\": \""
-            << JsonEscape(image.unresolved_imports[i].symbol) << "\"}";
+        const auto& u = image.unresolved_imports[i];
+        out << "{\"dll\": \"" << JsonEscape(u.dll) << "\", \"symbol\": \"" << JsonEscape(u.symbol)
+            << "\", \"call_count\": " << u.call_count << ", \"first_caller_rva\": " << u.first_caller_rva << "}";
     }
     out << "]\n}\n";
     return out.good();
+}
+
+void PeLoader::LogMissingImportSummary(LoadedPe& image) {
+    SyncUnresolvedStats(image);
+    size_t called = 0;
+    for (const auto& u : image.unresolved_imports) {
+        if (u.call_count > 0) {
+            called += 1;
+            std::fprintf(stderr, "[krait:loader] missing import called: %s::%s count=%llu first_caller_rva=0x%llx\n",
+                         u.dll.c_str(), u.symbol.c_str(), static_cast<unsigned long long>(u.call_count),
+                         static_cast<unsigned long long>(u.first_caller_rva));
+        }
+    }
+    if (called > 0) {
+        std::fprintf(stderr, "[krait:loader] total missing imports invoked: %zu / %zu\n", called,
+                     image.unresolved_imports.size());
+    }
 }
 
 } // namespace krait

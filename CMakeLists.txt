@@ -258,6 +258,7 @@ target_link_libraries(krait-host PRIVATE
 )
 
 add_subdirectory(tests/pe_subsystem)
+add_subdirectory(tests/pe_loader_unit)
 add_subdirectory(tests/kernelx_unit)
 add_subdirectory(tests/gdk_unit)
 add_subdirectory(tests/d3d12x_smoke)
