@@ -12,6 +12,7 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 
 find_package(Vulkan REQUIRED)
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
 enable_testing()
 
 find_program(KRAIT_CLANG_PE NAMES clang-22 clang PATHS /usr/bin NO_DEFAULT_PATH)
@@ -61,6 +62,30 @@ target_include_directories(krait_telemetry PUBLIC
 )
 target_link_libraries(krait_telemetry PUBLIC krait_abi Threads::Threads)
 
+add_library(krait_xgameruntime STATIC
+    dlls/xgameruntime/src/xgameruntime.cpp
+)
+target_include_directories(krait_xgameruntime PUBLIC
+    "${CMAKE_SOURCE_DIR}/dlls/xgameruntime/include"
+)
+target_link_libraries(krait_xgameruntime PUBLIC krait_abi Threads::Threads)
+
+add_library(krait_xcurl STATIC
+    dlls/xcurl/src/xcurl.cpp
+)
+target_include_directories(krait_xcurl PUBLIC
+    "${CMAKE_SOURCE_DIR}/dlls/xcurl/include"
+)
+target_link_libraries(krait_xcurl PUBLIC krait_abi OpenSSL::SSL OpenSSL::Crypto)
+
+add_library(krait_gameinput STATIC
+    dlls/gameinput_x/src/gameinput.cpp
+)
+target_include_directories(krait_gameinput PUBLIC
+    "${CMAKE_SOURCE_DIR}/dlls/gameinput_x/include"
+)
+target_link_libraries(krait_gameinput PUBLIC krait_abi Threads::Threads)
+
 add_library(krait_pe_loader STATIC
     runtime/pe_loader/src/pe_loader.cpp
 )
@@ -78,7 +103,11 @@ target_link_libraries(krait-host PRIVATE
     krait_kernelx
     krait_xmem
     krait_telemetry
+    krait_xgameruntime
+    krait_xcurl
+    krait_gameinput
 )
 
 add_subdirectory(tests/pe_subsystem)
 add_subdirectory(tests/kernelx_unit)
+add_subdirectory(tests/gdk_unit)

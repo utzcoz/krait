@@ -18,7 +18,7 @@ jobs:
           sudo apt-get install -y \
             cmake ninja-build python3 \
             clang llvm lld \
-            libvulkan-dev spirv-tools \
+            libvulkan-dev spirv-tools libssl-dev \
             mesa-vulkan-drivers
 
       - name: Build and test Rust workspace

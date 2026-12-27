@@ -2,6 +2,7 @@
 
 use krait_inspect::manifest::parse_microsoft_game_config;
 use krait_run::config::{default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily};
+use krait_run::msixvc::{detect_xodus_binary, ensure_default_profile, inspect_package_file};
 use krait_run::overlay::{cleanup_fuse_mount, prepare_prefix, OverlayMode};
 use krait_run::steam::install_steam_compat_tool;
 use std::env;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|symlink|none] [--offline]\n  krait-run install-steam-tool [--dest <dir>]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|symlink|none] [--offline]\n  krait-run inspect-pkg <xvd-or-msixvc>\n  krait-run install-steam-tool [--dest <dir>]"
 }
 
 fn find_host_bin(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -79,6 +80,20 @@ fn run() -> Result<i32, String> {
 
     if args[0] == "install-steam-tool" {
         handle_install_steam(&args[1..])?;
+        return Ok(0);
+    }
+
+    if args[0] == "inspect-pkg" {
+        let pkg = args
+            .get(1)
+            .ok_or("inspect-pkg requires a package file path")?;
+        let info = inspect_package_file(Path::new(pkg))?;
+        println!("Magic:          {}", info.magic);
+        println!("Format Version: {}", info.format_version);
+        println!("Volume Flags:   0x{:08x}", info.volume_flags);
+        println!("Content ID:     {}", info.content_id_hex);
+        println!("Volume Size:    {} bytes", info.volume_size);
+        println!("Xodus On PATH:  {}", detect_xodus_binary());
         return Ok(0);
     }
 
@@ -167,6 +182,8 @@ fn run() -> Result<i32, String> {
 
     let layout = prepare_prefix(&data_dir, &title_id, &source_dir, overlay_mode)
         .map_err(|e| format!("failed to prepare prefix: {e}"))?;
+    let profile_dir = ensure_default_profile(&data_dir)
+        .map_err(|e| format!("failed to initialize profile directory: {e}"))?;
     let exe_path = layout.game_drive_dir.join(&exe_name);
     if !exe_path.exists() {
         cleanup_fuse_mount(&layout);
@@ -185,6 +202,7 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_PROFILE", profile.as_env())
                 .env("KRAIT_GAME_DIR", &layout.game_drive_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
+                .env("KRAIT_PROFILE_DIR", &profile_dir)
                 .env("KRAIT_TEMP_DIR", &layout.temp_dir)
                 .env("KRAIT_SHADER_CACHE_DIR", &layout.shader_dir)
                 .env("KRAIT_IMPORT_REPORT", &import_report)

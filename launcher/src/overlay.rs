@@ -47,18 +47,24 @@ pub fn has_fuse_overlayfs() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-fn mirror_readonly_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
+fn mirror_readonly_symlinks(src: &Path, dst: &Path, skip_root: &Path) -> io::Result<()> {
+    let canonical_skip = fs::canonicalize(skip_root).ok();
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
+        if let (Some(skip), Ok(cur)) = (&canonical_skip, fs::canonicalize(&src_path)) {
+            if cur == *skip || cur.starts_with(skip) {
+                continue;
+            }
+        }
         let dst_path = dst.join(entry.file_name());
         if dst_path.exists() || dst_path.symlink_metadata().is_ok() {
             continue;
         }
         let ftype = entry.file_type()?;
         if ftype.is_dir() {
-            mirror_readonly_symlinks(&src_path, &dst_path)?;
+            mirror_readonly_symlinks(&src_path, &dst_path, skip_root)?;
         } else {
             let abs = fs::canonicalize(&src_path)?;
             symlink(abs, dst_path)?;
@@ -146,15 +152,15 @@ pub fn prepare_prefix(
                 if ok {
                     used_fuse = true;
                 } else {
-                    mirror_readonly_symlinks(source_game_dir, &merged_dir)?;
+                    mirror_readonly_symlinks(source_game_dir, &merged_dir, data_dir)?;
                 }
             } else {
-                mirror_readonly_symlinks(source_game_dir, &merged_dir)?;
+                mirror_readonly_symlinks(source_game_dir, &merged_dir, data_dir)?;
             }
             merged_dir.clone()
         }
         OverlayMode::Symlink => {
-            mirror_readonly_symlinks(source_game_dir, &merged_dir)?;
+            mirror_readonly_symlinks(source_game_dir, &merged_dir, data_dir)?;
             merged_dir.clone()
         }
     };

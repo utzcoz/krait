@@ -3,10 +3,13 @@
 #include <iostream>
 #include <string>
 
+#include "krait/gameinput.hpp"
 #include "krait/kernelx.hpp"
 #include "krait/log.hpp"
 #include "krait/pe_loader.hpp"
 #include "krait/telemetry.hpp"
+#include "krait/xcurl.hpp"
+#include "krait/xgameruntime.hpp"
 #include "krait/xmem.hpp"
 
 namespace {
@@ -40,6 +43,54 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("pixevt.dll", "PIXBeginEvent", reinterpret_cast<void*>(&PIXBeginEvent));
     symbols.RegisterNamed("pixevt.dll", "PIXEndEvent", reinterpret_cast<void*>(&PIXEndEvent));
     symbols.RegisterNamed("pixevt.dll", "PIXSetMarker", reinterpret_cast<void*>(&PIXSetMarker));
+
+    symbols.RegisterNamed("xgameruntime.dll", "XGameRuntimeInitialize", reinterpret_cast<void*>(&XGameRuntimeInitialize));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameRuntimeUninitialize", reinterpret_cast<void*>(&XGameRuntimeUninitialize));
+    symbols.RegisterNamed("xgameruntime.dll", "XTaskQueueCreate", reinterpret_cast<void*>(&XTaskQueueCreate));
+    symbols.RegisterNamed("xgameruntime.dll", "XTaskQueueCloseHandle", reinterpret_cast<void*>(&XTaskQueueCloseHandle));
+    symbols.RegisterNamed("xgameruntime.dll", "XTaskQueueSubmitCallback", reinterpret_cast<void*>(&XTaskQueueSubmitCallback));
+    symbols.RegisterNamed("xgameruntime.dll", "XTaskQueueDispatch", reinterpret_cast<void*>(&XTaskQueueDispatch));
+    symbols.RegisterNamed("xgameruntime.dll", "XAsyncGetStatus", reinterpret_cast<void*>(&XAsyncGetStatus));
+    symbols.RegisterNamed("xgameruntime.dll", "XUserAddAsync", reinterpret_cast<void*>(&XUserAddAsync));
+    symbols.RegisterNamed("xgameruntime.dll", "XUserAddResult", reinterpret_cast<void*>(&XUserAddResult));
+    symbols.RegisterNamed("xgameruntime.dll", "XUserGetId", reinterpret_cast<void*>(&XUserGetId));
+    symbols.RegisterNamed("xgameruntime.dll", "XUserGetGamertag", reinterpret_cast<void*>(&XUserGetGamertag));
+    symbols.RegisterNamed("xgameruntime.dll", "XUserGetState", reinterpret_cast<void*>(&XUserGetState));
+    symbols.RegisterNamed("xgameruntime.dll", "XUserCloseHandle", reinterpret_cast<void*>(&XUserCloseHandle));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveInitializeProvider", reinterpret_cast<void*>(&XGameSaveInitializeProvider));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCloseProvider", reinterpret_cast<void*>(&XGameSaveCloseProvider));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCreateContainer", reinterpret_cast<void*>(&XGameSaveCreateContainer));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCloseContainer", reinterpret_cast<void*>(&XGameSaveCloseContainer));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCreateUpdate", reinterpret_cast<void*>(&XGameSaveCreateUpdate));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveSubmitBlobWrite", reinterpret_cast<void*>(&XGameSaveSubmitBlobWrite));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveSubmitBlobDelete", reinterpret_cast<void*>(&XGameSaveSubmitBlobDelete));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveSubmitUpdate", reinterpret_cast<void*>(&XGameSaveSubmitUpdate));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCloseUpdate", reinterpret_cast<void*>(&XGameSaveCloseUpdate));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveReadBlobData", reinterpret_cast<void*>(&XGameSaveReadBlobData));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveGetRemainingQuota", reinterpret_cast<void*>(&XGameSaveGetRemainingQuota));
+    symbols.RegisterNamed("xgameruntime.dll", "XStoreCreateContext", reinterpret_cast<void*>(&XStoreCreateContext));
+    symbols.RegisterNamed("xgameruntime.dll", "XStoreCloseContext", reinterpret_cast<void*>(&XStoreCloseContext));
+    symbols.RegisterNamed("xgameruntime.dll", "XStoreQueryGameLicenseAsync", reinterpret_cast<void*>(&XStoreQueryGameLicenseAsync));
+    symbols.RegisterNamed("xgameruntime.dll", "XStoreQueryGameLicenseResult", reinterpret_cast<void*>(&XStoreQueryGameLicenseResult));
+    symbols.RegisterNamed("xgameruntime.dll", "XNetworkingGetConnectivityHint", reinterpret_cast<void*>(&XNetworkingGetConnectivityHint));
+
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlGlobalInit", reinterpret_cast<void*>(&KraitCurlGlobalInit));
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlGlobalCleanup", reinterpret_cast<void*>(&KraitCurlGlobalCleanup));
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlEasyInit", reinterpret_cast<void*>(&KraitCurlEasyInit));
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlEasyCleanup", reinterpret_cast<void*>(&KraitCurlEasyCleanup));
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlEasySetOptPtr", reinterpret_cast<void*>(&KraitCurlEasySetOptPtr));
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlEasySetOptLong", reinterpret_cast<void*>(&KraitCurlEasySetOptLong));
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlEasyPerform", reinterpret_cast<void*>(&KraitCurlEasyPerform));
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlEasyGetInfoLong", reinterpret_cast<void*>(&KraitCurlEasyGetInfoLong));
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlProbeTlsContext", reinterpret_cast<void*>(&KraitCurlProbeTlsContext));
+
+    symbols.RegisterNamed("gameinput.dll", "GameInputCreate", reinterpret_cast<void*>(&GameInputCreate));
+    symbols.RegisterNamed("gameinput.dll", "GameInputRelease", reinterpret_cast<void*>(&GameInputRelease));
+    symbols.RegisterNamed("gameinput.dll", "GameInputGetCurrentGamepadReading", reinterpret_cast<void*>(&GameInputGetCurrentGamepadReading));
+    symbols.RegisterNamed("gameinput.dll", "GameInputSetRumbleState", reinterpret_cast<void*>(&GameInputSetRumbleState));
+    symbols.RegisterNamed("gameinput.dll", "GameInputRegisterDeviceCallback", reinterpret_cast<void*>(&GameInputRegisterDeviceCallback));
+    symbols.RegisterNamed("gameinput.dll", "GameInputUnregisterDeviceCallback", reinterpret_cast<void*>(&GameInputUnregisterDeviceCallback));
+    symbols.RegisterNamed("gameinput.dll", "GameInputEnumerateEvdevDevices", reinterpret_cast<void*>(&GameInputEnumerateEvdevDevices));
 }
 
 } // namespace
