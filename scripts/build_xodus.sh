@@ -5,9 +5,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SUBMODULE_DIR="${ROOT_DIR}/third_party/xodus"
 PATCH_DIR="${ROOT_DIR}/xodus-patches"
+BUILDER_IMAGE="krait-xodus-builder:24.04"
 
 MODE="auto"
 CLI_ONLY=0
+REBUILD_IMAGE=0
 DEST_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 
 usage() {
@@ -19,9 +21,10 @@ Build third_party/xodus in an isolated temporary copy with xodus-patches/*.patch
 applied (never modifying third_party/xodus directly) and install the binary(ies).
 
 Options:
-      --docker                 Build inside ubuntu:24.04 Docker container
+      --docker                 Build inside cached ${BUILDER_IMAGE} Docker image
       --native                 Build on host with local cargo (requires GTK3/WebKit2GTK -dev)
       --cli-only               Build only xodus-cli (skip xodus-service)
+      --rebuild-image          Force rebuilding the ${BUILDER_IMAGE} Docker image
       --dest <DIR>             Install directory (default: ${DEST_DIR})
   -h, --help                   Show this help message
 EOF
@@ -43,6 +46,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --cli-only)
             CLI_ONLY=1
+            shift
+            ;;
+        --rebuild-image)
+            REBUILD_IMAGE=1
             shift
             ;;
         --dest)
@@ -102,6 +109,7 @@ if [[ "$MODE" == "native" ]]; then
     TMP_BUILD="$(mktemp -d)"
     trap 'rm -rf "$TMP_BUILD"' EXIT
     cp -a "${SUBMODULE_DIR}/." "${TMP_BUILD}/"
+    rm -rf "${TMP_BUILD}/.git"
     for p in "${PATCH_DIR}"/*.patch; do
         [[ -f "$p" ]] || continue
         echo "Applying $(basename "$p")..."
@@ -125,6 +133,25 @@ else
         echo "error: --docker requested, but docker is not installed" >&2
         exit 1
     fi
+
+    if [[ "$REBUILD_IMAGE" -eq 1 ]] || ! docker image inspect "$BUILDER_IMAGE" >/dev/null 2>&1; then
+        echo "Building cached Docker image ${BUILDER_IMAGE}..."
+        docker build -t "$BUILDER_IMAGE" - <<'DOCKERFILE'
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        build-essential cmake pkg-config git ca-certificates curl \
+        libssl-dev protobuf-compiler \
+        libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
+        libxdo-dev libdbus-1-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain stable --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+DOCKERFILE
+    fi
+
     docker run --rm \
         -e HOST_UID="$(id -u)" \
         -e HOST_GID="$(id -g)" \
@@ -132,24 +159,18 @@ else
         -v "${SUBMODULE_DIR}:/src:ro" \
         -v "${PATCH_DIR}:/patches:ro" \
         -v "${DEST_REAL}:/out" \
-        ubuntu:24.04 bash -euo pipefail -c '
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends \
-  build-essential cmake pkg-config git ca-certificates curl \
-  libssl-dev protobuf-compiler \
-  libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
-  libxdo-dev libdbus-1-dev >/dev/null
+        -v krait-xodus-cargo:/root/.cargo/registry \
+        -v krait-xodus-cargo-git:/root/.cargo/git \
+        "$BUILDER_IMAGE" bash -euo pipefail -c '
 mkdir -p /tmp/xodus
 cp -a /src/. /tmp/xodus/
+rm -rf /tmp/xodus/.git
 cd /tmp/xodus
 for p in /patches/*.patch; do
   [ -f "$p" ] || continue
   echo "Applying $(basename "$p")..."
   git apply "$p"
 done
-curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal >/dev/null
-source "$HOME/.cargo/env"
 rustc --version
 if [ "$CLI_ONLY" = "1" ]; then
   cargo build --release --bin xodus-cli
