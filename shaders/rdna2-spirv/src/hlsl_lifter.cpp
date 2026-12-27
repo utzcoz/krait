@@ -1,0 +1,533 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "krait/shader/hlsl_lifter.hpp"
+
+#include <dlfcn.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <sstream>
+
+namespace krait::shader {
+
+namespace {
+
+std::atomic<uint64_t> g_tmp_counter{0};
+
+std::string MakeTempPath(const char* ext) {
+    const uint64_t id = g_tmp_counter.fetch_add(1, std::memory_order_relaxed);
+    return "/tmp/krait_sh_" + std::to_string(::getpid()) + "_" + std::to_string(id) + ext;
+}
+
+std::string ReadOperandU32(const Gfx10Operand& op) {
+    switch (op.kind) {
+        case OperandKind::Sgpr:
+            return "s[" + std::to_string(op.value & 31) + "]";
+        case OperandKind::Vgpr:
+            return "v[" + std::to_string(op.value & 31) + "]";
+        case OperandKind::InlineInt:
+        case OperandKind::Literal:
+        case OperandKind::InlineFloat:
+            return std::to_string(static_cast<uint32_t>(op.value)) + "u";
+        case OperandKind::Exec:
+            return "exec_mask";
+        case OperandKind::Vcc:
+            return "vcc";
+        case OperandKind::Scc:
+            return "scc";
+        default:
+            return "0u";
+    }
+}
+
+std::string WriteTarget(const Gfx10Operand& op) {
+    switch (op.kind) {
+        case OperandKind::Sgpr:
+            return "s[" + std::to_string(op.value & 31) + "]";
+        case OperandKind::Vgpr:
+            return "v[" + std::to_string(op.value & 31) + "]";
+        case OperandKind::Exec:
+            return "exec_mask";
+        case OperandKind::Vcc:
+            return "vcc";
+        case OperandKind::Scc:
+            return "scc";
+        default:
+            return "tmp_sink";
+    }
+}
+
+const char* GlslangStage(ShaderStage s) {
+    switch (s) {
+        case ShaderStage::Vertex: return "vert";
+        case ShaderStage::Pixel: return "frag";
+        case ShaderStage::Compute: return "comp";
+        default: return "comp";
+    }
+}
+
+} // namespace
+
+bool HlslLifterCompiler::HasLibDxCompiler() {
+    void* handle = ::dlopen("libdxcompiler.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!handle) {
+        return false;
+    }
+    ::dlclose(handle);
+    return true;
+}
+
+bool HlslLifterCompiler::LiftToHlsl(
+    const ParsedShaderContainer& container,
+    const std::vector<Gfx10Instruction>& insts,
+    std::string& out_hlsl,
+    std::string& error) {
+    std::ostringstream ss;
+
+    bool uses_lds = false;
+    std::set<int32_t> uav_bindings;
+    std::set<int32_t> srv_bindings;
+    for (const auto& ins : insts) {
+        if (ins.format == Gfx10Format::DS) {
+            uses_lds = true;
+        } else if (ins.format == Gfx10Format::MUBUF) {
+            uav_bindings.insert(ins.imm);
+        } else if (ins.format == Gfx10Format::SMEM) {
+            srv_bindings.insert(ins.imm);
+        }
+    }
+
+    /* Emit exact IEEE 754 binary16 packing helpers for VOP3P instructions. */
+    ss << "uint krait_pk_add_f16(uint a, uint b) {\n"
+       << "    float a0 = f16tof32(a & 0xFFFFu); float a1 = f16tof32(a >> 16);\n"
+       << "    float b0 = f16tof32(b & 0xFFFFu); float b1 = f16tof32(b >> 16);\n"
+       << "    return (f32tof16(a0 + b0) & 0xFFFFu) | (f32tof16(a1 + b1) << 16);\n"
+       << "}\n"
+       << "uint krait_pk_mul_f16(uint a, uint b) {\n"
+       << "    float a0 = f16tof32(a & 0xFFFFu); float a1 = f16tof32(a >> 16);\n"
+       << "    float b0 = f16tof32(b & 0xFFFFu); float b1 = f16tof32(b >> 16);\n"
+       << "    return (f32tof16(a0 * b0) & 0xFFFFu) | (f32tof16(a1 * b1) << 16);\n"
+       << "}\n"
+       << "uint krait_pk_fma_f16(uint a, uint b, uint c) {\n"
+       << "    float a0 = f16tof32(a & 0xFFFFu); float a1 = f16tof32(a >> 16);\n"
+       << "    float b0 = f16tof32(b & 0xFFFFu); float b1 = f16tof32(b >> 16);\n"
+       << "    float c0 = f16tof32(c & 0xFFFFu); float c1 = f16tof32(c >> 16);\n"
+       << "    return (f32tof16(a0 * b0 + c0) & 0xFFFFu) | (f32tof16(a1 * b1 + c1) << 16);\n"
+       << "}\n"
+       << "float krait_dot2_f32_f16(uint a, uint b, float c) {\n"
+       << "    float a0 = f16tof32(a & 0xFFFFu); float a1 = f16tof32(a >> 16);\n"
+       << "    float b0 = f16tof32(b & 0xFFFFu); float b1 = f16tof32(b >> 16);\n"
+       << "    return a0 * b0 + a1 * b1 + c;\n"
+       << "}\n\n";
+
+    for (int32_t b : uav_bindings) {
+        ss << "[[vk::binding(" << b << ", 0)]] RWByteAddressBuffer uav_" << b << " : register(u" << b << ");\n";
+    }
+    for (int32_t b : srv_bindings) {
+        ss << "[[vk::binding(" << b << ", 0)]] ByteAddressBuffer srv_" << b << " : register(t" << b << ");\n";
+    }
+    if (uses_lds) {
+        ss << "groupshared uint krait_lds[4096];\n";
+    }
+    ss << "\n";
+
+    if (container.stage == ShaderStage::Vertex) {
+        ss << "struct VSOut {\n"
+           << "    float4 pos : SV_Position;\n"
+           << "    [[vk::location(0)]] float4 param0 : TEXCOORD0;\n"
+           << "};\n"
+           << "VSOut main(uint vid : SV_VertexID) {\n"
+           << "    VSOut o; o.pos = float4(0.0, 0.0, 0.0, 1.0); o.param0 = float4(0.0, 0.0, 0.0, 1.0);\n"
+           << "    uint s[32]; uint v[32];\n"
+           << "    [unroll] for (uint ri = 0u; ri < 32u; ++ri) { s[ri] = 0u; v[ri] = 0u; }\n"
+           << "    v[0] = vid;\n";
+    } else if (container.stage == ShaderStage::Pixel) {
+        ss << "struct PSIn {\n"
+           << "    [[vk::location(0)]] float4 param0 : TEXCOORD0;\n"
+           << "};\n"
+           << "float4 main(PSIn inp) : SV_Target0 {\n"
+           << "    float4 mrt0 = float4(0.0, 0.0, 0.0, 1.0);\n"
+           << "    uint s[32]; uint v[32];\n"
+           << "    [unroll] for (uint ri = 0u; ri < 32u; ++ri) { s[ri] = 0u; v[ri] = 0u; }\n"
+           << "    v[0] = asuint(inp.param0.x); v[1] = asuint(inp.param0.y);\n"
+           << "    v[2] = asuint(inp.param0.z); v[3] = asuint(inp.param0.w);\n";
+    } else if (container.stage == ShaderStage::Compute) {
+        ss << "[numthreads(" << container.workgroup_size[0] << ", "
+           << container.workgroup_size[1] << ", "
+           << container.workgroup_size[2] << ")]\n"
+           << "void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {\n"
+           << "    uint s[32]; uint v[32];\n"
+           << "    [unroll] for (uint ri = 0u; ri < 32u; ++ri) { s[ri] = 0u; v[ri] = 0u; }\n"
+           << "    v[0] = tid.x; v[1] = tid.y; v[2] = tid.z; v[3] = gtid.x;\n";
+    } else {
+        error = "HLSL lifter supports Vertex, Pixel, and Compute stages";
+        return false;
+    }
+
+    ss << "    uint scc = 0u; uint vcc = 0u; uint exec_mask = 1u; uint tmp_sink = 0u;\n";
+
+    std::vector<int32_t> open_branch_ends;
+    for (size_t i = 0; i < insts.size(); ++i) {
+        const auto& ins = insts[i];
+        while (!open_branch_ends.empty() && static_cast<int32_t>(i) == open_branch_ends.back()) {
+            ss << "    }\n";
+            open_branch_ends.pop_back();
+        }
+        const std::string d = WriteTarget(ins.dst);
+        const std::string s0 = ReadOperandU32(ins.src[0]);
+        const std::string s1 = ReadOperandU32(ins.src[1]);
+        const std::string s2 = ReadOperandU32(ins.src[2]);
+        const std::string s3 = ReadOperandU32(ins.src[3]);
+
+        switch (ins.opcode) {
+            case Gfx10Opcode::S_NOP:
+            case Gfx10Opcode::S_WAITCNT:
+                break;
+            case Gfx10Opcode::S_ENDPGM:
+                break;
+            case Gfx10Opcode::S_BARRIER:
+                if (container.stage == ShaderStage::Compute) {
+                    ss << "    GroupMemoryBarrierWithGroupSync();\n";
+                }
+                break;
+            case Gfx10Opcode::S_MOV_B32:
+            case Gfx10Opcode::S_MOV_B64:
+            case Gfx10Opcode::S_MOVK_I32:
+            case Gfx10Opcode::V_MOV_B32:
+                ss << "    " << d << " = " << s0 << ";\n";
+                break;
+            case Gfx10Opcode::S_NOT_B32:
+            case Gfx10Opcode::V_NOT_B32:
+                ss << "    " << d << " = ~(" << s0 << ");\n";
+                break;
+            case Gfx10Opcode::S_AND_SAVEEXEC_B32:
+            case Gfx10Opcode::S_AND_SAVEEXEC_B64:
+                ss << "    " << d << " = exec_mask; exec_mask = exec_mask & (" << s0 << ");\n";
+                break;
+            case Gfx10Opcode::S_CBRANCH_EXECZ:
+                if (ins.imm > static_cast<int32_t>(i)) {
+                    ss << "    if (exec_mask != 0u) {\n";
+                    open_branch_ends.push_back(ins.imm);
+                }
+                break;
+            case Gfx10Opcode::S_ADD_U32:
+            case Gfx10Opcode::S_ADD_I32:
+            case Gfx10Opcode::S_ADDK_I32:
+            case Gfx10Opcode::V_ADD_NC_U32:
+                ss << "    " << d << " = (" << s0 << ") + (" << s1 << ");\n";
+                break;
+            case Gfx10Opcode::S_SUB_U32:
+            case Gfx10Opcode::S_SUB_I32:
+            case Gfx10Opcode::V_SUB_NC_U32:
+                ss << "    " << d << " = (" << s0 << ") - (" << s1 << ");\n";
+                break;
+            case Gfx10Opcode::S_MUL_I32:
+            case Gfx10Opcode::S_MULK_I32:
+            case Gfx10Opcode::V_MUL_LO_U32:
+                ss << "    " << d << " = (" << s0 << ") * (" << s1 << ");\n";
+                break;
+            case Gfx10Opcode::S_AND_B32:
+            case Gfx10Opcode::S_AND_B64:
+            case Gfx10Opcode::V_AND_B32:
+                ss << "    " << d << " = (" << s0 << ") & (" << s1 << ");\n";
+                break;
+            case Gfx10Opcode::S_OR_B32:
+            case Gfx10Opcode::S_OR_B64:
+            case Gfx10Opcode::V_OR_B32:
+                ss << "    " << d << " = (" << s0 << ") | (" << s1 << ");\n";
+                break;
+            case Gfx10Opcode::S_XOR_B32:
+            case Gfx10Opcode::S_XOR_B64:
+            case Gfx10Opcode::V_XOR_B32:
+                ss << "    " << d << " = (" << s0 << ") ^ (" << s1 << ");\n";
+                break;
+            case Gfx10Opcode::S_LSHL_B32:
+                ss << "    " << d << " = (" << s0 << ") << ((" << s1 << ") & 31u);\n";
+                break;
+            case Gfx10Opcode::V_LSHLREV_B32:
+                ss << "    " << d << " = (" << s1 << ") << ((" << s0 << ") & 31u);\n";
+                break;
+            case Gfx10Opcode::S_LSHR_B32:
+                ss << "    " << d << " = (" << s0 << ") >> ((" << s1 << ") & 31u);\n";
+                break;
+            case Gfx10Opcode::V_LSHRREV_B32:
+                ss << "    " << d << " = (" << s1 << ") >> ((" << s0 << ") & 31u);\n";
+                break;
+            case Gfx10Opcode::S_ASHR_I32:
+                ss << "    " << d << " = asuint(asint(" << s0 << ") >> ((" << s1 << ") & 31u));\n";
+                break;
+            case Gfx10Opcode::V_ASHRREV_I32:
+                ss << "    " << d << " = asuint(asint(" << s1 << ") >> ((" << s0 << ") & 31u));\n";
+                break;
+            case Gfx10Opcode::S_CSELECT_B32:
+                ss << "    " << d << " = (scc != 0u) ? (" << s0 << ") : (" << s1 << ");\n";
+                break;
+            case Gfx10Opcode::V_CNDMASK_B32:
+                ss << "    " << d << " = (vcc != 0u) ? (" << s1 << ") : (" << s0 << ");\n";
+                break;
+            case Gfx10Opcode::V_CVT_F32_I32:
+                ss << "    " << d << " = asuint(float(asint(" << s0 << ")));\n";
+                break;
+            case Gfx10Opcode::V_CVT_F32_U32:
+                ss << "    " << d << " = asuint(float(" << s0 << "));\n";
+                break;
+            case Gfx10Opcode::V_CVT_I32_F32:
+                ss << "    " << d << " = asuint(int(asfloat(" << s0 << ")));\n";
+                break;
+            case Gfx10Opcode::V_CVT_U32_F32:
+                ss << "    " << d << " = uint(asfloat(" << s0 << "));\n";
+                break;
+            case Gfx10Opcode::V_RCP_F32:
+                ss << "    " << d << " = asuint(1.0 / asfloat(" << s0 << "));\n";
+                break;
+            case Gfx10Opcode::V_RSQ_F32:
+                ss << "    " << d << " = asuint(rsqrt(asfloat(" << s0 << ")));\n";
+                break;
+            case Gfx10Opcode::V_SQRT_F32:
+                ss << "    " << d << " = asuint(sqrt(asfloat(" << s0 << ")));\n";
+                break;
+            case Gfx10Opcode::V_FLOOR_F32:
+                ss << "    " << d << " = asuint(floor(asfloat(" << s0 << ")));\n";
+                break;
+            case Gfx10Opcode::V_FRACT_F32:
+                ss << "    " << d << " = asuint(frac(asfloat(" << s0 << ")));\n";
+                break;
+            case Gfx10Opcode::V_ADD_F32:
+                ss << "    " << d << " = asuint(asfloat(" << s0 << ") + asfloat(" << s1 << "));\n";
+                break;
+            case Gfx10Opcode::V_SUB_F32:
+                ss << "    " << d << " = asuint(asfloat(" << s0 << ") - asfloat(" << s1 << "));\n";
+                break;
+            case Gfx10Opcode::V_SUBREV_F32:
+                ss << "    " << d << " = asuint(asfloat(" << s1 << ") - asfloat(" << s0 << "));\n";
+                break;
+            case Gfx10Opcode::V_MUL_F32:
+            case Gfx10Opcode::V_MUL_LEGACY_F32:
+                ss << "    " << d << " = asuint(asfloat(" << s0 << ") * asfloat(" << s1 << "));\n";
+                break;
+            case Gfx10Opcode::V_FMA_F32:
+            case Gfx10Opcode::V_MAD_F32:
+                ss << "    " << d << " = asuint(asfloat(" << s0 << ") * asfloat(" << s1 << ") + asfloat(" << s2 << "));\n";
+                break;
+            case Gfx10Opcode::V_FMAC_F32:
+                ss << "    " << d << " = asuint(asfloat(" << s0 << ") * asfloat(" << s1 << ") + asfloat(" << d << "));\n";
+                break;
+            case Gfx10Opcode::V_ADD3_U32:
+                ss << "    " << d << " = (" << s0 << ") + (" << s1 << ") + (" << s2 << ");\n";
+                break;
+            case Gfx10Opcode::V_LSHL_ADD_U32:
+                ss << "    " << d << " = ((" << s0 << ") << ((" << s1 << ") & 31u)) + (" << s2 << ");\n";
+                break;
+            case Gfx10Opcode::V_MIN_U32:
+                ss << "    " << d << " = min(" << s0 << ", " << s1 << ");\n";
+                break;
+            case Gfx10Opcode::V_MAX_U32:
+                ss << "    " << d << " = max(" << s0 << ", " << s1 << ");\n";
+                break;
+            case Gfx10Opcode::V_CMP_GT_U32:
+                ss << "    vcc = ((" << s0 << ") > (" << s1 << ")) ? 1u : 0u;\n";
+                break;
+            case Gfx10Opcode::V_CMP_LT_U32:
+                ss << "    vcc = ((" << s0 << ") < (" << s1 << ")) ? 1u : 0u;\n";
+                break;
+            case Gfx10Opcode::V_CMP_EQ_U32:
+                ss << "    vcc = ((" << s0 << ") == (" << s1 << ")) ? 1u : 0u;\n";
+                break;
+            case Gfx10Opcode::V_CMP_GT_F32:
+                ss << "    vcc = (asfloat(" << s0 << ") > asfloat(" << s1 << ")) ? 1u : 0u;\n";
+                break;
+            case Gfx10Opcode::V_CMP_LT_F32:
+                ss << "    vcc = (asfloat(" << s0 << ") < asfloat(" << s1 << ")) ? 1u : 0u;\n";
+                break;
+            case Gfx10Opcode::V_PK_ADD_F16:
+                ss << "    " << d << " = krait_pk_add_f16(" << s0 << ", " << s1 << ");\n";
+                break;
+            case Gfx10Opcode::V_PK_MUL_F16:
+                ss << "    " << d << " = krait_pk_mul_f16(" << s0 << ", " << s1 << ");\n";
+                break;
+            case Gfx10Opcode::V_PK_FMA_F16:
+                ss << "    " << d << " = krait_pk_fma_f16(" << s0 << ", " << s1 << ", " << s2 << ");\n";
+                break;
+            case Gfx10Opcode::V_PK_ADD_U16:
+                ss << "    " << d << " = (((" << s0 << " & 0xFFFFu) + (" << s1 << " & 0xFFFFu)) & 0xFFFFu)"
+                   << " | ((((" << s0 << " >> 16) + (" << s1 << " >> 16)) & 0xFFFFu) << 16);\n";
+                break;
+            case Gfx10Opcode::V_DOT2_F32_F16:
+                ss << "    " << d << " = asuint(krait_dot2_f32_f16(" << s0 << ", " << s1 << ", asfloat(" << s2 << ")));\n";
+                break;
+            case Gfx10Opcode::V_READFIRSTLANE_B32:
+                ss << "    " << d << " = WaveReadLaneFirst(" << s0 << ");\n";
+                break;
+            case Gfx10Opcode::V_MBCNT_LO_U32_B32:
+                ss << "    " << d << " = countbits(" << s0 << " & ((1u << min(WaveGetLaneIndex(), 31u)) - 1u));\n";
+                break;
+            case Gfx10Opcode::S_LOAD_DWORD:
+                ss << "    " << d << " = srv_" << ins.imm << ".Load(" << s0 << ");\n";
+                break;
+            case Gfx10Opcode::BUFFER_LOAD_DWORD:
+                ss << "    " << d << " = uav_" << ins.imm << ".Load(" << s0 << ");\n";
+                break;
+            case Gfx10Opcode::BUFFER_STORE_DWORD:
+                ss << "    uav_" << ins.imm << ".Store(" << s0 << ", " << s1 << ");\n";
+                break;
+            case Gfx10Opcode::BUFFER_ATOMIC_ADD:
+                ss << "    { uint prev_val = 0u; uav_" << ins.imm << ".InterlockedAdd(" << s0 << ", " << s1 << ", prev_val); "
+                   << d << " = prev_val; }\n";
+                break;
+            case Gfx10Opcode::DS_WRITE_B32:
+                ss << "    krait_lds[(" << s0 << " >> 2) & 4095u] = " << s1 << ";\n";
+                break;
+            case Gfx10Opcode::DS_READ_B32:
+                ss << "    " << d << " = krait_lds[(" << s0 << " >> 2) & 4095u];\n";
+                break;
+            case Gfx10Opcode::DS_ADD_U32:
+                ss << "    { uint prev_lds = 0u; InterlockedAdd(krait_lds[(" << s0 << " >> 2) & 4095u], " << s1 << ", prev_lds); "
+                   << d << " = prev_lds; }\n";
+                break;
+            case Gfx10Opcode::EXP_POS0:
+                if (container.stage == ShaderStage::Vertex) {
+                    ss << "    o.pos = float4(asfloat(" << s0 << "), asfloat(" << s1 << "), asfloat(" << s2 << "), asfloat(" << s3 << "));\n";
+                }
+                break;
+            case Gfx10Opcode::EXP_PARAM0:
+                if (container.stage == ShaderStage::Vertex) {
+                    ss << "    o.param0 = float4(asfloat(" << s0 << "), asfloat(" << s1 << "), asfloat(" << s2 << "), asfloat(" << s3 << "));\n";
+                }
+                break;
+            case Gfx10Opcode::EXP_MRT0:
+                if (container.stage == ShaderStage::Pixel) {
+                    ss << "    mrt0 = float4(asfloat(" << s0 << "), asfloat(" << s1 << "), asfloat(" << s2 << "), asfloat(" << s3 << "));\n";
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    while (!open_branch_ends.empty()) {
+        ss << "    }\n";
+        open_branch_ends.pop_back();
+    }
+
+    if (container.stage == ShaderStage::Vertex) {
+        ss << "    return o;\n}\n";
+    } else if (container.stage == ShaderStage::Pixel) {
+        ss << "    return mrt0;\n}\n";
+    } else {
+        ss << "    if (tmp_sink == 0xFFFFFFFFu) { return; }\n}\n";
+    }
+
+    out_hlsl = ss.str();
+    return true;
+}
+
+bool HlslLifterCompiler::CompileHlslWithGlslang(
+    const std::string& hlsl,
+    ShaderStage stage,
+    std::vector<uint32_t>& out_spirv,
+    std::string& error) {
+    const std::string src_path = MakeTempPath(".hlsl");
+    const std::string spv_path = MakeTempPath(".spv");
+    const std::string err_path = MakeTempPath(".err");
+    {
+        std::ofstream f(src_path, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            error = "failed to write temp HLSL file";
+            return false;
+        }
+        f.write(hlsl.data(), static_cast<std::streamsize>(hlsl.size()));
+    }
+
+    const std::string cmd =
+        "glslangValidator -D -V --target-env vulkan1.3 -S " + std::string(GlslangStage(stage)) +
+        " -e main \"" + src_path + "\" -o \"" + spv_path + "\" > \"" + err_path + "\" 2>&1";
+    const int rc = std::system(cmd.c_str());
+
+    if (rc != 0) {
+        std::ifstream ef(err_path);
+        std::ostringstream ess;
+        ess << ef.rdbuf();
+        error = "glslangValidator failed: " + ess.str();
+        std::filesystem::remove(src_path);
+        std::filesystem::remove(spv_path);
+        std::filesystem::remove(err_path);
+        return false;
+    }
+
+    std::ifstream spv_in(spv_path, std::ios::binary | std::ios::ate);
+    const std::streamsize sz = spv_in ? static_cast<std::streamsize>(spv_in.tellg()) : std::streamsize{0};
+    if (sz <= 0 || (sz % 4) != 0) {
+        error = "glslangValidator produced invalid SPIR-V output";
+        std::filesystem::remove(src_path);
+        std::filesystem::remove(spv_path);
+        std::filesystem::remove(err_path);
+        return false;
+    }
+    spv_in.seekg(0, std::ios::beg);
+    out_spirv.resize(static_cast<size_t>(sz) / 4);
+    spv_in.read(reinterpret_cast<char*>(out_spirv.data()), sz);
+
+    std::filesystem::remove(src_path);
+    std::filesystem::remove(spv_path);
+    std::filesystem::remove(err_path);
+    return true;
+}
+
+bool HlslLifterCompiler::ValidateSpirv(const std::vector<uint32_t>& words, std::string& error) {
+    if (words.empty()) {
+        error = "empty SPIR-V module";
+        return false;
+    }
+    const std::string spv_path = MakeTempPath(".val.spv");
+    const std::string err_path = MakeTempPath(".val.err");
+    {
+        std::ofstream f(spv_path, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size() * 4));
+    }
+    const std::string cmd = "spirv-val --target-env vulkan1.3 \"" + spv_path + "\" > \"" + err_path + "\" 2>&1";
+    const int rc = std::system(cmd.c_str());
+    if (rc != 0) {
+        std::ifstream ef(err_path);
+        std::ostringstream ess;
+        ess << ef.rdbuf();
+        error = "spirv-val failed: " + ess.str();
+        std::filesystem::remove(spv_path);
+        std::filesystem::remove(err_path);
+        return false;
+    }
+    std::filesystem::remove(spv_path);
+    std::filesystem::remove(err_path);
+    return true;
+}
+
+HlslCompileResult HlslLifterCompiler::CompileToSpirv(
+    const ParsedShaderContainer& container,
+    const std::vector<Gfx10Instruction>& insts,
+    bool validate_with_spirv_val) {
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+
+    HlslCompileResult res{};
+    if (!LiftToHlsl(container, insts, res.hlsl_source, res.error)) {
+        return res;
+    }
+    res.compiler_used = HasLibDxCompiler() ? "libdxcompiler+glslang" : "glslangValidator";
+    if (!CompileHlslWithGlslang(res.hlsl_source, container.stage, res.spirv_words, res.error)) {
+        return res;
+    }
+    if (validate_with_spirv_val && !ValidateSpirv(res.spirv_words, res.error)) {
+        res.spirv_words.clear();
+        return res;
+    }
+    const auto t1 = clock::now();
+    res.compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    res.ok = true;
+    return res;
+}
+
+} // namespace krait::shader

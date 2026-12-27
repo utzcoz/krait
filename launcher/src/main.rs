@@ -11,7 +11,108 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|symlink|none] [--offline]\n  krait-run inspect-pkg <xvd-or-msixvc>\n  krait-run install-steam-tool [--dest <dir>]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|symlink|none] [--offline]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-msixvc>\n  krait-run install-steam-tool [--dest <dir>]"
+}
+
+fn find_bake_bin(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        return None;
+    }
+    if let Ok(env_bin) = env::var("KRAIT_BAKE_BIN") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(self_exe) = env::current_exe() {
+        if let Some(dir) = self_exe.parent() {
+            let sibling = dir.join("krait-shader-bake");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let build_candidate = PathBuf::from("build/shaders/rdna2-spirv/krait-shader-bake");
+    if build_candidate.is_file() {
+        return Some(build_candidate);
+    }
+    None
+}
+
+fn handle_bake(args: &[String]) -> Result<i32, String> {
+    let mut game_dir: Option<PathBuf> = None;
+    let mut data_dir = default_data_dir();
+    let mut bake_bin: Option<PathBuf> = None;
+    let mut backend = "hlsl".to_owned();
+    let mut threads: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--data-dir" {
+            i += 1;
+            data_dir = PathBuf::from(args.get(i).ok_or("--data-dir requires a path")?);
+        } else if let Some(v) = a.strip_prefix("--data-dir=") {
+            data_dir = PathBuf::from(v);
+        } else if a == "--bake-bin" {
+            i += 1;
+            bake_bin = Some(PathBuf::from(args.get(i).ok_or("--bake-bin requires a path")?));
+        } else if let Some(v) = a.strip_prefix("--bake-bin=") {
+            bake_bin = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--backend=") {
+            if v != "hlsl" && v != "spirv" {
+                return Err(format!("invalid bake backend: {v} (expected hlsl or spirv)"));
+            }
+            backend = v.to_owned();
+        } else if a == "--threads" {
+            i += 1;
+            threads = Some(args.get(i).ok_or("--threads requires a count")?.clone());
+        } else if let Some(v) = a.strip_prefix("--threads=") {
+            threads = Some(v.to_owned());
+        } else if a.starts_with('-') {
+            return Err(format!("unknown flag for bake: {a}"));
+        } else if game_dir.is_none() {
+            game_dir = Some(PathBuf::from(a));
+        } else {
+            return Err(format!("unexpected extra argument for bake: {a}"));
+        }
+        i += 1;
+    }
+
+    let gdir = game_dir.ok_or("bake requires a game directory path")?;
+    if !gdir.is_dir() {
+        return Err(format!("bake game directory does not exist: {}", gdir.display()));
+    }
+    let tid = if gdir.join("MicrosoftGame.config").is_file() {
+        let xml = fs::read_to_string(gdir.join("MicrosoftGame.config")).unwrap_or_default();
+        parse_microsoft_game_config(&xml)
+            .title_id
+            .unwrap_or_else(|| "00000000".to_owned())
+    } else {
+        "00000000".to_owned()
+    };
+
+    let cache_dir = data_dir.join("shaders").join(&tid);
+    fs::create_dir_all(&cache_dir).map_err(|e| format!("failed to create shader cache dir: {e}"))?;
+    let cache_file = cache_dir.join("cache_v1.bin");
+
+    let baker = find_bake_bin(bake_bin.as_deref())
+        .ok_or("krait-shader-bake binary not found (pass --bake-bin or set KRAIT_BAKE_BIN)")?;
+    let mut cmd = Command::new(baker);
+    cmd.arg(&gdir)
+        .arg("--cache")
+        .arg(&cache_file)
+        .arg(format!("--backend={backend}"));
+    if let Some(t) = threads {
+        cmd.arg("--threads").arg(t);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run krait-shader-bake: {e}"))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 fn find_host_bin(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -81,6 +182,10 @@ fn run() -> Result<i32, String> {
     if args[0] == "install-steam-tool" {
         handle_install_steam(&args[1..])?;
         return Ok(0);
+    }
+
+    if args[0] == "bake" {
+        return handle_bake(&args[1..]);
     }
 
     if args[0] == "inspect-pkg" {

@@ -32,6 +32,7 @@ endif()
 
 set(KRAIT_INSPECT_BIN "${CMAKE_SOURCE_DIR}/target/debug/krait-inspect" CACHE FILEPATH "Path to krait-inspect binary")
 set(KRAIT_RUN_BIN "${CMAKE_SOURCE_DIR}/target/debug/krait-run" CACHE FILEPATH "Path to krait-run binary")
+set(KRAIT_BAKE_BIN "${CMAKE_BINARY_DIR}/shaders/rdna2-spirv/krait-shader-bake" CACHE FILEPATH "Path to krait-shader-bake binary")
 
 add_library(krait_abi INTERFACE)
 target_include_directories(krait_abi INTERFACE "${CMAKE_SOURCE_DIR}/include")
@@ -154,6 +155,30 @@ target_link_libraries(krait_d3d12_xs PUBLIC
     Threads::Threads
 )
 
+add_library(krait_rdna2_shader STATIC
+    shaders/rdna2-spirv/src/container.cpp
+    shaders/rdna2-spirv/src/disk_cache.cpp
+    shaders/rdna2-spirv/src/gfx10_isa.cpp
+    shaders/rdna2-spirv/src/hlsl_lifter.cpp
+    shaders/rdna2-spirv/src/pipeline.cpp
+)
+target_include_directories(krait_rdna2_shader PUBLIC
+    "${CMAKE_SOURCE_DIR}/shaders/rdna2-spirv/include"
+)
+target_link_libraries(krait_rdna2_shader PUBLIC
+    krait_abi
+    krait_d3d12_xs
+    OpenSSL::Crypto
+    Threads::Threads
+    ${CMAKE_DL_LIBS}
+)
+
+add_executable(krait-shader-bake
+    shaders/rdna2-spirv/src/bake_main.cpp
+)
+set_target_properties(krait-shader-bake PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/shaders/rdna2-spirv")
+target_link_libraries(krait-shader-bake PRIVATE krait_rdna2_shader)
+
 add_library(krait_pe_loader STATIC
     runtime/pe_loader/src/pe_loader.cpp
 )
@@ -182,3 +207,4 @@ add_subdirectory(tests/pe_subsystem)
 add_subdirectory(tests/kernelx_unit)
 add_subdirectory(tests/gdk_unit)
 add_subdirectory(tests/d3d12x_smoke)
+add_subdirectory(tests/shader_corpus)
