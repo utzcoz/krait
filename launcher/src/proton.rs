@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+fn is_proton_dir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("proton").is_file()
+}
+
+fn find_proton_dir_from(
+    explicit: Option<&Path>,
+    steam_common: Option<&Path>,
+    compat_tools: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return is_proton_dir(p).then(|| p.to_path_buf());
+    }
+
+    if let Some(common) = steam_common {
+        let exp = common.join("Proton - Experimental");
+        if is_proton_dir(&exp) {
+            return Some(exp);
+        }
+        if let Ok(entries) = fs::read_dir(common) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let p = e.path();
+                    if name.starts_with("Proton") && is_proton_dir(&p) {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            candidates.sort_by(|a, b| b.cmp(a));
+            if let Some(first) = candidates.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+
+    if let Some(ct) = compat_tools {
+        if let Ok(entries) = fs::read_dir(ct) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let p = e.path();
+                    if name.starts_with("GE-Proton") && is_proton_dir(&p) {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            candidates.sort_by(|a, b| b.cmp(a));
+            if let Some(first) = candidates.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn find_proton_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return find_proton_dir_from(Some(p), None, None);
+    }
+    if let Some(env_val) = env::var_os("KRAIT_PROTON_DIR") {
+        let p = PathBuf::from(env_val);
+        return find_proton_dir_from(Some(&p), None, None);
+    }
+    let home = env::var_os("HOME").map(PathBuf::from)?;
+    let steam_root = find_steam_client_dir();
+    let common = steam_root.join("steamapps/common");
+    let compat = steam_root.join("compatibilitytools.d");
+    let alt_common = home.join(".local/share/Steam/steamapps/common");
+    let alt_compat = home.join(".local/share/Steam/compatibilitytools.d");
+    find_proton_dir_from(None, Some(&common), Some(&compat))
+        .or_else(|| find_proton_dir_from(None, Some(&alt_common), Some(&alt_compat)))
+}
+
+pub fn find_steam_client_dir() -> PathBuf {
+    if let Some(v) = env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH") {
+        let p = PathBuf::from(v);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        let xdg = home.join(".local/share/Steam");
+        if xdg.is_dir() {
+            return xdg;
+        }
+        let legacy = home.join(".steam/steam");
+        if legacy.is_dir() {
+            return legacy;
+        }
+        return xdg;
+    }
+    PathBuf::from(".steam/steam")
+}
+
+fn dir_has_dll(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_file()
+            && e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+    })
+}
+
+pub fn find_pe_shims_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return dir_has_dll(p).then(|| p.to_path_buf());
+    }
+    if let Some(env_val) = env::var_os("KRAIT_PE_SHIMS_DIR") {
+        let p = PathBuf::from(env_val);
+        return dir_has_dll(&p).then_some(p);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("pe_dlls"));
+        }
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            candidates.push(ancestor.join("build/pe_dlls"));
+        }
+    }
+    candidates.push(PathBuf::from("build/pe_dlls"));
+    candidates.into_iter().find(|p| dir_has_dll(p))
+}
+
+pub fn stage_pe_shims(shims_dir: &Path, dst_dir: &Path) -> io::Result<Vec<String>> {
+    fs::create_dir_all(dst_dir)?;
+    let mut stems = Vec::new();
+    for entry in fs::read_dir(shims_dir)? {
+        let entry = entry?;
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let is_dll = src
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
+        if !is_dll {
+            continue;
+        }
+        let fname = entry.file_name();
+        let dst = dst_dir.join(&fname);
+        if dst.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::copy(&src, &dst)?;
+        if let Some(stem) = src.file_stem().and_then(|s| s.to_str()) {
+            stems.push(stem.to_ascii_lowercase());
+        }
+    }
+    stems.sort();
+    stems.dedup();
+    Ok(stems)
+}
+
+pub fn merge_winedlloverrides(existing: Option<&str>, stems: &[String]) -> String {
+    let mut parts: Vec<String> = existing
+        .unwrap_or("")
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for stem in stems {
+        let prefix = format!("{stem}=");
+        if !parts.iter().any(|p| p.starts_with(&prefix)) {
+            parts.push(format!("{stem}=n,b"));
+        }
+    }
+    parts.join(";")
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn find_xodus_service_binary() -> Option<PathBuf> {
+    if let Some(v) = env::var_os("KRAIT_XODUS_SERVICE_BIN") {
+        let p = PathBuf::from(v);
+        return p.is_file().then_some(p);
+    }
+    if let Some(p) = find_in_path("xodus-service") {
+        return Some(p);
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        let local = home.join(".local/bin/xodus-service");
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn finds_proton_from_override_and_candidates() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_proton_find_{stamp}"));
+        let common = root.join("common");
+        let compat = root.join("compat");
+        let exp = common.join("Proton - Experimental");
+        let p9 = common.join("Proton 9.0");
+        let ge = compat.join("GE-Proton9-20");
+        fs::create_dir_all(&exp).unwrap();
+        fs::create_dir_all(&p9).unwrap();
+        fs::create_dir_all(&ge).unwrap();
+        fs::write(exp.join("proton"), "#!/bin/sh\n").unwrap();
+        fs::write(p9.join("proton"), "#!/bin/sh\n").unwrap();
+        fs::write(ge.join("proton"), "#!/bin/sh\n").unwrap();
+
+        assert_eq!(find_proton_dir_from(Some(&p9), None, None), Some(p9));
+        assert_eq!(
+            find_proton_dir_from(None, Some(&common), Some(&compat)),
+            Some(exp)
+        );
+        assert_eq!(find_proton_dir_from(None, None, Some(&compat)), Some(ge));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merges_winedlloverrides_preserving_existing() {
+        let stems = vec!["etwplus".to_owned(), "xgameruntime".to_owned()];
+        assert_eq!(
+            merge_winedlloverrides(Some("d3d12=n,b;xgameruntime=b"), &stems),
+            "d3d12=n,b;xgameruntime=b;etwplus=n,b"
+        );
+        assert_eq!(
+            merge_winedlloverrides(None, &stems),
+            "etwplus=n,b;xgameruntime=n,b"
+        );
+    }
+
+    #[test]
+    fn stages_pe_shims_and_returns_stems() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_stage_shims_{stamp}"));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("xgameruntime.dll"), b"MZ").unwrap();
+        fs::write(src.join("pixevt.dll"), b"MZ").unwrap();
+        fs::write(src.join("ignore.txt"), b"txt").unwrap();
+
+        let stems = stage_pe_shims(&src, &dst).unwrap();
+        assert_eq!(stems, vec!["pixevt", "xgameruntime"]);
+        assert!(dst.join("xgameruntime.dll").is_file());
+        assert!(dst.join("pixevt.dll").is_file());
+        assert!(!dst.join("ignore.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+}

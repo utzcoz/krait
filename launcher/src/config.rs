@@ -57,13 +57,15 @@ impl HardwareProfile {
 pub enum RuntimeBackend {
     Native,
     Wine,
+    Proton,
 }
 
 impl RuntimeBackend {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.to_ascii_lowercase().as_str() {
             "native" | "host" => Some(RuntimeBackend::Native),
-            "wine" | "proton" => Some(RuntimeBackend::Wine),
+            "wine" => Some(RuntimeBackend::Wine),
+            "proton" => Some(RuntimeBackend::Proton),
             _ => None,
         }
     }
@@ -156,6 +158,15 @@ mod tests {
                 .unwrap()
                 .name,
             "GameOne.exe"
+        );
+        assert_eq!(
+            RuntimeBackend::parse("proton"),
+            Some(RuntimeBackend::Proton)
+        );
+        assert_eq!(RuntimeBackend::parse("wine"), Some(RuntimeBackend::Wine));
+        assert_eq!(
+            RuntimeBackend::parse("native"),
+            Some(RuntimeBackend::Native)
         );
     }
 }

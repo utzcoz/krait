@@ -3,6 +3,7 @@
 pub mod config;
 pub mod msixvc;
 pub mod overlay;
+pub mod proton;
 pub mod runners;
 pub mod steam;
 pub mod xvc;

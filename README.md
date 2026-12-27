@@ -124,6 +124,9 @@ git config core.hooksPath .githooks
 # Launch an unpacked GameCore title directory or PE32+ executable
 ./target/debug/krait-run /path/to/unpacked-title --profile=series-x --offline
 
+# Launch an Xbox PC GDK title through Proton (auto-detects Proton - Experimental and stages PE32+ shims)
+./target/debug/krait-run /path/to/unpacked-title --runtime=proton --proton-log --offline
+
 # Ahead-of-time shader pre-translation into the persistent SHA-256 disk cache
 ./target/debug/krait-run bake /path/to/unpacked-title --backend=spirv
 
@@ -196,6 +199,9 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `KRAIT_XODUS_TOKEN` | *(optional)* | Online session token supplied by `xodus` when running with `--online` |
 | `KRAIT_XODUS_BIN` | *(optional)* | Explicit path to `xodus-cli` (otherwise searches `PATH`, `~/.local/bin/xodus-cli`, and `third_party/xodus/target/`) |
 | `KRAIT_ALLOW_XODUS_LOG` | `0` (default) / `1` | Preserve `XODUS_LOG` when invoking `xodus-cli` (stripped by default to avoid leaking tokens in trace logs) |
+| `KRAIT_PROTON_DIR` | *(optional)* | Explicit Proton directory containing `proton` (otherwise searches Steam `Proton - Experimental`, `Proton*`, and `GE-Proton*`) |
+| `KRAIT_PE_SHIMS_DIR` | *(optional)* | Directory containing freestanding PE32+ `.dll` overrides (defaults to `build/pe_dlls`) |
+| `KRAIT_XODUS_SERVICE_BIN` | *(optional)* | Explicit path to `xodus-service` used with `--start-xodus-service` |
 
 ## Repository Layout
 
