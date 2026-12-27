@@ -52,18 +52,18 @@ UmaRegionSnapshot ToSnapshot(const UmaRegion& r) {
 int WinProtectToPosix(uint32_t win_protect) {
     const uint32_t base = win_protect & 0xFFu;
     switch (base) {
-        case KRAIT_PAGE_NOACCESS:
-            return PROT_NONE;
-        case KRAIT_PAGE_READONLY:
-            return PROT_READ;
-        case KRAIT_PAGE_READWRITE:
-            return PROT_READ | PROT_WRITE;
-        case KRAIT_PAGE_EXECUTE_READ:
-            return PROT_READ | PROT_EXEC;
-        case KRAIT_PAGE_EXECUTE_READWRITE:
-            return PROT_READ | PROT_WRITE | PROT_EXEC;
-        default:
-            return PROT_READ | PROT_WRITE;
+    case KRAIT_PAGE_NOACCESS:
+        return PROT_NONE;
+    case KRAIT_PAGE_READONLY:
+        return PROT_READ;
+    case KRAIT_PAGE_READWRITE:
+        return PROT_READ | PROT_WRITE;
+    case KRAIT_PAGE_EXECUTE_READ:
+        return PROT_READ | PROT_EXEC;
+    case KRAIT_PAGE_EXECUTE_READWRITE:
+        return PROT_READ | PROT_WRITE | PROT_EXEC;
+    default:
+        return PROT_READ | PROT_WRITE;
     }
 }
 
@@ -300,7 +300,8 @@ KRAIT_MS_ABI void* XMemVirtualAlloc(void* base, uint64_t size, uint32_t alloc_ty
         return nullptr;
     }
 
-    const uint32_t logical_page = (alloc_type & KRAIT_MEM_GRAPHICS) ? 65536u : static_cast<uint32_t>(krait::HostPageSize());
+    const uint32_t logical_page =
+        (alloc_type & KRAIT_MEM_GRAPHICS) ? 65536u : static_cast<uint32_t>(krait::HostPageSize());
     const uint64_t aligned_size = (size + logical_page - 1) & ~(static_cast<uint64_t>(logical_page) - 1);
     const int posix_prot = krait::WinProtectToPosix(protect);
 
@@ -364,7 +365,8 @@ KRAIT_MS_ABI int32_t XMemVirtualProtect(void* base, uint64_t size, uint32_t new_
     const uint64_t ps = krait::HostPageSize();
     const uint64_t aligned_start = va & ~(ps - 1);
     const uint64_t aligned_end = (va + size + ps - 1) & ~(ps - 1);
-    if (::mprotect(reinterpret_cast<void*>(aligned_start), aligned_end - aligned_start, krait::WinProtectToPosix(new_protect)) != 0) {
+    if (::mprotect(reinterpret_cast<void*>(aligned_start), aligned_end - aligned_start,
+                   krait::WinProtectToPosix(new_protect)) != 0) {
         return 0;
     }
     krait::UmaRegionRegistry::Instance().UpdateProtect(va, size, new_protect);
@@ -395,7 +397,8 @@ KRAIT_MS_ABI int32_t XMemVirtualQuery(const void* addr, struct krait_uma_query_p
 
 KRAIT_MS_ABI void* XMemAlloc(uint64_t size, uint64_t attributes) {
     (void)attributes;
-    return XMemVirtualAlloc(nullptr, size, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS, KRAIT_PAGE_READWRITE);
+    return XMemVirtualAlloc(nullptr, size, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
+                            KRAIT_PAGE_READWRITE);
 }
 
 KRAIT_MS_ABI void XMemFree(void* ptr, uint64_t attributes) {

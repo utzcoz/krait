@@ -19,7 +19,7 @@ struct SpirvEmitResult {
 };
 
 class DirectSpirvEmitter {
-public:
+  public:
     static SpirvEmitResult EmitFromModule(const IrModule& mod);
 
     /* Advanced RDNA2 SPIR-V 1.6 generators verified with spirv-val --target-env vulkan1.3. */

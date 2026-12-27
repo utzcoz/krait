@@ -8,15 +8,9 @@
 
 namespace krait::audio {
 
-std::vector<float> ApplyPlayAndLoopWindow(
-    const float* interleaved,
-    uint64_t total_frames,
-    uint32_t channels,
-    uint32_t play_begin,
-    uint32_t play_length,
-    uint32_t loop_begin,
-    uint32_t loop_length,
-    uint32_t loop_count) {
+std::vector<float> ApplyPlayAndLoopWindow(const float* interleaved, uint64_t total_frames, uint32_t channels,
+                                          uint32_t play_begin, uint32_t play_length, uint32_t loop_begin,
+                                          uint32_t loop_length, uint32_t loop_count) {
     std::vector<float> out;
     if (!interleaved || total_frames == 0 || channels == 0 || play_begin >= total_frames) {
         return out;
@@ -27,7 +21,8 @@ std::vector<float> ApplyPlayAndLoopWindow(
                                   : total_frames;
 
     auto append_range = [&](uint64_t begin_f, uint64_t end_f) {
-        if (end_f <= begin_f || begin_f >= total_frames) return;
+        if (end_f <= begin_f || begin_f >= total_frames)
+            return;
         end_f = std::min(end_f, total_frames);
         const float* src = interleaved + begin_f * channels;
         out.insert(out.end(), src, src + (end_f - begin_f) * channels);
@@ -131,7 +126,8 @@ extern "C" {
 
 KRAIT_MS_ABI int32_t XAudio2Create(KraitXAudio2Handle* out_engine, uint32_t flags) {
     (void)flags;
-    if (!out_engine) return KRAIT_STATUS_INVALID_PARAMETER;
+    if (!out_engine)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     *out_engine = new krait::audio::XAudio2Engine();
     return KRAIT_STATUS_SUCCESS;
 }
@@ -140,12 +136,10 @@ KRAIT_MS_ABI void XAudio2Release(KraitXAudio2Handle engine) {
     delete static_cast<krait::audio::XAudio2Engine*>(engine);
 }
 
-KRAIT_MS_ABI int32_t XAudio2CreateMasteringVoice(
-    KraitXAudio2Handle engine,
-    uint32_t input_channels,
-    uint32_t sample_rate,
-    KraitXAudio2VoiceHandle* out_voice) {
-    if (!engine || !out_voice) return KRAIT_STATUS_INVALID_PARAMETER;
+KRAIT_MS_ABI int32_t XAudio2CreateMasteringVoice(KraitXAudio2Handle engine, uint32_t input_channels,
+                                                 uint32_t sample_rate, KraitXAudio2VoiceHandle* out_voice) {
+    if (!engine || !out_voice)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     auto* eng = static_cast<krait::audio::XAudio2Engine*>(engine);
     eng->master_channels = input_channels > 0 ? input_channels : 2u;
     eng->master_sample_rate = sample_rate > 0 ? sample_rate : 48000u;
@@ -158,12 +152,10 @@ KRAIT_MS_ABI int32_t XAudio2CreateMasteringVoice(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t XAudio2CreateSubmixVoice(
-    KraitXAudio2Handle engine,
-    uint32_t input_channels,
-    uint32_t sample_rate,
-    KraitXAudio2VoiceHandle* out_voice) {
-    if (!engine || !out_voice) return KRAIT_STATUS_INVALID_PARAMETER;
+KRAIT_MS_ABI int32_t XAudio2CreateSubmixVoice(KraitXAudio2Handle engine, uint32_t input_channels, uint32_t sample_rate,
+                                              KraitXAudio2VoiceHandle* out_voice) {
+    if (!engine || !out_voice)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     auto* v = new krait::audio::XAudio2Voice();
     v->engine = static_cast<krait::audio::XAudio2Engine*>(engine);
     v->kind = krait::audio::VoiceKind::Submix;
@@ -173,12 +165,9 @@ KRAIT_MS_ABI int32_t XAudio2CreateSubmixVoice(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t XAudio2CreateSourceVoice(
-    KraitXAudio2Handle engine,
-    const struct KraitWaveFormatEx* format,
-    const uint8_t* extradata,
-    uint32_t extradata_size,
-    KraitXAudio2VoiceHandle* out_voice) {
+KRAIT_MS_ABI int32_t XAudio2CreateSourceVoice(KraitXAudio2Handle engine, const struct KraitWaveFormatEx* format,
+                                              const uint8_t* extradata, uint32_t extradata_size,
+                                              KraitXAudio2VoiceHandle* out_voice) {
     if (!engine || !format || !out_voice || format->channels == 0 || format->samples_per_sec == 0) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -193,7 +182,8 @@ KRAIT_MS_ABI int32_t XAudio2CreateSourceVoice(
 
     if (format->format_tag == KRAIT_WAVE_FORMAT_XMA2) {
         v->xma2 = std::make_unique<krait::audio::Xma2Decoder>();
-        if (!v->xma2->Initialize(format->samples_per_sec, format->channels, format->block_align, extradata, extradata_size)) {
+        if (!v->xma2->Initialize(format->samples_per_sec, format->channels, format->block_align, extradata,
+                                 extradata_size)) {
             return KRAIT_STATUS_NOT_SUPPORTED;
         }
     } else if (format->format_tag == KRAIT_WAVE_FORMAT_XBOX_OPUS) {
@@ -216,7 +206,8 @@ KRAIT_MS_ABI int32_t XAudio2CreateSourceVoice(
 
 KRAIT_MS_ABI void XAudio2DestroyVoice(KraitXAudio2VoiceHandle voice) {
     auto* v = static_cast<krait::audio::XAudio2Voice*>(voice);
-    if (!v) return;
+    if (!v)
+        return;
     if (v->engine && v->kind == krait::audio::VoiceKind::Source) {
         std::lock_guard<std::mutex> lock(v->engine->mutex);
         auto& sv = v->engine->source_voices;
@@ -225,9 +216,7 @@ KRAIT_MS_ABI void XAudio2DestroyVoice(KraitXAudio2VoiceHandle voice) {
     delete v;
 }
 
-KRAIT_MS_ABI int32_t XAudio2SubmitSourceBuffer(
-    KraitXAudio2VoiceHandle voice,
-    const struct KraitAudioBuffer* buffer) {
+KRAIT_MS_ABI int32_t XAudio2SubmitSourceBuffer(KraitXAudio2VoiceHandle voice, const struct KraitAudioBuffer* buffer) {
     if (!voice || !buffer || !buffer->audio_data || buffer->audio_bytes == 0) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -267,9 +256,8 @@ KRAIT_MS_ABI int32_t XAudio2SubmitSourceBuffer(
 
     const uint64_t frames = raw_pcm.size() / v->channels;
     const std::vector<float> windowed = krait::audio::ApplyPlayAndLoopWindow(
-        raw_pcm.data(), frames, v->channels,
-        buffer->play_begin, buffer->play_length,
-        buffer->loop_begin, buffer->loop_length, buffer->loop_count);
+        raw_pcm.data(), frames, v->channels, buffer->play_begin, buffer->play_length, buffer->loop_begin,
+        buffer->loop_length, buffer->loop_count);
 
     std::lock_guard<std::mutex> lock(v->engine->mutex);
     v->queued_pcm.insert(v->queued_pcm.end(), windowed.begin(), windowed.end());
@@ -277,27 +265,27 @@ KRAIT_MS_ABI int32_t XAudio2SubmitSourceBuffer(
 }
 
 KRAIT_MS_ABI int32_t XAudio2StartVoice(KraitXAudio2VoiceHandle voice) {
-    if (!voice) return KRAIT_STATUS_INVALID_PARAMETER;
+    if (!voice)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     static_cast<krait::audio::XAudio2Voice*>(voice)->running = true;
     return KRAIT_STATUS_SUCCESS;
 }
 
 KRAIT_MS_ABI int32_t XAudio2StopVoice(KraitXAudio2VoiceHandle voice) {
-    if (!voice) return KRAIT_STATUS_INVALID_PARAMETER;
+    if (!voice)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     static_cast<krait::audio::XAudio2Voice*>(voice)->running = false;
     return KRAIT_STATUS_SUCCESS;
 }
 
 KRAIT_MS_ABI int32_t XAudio2SetVoiceVolume(KraitXAudio2VoiceHandle voice, float volume) {
-    if (!voice) return KRAIT_STATUS_INVALID_PARAMETER;
+    if (!voice)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     static_cast<krait::audio::XAudio2Voice*>(voice)->volume = volume;
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI uint64_t XAudio2RenderFrames(
-    KraitXAudio2Handle engine,
-    float* out_stereo_pcm,
-    uint64_t max_frames) {
+KRAIT_MS_ABI uint64_t XAudio2RenderFrames(KraitXAudio2Handle engine, float* out_stereo_pcm, uint64_t max_frames) {
     if (!engine || !out_stereo_pcm || max_frames == 0) {
         return 0;
     }
@@ -307,9 +295,11 @@ KRAIT_MS_ABI uint64_t XAudio2RenderFrames(
     std::lock_guard<std::mutex> lock(eng->mutex);
     uint64_t mixed = 0;
     for (auto* v : eng->source_voices) {
-        if (!v->running) continue;
+        if (!v->running)
+            continue;
         const uint64_t avail_frames = v->queued_pcm.size() / v->channels;
-        if (v->read_cursor_frame >= avail_frames) continue;
+        if (v->read_cursor_frame >= avail_frames)
+            continue;
         const uint64_t take = std::min(max_frames, avail_frames - v->read_cursor_frame);
         for (uint64_t f = 0; f < take; ++f) {
             const float* src = v->queued_pcm.data() + (v->read_cursor_frame + f) * v->channels;

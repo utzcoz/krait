@@ -217,9 +217,21 @@ mod tests {
 
         let layout = prepare_prefix(&data, "12345678", &src, OverlayMode::Symlink).unwrap();
         assert!(layout.merged_dir.join("game.exe").exists());
-        assert!(layout.prefix_dir.join("dosdevices/g:").symlink_metadata().is_ok());
-        assert!(layout.prefix_dir.join("dosdevices/t:").symlink_metadata().is_ok());
-        assert!(layout.prefix_dir.join("dosdevices/d:").symlink_metadata().is_ok());
+        assert!(layout
+            .prefix_dir
+            .join("dosdevices/g:")
+            .symlink_metadata()
+            .is_ok());
+        assert!(layout
+            .prefix_dir
+            .join("dosdevices/t:")
+            .symlink_metadata()
+            .is_ok());
+        assert!(layout
+            .prefix_dir
+            .join("dosdevices/d:")
+            .symlink_metadata()
+            .is_ok());
         fs::write(layout.merged_dir.join("runtime_note.txt"), b"ok").unwrap();
         assert!(!src.join("runtime_note.txt").exists());
 

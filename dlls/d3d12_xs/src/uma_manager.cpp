@@ -219,15 +219,9 @@ void UmaMemoryManager::StopUserfaultfd() {
     uffd_fd_ = -1;
 }
 
-bool UmaMemoryManager::Initialize(
-    VkInstance instance,
-    VkPhysicalDevice phys_dev,
-    VkDevice device,
-    VkQueue queue,
-    uint32_t queue_family,
-    bool has_external_host_mem,
-    bool has_buffer_device_address,
-    uint64_t min_host_ptr_alignment) {
+bool UmaMemoryManager::Initialize(VkInstance instance, VkPhysicalDevice phys_dev, VkDevice device, VkQueue queue,
+                                  uint32_t queue_family, bool has_external_host_mem, bool has_buffer_device_address,
+                                  uint64_t min_host_ptr_alignment) {
     Shutdown();
     instance_ = instance;
     phys_dev_ = phys_dev;
@@ -273,10 +267,8 @@ bool UmaMemoryManager::Initialize(
     }
 
     KraitLogger::Instance().Log(
-        LogChannel::Uma,
-        LogLevel::Info,
-        std::string("UMA manager initialized tier=") +
-            (active_tier_ == UmaTier::Tier1ZeroCopy ? "tier1" : "tier2") +
+        LogChannel::Uma, LogLevel::Info,
+        std::string("UMA manager initialized tier=") + (active_tier_ == UmaTier::Tier1ZeroCopy ? "tier1" : "tier2") +
             " tracker=" + (tracker_mode_ == UmaTrackerMode::UserfaultfdWp ? "uffd" : "mprotect"));
     return true;
 }
@@ -308,12 +300,8 @@ uint32_t UmaMemoryManager::FindMemoryType(uint32_t type_filter, VkMemoryProperty
     return UINT32_MAX;
 }
 
-bool UmaMemoryManager::CreateBuffer(
-    uint64_t size,
-    VkBufferUsageFlags usage,
-    VkMemoryPropertyFlags props,
-    VkBuffer& out_buf,
-    VkDeviceMemory& out_mem) const {
+bool UmaMemoryManager::CreateBuffer(uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
+                                    VkBuffer& out_buf, VkDeviceMemory& out_mem) const {
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = size;
@@ -369,8 +357,8 @@ bool UmaMemoryManager::TryMapTier1HostPointer(uint64_t base_va, uint64_t size, T
     void* host_ptr = reinterpret_cast<void*>(base_va);
     VkMemoryHostPointerPropertiesEXT host_props{};
     host_props.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
-    if (fn_get_host_ptr_props_(
-            device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host_ptr, &host_props) != VK_SUCCESS) {
+    if (fn_get_host_ptr_props_(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host_ptr,
+                               &host_props) != VK_SUCCESS) {
         return false;
     }
 
@@ -398,7 +386,8 @@ bool UmaMemoryManager::TryMapTier1HostPointer(uint64_t base_va, uint64_t size, T
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device_, out_reg.gpu_buffer, &req);
     const uint32_t type_mask = req.memoryTypeBits & host_props.memoryTypeBits;
-    const uint32_t mem_type = FindMemoryType(type_mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const uint32_t mem_type =
+        FindMemoryType(type_mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (mem_type == UINT32_MAX) {
         vkDestroyBuffer(device_, out_reg.gpu_buffer, nullptr);
         out_reg.gpu_buffer = VK_NULL_HANDLE;
@@ -461,12 +450,9 @@ bool UmaMemoryManager::MapTier2Shadow(uint64_t base_va, uint64_t size, TrackedRe
         }
     }
 
-    if (!CreateBuffer(
-            size,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            out_reg.staging_buffer,
-            out_reg.staging_memory)) {
+    if (!CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      out_reg.staging_buffer, out_reg.staging_memory)) {
         vkFreeMemory(device_, out_reg.gpu_memory, nullptr);
         vkDestroyBuffer(device_, out_reg.gpu_buffer, nullptr);
         out_reg.gpu_memory = VK_NULL_HANDLE;
@@ -610,10 +596,8 @@ bool UmaMemoryManager::EnsureRegionMapped(uint64_t any_va, UmaBufferBinding& out
         if (!ok) {
             return false;
         }
-        UmaRegionRegistry::Instance().BindVulkanBuffer(
-            reg.base_va,
-            reinterpret_cast<uint64_t>(reg.gpu_buffer),
-            reg.gpu_device_addr);
+        UmaRegionRegistry::Instance().BindVulkanBuffer(reg.base_va, reinterpret_cast<uint64_t>(reg.gpu_buffer),
+                                                       reg.gpu_device_addr);
         it = regions_.emplace(reg.base_va, reg).first;
     }
 
@@ -647,10 +631,8 @@ bool UmaMemoryManager::FlushDirtyUploads(VkCommandBuffer cmd) {
                 continue;
             }
             const uint64_t end = std::min(pr.offset + pr.size, reg.size);
-            std::memcpy(
-                static_cast<uint8_t*>(reg.staging_mapped) + pr.offset,
-                reinterpret_cast<const uint8_t*>(reg.base_va) + pr.offset,
-                end - pr.offset);
+            std::memcpy(static_cast<uint8_t*>(reg.staging_mapped) + pr.offset,
+                        reinterpret_cast<const uint8_t*>(reg.base_va) + pr.offset, end - pr.offset);
             copies.push_back(VkBufferCopy{pr.offset, pr.offset, end - pr.offset});
             upload_bytes_.fetch_add(end - pr.offset, std::memory_order_relaxed);
         }
@@ -676,10 +658,8 @@ bool UmaMemoryManager::FlushDirtyUploads(VkCommandBuffer cmd) {
                         }
                     } else if (in_run) {
                         const uint64_t run_end = std::min(static_cast<uint64_t>(page) * reg.host_page_size, reg.size);
-                        std::memcpy(
-                            static_cast<uint8_t*>(reg.staging_mapped) + run_start,
-                            reinterpret_cast<const uint8_t*>(reg.base_va) + run_start,
-                            run_end - run_start);
+                        std::memcpy(static_cast<uint8_t*>(reg.staging_mapped) + run_start,
+                                    reinterpret_cast<const uint8_t*>(reg.base_va) + run_start, run_end - run_start);
                         copies.push_back(VkBufferCopy{run_start, run_start, run_end - run_start});
                         upload_bytes_.fetch_add(run_end - run_start, std::memory_order_relaxed);
                         in_run = false;
@@ -688,32 +668,22 @@ bool UmaMemoryManager::FlushDirtyUploads(VkCommandBuffer cmd) {
             }
             if (in_run) {
                 const uint64_t run_end = reg.size;
-                std::memcpy(
-                    static_cast<uint8_t*>(reg.staging_mapped) + run_start,
-                    reinterpret_cast<const uint8_t*>(reg.base_va) + run_start,
-                    run_end - run_start);
+                std::memcpy(static_cast<uint8_t*>(reg.staging_mapped) + run_start,
+                            reinterpret_cast<const uint8_t*>(reg.base_va) + run_start, run_end - run_start);
                 copies.push_back(VkBufferCopy{run_start, run_start, run_end - run_start});
                 upload_bytes_.fetch_add(run_end - run_start, std::memory_order_relaxed);
             }
         }
 
         if (!copies.empty()) {
-            vkCmdCopyBuffer(cmd, reg.staging_buffer, reg.gpu_buffer, static_cast<uint32_t>(copies.size()), copies.data());
+            vkCmdCopyBuffer(cmd, reg.staging_buffer, reg.gpu_buffer, static_cast<uint32_t>(copies.size()),
+                            copies.data());
             VkMemoryBarrier barrier{};
             barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            vkCmdPipelineBarrier(
-                cmd,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                0,
-                1,
-                &barrier,
-                0,
-                nullptr,
-                0,
-                nullptr);
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+                                 &barrier, 0, nullptr, 0, nullptr);
             any_uploaded = true;
             flush_batches_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -763,7 +733,8 @@ bool UmaMemoryManager::ReadbackGpuToHost(uint64_t va, uint64_t size) {
     pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0,
+                         nullptr, 0, nullptr);
 
     const uint64_t offset = va - target->base_va;
     VkBufferCopy copy{offset, offset, size};
@@ -773,7 +744,8 @@ bool UmaMemoryManager::ReadbackGpuToHost(uint64_t va, uint64_t size) {
     post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     post.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &post, 0, nullptr, 0, nullptr);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &post, 0, nullptr, 0,
+                         nullptr);
 
     vkEndCommandBuffer(cmd);
 
@@ -800,10 +772,7 @@ bool UmaMemoryManager::ReadbackGpuToHost(uint64_t va, uint64_t size) {
     if (was_protected) {
         DisarmWriteProtect(*target);
     }
-    std::memcpy(
-        reinterpret_cast<uint8_t*>(va),
-        static_cast<const uint8_t*>(target->staging_mapped) + offset,
-        size);
+    std::memcpy(reinterpret_cast<uint8_t*>(va), static_cast<const uint8_t*>(target->staging_mapped) + offset, size);
     if (was_protected) {
         ArmWriteProtect(*target);
     }

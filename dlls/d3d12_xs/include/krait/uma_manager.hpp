@@ -43,22 +43,16 @@ struct UmaBufferBinding {
 };
 
 class UmaMemoryManager {
-public:
+  public:
     UmaMemoryManager() = default;
     ~UmaMemoryManager();
 
     UmaMemoryManager(const UmaMemoryManager&) = delete;
     UmaMemoryManager& operator=(const UmaMemoryManager&) = delete;
 
-    bool Initialize(
-        VkInstance instance,
-        VkPhysicalDevice phys_dev,
-        VkDevice device,
-        VkQueue queue,
-        uint32_t queue_family,
-        bool has_external_host_mem,
-        bool has_buffer_device_address,
-        uint64_t min_host_ptr_alignment);
+    bool Initialize(VkInstance instance, VkPhysicalDevice phys_dev, VkDevice device, VkQueue queue,
+                    uint32_t queue_family, bool has_external_host_mem, bool has_buffer_device_address,
+                    uint64_t min_host_ptr_alignment);
     void Shutdown();
 
     UmaTier ActiveTier() const { return active_tier_; }
@@ -73,7 +67,7 @@ public:
     static uint64_t SignalFaultCount();
     static void ResetSignalFaultCount();
 
-private:
+  private:
     struct TrackedRegion {
         uint64_t base_va = 0;
         uint64_t size = 0;
@@ -94,12 +88,8 @@ private:
     };
 
     uint32_t FindMemoryType(uint32_t type_filter, VkMemoryPropertyFlags props) const;
-    bool CreateBuffer(
-        uint64_t size,
-        VkBufferUsageFlags usage,
-        VkMemoryPropertyFlags props,
-        VkBuffer& out_buf,
-        VkDeviceMemory& out_mem) const;
+    bool CreateBuffer(uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, VkBuffer& out_buf,
+                      VkDeviceMemory& out_mem) const;
     bool TryMapTier1HostPointer(uint64_t base_va, uint64_t size, TrackedRegion& out_reg);
     bool MapTier2Shadow(uint64_t base_va, uint64_t size, TrackedRegion& out_reg);
     void ArmWriteProtect(TrackedRegion& reg);

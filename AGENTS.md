@@ -41,16 +41,21 @@ Krait is a GPL-3.0 Linux compatibility layer for Xbox Series X|S (Scarlett / Gam
 PE32+ cross-compilation uses the system LLVM toolchain (`/usr/bin/clang-22`, `/usr/bin/llvm-dlltool-22`, `/usr/bin/lld-link-22`). Host Rust builds use `cargo` and C/C++ builds use `cmake` + `ninja`.
 
 ```bash
+# Formatting & lint checks (mandatory before every commit)
+bash scripts/check_format.sh          # use --fix to auto-format Rust and C/C++
+cargo clippy --workspace --all-targets -- -D warnings
+
 # Rust workspace
 cargo build --workspace
 cargo test --workspace
 
-# CMake + CTest
+# CMake + CTest (host Vulkan and headless Mesa lavapipe)
 cmake -B build -G Ninja \
   -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
   -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
 cmake --build build
 ctest --test-dir build --output-on-failure
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ctest --test-dir build --output-on-failure
 
 # Clean-room & comment hygiene check
 bash scripts/check_hygiene.sh
@@ -69,6 +74,6 @@ bash scripts/check_hygiene.sh
 - Commit one clean, self-contained unit of work per completed phase.
 - Write clear Conventional Commits (`type(scope): concise imperative summary`, no trailing period), followed by a blank line and a concise, informative body summarizing what changed, key technical decisions, and verification.
 - Enforce a **110-character maximum line length** on every line of every commit message (subject and body), validated automatically by `.githooks/commit-msg` via `bash scripts/check_hygiene.sh --commit-msg <file>`.
-- Enable repository hooks (`git config core.hooksPath .githooks`) so `pre-commit` and `commit-msg` privacy, hygiene, and commit-message checks run automatically on every commit.
-- Every commit must build cleanly, pass all Rust and CTest checks, and pass `bash scripts/check_hygiene.sh` with zero privacy or local-path exposure.
+- Enable repository hooks (`git config core.hooksPath .githooks`) so `pre-commit` and `commit-msg` automatically run hygiene, formatting, Clippy, Rust tests, CMake/CTest, and commit-message checks on every commit.
+- Every commit **must** pass `bash scripts/check_hygiene.sh`, `bash scripts/check_format.sh`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and CMake/CTest (matching CI, including headless `lavapipe`) with zero warnings and zero privacy or local-path exposure.
 - Keep `target/` and `build/` out of git (covered by `.gitignore`).

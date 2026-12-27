@@ -48,7 +48,9 @@ std::string FormatCrashReport(const CrashContext& ctx) {
     std::ostringstream ss;
     ss << "=== Krait Crash Report ===\n";
     ss << "signal=" << ctx.signal_number << " ("
-       << (ctx.signal_number == SIGSEGV ? "SIGSEGV" : ctx.signal_number == SIGBUS ? "SIGBUS" : "OTHER")
+       << (ctx.signal_number == SIGSEGV  ? "SIGSEGV"
+           : ctx.signal_number == SIGBUS ? "SIGBUS"
+                                         : "OTHER")
        << ")\n";
     ss << std::hex;
     ss << "rip=0x" << ctx.instruction_ptr << "\n";
@@ -57,12 +59,8 @@ std::string FormatCrashReport(const CrashContext& ctx) {
 
     const auto region = UmaRegionRegistry::Instance().Lookup(ctx.fault_va);
     if (region) {
-        ss << std::hex
-           << "uma_region=base:0x" << region->base_va
-           << " size:0x" << region->size
-           << " protect:0x" << region->win_protect
-           << " flags:0x" << region->flags
-           << std::dec << "\n";
+        ss << std::hex << "uma_region=base:0x" << region->base_va << " size:0x" << region->size << " protect:0x"
+           << region->win_protect << " flags:0x" << region->flags << std::dec << "\n";
     } else {
         ss << "uma_region=none\n";
     }

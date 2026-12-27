@@ -27,9 +27,12 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("kernelx.dll", "XMemVirtualQuery", reinterpret_cast<void*>(&XMemVirtualQuery));
     symbols.RegisterNamed("kernelx.dll", "XMemAlloc", reinterpret_cast<void*>(&XMemAlloc));
     symbols.RegisterNamed("kernelx.dll", "XMemFree", reinterpret_cast<void*>(&XMemFree));
-    symbols.RegisterNamed("kernelx.dll", "KraitSetThreadAffinityMask", reinterpret_cast<void*>(&KraitSetThreadAffinityMask));
-    symbols.RegisterNamed("kernelx.dll", "KraitQueryPerformanceCounter", reinterpret_cast<void*>(&KraitQueryPerformanceCounter));
-    symbols.RegisterNamed("kernelx.dll", "KraitQueryPerformanceFrequency", reinterpret_cast<void*>(&KraitQueryPerformanceFrequency));
+    symbols.RegisterNamed("kernelx.dll", "KraitSetThreadAffinityMask",
+                          reinterpret_cast<void*>(&KraitSetThreadAffinityMask));
+    symbols.RegisterNamed("kernelx.dll", "KraitQueryPerformanceCounter",
+                          reinterpret_cast<void*>(&KraitQueryPerformanceCounter));
+    symbols.RegisterNamed("kernelx.dll", "KraitQueryPerformanceFrequency",
+                          reinterpret_cast<void*>(&KraitQueryPerformanceFrequency));
     symbols.RegisterNamed("kernelx.dll", "KraitSleep", reinterpret_cast<void*>(&KraitSleep));
     symbols.RegisterNamed("kernelx.dll", "KraitTestReport", reinterpret_cast<void*>(&KraitTestReport));
     symbols.RegisterOrdinal("kernelx.dll", 42, reinterpret_cast<void*>(&KraitOrdinalPing));
@@ -49,11 +52,14 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("pixevt.dll", "PIXEndEvent", reinterpret_cast<void*>(&PIXEndEvent));
     symbols.RegisterNamed("pixevt.dll", "PIXSetMarker", reinterpret_cast<void*>(&PIXSetMarker));
 
-    symbols.RegisterNamed("xgameruntime.dll", "XGameRuntimeInitialize", reinterpret_cast<void*>(&XGameRuntimeInitialize));
-    symbols.RegisterNamed("xgameruntime.dll", "XGameRuntimeUninitialize", reinterpret_cast<void*>(&XGameRuntimeUninitialize));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameRuntimeInitialize",
+                          reinterpret_cast<void*>(&XGameRuntimeInitialize));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameRuntimeUninitialize",
+                          reinterpret_cast<void*>(&XGameRuntimeUninitialize));
     symbols.RegisterNamed("xgameruntime.dll", "XTaskQueueCreate", reinterpret_cast<void*>(&XTaskQueueCreate));
     symbols.RegisterNamed("xgameruntime.dll", "XTaskQueueCloseHandle", reinterpret_cast<void*>(&XTaskQueueCloseHandle));
-    symbols.RegisterNamed("xgameruntime.dll", "XTaskQueueSubmitCallback", reinterpret_cast<void*>(&XTaskQueueSubmitCallback));
+    symbols.RegisterNamed("xgameruntime.dll", "XTaskQueueSubmitCallback",
+                          reinterpret_cast<void*>(&XTaskQueueSubmitCallback));
     symbols.RegisterNamed("xgameruntime.dll", "XTaskQueueDispatch", reinterpret_cast<void*>(&XTaskQueueDispatch));
     symbols.RegisterNamed("xgameruntime.dll", "XAsyncGetStatus", reinterpret_cast<void*>(&XAsyncGetStatus));
     symbols.RegisterNamed("xgameruntime.dll", "XUserAddAsync", reinterpret_cast<void*>(&XUserAddAsync));
@@ -62,22 +68,32 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("xgameruntime.dll", "XUserGetGamertag", reinterpret_cast<void*>(&XUserGetGamertag));
     symbols.RegisterNamed("xgameruntime.dll", "XUserGetState", reinterpret_cast<void*>(&XUserGetState));
     symbols.RegisterNamed("xgameruntime.dll", "XUserCloseHandle", reinterpret_cast<void*>(&XUserCloseHandle));
-    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveInitializeProvider", reinterpret_cast<void*>(&XGameSaveInitializeProvider));
-    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCloseProvider", reinterpret_cast<void*>(&XGameSaveCloseProvider));
-    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCreateContainer", reinterpret_cast<void*>(&XGameSaveCreateContainer));
-    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCloseContainer", reinterpret_cast<void*>(&XGameSaveCloseContainer));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveInitializeProvider",
+                          reinterpret_cast<void*>(&XGameSaveInitializeProvider));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCloseProvider",
+                          reinterpret_cast<void*>(&XGameSaveCloseProvider));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCreateContainer",
+                          reinterpret_cast<void*>(&XGameSaveCreateContainer));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCloseContainer",
+                          reinterpret_cast<void*>(&XGameSaveCloseContainer));
     symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCreateUpdate", reinterpret_cast<void*>(&XGameSaveCreateUpdate));
-    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveSubmitBlobWrite", reinterpret_cast<void*>(&XGameSaveSubmitBlobWrite));
-    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveSubmitBlobDelete", reinterpret_cast<void*>(&XGameSaveSubmitBlobDelete));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveSubmitBlobWrite",
+                          reinterpret_cast<void*>(&XGameSaveSubmitBlobWrite));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveSubmitBlobDelete",
+                          reinterpret_cast<void*>(&XGameSaveSubmitBlobDelete));
     symbols.RegisterNamed("xgameruntime.dll", "XGameSaveSubmitUpdate", reinterpret_cast<void*>(&XGameSaveSubmitUpdate));
     symbols.RegisterNamed("xgameruntime.dll", "XGameSaveCloseUpdate", reinterpret_cast<void*>(&XGameSaveCloseUpdate));
     symbols.RegisterNamed("xgameruntime.dll", "XGameSaveReadBlobData", reinterpret_cast<void*>(&XGameSaveReadBlobData));
-    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveGetRemainingQuota", reinterpret_cast<void*>(&XGameSaveGetRemainingQuota));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveGetRemainingQuota",
+                          reinterpret_cast<void*>(&XGameSaveGetRemainingQuota));
     symbols.RegisterNamed("xgameruntime.dll", "XStoreCreateContext", reinterpret_cast<void*>(&XStoreCreateContext));
     symbols.RegisterNamed("xgameruntime.dll", "XStoreCloseContext", reinterpret_cast<void*>(&XStoreCloseContext));
-    symbols.RegisterNamed("xgameruntime.dll", "XStoreQueryGameLicenseAsync", reinterpret_cast<void*>(&XStoreQueryGameLicenseAsync));
-    symbols.RegisterNamed("xgameruntime.dll", "XStoreQueryGameLicenseResult", reinterpret_cast<void*>(&XStoreQueryGameLicenseResult));
-    symbols.RegisterNamed("xgameruntime.dll", "XNetworkingGetConnectivityHint", reinterpret_cast<void*>(&XNetworkingGetConnectivityHint));
+    symbols.RegisterNamed("xgameruntime.dll", "XStoreQueryGameLicenseAsync",
+                          reinterpret_cast<void*>(&XStoreQueryGameLicenseAsync));
+    symbols.RegisterNamed("xgameruntime.dll", "XStoreQueryGameLicenseResult",
+                          reinterpret_cast<void*>(&XStoreQueryGameLicenseResult));
+    symbols.RegisterNamed("xgameruntime.dll", "XNetworkingGetConnectivityHint",
+                          reinterpret_cast<void*>(&XNetworkingGetConnectivityHint));
 
     symbols.RegisterNamed("XCurl.dll", "KraitCurlGlobalInit", reinterpret_cast<void*>(&KraitCurlGlobalInit));
     symbols.RegisterNamed("XCurl.dll", "KraitCurlGlobalCleanup", reinterpret_cast<void*>(&KraitCurlGlobalCleanup));
@@ -91,75 +107,103 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
 
     symbols.RegisterNamed("gameinput.dll", "GameInputCreate", reinterpret_cast<void*>(&GameInputCreate));
     symbols.RegisterNamed("gameinput.dll", "GameInputRelease", reinterpret_cast<void*>(&GameInputRelease));
-    symbols.RegisterNamed("gameinput.dll", "GameInputGetCurrentGamepadReading", reinterpret_cast<void*>(&GameInputGetCurrentGamepadReading));
-    symbols.RegisterNamed("gameinput.dll", "GameInputSetRumbleState", reinterpret_cast<void*>(&GameInputSetRumbleState));
-    symbols.RegisterNamed("gameinput.dll", "GameInputRegisterDeviceCallback", reinterpret_cast<void*>(&GameInputRegisterDeviceCallback));
-    symbols.RegisterNamed("gameinput.dll", "GameInputUnregisterDeviceCallback", reinterpret_cast<void*>(&GameInputUnregisterDeviceCallback));
-    symbols.RegisterNamed("gameinput.dll", "GameInputEnumerateEvdevDevices", reinterpret_cast<void*>(&GameInputEnumerateEvdevDevices));
+    symbols.RegisterNamed("gameinput.dll", "GameInputGetCurrentGamepadReading",
+                          reinterpret_cast<void*>(&GameInputGetCurrentGamepadReading));
+    symbols.RegisterNamed("gameinput.dll", "GameInputSetRumbleState",
+                          reinterpret_cast<void*>(&GameInputSetRumbleState));
+    symbols.RegisterNamed("gameinput.dll", "GameInputRegisterDeviceCallback",
+                          reinterpret_cast<void*>(&GameInputRegisterDeviceCallback));
+    symbols.RegisterNamed("gameinput.dll", "GameInputUnregisterDeviceCallback",
+                          reinterpret_cast<void*>(&GameInputUnregisterDeviceCallback));
+    symbols.RegisterNamed("gameinput.dll", "GameInputEnumerateEvdevDevices",
+                          reinterpret_cast<void*>(&GameInputEnumerateEvdevDevices));
 
     symbols.RegisterNamed("xg_xs.dll", "XGGetFormatInfo", reinterpret_cast<void*>(&XGGetFormatInfo));
-    symbols.RegisterNamed("xg_xs.dll", "XGCreateTexture2DComputer", reinterpret_cast<void*>(&XGCreateTexture2DComputer));
+    symbols.RegisterNamed("xg_xs.dll", "XGCreateTexture2DComputer",
+                          reinterpret_cast<void*>(&XGCreateTexture2DComputer));
     symbols.RegisterNamed("xg_xs.dll", "XGReleaseTextureComputer", reinterpret_cast<void*>(&XGReleaseTextureComputer));
     symbols.RegisterNamed("xg_xs.dll", "XGSuggestSwizzleMode", reinterpret_cast<void*>(&XGSuggestSwizzleMode));
     symbols.RegisterNamed("xg_xs.dll", "XGComputeTexture2DLayout", reinterpret_cast<void*>(&XGComputeTexture2DLayout));
-    symbols.RegisterNamed("xg_xs.dll", "XGCopyTexture2DLinearToTiled", reinterpret_cast<void*>(&XGCopyTexture2DLinearToTiled));
-    symbols.RegisterNamed("xg_xs.dll", "XGCopyTexture2DTiledToLinear", reinterpret_cast<void*>(&XGCopyTexture2DTiledToLinear));
+    symbols.RegisterNamed("xg_xs.dll", "XGCopyTexture2DLinearToTiled",
+                          reinterpret_cast<void*>(&XGCopyTexture2DLinearToTiled));
+    symbols.RegisterNamed("xg_xs.dll", "XGCopyTexture2DTiledToLinear",
+                          reinterpret_cast<void*>(&XGCopyTexture2DTiledToLinear));
 
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XboxCreateDevice", reinterpret_cast<void*>(&D3D12XboxCreateDevice));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XQueryInterface", reinterpret_cast<void*>(&D3D12XQueryInterface));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XAddRef", reinterpret_cast<void*>(&D3D12XAddRef));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XRelease", reinterpret_cast<void*>(&D3D12XRelease));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XGetCaps", reinterpret_cast<void*>(&D3D12XGetCaps));
-    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XConfigureVirtualMemory", reinterpret_cast<void*>(&D3D12XConfigureVirtualMemory));
-    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreatePlacedResource", reinterpret_cast<void*>(&D3D12XCreatePlacedResource));
-    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateCommandQueue", reinterpret_cast<void*>(&D3D12XCreateCommandQueue));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XConfigureVirtualMemory",
+                          reinterpret_cast<void*>(&D3D12XConfigureVirtualMemory));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreatePlacedResource",
+                          reinterpret_cast<void*>(&D3D12XCreatePlacedResource));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateCommandQueue",
+                          reinterpret_cast<void*>(&D3D12XCreateCommandQueue));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateCommandList", reinterpret_cast<void*>(&D3D12XCreateCommandList));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateFence", reinterpret_cast<void*>(&D3D12XCreateFence));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XResetCommandList", reinterpret_cast<void*>(&D3D12XResetCommandList));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCloseCommandList", reinterpret_cast<void*>(&D3D12XCloseCommandList));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XClearRenderTarget", reinterpret_cast<void*>(&D3D12XClearRenderTarget));
-    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XUploadTiledTexture", reinterpret_cast<void*>(&D3D12XUploadTiledTexture));
-    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XWriteBufferImmediate", reinterpret_cast<void*>(&D3D12XWriteBufferImmediate));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XUploadTiledTexture",
+                          reinterpret_cast<void*>(&D3D12XUploadTiledTexture));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XWriteBufferImmediate",
+                          reinterpret_cast<void*>(&D3D12XWriteBufferImmediate));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCopyBuffer", reinterpret_cast<void*>(&D3D12XCopyBuffer));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XFlushCpuCache", reinterpret_cast<void*>(&D3D12XFlushCpuCache));
-    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XInsertWaitUntilIdle", reinterpret_cast<void*>(&D3D12XInsertWaitUntilIdle));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XInsertWaitUntilIdle",
+                          reinterpret_cast<void*>(&D3D12XInsertWaitUntilIdle));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XKickOff", reinterpret_cast<void*>(&D3D12XKickOff));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XSuspend", reinterpret_cast<void*>(&D3D12XSuspend));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XResume", reinterpret_cast<void*>(&D3D12XResume));
-    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XExecuteCommandLists", reinterpret_cast<void*>(&D3D12XExecuteCommandLists));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XExecuteCommandLists",
+                          reinterpret_cast<void*>(&D3D12XExecuteCommandLists));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XSignalFence", reinterpret_cast<void*>(&D3D12XSignalFence));
-    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XGetFenceCompletedValue", reinterpret_cast<void*>(&D3D12XGetFenceCompletedValue));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XGetFenceCompletedValue",
+                          reinterpret_cast<void*>(&D3D12XGetFenceCompletedValue));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XWaitForFence", reinterpret_cast<void*>(&D3D12XWaitForFence));
-    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XRegisterFrameEvents", reinterpret_cast<void*>(&D3D12XRegisterFrameEvents));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XRegisterFrameEvents",
+                          reinterpret_cast<void*>(&D3D12XRegisterFrameEvents));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XWaitFrameEvent", reinterpret_cast<void*>(&D3D12XWaitFrameEvent));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XPresentX", reinterpret_cast<void*>(&D3D12XPresentX));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XGetRuntimeStats", reinterpret_cast<void*>(&D3D12XGetRuntimeStats));
 
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageGetFactory", reinterpret_cast<void*>(&DStorageGetFactory));
-    symbols.RegisterNamed("dstorage_xs.dll", "DStorageReleaseFactory", reinterpret_cast<void*>(&DStorageReleaseFactory));
-    symbols.RegisterNamed("dstorage_xs.dll", "DStorageSetStagingBufferSize", reinterpret_cast<void*>(&DStorageSetStagingBufferSize));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageReleaseFactory",
+                          reinterpret_cast<void*>(&DStorageReleaseFactory));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageSetStagingBufferSize",
+                          reinterpret_cast<void*>(&DStorageSetStagingBufferSize));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageOpenFile", reinterpret_cast<void*>(&DStorageOpenFile));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageCloseFile", reinterpret_cast<void*>(&DStorageCloseFile));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageCreateQueue", reinterpret_cast<void*>(&DStorageCreateQueue));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageReleaseQueue", reinterpret_cast<void*>(&DStorageReleaseQueue));
-    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCreateStatusArray", reinterpret_cast<void*>(&DStorageCreateStatusArray));
-    symbols.RegisterNamed("dstorage_xs.dll", "DStorageReleaseStatusArray", reinterpret_cast<void*>(&DStorageReleaseStatusArray));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCreateStatusArray",
+                          reinterpret_cast<void*>(&DStorageCreateStatusArray));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageReleaseStatusArray",
+                          reinterpret_cast<void*>(&DStorageReleaseStatusArray));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageIsComplete", reinterpret_cast<void*>(&DStorageIsComplete));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageGetHResult", reinterpret_cast<void*>(&DStorageGetHResult));
-    symbols.RegisterNamed("dstorage_xs.dll", "DStorageEnqueueRequest", reinterpret_cast<void*>(&DStorageEnqueueRequest));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageEnqueueRequest",
+                          reinterpret_cast<void*>(&DStorageEnqueueRequest));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageEnqueueStatus", reinterpret_cast<void*>(&DStorageEnqueueStatus));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageEnqueueSignal", reinterpret_cast<void*>(&DStorageEnqueueSignal));
-    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCancelRequestsWithTag", reinterpret_cast<void*>(&DStorageCancelRequestsWithTag));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCancelRequestsWithTag",
+                          reinterpret_cast<void*>(&DStorageCancelRequestsWithTag));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageSubmit", reinterpret_cast<void*>(&DStorageSubmit));
-    symbols.RegisterNamed("dstorage_xs.dll", "DStorageRetrieveErrorRecord", reinterpret_cast<void*>(&DStorageRetrieveErrorRecord));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageRetrieveErrorRecord",
+                          reinterpret_cast<void*>(&DStorageRetrieveErrorRecord));
 
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2Create", reinterpret_cast<void*>(&XAudio2Create));
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2Release", reinterpret_cast<void*>(&XAudio2Release));
-    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2CreateMasteringVoice", reinterpret_cast<void*>(&XAudio2CreateMasteringVoice));
-    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2CreateSubmixVoice", reinterpret_cast<void*>(&XAudio2CreateSubmixVoice));
-    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2CreateSourceVoice", reinterpret_cast<void*>(&XAudio2CreateSourceVoice));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2CreateMasteringVoice",
+                          reinterpret_cast<void*>(&XAudio2CreateMasteringVoice));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2CreateSubmixVoice",
+                          reinterpret_cast<void*>(&XAudio2CreateSubmixVoice));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2CreateSourceVoice",
+                          reinterpret_cast<void*>(&XAudio2CreateSourceVoice));
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2DestroyVoice", reinterpret_cast<void*>(&XAudio2DestroyVoice));
-    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2SubmitSourceBuffer", reinterpret_cast<void*>(&XAudio2SubmitSourceBuffer));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2SubmitSourceBuffer",
+                          reinterpret_cast<void*>(&XAudio2SubmitSourceBuffer));
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2StartVoice", reinterpret_cast<void*>(&XAudio2StartVoice));
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2StopVoice", reinterpret_cast<void*>(&XAudio2StopVoice));
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2SetVoiceVolume", reinterpret_cast<void*>(&XAudio2SetVoiceVolume));
@@ -191,10 +235,9 @@ int main(int argc, char** argv) {
         krait::PeLoader::WriteImportReport(image, report_path);
     }
 
-    krait::KraitLogger::Instance().Log(
-        krait::LogChannel::Loader,
-        krait::LogLevel::Info,
-        std::string("executing PE32+ image subsystem=") + std::to_string(image.subsystem));
+    krait::KraitLogger::Instance().Log(krait::LogChannel::Loader, krait::LogLevel::Info,
+                                       std::string("executing PE32+ image subsystem=") +
+                                           std::to_string(image.subsystem));
 
     const int32_t rc = krait::PeLoader::Execute(image);
     return rc;

@@ -34,22 +34,14 @@ bool XboxOpusDecoder::Initialize(uint32_t sample_rate, uint32_t channels) {
     return true;
 }
 
-bool XboxOpusDecoder::DecodeSinglePacket(
-    const uint8_t* data,
-    size_t size,
-    int frame_size,
-    std::vector<float>& out_interleaved) {
+bool XboxOpusDecoder::DecodeSinglePacket(const uint8_t* data, size_t size, int frame_size,
+                                         std::vector<float>& out_interleaved) {
     if (!decoder_ || !data || size == 0 || frame_size <= 0) {
         return false;
     }
     out_interleaved.resize(static_cast<size_t>(frame_size) * channels_);
-    const int decoded = opus_decode_float(
-        static_cast<OpusDecoder*>(decoder_),
-        data,
-        static_cast<opus_int32>(size),
-        out_interleaved.data(),
-        frame_size,
-        0);
+    const int decoded = opus_decode_float(static_cast<OpusDecoder*>(decoder_), data, static_cast<opus_int32>(size),
+                                          out_interleaved.data(), frame_size, 0);
     if (decoded < 0) {
         out_interleaved.clear();
         return false;

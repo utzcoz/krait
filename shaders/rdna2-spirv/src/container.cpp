@@ -41,24 +41,31 @@ size_t ShaderCacheKeyHash::operator()(const ShaderCacheKey& k) const noexcept {
 
 const char* ShaderStageName(ShaderStage stage) {
     switch (stage) {
-        case ShaderStage::Vertex: return "vs";
-        case ShaderStage::Hull: return "hs";
-        case ShaderStage::Domain: return "ds";
-        case ShaderStage::Geometry: return "gs";
-        case ShaderStage::Pixel: return "ps";
-        case ShaderStage::Compute: return "cs";
-        case ShaderStage::Amplification: return "as";
-        case ShaderStage::Mesh: return "ms";
-        case ShaderStage::RayTracing: return "rt";
+    case ShaderStage::Vertex:
+        return "vs";
+    case ShaderStage::Hull:
+        return "hs";
+    case ShaderStage::Domain:
+        return "ds";
+    case ShaderStage::Geometry:
+        return "gs";
+    case ShaderStage::Pixel:
+        return "ps";
+    case ShaderStage::Compute:
+        return "cs";
+    case ShaderStage::Amplification:
+        return "as";
+    case ShaderStage::Mesh:
+        return "ms";
+    case ShaderStage::RayTracing:
+        return "rt";
     }
     return "unknown";
 }
 
 bool IsXboxMetadataChunk(const char fourcc[4]) {
-    return std::memcmp(fourcc, "XBOX", 4) == 0 ||
-           std::memcmp(fourcc, "XSGD", 4) == 0 ||
-           std::memcmp(fourcc, "RDNA", 4) == 0 ||
-           std::memcmp(fourcc, "SODB", 4) == 0;
+    return std::memcmp(fourcc, "XBOX", 4) == 0 || std::memcmp(fourcc, "XSGD", 4) == 0 ||
+           std::memcmp(fourcc, "RDNA", 4) == 0 || std::memcmp(fourcc, "SODB", 4) == 0;
 }
 
 std::vector<uint8_t> SerializeDxbcContainer(const std::vector<std::pair<std::string, std::vector<uint8_t>>>& chunks) {
@@ -142,13 +149,9 @@ bool StripXboxDxbcChunks(const uint8_t* data, size_t size, ParsedShaderContainer
     return true;
 }
 
-std::vector<uint8_t> SerializeKrshContainer(
-    ShaderStage stage,
-    uint32_t wave_size,
-    uint32_t user_sgpr_count,
-    const uint32_t workgroup_size[3],
-    const std::vector<uint8_t>& root_sig,
-    const std::vector<uint8_t>& isa_bytes) {
+std::vector<uint8_t> SerializeKrshContainer(ShaderStage stage, uint32_t wave_size, uint32_t user_sgpr_count,
+                                            const uint32_t workgroup_size[3], const std::vector<uint8_t>& root_sig,
+                                            const std::vector<uint8_t>& isa_bytes) {
     std::vector<uint8_t> out;
     out.reserve(36 + root_sig.size() + isa_bytes.size());
     out.insert(out.end(), {'K', 'R', 'S', 'H'});
@@ -258,7 +261,8 @@ bool ParseShaderContainer(const uint8_t* data, size_t size, ParsedShaderContaine
     if (std::memcmp(data, "SODB", 4) == 0) {
         std::vector<ParsedShaderContainer> entries;
         if (!ParseSodbBundle(data, size, entries, error) || entries.empty()) {
-            if (error.empty()) error = "empty SODB bundle";
+            if (error.empty())
+                error = "empty SODB bundle";
             return false;
         }
         out = std::move(entries[0]);
@@ -268,12 +272,8 @@ bool ParseShaderContainer(const uint8_t* data, size_t size, ParsedShaderContaine
     return false;
 }
 
-ShaderCacheKey ComputeShaderCacheKey(
-    const std::vector<uint8_t>& isa_bytes,
-    const std::vector<uint8_t>& root_sig_bytes,
-    ShaderStage stage,
-    uint32_t recompiler_version,
-    uint32_t backend_flags) {
+ShaderCacheKey ComputeShaderCacheKey(const std::vector<uint8_t>& isa_bytes, const std::vector<uint8_t>& root_sig_bytes,
+                                     ShaderStage stage, uint32_t recompiler_version, uint32_t backend_flags) {
     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
     EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
     const uint32_t stage_u32 = static_cast<uint32_t>(stage);

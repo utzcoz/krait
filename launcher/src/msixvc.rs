@@ -60,7 +60,8 @@ pub fn parse_xvd_header_bytes(buf: &[u8]) -> Result<XvdHeaderInfo, String> {
 }
 
 pub fn inspect_package_file(path: &Path) -> Result<XvdHeaderInfo, String> {
-    let mut file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut file =
+        File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let mut buf = vec![0u8; XVD_HEADER_OFFSET + 0x100];
     let n = file
         .read(&mut buf)

@@ -35,7 +35,11 @@ impl RunnerPreset {
     }
 }
 
-pub fn install_heroic_tool(dest_root: &Path, krait_run_bin: &Path, preset: &RunnerPreset) -> io::Result<PathBuf> {
+pub fn install_heroic_tool(
+    dest_root: &Path,
+    krait_run_bin: &Path,
+    preset: &RunnerPreset,
+) -> io::Result<PathBuf> {
     let tool_dir = dest_root.join("Proton-Krait");
     fs::create_dir_all(&tool_dir)?;
 
@@ -67,7 +71,11 @@ pub fn install_heroic_tool(dest_root: &Path, krait_run_bin: &Path, preset: &Runn
     Ok(tool_dir)
 }
 
-pub fn install_lutris_runner(dest_root: &Path, krait_run_bin: &Path, preset: &RunnerPreset) -> io::Result<PathBuf> {
+pub fn install_lutris_runner(
+    dest_root: &Path,
+    krait_run_bin: &Path,
+    preset: &RunnerPreset,
+) -> io::Result<PathBuf> {
     let runner_dir = dest_root.join("krait");
     fs::create_dir_all(&runner_dir)?;
     let yml = format!(
@@ -98,13 +106,23 @@ mod tests {
             hdr: true,
             mangohud: true,
         };
-        let heroic = install_heroic_tool(&root.join("heroic"), Path::new("/usr/local/bin/krait-run"), &preset).unwrap();
+        let heroic = install_heroic_tool(
+            &root.join("heroic"),
+            Path::new("/usr/local/bin/krait-run"),
+            &preset,
+        )
+        .unwrap();
         let json = fs::read_to_string(heroic.join("heroic_tool.json")).unwrap();
         assert!(json.contains("Proton-Krait") && json.contains("\"hdr\": true"));
         let script = fs::read_to_string(heroic.join("krait-heroic")).unwrap();
         assert!(script.contains("MANGOHUD=1") && script.contains("gamescope --hdr-enabled"));
 
-        let lutris = install_lutris_runner(&root.join("lutris"), Path::new("/usr/local/bin/krait-run"), &preset).unwrap();
+        let lutris = install_lutris_runner(
+            &root.join("lutris"),
+            Path::new("/usr/local/bin/krait-run"),
+            &preset,
+        )
+        .unwrap();
         let yml = fs::read_to_string(lutris.join("krait.yml")).unwrap();
         assert!(yml.contains("runner: krait") && yml.contains("mangohud: true"));
         let _ = fs::remove_dir_all(&root);

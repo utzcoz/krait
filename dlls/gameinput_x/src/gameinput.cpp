@@ -149,10 +149,8 @@ KRAIT_MS_ABI void GameInputRelease(KraitGameInputHandle input) {
     delete static_cast<GameInputObj*>(input);
 }
 
-KRAIT_MS_ABI int32_t GameInputGetCurrentGamepadReading(
-    KraitGameInputHandle input,
-    uint32_t device_id,
-    KraitGamepadState* out_state) {
+KRAIT_MS_ABI int32_t GameInputGetCurrentGamepadReading(KraitGameInputHandle input, uint32_t device_id,
+                                                       KraitGamepadState* out_state) {
     if (!input || !out_state) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -165,10 +163,8 @@ KRAIT_MS_ABI int32_t GameInputGetCurrentGamepadReading(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t GameInputSetRumbleState(
-    KraitGameInputHandle input,
-    uint32_t device_id,
-    const KraitRumbleParams* params) {
+KRAIT_MS_ABI int32_t GameInputSetRumbleState(KraitGameInputHandle input, uint32_t device_id,
+                                             const KraitRumbleParams* params) {
     if (!input || !params) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -186,11 +182,8 @@ KRAIT_MS_ABI int32_t GameInputSetRumbleState(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t GameInputRegisterDeviceCallback(
-    KraitGameInputHandle input,
-    void* context,
-    KraitDeviceStatusCallback callback,
-    uint64_t* out_token) {
+KRAIT_MS_ABI int32_t GameInputRegisterDeviceCallback(KraitGameInputHandle input, void* context,
+                                                     KraitDeviceStatusCallback callback, uint64_t* out_token) {
     if (!input || !callback || !out_token) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -204,11 +197,9 @@ KRAIT_MS_ABI int32_t GameInputRegisterDeviceCallback(
 KRAIT_MS_ABI void GameInputUnregisterDeviceCallback(KraitGameInputHandle input, uint64_t token) {
     (void)input;
     std::lock_guard lock(g_input_mutex);
-    g_callbacks.erase(
-        std::remove_if(g_callbacks.begin(), g_callbacks.end(), [token](const CallbackEntry& e) {
-            return e.token == token;
-        }),
-        g_callbacks.end());
+    g_callbacks.erase(std::remove_if(g_callbacks.begin(), g_callbacks.end(),
+                                     [token](const CallbackEntry& e) { return e.token == token; }),
+                      g_callbacks.end());
 }
 
 KRAIT_MS_ABI uint32_t GameInputEnumerateEvdevDevices(void) {

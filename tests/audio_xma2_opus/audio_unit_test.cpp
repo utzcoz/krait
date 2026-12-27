@@ -82,7 +82,8 @@ int main() {
         }
         if (noise > 0.0) {
             const double snr = 10.0 * std::log10(sig / noise);
-            if (snr > best_snr) best_snr = snr;
+            if (snr > best_snr)
+                best_snr = snr;
         }
     }
     assert(best_snr > 30.0);
@@ -111,7 +112,8 @@ int main() {
     extradata[0] = 1; /* num_streams = 1 (little-endian uint16_t) */
     extradata[1] = 0;
     KraitXAudio2VoiceHandle xma_voice = nullptr;
-    assert(XAudio2CreateSourceVoice(engine, &xma_fmt, extradata.data(), static_cast<uint32_t>(extradata.size()), &xma_voice) == KRAIT_STATUS_SUCCESS);
+    assert(XAudio2CreateSourceVoice(engine, &xma_fmt, extradata.data(), static_cast<uint32_t>(extradata.size()),
+                                    &xma_voice) == KRAIT_STATUS_SUCCESS);
     XAudio2DestroyVoice(xma_voice);
     std::cout << "[OK] WAVE_FORMAT_XMA2 (0x0166) libavcodec decoder initialized cleanly\n";
 

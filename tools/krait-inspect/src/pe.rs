@@ -155,11 +155,13 @@ fn parse_imports(
         return Ok(Vec::new());
     }
     let Some(mut desc_off) = rva_to_offset(sections, dir_rva, header_size) else {
-        return Err(PeError(format!("invalid import directory RVA 0x{dir_rva:x}")));
+        return Err(PeError(format!(
+            "invalid import directory RVA 0x{dir_rva:x}"
+        )));
     };
 
     let mut imports = Vec::new();
-    let max_descs = (dir_size as usize / 20).max(1).min(4096);
+    let max_descs = (dir_size as usize / 20).clamp(1, 4096);
     for _ in 0..max_descs {
         if desc_off + 20 > data.len() {
             break;
@@ -199,18 +201,15 @@ fn parse_imports(
                 if val == 0 {
                     break;
                 }
-                let ordinal_flag = if is_pe32_plus {
-                    1u64 << 63
-                } else {
-                    1u64 << 31
-                };
+                let ordinal_flag = if is_pe32_plus { 1u64 << 63 } else { 1u64 << 31 };
                 if (val & ordinal_flag) != 0 {
                     symbols.push(ImportSymbol::Ordinal((val & 0xFFFF) as u16));
                 } else {
                     let ibn_rva = (val & 0x7FFF_FFFF) as u32;
-                    let ibn_off = rva_to_offset(sections, ibn_rva, header_size).ok_or_else(|| {
-                        PeError(format!("invalid import-by-name RVA 0x{ibn_rva:x}"))
-                    })?;
+                    let ibn_off =
+                        rva_to_offset(sections, ibn_rva, header_size).ok_or_else(|| {
+                            PeError(format!("invalid import-by-name RVA 0x{ibn_rva:x}"))
+                        })?;
                     let hint = read_u16(data, ibn_off)?;
                     let name = read_cstr(data, ibn_off + 2)?;
                     symbols.push(ImportSymbol::Named { hint, name });
@@ -238,7 +237,9 @@ fn parse_exports(
         return Ok(Vec::new());
     }
     let Some(off) = rva_to_offset(sections, dir_rva, header_size) else {
-        return Err(PeError(format!("invalid export directory RVA 0x{dir_rva:x}")));
+        return Err(PeError(format!(
+            "invalid export directory RVA 0x{dir_rva:x}"
+        )));
     };
 
     let ordinal_base = read_u32(data, off + 16)?;
@@ -320,7 +321,11 @@ pub fn parse_pe(data: &[u8]) -> Result<PeReport, PeError> {
     let is_pe32_plus = match magic {
         PE32_MAGIC => false,
         PE32_PLUS_MAGIC => true,
-        _ => return Err(PeError(format!("unsupported PE optional header magic 0x{magic:x}"))),
+        _ => {
+            return Err(PeError(format!(
+                "unsupported PE optional header magic 0x{magic:x}"
+            )))
+        }
     };
 
     let entry_point_rva = read_u32(data, opt_off + 16)?;

@@ -88,13 +88,9 @@ LoadedPe::~LoadedPe() {
 }
 
 LoadedPe::LoadedPe(LoadedPe&& other) noexcept
-    : mapped_base(other.mapped_base),
-      image_size(other.image_size),
-      preferred_image_base(other.preferred_image_base),
-      entry_point_rva(other.entry_point_rva),
-      subsystem(other.subsystem),
-      unresolved_imports(std::move(other.unresolved_imports)),
-      resolved_import_count(other.resolved_import_count) {
+    : mapped_base(other.mapped_base), image_size(other.image_size), preferred_image_base(other.preferred_image_base),
+      entry_point_rva(other.entry_point_rva), subsystem(other.subsystem),
+      unresolved_imports(std::move(other.unresolved_imports)), resolved_import_count(other.resolved_import_count) {
     other.mapped_base = nullptr;
     other.image_size = 0;
 }
@@ -119,9 +115,8 @@ LoadedPe& LoadedPe::operator=(LoadedPe&& other) noexcept {
 
 std::string SymbolTable::NormalizeDll(const std::string& dll) {
     std::string out = dll;
-    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return out;
 }
 
@@ -163,7 +158,8 @@ bool PeLoader::LoadFile(const std::string& path, const SymbolTable& symbols, Loa
     return LoadBuffer(bytes.data(), bytes.size(), symbols, out, error);
 }
 
-bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& symbols, LoadedPe& out, std::string& error) {
+bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& symbols, LoadedPe& out,
+                          std::string& error) {
     if (!data || size < 64 || data[0] != 'M' || data[1] != 'Z') {
         error = "invalid DOS header";
         return false;
@@ -238,13 +234,8 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
         });
     }
 
-    void* mapping = ::mmap(
-        reinterpret_cast<void*>(image_base),
-        size_of_image,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0);
+    void* mapping = ::mmap(reinterpret_cast<void*>(image_base), size_of_image, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED) {
         mapping = ::mmap(nullptr, size_of_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     }
@@ -273,8 +264,8 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
         std::memcpy(image.mapped_base + s.virtual_address, data + s.raw_offset, s.raw_size);
     }
 
-    const int64_t reloc_delta = static_cast<int64_t>(reinterpret_cast<uintptr_t>(image.mapped_base)) -
-                                static_cast<int64_t>(image_base);
+    const int64_t reloc_delta =
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(image.mapped_base)) - static_cast<int64_t>(image_base);
     const ImageDataDirectory reloc_dir = get_dir(kDirBaseReloc);
     if (reloc_delta != 0 && reloc_dir.rva != 0 && reloc_dir.size >= 8) {
         if (static_cast<size_t>(reloc_dir.rva) + reloc_dir.size > size_of_image) {
@@ -381,10 +372,14 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
         const uint64_t aligned_start = start & ~4095ULL;
         const uint64_t aligned_end = (start + span + 4095ULL) & ~4095ULL;
         int prot = 0;
-        if (s.characteristics & kScnMemRead) prot |= PROT_READ;
-        if (s.characteristics & kScnMemWrite) prot |= PROT_WRITE;
-        if (s.characteristics & kScnMemExecute) prot |= PROT_EXEC;
-        if (prot == 0) prot = PROT_READ;
+        if (s.characteristics & kScnMemRead)
+            prot |= PROT_READ;
+        if (s.characteristics & kScnMemWrite)
+            prot |= PROT_WRITE;
+        if (s.characteristics & kScnMemExecute)
+            prot |= PROT_EXEC;
+        if (prot == 0)
+            prot = PROT_READ;
         ::mprotect(reinterpret_cast<void*>(aligned_start), aligned_end - aligned_start, prot);
     }
 
@@ -411,8 +406,8 @@ bool PeLoader::WriteImportReport(const LoadedPe& image, const std::string& outpu
         if (i > 0) {
             out << ", ";
         }
-        out << "{\"dll\": \"" << JsonEscape(image.unresolved_imports[i].dll)
-            << "\", \"symbol\": \"" << JsonEscape(image.unresolved_imports[i].symbol) << "\"}";
+        out << "{\"dll\": \"" << JsonEscape(image.unresolved_imports[i].dll) << "\", \"symbol\": \""
+            << JsonEscape(image.unresolved_imports[i].symbol) << "\"}";
     }
     out << "]\n}\n";
     return out.good();

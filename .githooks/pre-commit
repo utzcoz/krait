@@ -2,4 +2,22 @@
 # SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 ROOT_DIR="$(git rev-parse --show-toplevel)"
-exec bash "$ROOT_DIR/scripts/check_hygiene.sh" --staged
+cd "$ROOT_DIR"
+
+bash "$ROOT_DIR/scripts/check_hygiene.sh" --staged
+bash "$ROOT_DIR/scripts/check_format.sh"
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --workspace
+cargo test --workspace
+
+if [[ ! -f "$ROOT_DIR/build/build.ninja" ]]; then
+    cmake -B "$ROOT_DIR/build" -G Ninja \
+        -DKRAIT_INSPECT_BIN="$ROOT_DIR/target/debug/krait-inspect" \
+        -DKRAIT_RUN_BIN="$ROOT_DIR/target/debug/krait-run"
+fi
+cmake --build "$ROOT_DIR/build"
+
+if ! ctest --test-dir "$ROOT_DIR/build" --output-on-failure; then
+    VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+        ctest --test-dir "$ROOT_DIR/build" --output-on-failure
+fi

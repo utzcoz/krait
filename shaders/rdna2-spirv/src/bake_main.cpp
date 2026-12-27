@@ -46,10 +46,8 @@ int main(int argc, char** argv) {
     }
 
     krait::shader::ShaderPipeline pipeline;
-    pipeline.SetPreferredBackend(
-        backend_name == "spirv"
-            ? krait::shader::ShaderBackend::DirectSpirv
-            : krait::shader::ShaderBackend::Hlsl);
+    pipeline.SetPreferredBackend(backend_name == "spirv" ? krait::shader::ShaderBackend::DirectSpirv
+                                                         : krait::shader::ShaderBackend::Hlsl);
     if (!pipeline.OpenCache(cache_path)) {
         std::cerr << "error: failed to open shader cache: " << cache_path << "\n";
         return 2;
@@ -123,10 +121,7 @@ int main(int argc, char** argv) {
         w.join();
     }
 
-    std::cout << "Baked " << work.size() << " shaders: compiled=" << compiled.load()
-              << " cache_hit=" << cached.load()
-              << " dxil_stripped=" << stripped.load()
-              << " failed=" << failed.load()
-              << " cache=" << cache_path << "\n";
+    std::cout << "Baked " << work.size() << " shaders: compiled=" << compiled.load() << " cache_hit=" << cached.load()
+              << " dxil_stripped=" << stripped.load() << " failed=" << failed.load() << " cache=" << cache_path << "\n";
     return failed.load() == 0 ? 0 : 3;
 }

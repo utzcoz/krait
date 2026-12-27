@@ -127,17 +127,17 @@ KRAIT_MS_ABI int32_t KraitCurlEasySetOptPtr(KraitCurlHandle handle, int32_t opt,
     }
     auto* easy = static_cast<CurlEasyObj*>(handle);
     switch (opt) {
-        case KRAIT_CURLOPT_URL:
-            easy->url = value ? static_cast<const char*>(value) : "";
-            return 0;
-        case KRAIT_CURLOPT_WRITEDATA:
-            easy->write_data = value;
-            return 0;
-        case KRAIT_CURLOPT_WRITEFUNCTION:
-            easy->write_fn = reinterpret_cast<KraitCurlWriteFn>(value);
-            return 0;
-        default:
-            return 1;
+    case KRAIT_CURLOPT_URL:
+        easy->url = value ? static_cast<const char*>(value) : "";
+        return 0;
+    case KRAIT_CURLOPT_WRITEDATA:
+        easy->write_data = value;
+        return 0;
+    case KRAIT_CURLOPT_WRITEFUNCTION:
+        easy->write_fn = reinterpret_cast<KraitCurlWriteFn>(value);
+        return 0;
+    default:
+        return 1;
     }
 }
 
@@ -147,14 +147,14 @@ KRAIT_MS_ABI int32_t KraitCurlEasySetOptLong(KraitCurlHandle handle, int32_t opt
     }
     auto* easy = static_cast<CurlEasyObj*>(handle);
     switch (opt) {
-        case KRAIT_CURLOPT_TIMEOUT_MS:
-            easy->timeout_ms = value > 0 ? value : 10000;
-            return 0;
-        case KRAIT_CURLOPT_SSL_VERIFYPEER:
-            easy->ssl_verify_peer = (value != 0);
-            return 0;
-        default:
-            return 1;
+    case KRAIT_CURLOPT_TIMEOUT_MS:
+        easy->timeout_ms = value > 0 ? value : 10000;
+        return 0;
+    case KRAIT_CURLOPT_SSL_VERIFYPEER:
+        easy->ssl_verify_peer = (value != 0);
+        return 0;
+    default:
+        return 1;
     }
 }
 
@@ -203,17 +203,18 @@ KRAIT_MS_ABI int32_t KraitCurlEasyPerform(KraitCurlHandle handle) {
         }
     }
 
-    const std::string req =
-        "GET " + parsed.path + " HTTP/1.1\r\n"
-        "Host: " + parsed.host + "\r\n"
-        "Connection: close\r\n"
-        "User-Agent: Krait-XCurl/1.0\r\n\r\n";
+    const std::string req = "GET " + parsed.path +
+                            " HTTP/1.1\r\n"
+                            "Host: " +
+                            parsed.host +
+                            "\r\n"
+                            "Connection: close\r\n"
+                            "User-Agent: Krait-XCurl/1.0\r\n\r\n";
 
     ssize_t sent = 0;
     while (static_cast<size_t>(sent) < req.size()) {
-        const ssize_t n = ssl
-            ? SSL_write(ssl, req.data() + sent, static_cast<int>(req.size() - sent))
-            : ::send(fd, req.data() + sent, req.size() - sent, 0);
+        const ssize_t n = ssl ? SSL_write(ssl, req.data() + sent, static_cast<int>(req.size() - sent))
+                              : ::send(fd, req.data() + sent, req.size() - sent, 0);
         if (n <= 0) {
             if (ssl) {
                 SSL_free(ssl);
@@ -228,9 +229,7 @@ KRAIT_MS_ABI int32_t KraitCurlEasyPerform(KraitCurlHandle handle) {
     std::string response;
     char buf[4096];
     while (true) {
-        const int n = ssl
-            ? SSL_read(ssl, buf, sizeof(buf))
-            : static_cast<int>(::recv(fd, buf, sizeof(buf), 0));
+        const int n = ssl ? SSL_read(ssl, buf, sizeof(buf)) : static_cast<int>(::recv(fd, buf, sizeof(buf), 0));
         if (n <= 0) {
             break;
         }

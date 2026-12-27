@@ -14,11 +14,8 @@ int main() {
     reg.Clear();
 
     // Test XMemVirtualAlloc, dirty-page tracking, pre-kernel I/O, protect, query, and free.
-    void* ptr = XMemVirtualAlloc(
-        nullptr,
-        131072ULL,
-        KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
-        KRAIT_PAGE_READWRITE | KRAIT_PAGE_GPU_COHERENT);
+    void* ptr = XMemVirtualAlloc(nullptr, 131072ULL, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
+                                 KRAIT_PAGE_READWRITE | KRAIT_PAGE_GPU_COHERENT);
     assert(ptr != nullptr);
     assert(reg.RegionCount() == 1);
     assert(reg.TotalAllocatedBytes() == 131072ULL);

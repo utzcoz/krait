@@ -47,8 +47,10 @@ uint16_t FloatToF16(float f) {
     const uint32_t sign = (bits >> 16) & 0x8000u;
     const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
     uint32_t mant = bits & 0x7FFFFFu;
-    if (exp <= 0) return static_cast<uint16_t>(sign);
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp <= 0)
+        return static_cast<uint16_t>(sign);
+    if (exp >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00u);
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
 }
 
@@ -56,15 +58,13 @@ float F16ToFloat(uint16_t h) {
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
     const uint32_t exp = (h >> 10) & 0x1Fu;
     const uint32_t mant = h & 0x3FFu;
-    if (exp == 0) return BitsToFloat(sign);
+    if (exp == 0)
+        return BitsToFloat(sign);
     return BitsToFloat(sign | ((exp + 112u) << 23) | (mant << 13));
 }
 
-std::vector<uint32_t> RunComputeShader(
-    krait::D3D12DeviceXProxy* dev,
-    const std::vector<uint32_t>& spv,
-    const std::vector<uint32_t>& initial_words,
-    uint32_t dispatch_x) {
+std::vector<uint32_t> RunComputeShader(krait::D3D12DeviceXProxy* dev, const std::vector<uint32_t>& spv,
+                                       const std::vector<uint32_t>& initial_words, uint32_t dispatch_x) {
     const uint64_t byte_size = initial_words.size() * 4;
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -75,8 +75,8 @@ std::vector<uint32_t> RunComputeShader(
     assert(vkCreateBuffer(dev->Device(), &bci, nullptr, &buf) == VK_SUCCESS);
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(dev->Device(), buf, &req);
-    const uint32_t mt = dev->FindMemoryType(
-        req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const uint32_t mt = dev->FindMemoryType(req.memoryTypeBits,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = req.size;
@@ -106,7 +106,8 @@ std::vector<uint32_t> RunComputeShader(
     VkDescriptorSet ds = VK_NULL_HANDLE;
     assert(vkAllocateDescriptorSets(dev->Device(), &dsai, &ds) == VK_SUCCESS);
     VkDescriptorBufferInfo bi{buf, 0, byte_size};
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi, nullptr};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds,  0,      0, 1,
+                           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &bi, nullptr};
     vkUpdateDescriptorSets(dev->Device(), 1, &w, 0, nullptr);
 
     assert(dev->RunImmediate([&](VkCommandBuffer cmd) {
@@ -184,20 +185,23 @@ void TestVertexPixelPair(krait::D3D12DeviceXProxy* dev, ShaderPipeline& pipe) {
     vs.Emit(Gfx10Opcode::V_MOV_B32, Gfx10Operand::Vgpr(1), Gfx10Operand::FloatBits(FloatToBits(-1.0f)));
     vs.Emit(Gfx10Opcode::V_MOV_B32, Gfx10Operand::Vgpr(2), Gfx10Operand::FloatBits(FloatToBits(-1.0f)));
     vs.Emit(Gfx10Opcode::V_CMP_EQ_U32, Gfx10Operand::Vcc(), Gfx10Operand::Vgpr(0), Gfx10Operand::Int(1));
-    vs.Emit(Gfx10Opcode::V_CNDMASK_B32, Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(1), Gfx10Operand::FloatBits(FloatToBits(3.0f)));
+    vs.Emit(Gfx10Opcode::V_CNDMASK_B32, Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(1),
+            Gfx10Operand::FloatBits(FloatToBits(3.0f)));
     vs.Emit(Gfx10Opcode::V_CMP_EQ_U32, Gfx10Operand::Vcc(), Gfx10Operand::Vgpr(0), Gfx10Operand::Int(2));
-    vs.Emit(Gfx10Opcode::V_CNDMASK_B32, Gfx10Operand::Vgpr(2), Gfx10Operand::Vgpr(2), Gfx10Operand::FloatBits(FloatToBits(3.0f)));
+    vs.Emit(Gfx10Opcode::V_CNDMASK_B32, Gfx10Operand::Vgpr(2), Gfx10Operand::Vgpr(2),
+            Gfx10Operand::FloatBits(FloatToBits(3.0f)));
     vs.Emit4(Gfx10Opcode::EXP_POS0, {}, Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(2),
              Gfx10Operand::FloatBits(FloatToBits(0.0f)), Gfx10Operand::FloatBits(FloatToBits(1.0f)));
-    vs.Emit4(Gfx10Opcode::EXP_PARAM0, {},
-             Gfx10Operand::FloatBits(FloatToBits(0.0f)), Gfx10Operand::FloatBits(FloatToBits(1.0f)),
-             Gfx10Operand::FloatBits(FloatToBits(1.0f)), Gfx10Operand::FloatBits(FloatToBits(1.0f)));
+    vs.Emit4(Gfx10Opcode::EXP_PARAM0, {}, Gfx10Operand::FloatBits(FloatToBits(0.0f)),
+             Gfx10Operand::FloatBits(FloatToBits(1.0f)), Gfx10Operand::FloatBits(FloatToBits(1.0f)),
+             Gfx10Operand::FloatBits(FloatToBits(1.0f)));
     vs.Emit(Gfx10Opcode::S_ENDPGM);
     const uint32_t wg[3] = {1, 1, 1};
     const auto vs_krsh = SerializeKrshContainer(ShaderStage::Vertex, 32, 0, wg, {}, vs.Encode());
 
     Gfx10Assembler ps;
-    ps.Emit4(Gfx10Opcode::EXP_MRT0, {}, Gfx10Operand::Vgpr(0), Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(2), Gfx10Operand::Vgpr(3));
+    ps.Emit4(Gfx10Opcode::EXP_MRT0, {}, Gfx10Operand::Vgpr(0), Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(2),
+             Gfx10Operand::Vgpr(3));
     ps.Emit(Gfx10Opcode::S_ENDPGM);
     const auto ps_krsh = SerializeKrshContainer(ShaderStage::Pixel, 32, 0, wg, {}, ps.Encode());
 
@@ -210,18 +214,28 @@ void TestVertexPixelPair(krait::D3D12DeviceXProxy* dev, ShaderPipeline& pipe) {
     VkPipelineLayout pl = VK_NULL_HANDLE;
     assert(vkCreatePipelineLayout(dev->Device(), &pl_ci, nullptr, &pl) == VK_SUCCESS);
     VkPipeline gp = VK_NULL_HANDLE;
-    assert(dev->CreateGraphicsPipelineSpirv(
-        vs_out.spirv_words.data(), vs_out.spirv_words.size(),
-        ps_out.spirv_words.data(), ps_out.spirv_words.size(),
-        "main", VK_FORMAT_R8G8B8A8_UNORM, pl, &gp));
+    assert(dev->CreateGraphicsPipelineSpirv(vs_out.spirv_words.data(), vs_out.spirv_words.size(),
+                                            ps_out.spirv_words.data(), ps_out.spirv_words.size(), "main",
+                                            VK_FORMAT_R8G8B8A8_UNORM, pl, &gp));
 
     VkImage img = VK_NULL_HANDLE;
     VkDeviceMemory imem = VK_NULL_HANDLE;
     VkImageView iv = VK_NULL_HANDLE;
-    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
-                          {16, 16, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                          nullptr,
+                          0,
+                          VK_IMAGE_TYPE_2D,
+                          VK_FORMAT_R8G8B8A8_UNORM,
+                          {16, 16, 1},
+                          1,
+                          1,
+                          VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_TILING_OPTIMAL,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                          VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+                          VK_SHARING_MODE_EXCLUSIVE,
+                          0,
+                          nullptr,
+                          VK_IMAGE_LAYOUT_UNDEFINED};
     assert(vkCreateImage(dev->Device(), &ici, nullptr, &img) == VK_SUCCESS);
     VkMemoryRequirements ireq{};
     vkGetImageMemoryRequirements(dev->Device(), img, &ireq);
@@ -229,31 +243,55 @@ void TestVertexPixelPair(krait::D3D12DeviceXProxy* dev, ShaderPipeline& pipe) {
                               dev->FindMemoryType(ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
     assert(vkAllocateMemory(dev->Device(), &imai, nullptr, &imem) == VK_SUCCESS);
     vkBindImageMemory(dev->Device(), img, imem, 0);
-    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img, VK_IMAGE_VIEW_TYPE_2D,
-                               VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkImageViewCreateInfo ivci{
+        VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {},
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     assert(vkCreateImageView(dev->Device(), &ivci, nullptr, &iv) == VK_SUCCESS);
 
     VkBuffer rb = VK_NULL_HANDLE;
     VkDeviceMemory rb_mem = VK_NULL_HANDLE;
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 16 * 16 * 4,
-                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                           nullptr,
+                           0,
+                           16 * 16 * 4,
+                           VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_SHARING_MODE_EXCLUSIVE,
+                           0,
+                           nullptr};
     assert(vkCreateBuffer(dev->Device(), &bci, nullptr, &rb) == VK_SUCCESS);
     VkMemoryRequirements breq{};
     vkGetBufferMemoryRequirements(dev->Device(), rb, &breq);
     VkMemoryAllocateInfo bmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, breq.size,
-                              dev->FindMemoryType(breq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+                              dev->FindMemoryType(breq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
     assert(vkAllocateMemory(dev->Device(), &bmai, nullptr, &rb_mem) == VK_SUCCESS);
     vkBindBufferMemory(dev->Device(), rb, rb_mem, 0);
 
     dev->RunImmediate([&](VkCommandBuffer cmd) {
-        VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
-        VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, nullptr, iv, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                      VK_RESOLVE_MODE_NONE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED,
-                                      VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, {{{0.0f, 0.0f, 0.0f, 1.0f}}}};
-        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {16, 16}}, 1, 0, 1, &att, nullptr, nullptr};
+        VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                nullptr,
+                                0,
+                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_UNDEFINED,
+                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                VK_QUEUE_FAMILY_IGNORED,
+                                VK_QUEUE_FAMILY_IGNORED,
+                                img,
+                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &b1);
+        VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                      nullptr,
+                                      iv,
+                                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                      VK_RESOLVE_MODE_NONE,
+                                      VK_NULL_HANDLE,
+                                      VK_IMAGE_LAYOUT_UNDEFINED,
+                                      VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                      VK_ATTACHMENT_STORE_OP_STORE,
+                                      {{{0.0f, 0.0f, 0.0f, 1.0f}}}};
+        VkRenderingInfo ri{
+            VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {16, 16}}, 1, 0, 1, &att, nullptr, nullptr};
         vkCmdBeginRendering(cmd, &ri);
         VkViewport vp{0, 0, 16, 16, 0, 1};
         VkRect2D sc{{0, 0}, {16, 16}};
@@ -263,10 +301,18 @@ void TestVertexPixelPair(krait::D3D12DeviceXProxy* dev, ShaderPipeline& pipe) {
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
 
-        VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
+        VkImageMemoryBarrier b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                nullptr,
+                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                VK_QUEUE_FAMILY_IGNORED,
+                                VK_QUEUE_FAMILY_IGNORED,
+                                img,
+                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &b2);
         VkBufferImageCopy reg{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {16, 16, 1}};
         vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &reg);
     });
@@ -283,8 +329,7 @@ void TestVertexPixelPair(krait::D3D12DeviceXProxy* dev, ShaderPipeline& pipe) {
     vkFreeMemory(dev->Device(), imem, nullptr);
     vkDestroyPipeline(dev->Device(), gp, nullptr);
     vkDestroyPipelineLayout(dev->Device(), pl, nullptr);
-    std::cout << "[OK] "
-              << (pipe.PreferredBackend() == ShaderBackend::DirectSpirv ? "Direct SPIR-V" : "HLSL")
+    std::cout << "[OK] " << (pipe.PreferredBackend() == ShaderBackend::DirectSpirv ? "Direct SPIR-V" : "HLSL")
               << " VS+PS pair passes spirv-val and renders golden cyan framebuffer\n";
 }
 
@@ -340,7 +385,8 @@ int main(int argc, char** argv) {
     }
     assert(fma_s2.compile_ms < fma_out.compile_ms);
     std::vector<uint32_t> fma_in(8);
-    for (uint32_t i = 0; i < 8; ++i) fma_in[i] = FloatToBits(static_cast<float>(i));
+    for (uint32_t i = 0; i < 8; ++i)
+        fma_in[i] = FloatToBits(static_cast<float>(i));
     const auto fma_res = RunComputeShader(dev, fma_out.spirv_words, fma_in, 1);
     const auto fma_res2 = RunComputeShader(dev, fma_s2.spirv_words, fma_in, 1);
     assert(fma_res == fma_res2);
@@ -348,8 +394,8 @@ int main(int argc, char** argv) {
         const float expected = static_cast<float>(i) * 2.5f + 1.0f;
         assert(std::fabs(BitsToFloat(fma_res[i]) - expected) < 1e-4f);
     }
-    std::cout << "[OK] HLSL (" << fma_out.compile_ms << " ms) vs Direct SPIR-V ("
-              << fma_s2.compile_ms << " ms) CS FMA bit-exact parity\n";
+    std::cout << "[OK] HLSL (" << fma_out.compile_ms << " ms) vs Direct SPIR-V (" << fma_s2.compile_ms
+              << " ms) CS FMA bit-exact parity\n";
 
     /* 2b. EXEC-mask branch + LDS + S_BARRIER compute shader: HLSL vs Direct SPIR-V parity. */
     const auto lds_krsh = BuildExecBranchAndLdsKrsh();
@@ -453,10 +499,11 @@ int main(int argc, char** argv) {
         st.subgroup_size = 32;
         assert(st.spirv_word_count > 0);
 
-        void* test_uma = XMemVirtualAlloc(nullptr, 65536, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS, KRAIT_PAGE_READWRITE);
+        void* test_uma = XMemVirtualAlloc(nullptr, 65536, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
+                                          KRAIT_PAGE_READWRITE);
         PIXBeginEvent(nullptr, 0xFF0000FFu, "ShadowPass");
-        const std::string report = krait::FormatCrashReport(krait::CrashContext{
-            11, reinterpret_cast<uint64_t>(test_uma) + 128, 0x401000});
+        const std::string report =
+            krait::FormatCrashReport(krait::CrashContext{11, reinterpret_cast<uint64_t>(test_uma) + 128, 0x401000});
         PIXEndEvent(nullptr);
         XMemVirtualFree(test_uma, 0, KRAIT_MEM_RELEASE);
         assert(report.find("uma_region=base:") != std::string::npos);
@@ -505,7 +552,8 @@ int main(int argc, char** argv) {
         {
             std::ofstream cfg(game_dir / "MicrosoftGame.config");
             cfg << "<Game configVersion=\"1\"><TitleId>CAFEBABE</TitleId>"
-                   "<ExecutableList><Executable Name=\"a.exe\" TargetDeviceFamily=\"Scarlett\" Id=\"Game\"/></ExecutableList></Game>";
+                   "<ExecutableList><Executable Name=\"a.exe\" TargetDeviceFamily=\"Scarlett\" "
+                   "Id=\"Game\"/></ExecutableList></Game>";
         }
         {
             std::ofstream s(game_dir / "bundle.sodb", std::ios::binary);
@@ -516,10 +564,8 @@ int main(int argc, char** argv) {
             std::ofstream k(game_dir / "vop3p.krsh", std::ios::binary);
             k.write(reinterpret_cast<const char*>(vop3p_krsh.data()), static_cast<std::streamsize>(vop3p_krsh.size()));
         }
-        const std::string cmd = "\"" + krait_run + "\" bake \"" + game_dir.string() +
-                                "\" --data-dir \"" + data_dir.string() +
-                                "\" --bake-bin \"" + bake_bin +
-                                "\" --backend=hlsl --threads=2";
+        const std::string cmd = "\"" + krait_run + "\" bake \"" + game_dir.string() + "\" --data-dir \"" +
+                                data_dir.string() + "\" --bake-bin \"" + bake_bin + "\" --backend=hlsl --threads=2";
         assert(std::system(cmd.c_str()) == 0);
         const fs::path baked_cache = data_dir / "shaders" / "CAFEBABE" / "cache_v1.bin";
         assert(fs::exists(baked_cache));

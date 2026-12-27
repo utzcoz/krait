@@ -102,43 +102,28 @@ struct KraitXgTextureLayout {
     struct KraitXgMipLayout mips[KRAIT_XG_MAX_MIP_LEVELS];
 };
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGGetFormatInfo(
-    uint32_t format,
-    struct KraitXgFormatInfo* out_info);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGGetFormatInfo(uint32_t format, struct KraitXgFormatInfo* out_info);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGCreateTexture2DComputer(
-    const struct KraitXgTexture2DDesc* desc,
-    uint32_t device_type,
-    KraitXgComputerHandle* out_computer);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGCreateTexture2DComputer(const struct KraitXgTexture2DDesc* desc,
+                                                               uint32_t device_type,
+                                                               KraitXgComputerHandle* out_computer);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XGReleaseTextureComputer(KraitXgComputerHandle computer);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI uint32_t XGSuggestSwizzleMode(
-    uint32_t format,
-    uint32_t bind_flags,
-    uint32_t sample_count);
+KRAIT_DLLEXPORT KRAIT_MS_ABI uint32_t XGSuggestSwizzleMode(uint32_t format, uint32_t bind_flags, uint32_t sample_count);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGComputeTexture2DLayout(
-    KraitXgComputerHandle computer,
-    struct KraitXgTextureLayout* out_layout);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGComputeTexture2DLayout(KraitXgComputerHandle computer,
+                                                              struct KraitXgTextureLayout* out_layout);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGCopyTexture2DLinearToTiled(
-    KraitXgComputerHandle computer,
-    uint32_t mip_level,
-    uint32_t array_slice,
-    const void* linear_src,
-    uint32_t linear_row_pitch,
-    void* tiled_dst,
-    uint64_t tiled_dst_size);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGCopyTexture2DLinearToTiled(KraitXgComputerHandle computer, uint32_t mip_level,
+                                                                  uint32_t array_slice, const void* linear_src,
+                                                                  uint32_t linear_row_pitch, void* tiled_dst,
+                                                                  uint64_t tiled_dst_size);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGCopyTexture2DTiledToLinear(
-    KraitXgComputerHandle computer,
-    uint32_t mip_level,
-    uint32_t array_slice,
-    const void* tiled_src,
-    uint64_t tiled_src_size,
-    void* linear_dst,
-    uint32_t linear_row_pitch);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGCopyTexture2DTiledToLinear(KraitXgComputerHandle computer, uint32_t mip_level,
+                                                                  uint32_t array_slice, const void* tiled_src,
+                                                                  uint64_t tiled_src_size, void* linear_dst,
+                                                                  uint32_t linear_row_pitch);
 
 #ifdef __cplusplus
 }
@@ -161,38 +146,29 @@ struct Gfx10TileParams {
 };
 
 class AddrLibGfx10 {
-public:
+  public:
     static constexpr uint64_t kGpuDetileThresholdBytes = 256ull * 1024ull;
 
     static bool QueryFormatInfo(uint32_t format, KraitXgFormatInfo& out);
-    static bool ComputeTileParams(uint32_t swizzle_mode, uint32_t bytes_per_element, uint32_t device_type, Gfx10TileParams& out);
-    static uint32_t ComputeSwizzledElemIndex(const Gfx10TileParams& p, uint32_t lx, uint32_t ly, uint32_t tile_x, uint32_t tile_y, uint32_t base_pipe_xor);
-    static uint32_t ComputePipeXorForMip(uint32_t swizzle_mode, uint32_t device_type, uint32_t mip_level, uint32_t array_slice);
+    static bool ComputeTileParams(uint32_t swizzle_mode, uint32_t bytes_per_element, uint32_t device_type,
+                                  Gfx10TileParams& out);
+    static uint32_t ComputeSwizzledElemIndex(const Gfx10TileParams& p, uint32_t lx, uint32_t ly, uint32_t tile_x,
+                                             uint32_t tile_y, uint32_t base_pipe_xor);
+    static uint32_t ComputePipeXorForMip(uint32_t swizzle_mode, uint32_t device_type, uint32_t mip_level,
+                                         uint32_t array_slice);
     static bool ComputeSurfaceLayout(const KraitXgTexture2DDesc& desc, uint32_t device_type, KraitXgTextureLayout& out);
 
-    static bool CopyLinearToTiledCpu(
-        const KraitXgTexture2DDesc& desc,
-        const KraitXgTextureLayout& layout,
-        uint32_t mip_level,
-        uint32_t array_slice,
-        const void* linear_src,
-        uint32_t linear_row_pitch,
-        void* tiled_dst,
-        uint64_t tiled_dst_size);
+    static bool CopyLinearToTiledCpu(const KraitXgTexture2DDesc& desc, const KraitXgTextureLayout& layout,
+                                     uint32_t mip_level, uint32_t array_slice, const void* linear_src,
+                                     uint32_t linear_row_pitch, void* tiled_dst, uint64_t tiled_dst_size);
 
-    static bool CopyTiledToLinearCpu(
-        const KraitXgTexture2DDesc& desc,
-        const KraitXgTextureLayout& layout,
-        uint32_t mip_level,
-        uint32_t array_slice,
-        const void* tiled_src,
-        uint64_t tiled_src_size,
-        void* linear_dst,
-        uint32_t linear_row_pitch);
+    static bool CopyTiledToLinearCpu(const KraitXgTexture2DDesc& desc, const KraitXgTextureLayout& layout,
+                                     uint32_t mip_level, uint32_t array_slice, const void* tiled_src,
+                                     uint64_t tiled_src_size, void* linear_dst, uint32_t linear_row_pitch);
 };
 
 class XgGpuDetiler {
-public:
+  public:
     XgGpuDetiler() = default;
     ~XgGpuDetiler();
 
@@ -203,22 +179,12 @@ public:
     void Shutdown();
     bool IsReady() const { return pipeline_ != VK_NULL_HANDLE; }
 
-    bool RecordConvert(
-        VkCommandBuffer cmd,
-        VkBuffer src_buffer,
-        uint64_t src_offset,
-        uint64_t src_range,
-        VkBuffer dst_buffer,
-        uint64_t dst_offset,
-        uint64_t dst_range,
-        const KraitXgTexture2DDesc& desc,
-        const KraitXgTextureLayout& layout,
-        uint32_t mip_level,
-        uint32_t array_slice,
-        uint32_t linear_row_pitch,
-        bool linear_to_tiled);
+    bool RecordConvert(VkCommandBuffer cmd, VkBuffer src_buffer, uint64_t src_offset, uint64_t src_range,
+                       VkBuffer dst_buffer, uint64_t dst_offset, uint64_t dst_range, const KraitXgTexture2DDesc& desc,
+                       const KraitXgTextureLayout& layout, uint32_t mip_level, uint32_t array_slice,
+                       uint32_t linear_row_pitch, bool linear_to_tiled);
 
-private:
+  private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;

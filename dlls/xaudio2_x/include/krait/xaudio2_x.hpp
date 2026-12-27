@@ -14,10 +14,10 @@ extern "C" {
 typedef void* KraitXAudio2Handle;
 typedef void* KraitXAudio2VoiceHandle;
 
-#define KRAIT_WAVE_FORMAT_PCM        0x0001u
+#define KRAIT_WAVE_FORMAT_PCM 0x0001u
 #define KRAIT_WAVE_FORMAT_IEEE_FLOAT 0x0003u
-#define KRAIT_WAVE_FORMAT_XMA2       0x0166u
-#define KRAIT_WAVE_FORMAT_XBOX_OPUS  0x704Fu
+#define KRAIT_WAVE_FORMAT_XMA2 0x0166u
+#define KRAIT_WAVE_FORMAT_XBOX_OPUS 0x704Fu
 
 struct KraitWaveFormatEx {
     uint16_t format_tag;
@@ -58,33 +58,23 @@ struct KraitAudioBuffer {
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2Create(KraitXAudio2Handle* out_engine, uint32_t flags);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XAudio2Release(KraitXAudio2Handle engine);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2CreateMasteringVoice(
-    KraitXAudio2Handle engine,
-    uint32_t input_channels,
-    uint32_t sample_rate,
-    KraitXAudio2VoiceHandle* out_voice);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2CreateSubmixVoice(
-    KraitXAudio2Handle engine,
-    uint32_t input_channels,
-    uint32_t sample_rate,
-    KraitXAudio2VoiceHandle* out_voice);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2CreateSourceVoice(
-    KraitXAudio2Handle engine,
-    const struct KraitWaveFormatEx* format,
-    const uint8_t* extradata,
-    uint32_t extradata_size,
-    KraitXAudio2VoiceHandle* out_voice);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2CreateMasteringVoice(KraitXAudio2Handle engine, uint32_t input_channels,
+                                                                 uint32_t sample_rate,
+                                                                 KraitXAudio2VoiceHandle* out_voice);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2CreateSubmixVoice(KraitXAudio2Handle engine, uint32_t input_channels,
+                                                              uint32_t sample_rate, KraitXAudio2VoiceHandle* out_voice);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2CreateSourceVoice(KraitXAudio2Handle engine,
+                                                              const struct KraitWaveFormatEx* format,
+                                                              const uint8_t* extradata, uint32_t extradata_size,
+                                                              KraitXAudio2VoiceHandle* out_voice);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XAudio2DestroyVoice(KraitXAudio2VoiceHandle voice);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2SubmitSourceBuffer(
-    KraitXAudio2VoiceHandle voice,
-    const struct KraitAudioBuffer* buffer);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2SubmitSourceBuffer(KraitXAudio2VoiceHandle voice,
+                                                               const struct KraitAudioBuffer* buffer);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2StartVoice(KraitXAudio2VoiceHandle voice);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2StopVoice(KraitXAudio2VoiceHandle voice);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2SetVoiceVolume(KraitXAudio2VoiceHandle voice, float volume);
-KRAIT_DLLEXPORT KRAIT_MS_ABI uint64_t XAudio2RenderFrames(
-    KraitXAudio2Handle engine,
-    float* out_stereo_pcm,
-    uint64_t max_frames);
+KRAIT_DLLEXPORT KRAIT_MS_ABI uint64_t XAudio2RenderFrames(KraitXAudio2Handle engine, float* out_stereo_pcm,
+                                                          uint64_t max_frames);
 
 #ifdef __cplusplus
 }
@@ -99,19 +89,20 @@ struct DecodedPcm {
 };
 
 class Xma2Decoder {
-public:
+  public:
     Xma2Decoder() = default;
     ~Xma2Decoder();
 
     Xma2Decoder(const Xma2Decoder&) = delete;
     Xma2Decoder& operator=(const Xma2Decoder&) = delete;
 
-    bool Initialize(uint32_t sample_rate, uint32_t channels, uint32_t block_align, const uint8_t* extradata, size_t extradata_size);
+    bool Initialize(uint32_t sample_rate, uint32_t channels, uint32_t block_align, const uint8_t* extradata,
+                    size_t extradata_size);
     bool DecodePacket(const uint8_t* data, size_t size, DecodedPcm& out);
     bool IsInitialized() const { return ctx_ != nullptr; }
     static bool CodecAvailable();
 
-private:
+  private:
     void Shutdown();
     void* ctx_ = nullptr;
     uint32_t sample_rate_ = 48000;
@@ -119,7 +110,7 @@ private:
 };
 
 class XboxOpusDecoder {
-public:
+  public:
     XboxOpusDecoder() = default;
     ~XboxOpusDecoder();
 
@@ -132,7 +123,7 @@ public:
     bool DecodeSinglePacket(const uint8_t* data, size_t size, int frame_size, std::vector<float>& out_interleaved);
     bool IsInitialized() const { return decoder_ != nullptr; }
 
-private:
+  private:
     void Shutdown();
     void* decoder_ = nullptr;
     uint32_t sample_rate_ = 48000;
@@ -140,15 +131,9 @@ private:
 };
 
 /* Applies sample-accurate PlayBegin/PlayLength/LoopBegin/LoopLength/LoopCount trimming & looping. */
-std::vector<float> ApplyPlayAndLoopWindow(
-    const float* interleaved,
-    uint64_t total_frames,
-    uint32_t channels,
-    uint32_t play_begin,
-    uint32_t play_length,
-    uint32_t loop_begin,
-    uint32_t loop_length,
-    uint32_t loop_count);
+std::vector<float> ApplyPlayAndLoopWindow(const float* interleaved, uint64_t total_frames, uint32_t channels,
+                                          uint32_t play_begin, uint32_t play_length, uint32_t loop_begin,
+                                          uint32_t loop_length, uint32_t loop_count);
 
 /* Spatial downmix of 1/2/6/8 channel frames to stereo L/R. */
 void DownmixFrameToStereo(const float* in_frame, uint32_t in_channels, float& out_l, float& out_r);

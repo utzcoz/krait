@@ -123,11 +123,8 @@ bool ShaderDiskCache::Lookup(const ShaderCacheKey& key, ShaderCacheEntry& out) {
     return true;
 }
 
-bool ShaderDiskCache::Store(
-    const ShaderCacheKey& key,
-    ShaderStage stage,
-    uint32_t backend_id,
-    const std::vector<uint8_t>& bytes) {
+bool ShaderDiskCache::Store(const ShaderCacheKey& key, ShaderStage stage, uint32_t backend_id,
+                            const std::vector<uint8_t>& bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (file_path_.empty()) {
         return false;

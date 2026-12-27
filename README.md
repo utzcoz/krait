@@ -81,7 +81,7 @@ Install the system build dependencies on Ubuntu/Debian (matching `.github/workfl
 sudo apt-get update
 sudo apt-get install -y \
   cmake ninja-build python3 \
-  clang llvm lld pkg-config \
+  clang llvm lld clang-format pkg-config \
   libvulkan-dev spirv-tools glslang-tools libssl-dev \
   zlib1g-dev libavcodec-dev libavutil-dev libopus-dev \
   mesa-vulkan-drivers
@@ -90,25 +90,27 @@ sudo apt-get install -y \
 ## Building & Testing
 
 ```bash
-# 1. Build and test Rust workspace (krait-inspect, krait-run)
+# 1. Verify formatting, lints, and hygiene (use --fix to auto-format Rust and C/C++)
+bash scripts/check_format.sh
+cargo clippy --workspace --all-targets -- -D warnings
+bash scripts/check_hygiene.sh
+
+# 2. Build and test Rust workspace (krait-inspect, krait-run)
 cargo build --workspace
 cargo test --workspace
 
-# 2. Configure, build, and run CTest suite (native host + PE32+ harnesses)
+# 3. Configure, build, and run CTest suite (native host + PE32+ harnesses)
 cmake -B build -G Ninja \
   -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
   -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
 cmake --build build
 ctest --test-dir build --output-on-failure
 
-# 3. Run headless software Vulkan verification via Mesa lavapipe
+# 4. Run headless software Vulkan verification via Mesa lavapipe
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ctest --test-dir build --output-on-failure
-
-# 4. Run clean-room, privacy, and comment hygiene checks
-bash scripts/check_hygiene.sh
 ```
 
-Enable repository Git hooks once per clone so pre-commit and commit-message checks run automatically:
+Enable repository Git hooks once per clone so hygiene, formatting, Clippy, build/test, and commit-message checks run automatically on every commit (matching CI):
 
 ```bash
 git config core.hooksPath .githooks
@@ -178,7 +180,7 @@ git config core.hooksPath .githooks
 | `wine-patches/` | Upstreamable `LGPL-2.1-or-later` Wine/Proton loader and API-set patches |
 | `vkd3d-patches/` | Upstreamable `LGPL-2.1-or-later` `vkd3d-proton` header (`vkd3d_proton_xs.h`) and patches |
 | `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`pe_subsystem`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`) |
-| `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, and `check_hygiene.sh` |
+| `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, `check_format.sh`, and `check_hygiene.sh` |
 | `docs/` | Subsystem design specifications ([docs/README.md](./docs/README.md)) and [PLAN.md](./PLAN.md) |
 
 ## Documentation & Contributing

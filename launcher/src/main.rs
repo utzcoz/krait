@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use krait_inspect::manifest::parse_microsoft_game_config;
-use krait_run::config::{default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily};
+use krait_run::config::{
+    default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily,
+};
 use krait_run::msixvc::{detect_xodus_binary, ensure_default_profile, inspect_package_file};
 use krait_run::overlay::{cleanup_fuse_mount, prepare_prefix, OverlayMode};
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
@@ -60,12 +62,16 @@ fn handle_bake(args: &[String]) -> Result<i32, String> {
             data_dir = PathBuf::from(v);
         } else if a == "--bake-bin" {
             i += 1;
-            bake_bin = Some(PathBuf::from(args.get(i).ok_or("--bake-bin requires a path")?));
+            bake_bin = Some(PathBuf::from(
+                args.get(i).ok_or("--bake-bin requires a path")?,
+            ));
         } else if let Some(v) = a.strip_prefix("--bake-bin=") {
             bake_bin = Some(PathBuf::from(v));
         } else if let Some(v) = a.strip_prefix("--backend=") {
             if v != "hlsl" && v != "spirv" {
-                return Err(format!("invalid bake backend: {v} (expected hlsl or spirv)"));
+                return Err(format!(
+                    "invalid bake backend: {v} (expected hlsl or spirv)"
+                ));
             }
             backend = v.to_owned();
         } else if a == "--threads" {
@@ -85,7 +91,10 @@ fn handle_bake(args: &[String]) -> Result<i32, String> {
 
     let gdir = game_dir.ok_or("bake requires a game directory path")?;
     if !gdir.is_dir() {
-        return Err(format!("bake game directory does not exist: {}", gdir.display()));
+        return Err(format!(
+            "bake game directory does not exist: {}",
+            gdir.display()
+        ));
     }
     let tid = if gdir.join("MicrosoftGame.config").is_file() {
         let xml = fs::read_to_string(gdir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -97,7 +106,8 @@ fn handle_bake(args: &[String]) -> Result<i32, String> {
     };
 
     let cache_dir = data_dir.join("shaders").join(&tid);
-    fs::create_dir_all(&cache_dir).map_err(|e| format!("failed to create shader cache dir: {e}"))?;
+    fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("failed to create shader cache dir: {e}"))?;
     let cache_file = cache_dir.join("cache_v1.bin");
 
     let baker = find_bake_bin(bake_bin.as_deref())
@@ -144,7 +154,10 @@ fn find_host_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-fn parse_runner_args(args: &[String], cmd: &str) -> Result<(Option<PathBuf>, RunnerPreset), String> {
+fn parse_runner_args(
+    args: &[String],
+    cmd: &str,
+) -> Result<(Option<PathBuf>, RunnerPreset), String> {
     let mut dest: Option<PathBuf> = None;
     let mut preset = RunnerPreset::default();
     let mut i = 0;
@@ -199,7 +212,10 @@ fn handle_install_heroic(args: &[String]) -> Result<(), String> {
     let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("krait-run"));
     let installed = install_heroic_tool(&dest_root, &self_exe, &preset)
         .map_err(|e| format!("failed to install Heroic runner: {e}"))?;
-    println!("Installed Heroic Proton-Krait tool to {}", installed.display());
+    println!(
+        "Installed Heroic Proton-Krait tool to {}",
+        installed.display()
+    );
     Ok(())
 }
 
@@ -271,16 +287,22 @@ fn run() -> Result<i32, String> {
     while i < args.len() {
         let arg = args[i].as_str();
         if let Some(val) = arg.strip_prefix("--target=") {
-            target_family = Some(TargetFamily::parse(val).ok_or_else(|| format!("invalid target: {val}"))?);
+            target_family =
+                Some(TargetFamily::parse(val).ok_or_else(|| format!("invalid target: {val}"))?);
         } else if let Some(val) = arg.strip_prefix("--profile=") {
-            profile = HardwareProfile::parse(val).ok_or_else(|| format!("invalid profile: {val}"))?;
+            profile =
+                HardwareProfile::parse(val).ok_or_else(|| format!("invalid profile: {val}"))?;
         } else if let Some(val) = arg.strip_prefix("--runtime=") {
-            runtime = RuntimeBackend::parse(val).ok_or_else(|| format!("invalid runtime: {val}"))?;
+            runtime =
+                RuntimeBackend::parse(val).ok_or_else(|| format!("invalid runtime: {val}"))?;
         } else if let Some(val) = arg.strip_prefix("--overlay=") {
-            overlay_mode = OverlayMode::parse(val).ok_or_else(|| format!("invalid overlay mode: {val}"))?;
+            overlay_mode =
+                OverlayMode::parse(val).ok_or_else(|| format!("invalid overlay mode: {val}"))?;
         } else if arg == "--host-bin" {
             i += 1;
-            host_bin = Some(PathBuf::from(args.get(i).ok_or("--host-bin requires a path")?));
+            host_bin = Some(PathBuf::from(
+                args.get(i).ok_or("--host-bin requires a path")?,
+            ));
         } else if let Some(val) = arg.strip_prefix("--host-bin=") {
             host_bin = Some(PathBuf::from(val));
         } else if arg == "--data-dir" {
@@ -338,7 +360,10 @@ fn run() -> Result<i32, String> {
         };
         (parent, name, tid)
     } else {
-        return Err(format!("input path does not exist: {}", input_path.display()));
+        return Err(format!(
+            "input path does not exist: {}",
+            input_path.display()
+        ));
     };
 
     let layout = prepare_prefix(&data_dir, &title_id, &source_dir, overlay_mode)
@@ -348,7 +373,10 @@ fn run() -> Result<i32, String> {
     let exe_path = layout.game_drive_dir.join(&exe_name);
     if !exe_path.exists() {
         cleanup_fuse_mount(&layout);
-        return Err(format!("selected executable not found: {}", exe_path.display()));
+        return Err(format!(
+            "selected executable not found: {}",
+            exe_path.display()
+        ));
     }
 
     let import_report = layout.log_dir.join("unimplemented_imports.json");

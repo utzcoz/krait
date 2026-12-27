@@ -10,7 +10,7 @@
 namespace krait {
 
 class TopologyMapper {
-public:
+  public:
     static constexpr uint32_t kConsoleTitleCores = 7u;
     static constexpr uint32_t kConsoleTitleThreads = 14u;
 

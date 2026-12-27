@@ -13,24 +13,24 @@ std::string JsonEscape(std::string_view input) {
     out.reserve(input.size());
     for (char ch : input) {
         switch (ch) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                out.push_back(ch);
-                break;
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            out.push_back(ch);
+            break;
         }
     }
     return out;
@@ -59,46 +59,46 @@ KraitLogger& KraitLogger::Instance() {
 
 const char* KraitLogger::ChannelName(LogChannel channel) {
     switch (channel) {
-        case LogChannel::Loader:
-            return "loader";
-        case LogChannel::Kernelx:
-            return "kernelx";
-        case LogChannel::Uma:
-            return "uma";
-        case LogChannel::D3d12xs:
-            return "d3d12xs";
-        case LogChannel::Xg:
-            return "xg";
-        case LogChannel::Shader:
-            return "shader";
-        case LogChannel::Dstorage:
-            return "dstorage";
-        case LogChannel::Gdk:
-            return "gdk";
-        case LogChannel::Audio:
-            return "audio";
-        case LogChannel::Input:
-            return "input";
-        case LogChannel::Count:
-            return "unknown";
+    case LogChannel::Loader:
+        return "loader";
+    case LogChannel::Kernelx:
+        return "kernelx";
+    case LogChannel::Uma:
+        return "uma";
+    case LogChannel::D3d12xs:
+        return "d3d12xs";
+    case LogChannel::Xg:
+        return "xg";
+    case LogChannel::Shader:
+        return "shader";
+    case LogChannel::Dstorage:
+        return "dstorage";
+    case LogChannel::Gdk:
+        return "gdk";
+    case LogChannel::Audio:
+        return "audio";
+    case LogChannel::Input:
+        return "input";
+    case LogChannel::Count:
+        return "unknown";
     }
     return "unknown";
 }
 
 const char* KraitLogger::LevelName(LogLevel level) {
     switch (level) {
-        case LogLevel::Off:
-            return "off";
-        case LogLevel::Error:
-            return "error";
-        case LogLevel::Warn:
-            return "warn";
-        case LogLevel::Info:
-            return "info";
-        case LogLevel::Debug:
-            return "debug";
-        case LogLevel::Trace:
-            return "trace";
+    case LogLevel::Off:
+        return "off";
+    case LogLevel::Error:
+        return "error";
+    case LogLevel::Warn:
+        return "warn";
+    case LogLevel::Info:
+        return "info";
+    case LogLevel::Debug:
+        return "debug";
+    case LogLevel::Trace:
+        return "trace";
     }
     return "warn";
 }
@@ -150,7 +150,8 @@ void KraitLogger::Configure(std::string_view spec, bool json_format) {
     size_t pos = 0;
     while (pos < spec.size()) {
         const size_t comma = spec.find(',', pos);
-        const std::string_view token = Trim(spec.substr(pos, comma == std::string_view::npos ? spec.size() - pos : comma - pos));
+        const std::string_view token =
+            Trim(spec.substr(pos, comma == std::string_view::npos ? spec.size() - pos : comma - pos));
         pos = (comma == std::string_view::npos) ? spec.size() : comma + 1;
         if (token.empty()) {
             continue;
@@ -209,12 +210,10 @@ bool KraitLogger::ShouldLog(LogChannel channel, LogLevel level) const {
 
 std::string KraitLogger::FormatLine(LogChannel channel, LogLevel level, std::string_view message) const {
     if (json_format_) {
-        return std::string("{\"channel\":\"") + ChannelName(channel) +
-               "\",\"level\":\"" + LevelName(level) +
+        return std::string("{\"channel\":\"") + ChannelName(channel) + "\",\"level\":\"" + LevelName(level) +
                "\",\"message\":\"" + JsonEscape(message) + "\"}\n";
     }
-    return std::string("[krait:") + ChannelName(channel) + ":" + LevelName(level) + "] " +
-           std::string(message) + "\n";
+    return std::string("[krait:") + ChannelName(channel) + ":" + LevelName(level) + "] " + std::string(message) + "\n";
 }
 
 void KraitLogger::Log(LogChannel channel, LogLevel level, std::string_view message) {

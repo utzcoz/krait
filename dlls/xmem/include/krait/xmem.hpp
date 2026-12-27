@@ -46,7 +46,7 @@ struct UmaRegionSnapshot {
 };
 
 class UmaRegionRegistry {
-public:
+  public:
     static UmaRegionRegistry& Instance();
 
     bool Register(UmaRegion region);
@@ -63,7 +63,7 @@ public:
     uint64_t TotalAllocatedBytes() const;
     void Clear();
 
-private:
+  private:
     static size_t PageCountFor(uint64_t size, uint32_t page_size);
     static void SetDirtyBits(UmaRegion& region, uint64_t start_va, uint64_t end_va);
     UmaRegion* FindContainingLocked(uint64_t va);
@@ -81,7 +81,8 @@ extern "C" {
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI void* XMemVirtualAlloc(void* base, uint64_t size, uint32_t alloc_type, uint32_t protect);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XMemVirtualFree(void* base, uint64_t size, uint32_t free_type);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XMemVirtualProtect(void* base, uint64_t size, uint32_t new_protect, uint32_t* old_protect);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XMemVirtualProtect(void* base, uint64_t size, uint32_t new_protect,
+                                                        uint32_t* old_protect);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XMemVirtualQuery(const void* addr, struct krait_uma_query_params* out);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void* XMemAlloc(uint64_t size, uint64_t attributes);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XMemFree(void* ptr, uint64_t attributes);

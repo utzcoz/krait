@@ -27,12 +27,8 @@ bool Xma2Decoder::CodecAvailable() {
     return avcodec_find_decoder(AV_CODEC_ID_XMA2) != nullptr;
 }
 
-bool Xma2Decoder::Initialize(
-    uint32_t sample_rate,
-    uint32_t channels,
-    uint32_t block_align,
-    const uint8_t* extradata,
-    size_t extradata_size) {
+bool Xma2Decoder::Initialize(uint32_t sample_rate, uint32_t channels, uint32_t block_align, const uint8_t* extradata,
+                             size_t extradata_size) {
     Shutdown();
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_XMA2);
     if (!codec || sample_rate == 0 || channels == 0) {
@@ -76,8 +72,10 @@ bool Xma2Decoder::DecodePacket(const uint8_t* data, size_t size, DecodedPcm& out
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     if (!pkt || !frame) {
-        if (pkt) av_packet_free(&pkt);
-        if (frame) av_frame_free(&frame);
+        if (pkt)
+            av_packet_free(&pkt);
+        if (frame)
+            av_frame_free(&frame);
         return false;
     }
 
@@ -95,7 +93,8 @@ bool Xma2Decoder::DecodePacket(const uint8_t* data, size_t size, DecodedPcm& out
     const int send_rc = avcodec_send_packet(avctx, pkt);
     if (send_rc >= 0) {
         while (avcodec_receive_frame(avctx, frame) >= 0) {
-            const int ch = frame->ch_layout.nb_channels > 0 ? frame->ch_layout.nb_channels : static_cast<int>(channels_);
+            const int ch =
+                frame->ch_layout.nb_channels > 0 ? frame->ch_layout.nb_channels : static_cast<int>(channels_);
             const int nb = frame->nb_samples;
             const size_t base = out.samples.size();
             out.samples.resize(base + static_cast<size_t>(nb) * static_cast<size_t>(ch));

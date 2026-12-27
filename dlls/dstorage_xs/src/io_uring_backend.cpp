@@ -62,7 +62,8 @@ bool IoUringBackend::InitRing(uint32_t entries) {
         cq_ring_sz_ = max_sz;
     }
 
-    sq_ring_ = ::mmap(nullptr, sq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd_, IORING_OFF_SQ_RING);
+    sq_ring_ =
+        ::mmap(nullptr, sq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd_, IORING_OFF_SQ_RING);
     if (sq_ring_ == MAP_FAILED) {
         sq_ring_ = nullptr;
         ShutdownRing();
@@ -71,7 +72,8 @@ bool IoUringBackend::InitRing(uint32_t entries) {
     if (params.features & IORING_FEAT_SINGLE_MMAP) {
         cq_ring_ = sq_ring_;
     } else {
-        cq_ring_ = ::mmap(nullptr, cq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd_, IORING_OFF_CQ_RING);
+        cq_ring_ = ::mmap(nullptr, cq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd_,
+                          IORING_OFF_CQ_RING);
         if (cq_ring_ == MAP_FAILED) {
             cq_ring_ = nullptr;
             ShutdownRing();
@@ -100,24 +102,22 @@ bool IoUringBackend::InitRing(uint32_t entries) {
 }
 
 void IoUringBackend::ShutdownRing() {
-    if (sqes_) ::munmap(sqes_, sqes_sz_);
-    if (cq_ring_ && cq_ring_ != sq_ring_) ::munmap(cq_ring_, cq_ring_sz_);
-    if (sq_ring_) ::munmap(sq_ring_, sq_ring_sz_);
-    if (ring_fd_ >= 0) ::close(ring_fd_);
+    if (sqes_)
+        ::munmap(sqes_, sqes_sz_);
+    if (cq_ring_ && cq_ring_ != sq_ring_)
+        ::munmap(cq_ring_, cq_ring_sz_);
+    if (sq_ring_)
+        ::munmap(sq_ring_, sq_ring_sz_);
+    if (ring_fd_ >= 0)
+        ::close(ring_fd_);
     sqes_ = nullptr;
     cq_ring_ = nullptr;
     sq_ring_ = nullptr;
     ring_fd_ = -1;
 }
 
-bool IoUringBackend::ReadAt(
-    int fd,
-    int direct_fd,
-    uint64_t offset,
-    void* dst,
-    size_t size,
-    bool& out_used_direct,
-    std::string& error) {
+bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, size_t size, bool& out_used_direct,
+                            std::string& error) {
     out_used_direct = false;
     if (size == 0) {
         return true;
@@ -128,17 +128,15 @@ bool IoUringBackend::ReadAt(
     }
 
     /* Mandatory safeguard for UFFD_USER_MODE_ONLY and Tier 2 dirty-page tracking. */
-    UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(
-        reinterpret_cast<uint64_t>(dst), static_cast<uint64_t>(size));
+    UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(reinterpret_cast<uint64_t>(dst),
+                                                                     static_cast<uint64_t>(size));
 
     const bool can_direct =
-        direct_fd >= 0 &&
-        IsAligned4K(offset) &&
-        IsAligned4K(size) &&
-        IsAligned4K(reinterpret_cast<uint64_t>(dst));
+        direct_fd >= 0 && IsAligned4K(offset) && IsAligned4K(size) && IsAligned4K(reinterpret_cast<uint64_t>(dst));
 
     auto try_uring = [&](int use_fd) -> ssize_t {
-        if (ring_fd_ < 0) return -ENOSYS;
+        if (ring_fd_ < 0)
+            return -ENOSYS;
         static std::mutex ring_mu;
         std::lock_guard<std::mutex> lock(ring_mu);
 
@@ -202,7 +200,8 @@ bool IoUringBackend::ReadAt(
     }
     size_t done = 0;
     while (done < size) {
-        const ssize_t n = ::pread(fd, static_cast<uint8_t*>(dst) + done, size - done, static_cast<off_t>(offset + done));
+        const ssize_t n =
+            ::pread(fd, static_cast<uint8_t*>(dst) + done, size - done, static_cast<off_t>(offset + done));
         if (n <= 0) {
             error = "pread failed";
             return false;

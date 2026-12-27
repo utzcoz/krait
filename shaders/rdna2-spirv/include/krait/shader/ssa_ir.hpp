@@ -51,12 +51,9 @@ struct IrModule {
 };
 
 class SsaIrBuilder {
-public:
-    static bool Build(
-        const ParsedShaderContainer& container,
-        const std::vector<Gfx10Instruction>& insts,
-        IrModule& out,
-        std::string& error);
+  public:
+    static bool Build(const ParsedShaderContainer& container, const std::vector<Gfx10Instruction>& insts, IrModule& out,
+                      std::string& error);
 
     static void Optimize(IrModule& mod);
 };

@@ -225,27 +225,27 @@ struct Gfx10Instruction {
     Gfx10Operand dst{};
     Gfx10Operand src[4]{};
     uint8_t src_count = 0;
-    int32_t imm = 0;        /* branch target delta (insts), binding slot, offset, export target, etc. */
-    uint32_t flags = 0;     /* extra encoding flags (e.g. export en-mask, sampler/resource slot). */
+    int32_t imm = 0;    /* branch target delta (insts), binding slot, offset, export target, etc. */
+    uint32_t flags = 0; /* extra encoding flags (e.g. export en-mask, sampler/resource slot). */
 };
 
 /* Clean-room compact binary encoding for GFX10.3 instruction streams. */
 class Gfx10Assembler {
-public:
-    void Emit(Gfx10Opcode op, Gfx10Operand dst = {}, Gfx10Operand s0 = {}, Gfx10Operand s1 = {},
-              Gfx10Operand s2 = {}, int32_t imm = 0, uint32_t flags = 0);
-    void Emit4(Gfx10Opcode op, Gfx10Operand dst, Gfx10Operand s0, Gfx10Operand s1,
-               Gfx10Operand s2, Gfx10Operand s3, int32_t imm = 0, uint32_t flags = 0);
+  public:
+    void Emit(Gfx10Opcode op, Gfx10Operand dst = {}, Gfx10Operand s0 = {}, Gfx10Operand s1 = {}, Gfx10Operand s2 = {},
+              int32_t imm = 0, uint32_t flags = 0);
+    void Emit4(Gfx10Opcode op, Gfx10Operand dst, Gfx10Operand s0, Gfx10Operand s1, Gfx10Operand s2, Gfx10Operand s3,
+               int32_t imm = 0, uint32_t flags = 0);
     uint32_t InstructionCount() const { return static_cast<uint32_t>(insts_.size()); }
     void PatchBranch(uint32_t inst_index, int32_t target_inst_index);
     std::vector<uint8_t> Encode() const;
 
-private:
+  private:
     std::vector<Gfx10Instruction> insts_;
 };
 
 class Gfx10Decoder {
-public:
+  public:
     static bool Decode(const uint8_t* data, size_t size, std::vector<Gfx10Instruction>& out, std::string& error);
     static Gfx10Format FormatOf(Gfx10Opcode op);
     static const char* OpcodeName(Gfx10Opcode op);

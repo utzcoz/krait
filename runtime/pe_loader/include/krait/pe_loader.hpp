@@ -33,13 +33,13 @@ struct LoadedPe {
 };
 
 class SymbolTable {
-public:
+  public:
     void RegisterNamed(const std::string& dll, const std::string& symbol, void* addr);
     void RegisterOrdinal(const std::string& dll, uint16_t ordinal, void* addr);
     void* LookupNamed(const std::string& dll, const std::string& symbol) const;
     void* LookupOrdinal(const std::string& dll, uint16_t ordinal) const;
 
-private:
+  private:
     static std::string NormalizeDll(const std::string& dll);
 
     std::unordered_map<std::string, void*> named_;
@@ -47,9 +47,10 @@ private:
 };
 
 class PeLoader {
-public:
+  public:
     static bool LoadFile(const std::string& path, const SymbolTable& symbols, LoadedPe& out, std::string& error);
-    static bool LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& symbols, LoadedPe& out, std::string& error);
+    static bool LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& symbols, LoadedPe& out,
+                           std::string& error);
     static int32_t Execute(const LoadedPe& image);
     static bool WriteImportReport(const LoadedPe& image, const std::string& output_path);
 };

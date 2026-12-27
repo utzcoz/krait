@@ -27,10 +27,7 @@ bool ShaderPipeline::OpenCache(const std::string& cache_file_path) {
     return cache_open_;
 }
 
-ShaderCompileOutput ShaderPipeline::TranslateContainer(
-    const uint8_t* data,
-    size_t size,
-    bool validate_with_spirv_val) {
+ShaderCompileOutput ShaderPipeline::TranslateContainer(const uint8_t* data, size_t size, bool validate_with_spirv_val) {
     ShaderCompileOutput out{};
     ParsedShaderContainer parsed{};
     if (!ParseShaderContainer(data, size, parsed, out.error)) {
@@ -39,9 +36,7 @@ ShaderCompileOutput ShaderPipeline::TranslateContainer(
     return TranslateParsed(parsed, validate_with_spirv_val);
 }
 
-ShaderCompileOutput ShaderPipeline::TranslateParsed(
-    const ParsedShaderContainer& parsed,
-    bool validate_with_spirv_val) {
+ShaderCompileOutput ShaderPipeline::TranslateParsed(const ParsedShaderContainer& parsed, bool validate_with_spirv_val) {
     ShaderCompileOutput out{};
     out.lane = parsed.lane;
     out.stage = parsed.stage;
@@ -55,8 +50,8 @@ ShaderCompileOutput ShaderPipeline::TranslateParsed(
 
     const uint32_t backend_flags = static_cast<uint32_t>(preferred_backend_);
     out.backend_used = preferred_backend_;
-    out.cache_key = ComputeShaderCacheKey(
-        parsed.payload_bytes, parsed.root_sig_bytes, parsed.stage, kRecompilerVersion, backend_flags);
+    out.cache_key = ComputeShaderCacheKey(parsed.payload_bytes, parsed.root_sig_bytes, parsed.stage, kRecompilerVersion,
+                                          backend_flags);
 
     if (cache_open_) {
         ShaderCacheEntry entry{};

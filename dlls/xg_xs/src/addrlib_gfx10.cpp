@@ -27,20 +27,20 @@ uint64_t AlignUpU64(uint64_t v, uint64_t a) {
 
 bool IsValidSwizzleMode(uint32_t mode) {
     switch (mode) {
-        case KRAIT_XG_SWIZZLE_LINEAR:
-        case KRAIT_XG_SWIZZLE_4KB_S:
-        case KRAIT_XG_SWIZZLE_4KB_D:
-        case KRAIT_XG_SWIZZLE_64KB_S:
-        case KRAIT_XG_SWIZZLE_64KB_D:
-        case KRAIT_XG_SWIZZLE_64KB_S_T:
-        case KRAIT_XG_SWIZZLE_64KB_D_T:
-        case KRAIT_XG_SWIZZLE_4KB_S_X:
-        case KRAIT_XG_SWIZZLE_64KB_S_X:
-        case KRAIT_XG_SWIZZLE_64KB_D_X:
-        case KRAIT_XG_SWIZZLE_64KB_R_X:
-            return true;
-        default:
-            return false;
+    case KRAIT_XG_SWIZZLE_LINEAR:
+    case KRAIT_XG_SWIZZLE_4KB_S:
+    case KRAIT_XG_SWIZZLE_4KB_D:
+    case KRAIT_XG_SWIZZLE_64KB_S:
+    case KRAIT_XG_SWIZZLE_64KB_D:
+    case KRAIT_XG_SWIZZLE_64KB_S_T:
+    case KRAIT_XG_SWIZZLE_64KB_D_T:
+    case KRAIT_XG_SWIZZLE_4KB_S_X:
+    case KRAIT_XG_SWIZZLE_64KB_S_X:
+    case KRAIT_XG_SWIZZLE_64KB_D_X:
+    case KRAIT_XG_SWIZZLE_64KB_R_X:
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -101,49 +101,46 @@ bool AddrLibGfx10::QueryFormatInfo(uint32_t format, KraitXgFormatInfo& out) {
     out.is_block_compressed = 0;
 
     switch (format) {
-        case KRAIT_XG_FMT_R8_UNORM:
-            out.bytes_per_element = 1;
-            return true;
-        case KRAIT_XG_FMT_R8G8_UNORM:
-            out.bytes_per_element = 2;
-            return true;
-        case KRAIT_XG_FMT_R8G8B8A8_UNORM:
-        case KRAIT_XG_FMT_B8G8R8A8_UNORM:
-        case KRAIT_XG_FMT_R32_UINT:
-            out.bytes_per_element = 4;
-            return true;
-        case KRAIT_XG_FMT_R16G16B16A16_FLOAT:
-            out.bytes_per_element = 8;
-            return true;
-        case KRAIT_XG_FMT_R32G32B32A32_FLOAT:
-            out.bytes_per_element = 16;
-            return true;
-        case KRAIT_XG_FMT_BC1_UNORM:
-        case KRAIT_XG_FMT_BC4_UNORM:
-            out.bytes_per_element = 8;
-            out.block_width = 4;
-            out.block_height = 4;
-            out.is_block_compressed = 1;
-            return true;
-        case KRAIT_XG_FMT_BC3_UNORM:
-        case KRAIT_XG_FMT_BC5_UNORM:
-        case KRAIT_XG_FMT_BC6H_UF16:
-        case KRAIT_XG_FMT_BC7_UNORM:
-            out.bytes_per_element = 16;
-            out.block_width = 4;
-            out.block_height = 4;
-            out.is_block_compressed = 1;
-            return true;
-        default:
-            return false;
+    case KRAIT_XG_FMT_R8_UNORM:
+        out.bytes_per_element = 1;
+        return true;
+    case KRAIT_XG_FMT_R8G8_UNORM:
+        out.bytes_per_element = 2;
+        return true;
+    case KRAIT_XG_FMT_R8G8B8A8_UNORM:
+    case KRAIT_XG_FMT_B8G8R8A8_UNORM:
+    case KRAIT_XG_FMT_R32_UINT:
+        out.bytes_per_element = 4;
+        return true;
+    case KRAIT_XG_FMT_R16G16B16A16_FLOAT:
+        out.bytes_per_element = 8;
+        return true;
+    case KRAIT_XG_FMT_R32G32B32A32_FLOAT:
+        out.bytes_per_element = 16;
+        return true;
+    case KRAIT_XG_FMT_BC1_UNORM:
+    case KRAIT_XG_FMT_BC4_UNORM:
+        out.bytes_per_element = 8;
+        out.block_width = 4;
+        out.block_height = 4;
+        out.is_block_compressed = 1;
+        return true;
+    case KRAIT_XG_FMT_BC3_UNORM:
+    case KRAIT_XG_FMT_BC5_UNORM:
+    case KRAIT_XG_FMT_BC6H_UF16:
+    case KRAIT_XG_FMT_BC7_UNORM:
+        out.bytes_per_element = 16;
+        out.block_width = 4;
+        out.block_height = 4;
+        out.is_block_compressed = 1;
+        return true;
+    default:
+        return false;
     }
 }
 
-bool AddrLibGfx10::ComputeTileParams(
-    uint32_t swizzle_mode,
-    uint32_t bytes_per_element,
-    uint32_t device_type,
-    Gfx10TileParams& out) {
+bool AddrLibGfx10::ComputeTileParams(uint32_t swizzle_mode, uint32_t bytes_per_element, uint32_t device_type,
+                                     Gfx10TileParams& out) {
     if (!IsValidSwizzleMode(swizzle_mode) || bytes_per_element == 0u ||
         (bytes_per_element & (bytes_per_element - 1u)) != 0u) {
         return false;
@@ -160,28 +157,18 @@ bool AddrLibGfx10::ComputeTileParams(
         return true;
     }
 
-    const bool is_64k =
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_T ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_T ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_X ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_X ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_R_X;
+    const bool is_64k = swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D ||
+                        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_T || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_T ||
+                        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_X || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_X ||
+                        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_R_X;
     out.tile_bytes = is_64k ? 65536u : 4096u;
 
-    const bool has_pipe_xor =
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_T ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_T ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_4KB_S_X ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_X ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_X ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_R_X;
+    const bool has_pipe_xor = swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_T || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_T ||
+                              swizzle_mode == KRAIT_XG_SWIZZLE_4KB_S_X || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_X ||
+                              swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_X || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_R_X;
 
-    if (swizzle_mode == KRAIT_XG_SWIZZLE_4KB_D ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_T ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_X) {
+    if (swizzle_mode == KRAIT_XG_SWIZZLE_4KB_D || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D ||
+        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_T || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_X) {
         out.variant = 1u;
     } else if (swizzle_mode == KRAIT_XG_SWIZZLE_64KB_R_X) {
         out.variant = 2u;
@@ -206,13 +193,8 @@ bool AddrLibGfx10::ComputeTileParams(
     return true;
 }
 
-uint32_t AddrLibGfx10::ComputeSwizzledElemIndex(
-    const Gfx10TileParams& p,
-    uint32_t lx,
-    uint32_t ly,
-    uint32_t tile_x,
-    uint32_t tile_y,
-    uint32_t base_pipe_xor) {
+uint32_t AddrLibGfx10::ComputeSwizzledElemIndex(const Gfx10TileParams& p, uint32_t lx, uint32_t ly, uint32_t tile_x,
+                                                uint32_t tile_y, uint32_t base_pipe_xor) {
     uint32_t idx = ComputeMicroIndex(lx, ly, p.w_bits, p.h_bits, p.variant);
     if (p.pipe_mask != 0u) {
         const uint32_t tile_hash = (tile_x * 5u) ^ (tile_y * 3u) ^ base_pipe_xor;
@@ -221,18 +203,11 @@ uint32_t AddrLibGfx10::ComputeSwizzledElemIndex(
     return idx;
 }
 
-uint32_t AddrLibGfx10::ComputePipeXorForMip(
-    uint32_t swizzle_mode,
-    uint32_t device_type,
-    uint32_t mip_level,
-    uint32_t array_slice) {
-    const bool has_pipe_xor =
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_T ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_T ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_4KB_S_X ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_X ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_X ||
-        swizzle_mode == KRAIT_XG_SWIZZLE_64KB_R_X;
+uint32_t AddrLibGfx10::ComputePipeXorForMip(uint32_t swizzle_mode, uint32_t device_type, uint32_t mip_level,
+                                            uint32_t array_slice) {
+    const bool has_pipe_xor = swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_T || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_T ||
+                              swizzle_mode == KRAIT_XG_SWIZZLE_4KB_S_X || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_S_X ||
+                              swizzle_mode == KRAIT_XG_SWIZZLE_64KB_D_X || swizzle_mode == KRAIT_XG_SWIZZLE_64KB_R_X;
     if (!has_pipe_xor) {
         return 0u;
     }
@@ -240,10 +215,8 @@ uint32_t AddrLibGfx10::ComputePipeXorForMip(
     return ((mip_level * 3u) ^ (array_slice * 7u)) & mask;
 }
 
-bool AddrLibGfx10::ComputeSurfaceLayout(
-    const KraitXgTexture2DDesc& desc,
-    uint32_t device_type,
-    KraitXgTextureLayout& out) {
+bool AddrLibGfx10::ComputeSurfaceLayout(const KraitXgTexture2DDesc& desc, uint32_t device_type,
+                                        KraitXgTextureLayout& out) {
     if (desc.width == 0u || desc.height == 0u || desc.array_size == 0u) {
         return false;
     }
@@ -262,9 +235,8 @@ bool AddrLibGfx10::ComputeSurfaceLayout(
 
     out = {};
     out.swizzle_mode = desc.swizzle_mode;
-    out.device_type = device_type == KRAIT_CONSOLE_DEVICE_SERIES_S
-                          ? KRAIT_CONSOLE_DEVICE_SERIES_S
-                          : KRAIT_CONSOLE_DEVICE_SERIES_X;
+    out.device_type =
+        device_type == KRAIT_CONSOLE_DEVICE_SERIES_S ? KRAIT_CONSOLE_DEVICE_SERIES_S : KRAIT_CONSOLE_DEVICE_SERIES_X;
     out.mip_levels = desc.mip_levels;
     out.array_size = desc.array_size;
 
@@ -312,15 +284,9 @@ bool AddrLibGfx10::ComputeSurfaceLayout(
     return true;
 }
 
-bool AddrLibGfx10::CopyLinearToTiledCpu(
-    const KraitXgTexture2DDesc& desc,
-    const KraitXgTextureLayout& layout,
-    uint32_t mip_level,
-    uint32_t array_slice,
-    const void* linear_src,
-    uint32_t linear_row_pitch,
-    void* tiled_dst,
-    uint64_t tiled_dst_size) {
+bool AddrLibGfx10::CopyLinearToTiledCpu(const KraitXgTexture2DDesc& desc, const KraitXgTextureLayout& layout,
+                                        uint32_t mip_level, uint32_t array_slice, const void* linear_src,
+                                        uint32_t linear_row_pitch, void* tiled_dst, uint64_t tiled_dst_size) {
     if (!linear_src || !tiled_dst || mip_level >= layout.mip_levels || array_slice >= layout.array_size) {
         return false;
     }
@@ -346,10 +312,8 @@ bool AddrLibGfx10::CopyLinearToTiledCpu(
     if (layout.swizzle_mode == KRAIT_XG_SWIZZLE_LINEAR) {
         const size_t copy_row = static_cast<size_t>(m.width_elements) * fmt.bytes_per_element;
         for (uint32_t y = 0; y < m.height_elements; ++y) {
-            std::memcpy(
-                dst_bytes + static_cast<size_t>(y) * m.row_pitch_bytes,
-                src_bytes + static_cast<size_t>(y) * linear_row_pitch,
-                copy_row);
+            std::memcpy(dst_bytes + static_cast<size_t>(y) * m.row_pitch_bytes,
+                        src_bytes + static_cast<size_t>(y) * linear_row_pitch, copy_row);
         }
         return true;
     }
@@ -367,22 +331,18 @@ bool AddrLibGfx10::CopyLinearToTiledCpu(
             const uint32_t lx = x % tp.tile_width_elements;
             const uint32_t elem_idx = ComputeSwizzledElemIndex(tp, lx, ly, tile_x, tile_y, base_xor);
             const uint64_t tile_index = static_cast<uint64_t>(tile_y) * row_tiles + tile_x;
-            const uint64_t dst_off = tile_index * tp.tile_bytes + static_cast<uint64_t>(elem_idx) * fmt.bytes_per_element;
-            std::memcpy(dst_bytes + dst_off, src_row + static_cast<size_t>(x) * fmt.bytes_per_element, fmt.bytes_per_element);
+            const uint64_t dst_off =
+                tile_index * tp.tile_bytes + static_cast<uint64_t>(elem_idx) * fmt.bytes_per_element;
+            std::memcpy(dst_bytes + dst_off, src_row + static_cast<size_t>(x) * fmt.bytes_per_element,
+                        fmt.bytes_per_element);
         }
     }
     return true;
 }
 
-bool AddrLibGfx10::CopyTiledToLinearCpu(
-    const KraitXgTexture2DDesc& desc,
-    const KraitXgTextureLayout& layout,
-    uint32_t mip_level,
-    uint32_t array_slice,
-    const void* tiled_src,
-    uint64_t tiled_src_size,
-    void* linear_dst,
-    uint32_t linear_row_pitch) {
+bool AddrLibGfx10::CopyTiledToLinearCpu(const KraitXgTexture2DDesc& desc, const KraitXgTextureLayout& layout,
+                                        uint32_t mip_level, uint32_t array_slice, const void* tiled_src,
+                                        uint64_t tiled_src_size, void* linear_dst, uint32_t linear_row_pitch) {
     if (!tiled_src || !linear_dst || mip_level >= layout.mip_levels || array_slice >= layout.array_size) {
         return false;
     }
@@ -408,10 +368,8 @@ bool AddrLibGfx10::CopyTiledToLinearCpu(
     if (layout.swizzle_mode == KRAIT_XG_SWIZZLE_LINEAR) {
         const size_t copy_row = static_cast<size_t>(m.width_elements) * fmt.bytes_per_element;
         for (uint32_t y = 0; y < m.height_elements; ++y) {
-            std::memcpy(
-                dst_bytes + static_cast<size_t>(y) * linear_row_pitch,
-                src_bytes + static_cast<size_t>(y) * m.row_pitch_bytes,
-                copy_row);
+            std::memcpy(dst_bytes + static_cast<size_t>(y) * linear_row_pitch,
+                        src_bytes + static_cast<size_t>(y) * m.row_pitch_bytes, copy_row);
         }
         return true;
     }
@@ -428,8 +386,10 @@ bool AddrLibGfx10::CopyTiledToLinearCpu(
             const uint32_t lx = x % tp.tile_width_elements;
             const uint32_t elem_idx = ComputeSwizzledElemIndex(tp, lx, ly, tile_x, tile_y, base_xor);
             const uint64_t tile_index = static_cast<uint64_t>(tile_y) * row_tiles + tile_x;
-            const uint64_t src_off = tile_index * tp.tile_bytes + static_cast<uint64_t>(elem_idx) * fmt.bytes_per_element;
-            std::memcpy(dst_row + static_cast<size_t>(x) * fmt.bytes_per_element, src_bytes + src_off, fmt.bytes_per_element);
+            const uint64_t src_off =
+                tile_index * tp.tile_bytes + static_cast<uint64_t>(elem_idx) * fmt.bytes_per_element;
+            std::memcpy(dst_row + static_cast<size_t>(x) * fmt.bytes_per_element, src_bytes + src_off,
+                        fmt.bytes_per_element);
         }
     }
     return true;

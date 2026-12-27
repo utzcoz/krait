@@ -61,30 +61,19 @@ struct KraitKeyboardState {
     uint8_t keys[256];
 };
 
-typedef void(KRAIT_MS_ABI* KraitDeviceStatusCallback)(
-    uint64_t callback_token,
-    void* context,
-    uint32_t device_id,
-    uint32_t connected);
+typedef void(KRAIT_MS_ABI* KraitDeviceStatusCallback)(uint64_t callback_token, void* context, uint32_t device_id,
+                                                      uint32_t connected);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t GameInputCreate(KraitGameInputHandle* out_input);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void GameInputRelease(KraitGameInputHandle input);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t GameInputGetCurrentGamepadReading(
-    KraitGameInputHandle input,
-    uint32_t device_id,
-    struct KraitGamepadState* out_state);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t GameInputSetRumbleState(
-    KraitGameInputHandle input,
-    uint32_t device_id,
-    const struct KraitRumbleParams* params);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t GameInputRegisterDeviceCallback(
-    KraitGameInputHandle input,
-    void* context,
-    KraitDeviceStatusCallback callback,
-    uint64_t* out_token);
-KRAIT_DLLEXPORT KRAIT_MS_ABI void GameInputUnregisterDeviceCallback(
-    KraitGameInputHandle input,
-    uint64_t token);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t GameInputGetCurrentGamepadReading(KraitGameInputHandle input, uint32_t device_id,
+                                                                       struct KraitGamepadState* out_state);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t GameInputSetRumbleState(KraitGameInputHandle input, uint32_t device_id,
+                                                             const struct KraitRumbleParams* params);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t GameInputRegisterDeviceCallback(KraitGameInputHandle input, void* context,
+                                                                     KraitDeviceStatusCallback callback,
+                                                                     uint64_t* out_token);
+KRAIT_DLLEXPORT KRAIT_MS_ABI void GameInputUnregisterDeviceCallback(KraitGameInputHandle input, uint64_t token);
 KRAIT_DLLEXPORT KRAIT_MS_ABI uint32_t GameInputEnumerateEvdevDevices(void);
 
 #ifdef __cplusplus
@@ -93,7 +82,7 @@ KRAIT_DLLEXPORT KRAIT_MS_ABI uint32_t GameInputEnumerateEvdevDevices(void);
 namespace krait {
 
 class VirtualGamepad {
-public:
+  public:
     static uint32_t Attach();
     static void Detach(uint32_t device_id);
     static void InjectState(uint32_t device_id, const KraitGamepadState& state);

@@ -70,14 +70,14 @@ void TestGameRuntime() {
 
     // XTaskQueue threadpool and manual dispatch
     KraitTaskQueueHandle queue = nullptr;
-    assert(XTaskQueueCreate(
-               KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL,
-               KRAIT_TASK_QUEUE_DISPATCH_MANUAL,
-               &queue) == KRAIT_STATUS_SUCCESS);
+    assert(XTaskQueueCreate(KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL, KRAIT_TASK_QUEUE_DISPATCH_MANUAL, &queue) ==
+           KRAIT_STATUS_SUCCESS);
     std::atomic<int> work_count{0};
     std::atomic<int> comp_count{0};
-    assert(XTaskQueueSubmitCallback(queue, KRAIT_TASK_QUEUE_PORT_WORK, &work_count, &OnTaskRan) == KRAIT_STATUS_SUCCESS);
-    assert(XTaskQueueSubmitCallback(queue, KRAIT_TASK_QUEUE_PORT_COMPLETION, &comp_count, &OnTaskRan) == KRAIT_STATUS_SUCCESS);
+    assert(XTaskQueueSubmitCallback(queue, KRAIT_TASK_QUEUE_PORT_WORK, &work_count, &OnTaskRan) ==
+           KRAIT_STATUS_SUCCESS);
+    assert(XTaskQueueSubmitCallback(queue, KRAIT_TASK_QUEUE_PORT_COMPLETION, &comp_count, &OnTaskRan) ==
+           KRAIT_STATUS_SUCCESS);
     assert(XTaskQueueDispatch(queue, KRAIT_TASK_QUEUE_PORT_COMPLETION, 500) == 1);
     XTaskQueueCloseHandle(queue);
     assert(work_count.load() == 1);
@@ -101,23 +101,22 @@ void TestGameRuntime() {
 
     // XGameSave atomic write, read, delete, and quota
     KraitGameSaveProviderHandle provider = nullptr;
-    assert(XGameSaveInitializeProvider(user, "00000000-0000-0000-0000-000000000001", 0, &provider) == KRAIT_STATUS_SUCCESS);
+    assert(XGameSaveInitializeProvider(user, "00000000-0000-0000-0000-000000000001", 0, &provider) ==
+           KRAIT_STATUS_SUCCESS);
     KraitGameSaveContainerHandle container = nullptr;
     assert(XGameSaveCreateContainer(provider, "slot0", &container) == KRAIT_STATUS_SUCCESS);
     KraitGameSaveUpdateHandle update = nullptr;
     assert(XGameSaveCreateUpdate(container, "Slot 0", &update) == KRAIT_STATUS_SUCCESS);
     const std::string payload = "KRAIT_SAVE_PAYLOAD_V1";
-    assert(XGameSaveSubmitBlobWrite(
-               update,
-               "state.bin",
-               reinterpret_cast<const uint8_t*>(payload.data()),
-               payload.size()) == KRAIT_STATUS_SUCCESS);
+    assert(XGameSaveSubmitBlobWrite(update, "state.bin", reinterpret_cast<const uint8_t*>(payload.data()),
+                                    payload.size()) == KRAIT_STATUS_SUCCESS);
     assert(XGameSaveSubmitUpdate(update) == KRAIT_STATUS_SUCCESS);
     XGameSaveCloseUpdate(update);
 
     uint8_t read_buf[64]{};
     uint64_t bytes_read = 0;
-    assert(XGameSaveReadBlobData(container, "state.bin", read_buf, sizeof(read_buf), &bytes_read) == KRAIT_STATUS_SUCCESS);
+    assert(XGameSaveReadBlobData(container, "state.bin", read_buf, sizeof(read_buf), &bytes_read) ==
+           KRAIT_STATUS_SUCCESS);
     assert(bytes_read == payload.size());
     assert(std::memcmp(read_buf, payload.data(), payload.size()) == 0);
 
@@ -130,7 +129,8 @@ void TestGameRuntime() {
     assert(XGameSaveSubmitBlobDelete(del_update, "state.bin") == KRAIT_STATUS_SUCCESS);
     assert(XGameSaveSubmitUpdate(del_update) == KRAIT_STATUS_SUCCESS);
     XGameSaveCloseUpdate(del_update);
-    assert(XGameSaveReadBlobData(container, "state.bin", read_buf, sizeof(read_buf), &bytes_read) == KRAIT_STATUS_NOT_FOUND);
+    assert(XGameSaveReadBlobData(container, "state.bin", read_buf, sizeof(read_buf), &bytes_read) ==
+           KRAIT_STATUS_NOT_FOUND);
 
     XGameSaveCloseContainer(container);
     XGameSaveCloseProvider(provider);
@@ -178,11 +178,10 @@ void TestXCurlLoopbackAndTls() {
             char req[1024];
             const ssize_t ignored = ::recv(client, req, sizeof(req), 0);
             (void)ignored;
-            const std::string resp =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Length: 8\r\n"
-                "Connection: close\r\n\r\n"
-                "krait-ok";
+            const std::string resp = "HTTP/1.1 200 OK\r\n"
+                                     "Content-Length: 8\r\n"
+                                     "Connection: close\r\n\r\n"
+                                     "krait-ok";
             const ssize_t sent = ::send(client, resp.data(), resp.size(), 0);
             (void)sent;
             ::close(client);

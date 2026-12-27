@@ -32,10 +32,16 @@ fn format_json(exe_path: &Path, report: &PeReport, manifest: Option<&GameManifes
         "  \"path\": \"{}\",\n",
         json_escape(&exe_path.display().to_string())
     ));
-    out.push_str(&format!("  \"machine\": \"{}\",\n", json_escape(&report.machine_name)));
+    out.push_str(&format!(
+        "  \"machine\": \"{}\",\n",
+        json_escape(&report.machine_name)
+    ));
     out.push_str(&format!("  \"machine_id\": {},\n", report.machine));
     out.push_str(&format!("  \"pe32_plus\": {},\n", report.is_pe32_plus));
-    out.push_str(&format!("  \"entry_point_rva\": {},\n", report.entry_point_rva));
+    out.push_str(&format!(
+        "  \"entry_point_rva\": {},\n",
+        report.entry_point_rva
+    ));
     out.push_str(&format!("  \"image_base\": {},\n", report.image_base));
     out.push_str(&format!("  \"subsystem\": {},\n", report.subsystem));
     out.push_str(&format!(
@@ -404,7 +410,11 @@ fn run() -> Result<(), String> {
         let written = write_stubs(&report.imports, &out_dir)
             .map_err(|e| format!("failed to emit stubs: {e}"))?;
         if !json_mode {
-            println!("Generated {} stub files in {}", written.len(), out_dir.display());
+            println!(
+                "Generated {} stub files in {}",
+                written.len(),
+                out_dir.display()
+            );
         }
     }
 

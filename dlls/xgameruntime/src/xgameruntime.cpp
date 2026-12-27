@@ -210,8 +210,10 @@ void LoadOrCreateProfileLocked() {
         const std::string text = ReadFileString(profile_path);
         const std::string gt = ExtractJsonString(text, "gamertag");
         const std::string loc = ExtractJsonString(text, "locale");
-        if (!gt.empty()) g_profile.gamertag = gt;
-        if (!loc.empty()) g_profile.locale = loc;
+        if (!gt.empty())
+            g_profile.gamertag = gt;
+        if (!loc.empty())
+            g_profile.locale = loc;
         g_profile.xuid = ExtractJsonU64(text, "xuid", kDefaultXuid);
         return;
     }
@@ -242,11 +244,7 @@ void CompleteAsync(KraitAsyncBlock* async, int32_t status, void* result_ptr) {
     async->completed = 1u;
     if (async->callback) {
         if (async->queue) {
-            XTaskQueueSubmitCallback(
-                async->queue,
-                KRAIT_TASK_QUEUE_PORT_COMPLETION,
-                async,
-                &AsyncCompletionThunk);
+            XTaskQueueSubmitCallback(async->queue, KRAIT_TASK_QUEUE_PORT_COMPLETION, async, &AsyncCompletionThunk);
         } else {
             async->callback(async);
         }
@@ -312,10 +310,7 @@ KRAIT_MS_ABI void XGameRuntimeUninitialize(void) {
     }
 }
 
-KRAIT_MS_ABI int32_t XTaskQueueCreate(
-    uint32_t work_mode,
-    uint32_t completion_mode,
-    KraitTaskQueueHandle* out_queue) {
+KRAIT_MS_ABI int32_t XTaskQueueCreate(uint32_t work_mode, uint32_t completion_mode, KraitTaskQueueHandle* out_queue) {
     if (!out_queue || work_mode > KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE ||
         completion_mode > KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE) {
         return KRAIT_STATUS_INVALID_PARAMETER;
@@ -337,11 +332,8 @@ KRAIT_MS_ABI void XTaskQueueCloseHandle(KraitTaskQueueHandle queue) {
     delete q;
 }
 
-KRAIT_MS_ABI int32_t XTaskQueueSubmitCallback(
-    KraitTaskQueueHandle queue,
-    uint32_t port_idx,
-    void* context,
-    KraitTaskQueueCallback callback) {
+KRAIT_MS_ABI int32_t XTaskQueueSubmitCallback(KraitTaskQueueHandle queue, uint32_t port_idx, void* context,
+                                              KraitTaskQueueCallback callback) {
     if (!queue || port_idx > KRAIT_TASK_QUEUE_PORT_COMPLETION || !callback) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -359,10 +351,7 @@ KRAIT_MS_ABI int32_t XTaskQueueSubmitCallback(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI uint32_t XTaskQueueDispatch(
-    KraitTaskQueueHandle queue,
-    uint32_t port_idx,
-    uint32_t timeout_ms) {
+KRAIT_MS_ABI uint32_t XTaskQueueDispatch(KraitTaskQueueHandle queue, uint32_t port_idx, uint32_t timeout_ms) {
     if (!queue || port_idx > KRAIT_TASK_QUEUE_PORT_COMPLETION) {
         return 0;
     }
@@ -375,9 +364,8 @@ KRAIT_MS_ABI uint32_t XTaskQueueDispatch(
             if (timeout_ms == 0) {
                 return 0;
             }
-            if (!port.cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
-                    return port.stopping || !port.items.empty();
-                })) {
+            if (!port.cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                  [&] { return port.stopping || !port.items.empty(); })) {
                 return 0;
             }
         }
@@ -436,11 +424,7 @@ KRAIT_MS_ABI int32_t XUserGetId(KraitUserHandle user, uint64_t* out_xuid) {
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t XUserGetGamertag(
-    KraitUserHandle user,
-    char* buffer,
-    uint64_t buffer_size,
-    uint64_t* out_used) {
+KRAIT_MS_ABI int32_t XUserGetGamertag(KraitUserHandle user, char* buffer, uint64_t buffer_size, uint64_t* out_used) {
     if (!user || !buffer || buffer_size == 0) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -466,11 +450,8 @@ KRAIT_MS_ABI void XUserCloseHandle(KraitUserHandle user) {
     delete static_cast<UserObj*>(user);
 }
 
-KRAIT_MS_ABI int32_t XGameSaveInitializeProvider(
-    KraitUserHandle user,
-    const char* scid,
-    uint32_t sync_on_demand,
-    KraitGameSaveProviderHandle* out_provider) {
+KRAIT_MS_ABI int32_t XGameSaveInitializeProvider(KraitUserHandle user, const char* scid, uint32_t sync_on_demand,
+                                                 KraitGameSaveProviderHandle* out_provider) {
     (void)user;
     (void)sync_on_demand;
     if (!out_provider || !scid) {
@@ -494,10 +475,8 @@ KRAIT_MS_ABI void XGameSaveCloseProvider(KraitGameSaveProviderHandle provider) {
     delete static_cast<SaveProviderObj*>(provider);
 }
 
-KRAIT_MS_ABI int32_t XGameSaveCreateContainer(
-    KraitGameSaveProviderHandle provider,
-    const char* name,
-    KraitGameSaveContainerHandle* out_container) {
+KRAIT_MS_ABI int32_t XGameSaveCreateContainer(KraitGameSaveProviderHandle provider, const char* name,
+                                              KraitGameSaveContainerHandle* out_container) {
     if (!provider || !out_container || !IsSafeName(name)) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -516,10 +495,8 @@ KRAIT_MS_ABI void XGameSaveCloseContainer(KraitGameSaveContainerHandle container
     delete static_cast<SaveContainerObj*>(container);
 }
 
-KRAIT_MS_ABI int32_t XGameSaveCreateUpdate(
-    KraitGameSaveContainerHandle container,
-    const char* display_name,
-    KraitGameSaveUpdateHandle* out_update) {
+KRAIT_MS_ABI int32_t XGameSaveCreateUpdate(KraitGameSaveContainerHandle container, const char* display_name,
+                                           KraitGameSaveUpdateHandle* out_update) {
     if (!container || !out_update) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -528,11 +505,8 @@ KRAIT_MS_ABI int32_t XGameSaveCreateUpdate(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t XGameSaveSubmitBlobWrite(
-    KraitGameSaveUpdateHandle update,
-    const char* blob_name,
-    const uint8_t* data,
-    uint64_t size) {
+KRAIT_MS_ABI int32_t XGameSaveSubmitBlobWrite(KraitGameSaveUpdateHandle update, const char* blob_name,
+                                              const uint8_t* data, uint64_t size) {
     if (!update || !IsSafeName(blob_name) || (size > 0 && !data)) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -547,9 +521,7 @@ KRAIT_MS_ABI int32_t XGameSaveSubmitBlobWrite(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t XGameSaveSubmitBlobDelete(
-    KraitGameSaveUpdateHandle update,
-    const char* blob_name) {
+KRAIT_MS_ABI int32_t XGameSaveSubmitBlobDelete(KraitGameSaveUpdateHandle update, const char* blob_name) {
     if (!update || !IsSafeName(blob_name)) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -598,12 +570,8 @@ KRAIT_MS_ABI void XGameSaveCloseUpdate(KraitGameSaveUpdateHandle update) {
     delete static_cast<SaveUpdateObj*>(update);
 }
 
-KRAIT_MS_ABI int32_t XGameSaveReadBlobData(
-    KraitGameSaveContainerHandle container,
-    const char* blob_name,
-    uint8_t* buffer,
-    uint64_t buffer_size,
-    uint64_t* out_read) {
+KRAIT_MS_ABI int32_t XGameSaveReadBlobData(KraitGameSaveContainerHandle container, const char* blob_name,
+                                           uint8_t* buffer, uint64_t buffer_size, uint64_t* out_read) {
     if (!container || !IsSafeName(blob_name) || !out_read) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -628,9 +596,7 @@ KRAIT_MS_ABI int32_t XGameSaveReadBlobData(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t XGameSaveGetRemainingQuota(
-    KraitGameSaveProviderHandle provider,
-    int64_t* out_remaining_bytes) {
+KRAIT_MS_ABI int32_t XGameSaveGetRemainingQuota(KraitGameSaveProviderHandle provider, int64_t* out_remaining_bytes) {
     if (!provider || !out_remaining_bytes) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -646,9 +612,7 @@ KRAIT_MS_ABI int32_t XGameSaveGetRemainingQuota(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t XStoreCreateContext(
-    KraitUserHandle user,
-    KraitStoreContextHandle* out_context) {
+KRAIT_MS_ABI int32_t XStoreCreateContext(KraitUserHandle user, KraitStoreContextHandle* out_context) {
     if (!out_context) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -661,9 +625,7 @@ KRAIT_MS_ABI void XStoreCloseContext(KraitStoreContextHandle context) {
     delete static_cast<StoreContextObj*>(context);
 }
 
-KRAIT_MS_ABI int32_t XStoreQueryGameLicenseAsync(
-    KraitStoreContextHandle context,
-    KraitAsyncBlock* async) {
+KRAIT_MS_ABI int32_t XStoreQueryGameLicenseAsync(KraitStoreContextHandle context, KraitAsyncBlock* async) {
     if (!context || !async) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -678,9 +640,7 @@ KRAIT_MS_ABI int32_t XStoreQueryGameLicenseAsync(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t XStoreQueryGameLicenseResult(
-    KraitAsyncBlock* async,
-    KraitStoreLicense* out_license) {
+KRAIT_MS_ABI int32_t XStoreQueryGameLicenseResult(KraitAsyncBlock* async, KraitStoreLicense* out_license) {
     if (!async || !out_license || !async->result_ptr) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -696,9 +656,8 @@ KRAIT_MS_ABI int32_t XNetworkingGetConnectivityHint(KraitConnectivityHint* out_h
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     std::lock_guard lock(g_runtime_mutex);
-    out_hint->connectivity_level = g_offline_mode
-        ? KRAIT_CONNECTIVITY_LOCAL_ACCESS
-        : KRAIT_CONNECTIVITY_INTERNET_ACCESS;
+    out_hint->connectivity_level =
+        g_offline_mode ? KRAIT_CONNECTIVITY_LOCAL_ACCESS : KRAIT_CONNECTIVITY_INTERNET_ACCESS;
     out_hint->network_initialized = KRAIT_NETWORK_INIT_INITIALIZED;
     out_hint->iana_interface_type = kIanaEthernet;
     out_hint->is_offline_mode = g_offline_mode ? 1u : 0u;

@@ -52,25 +52,17 @@ bool IsXboxMetadataChunk(const char fourcc[4]);
 std::vector<uint8_t> SerializeDxbcContainer(const std::vector<std::pair<std::string, std::vector<uint8_t>>>& chunks);
 bool StripXboxDxbcChunks(const uint8_t* data, size_t size, ParsedShaderContainer& out, std::string& error);
 
-std::vector<uint8_t> SerializeKrshContainer(
-    ShaderStage stage,
-    uint32_t wave_size,
-    uint32_t user_sgpr_count,
-    const uint32_t workgroup_size[3],
-    const std::vector<uint8_t>& root_sig,
-    const std::vector<uint8_t>& isa_bytes);
+std::vector<uint8_t> SerializeKrshContainer(ShaderStage stage, uint32_t wave_size, uint32_t user_sgpr_count,
+                                            const uint32_t workgroup_size[3], const std::vector<uint8_t>& root_sig,
+                                            const std::vector<uint8_t>& isa_bytes);
 
 std::vector<uint8_t> SerializeSodbBundle(const std::vector<std::vector<uint8_t>>& krsh_entries);
 bool ParseSodbBundle(const uint8_t* data, size_t size, std::vector<ParsedShaderContainer>& out, std::string& error);
 
 bool ParseShaderContainer(const uint8_t* data, size_t size, ParsedShaderContainer& out, std::string& error);
 
-ShaderCacheKey ComputeShaderCacheKey(
-    const std::vector<uint8_t>& isa_bytes,
-    const std::vector<uint8_t>& root_sig_bytes,
-    ShaderStage stage,
-    uint32_t recompiler_version,
-    uint32_t backend_flags);
+ShaderCacheKey ComputeShaderCacheKey(const std::vector<uint8_t>& isa_bytes, const std::vector<uint8_t>& root_sig_bytes,
+                                     ShaderStage stage, uint32_t recompiler_version, uint32_t backend_flags);
 
 const char* ShaderStageName(ShaderStage stage);
 

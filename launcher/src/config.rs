@@ -69,16 +69,19 @@ impl RuntimeBackend {
     }
 }
 
-pub fn select_executable<'a>(
-    manifest: &'a GameManifest,
+pub fn select_executable(
+    manifest: &GameManifest,
     preferred: Option<TargetFamily>,
-) -> Option<&'a ExecutableEntry> {
+) -> Option<&ExecutableEntry> {
     if let Some(target) = preferred {
         let name = target.as_str();
         if let Some(found) = manifest
             .executables
             .iter()
-            .find(|e| e.target_device_family.eq_ignore_ascii_case(name) && e.id.eq_ignore_ascii_case("Game"))
+            .find(|e| {
+                e.target_device_family.eq_ignore_ascii_case(name)
+                    && e.id.eq_ignore_ascii_case("Game")
+            })
             .or_else(|| {
                 manifest
                     .executables
@@ -94,7 +97,10 @@ pub fn select_executable<'a>(
         if let Some(found) = manifest
             .executables
             .iter()
-            .find(|e| e.target_device_family.eq_ignore_ascii_case(family) && e.id.eq_ignore_ascii_case("Game"))
+            .find(|e| {
+                e.target_device_family.eq_ignore_ascii_case(family)
+                    && e.id.eq_ignore_ascii_case("Game")
+            })
             .or_else(|| {
                 manifest
                     .executables
@@ -116,7 +122,10 @@ pub fn default_data_dir() -> PathBuf {
         }
     }
     if let Ok(home) = env::var("HOME") {
-        return PathBuf::from(home).join(".local").join("share").join("krait");
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("krait");
     }
     PathBuf::from(".krait")
 }
@@ -143,7 +152,9 @@ mod tests {
             "GamePC.exe"
         );
         assert_eq!(
-            select_executable(&m, Some(TargetFamily::XboxOne)).unwrap().name,
+            select_executable(&m, Some(TargetFamily::XboxOne))
+                .unwrap()
+                .name,
             "GameOne.exe"
         );
     }

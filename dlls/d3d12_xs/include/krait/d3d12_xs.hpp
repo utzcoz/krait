@@ -134,119 +134,80 @@ extern const struct KraitGuid KRAIT_IID_ID3D12GraphicsCommandListX;
 extern const struct KraitGuid KRAIT_IID_ID3D12ResourceX;
 extern const struct KraitGuid KRAIT_IID_ID3D12FenceX;
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XboxCreateDevice(
-    uint32_t gpu_index,
-    uint32_t device_type,
-    KraitD3D12DeviceXHandle* out_device);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XboxCreateDevice(uint32_t gpu_index, uint32_t device_type,
+                                                           KraitD3D12DeviceXHandle* out_device);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XQueryInterface(
-    void* obj,
-    const struct KraitGuid* iid,
-    void** out_iface);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XQueryInterface(void* obj, const struct KraitGuid* iid, void** out_iface);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI uint32_t D3D12XAddRef(void* obj);
 KRAIT_DLLEXPORT KRAIT_MS_ABI uint32_t D3D12XRelease(void* obj);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XGetCaps(
-    KraitD3D12DeviceXHandle device,
-    struct KraitD3D12XCaps* out_caps);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XGetCaps(KraitD3D12DeviceXHandle device, struct KraitD3D12XCaps* out_caps);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XConfigureVirtualMemory(
-    KraitD3D12DeviceXHandle device,
-    uint64_t gpu_va_base,
-    uint64_t size);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XConfigureVirtualMemory(KraitD3D12DeviceXHandle device, uint64_t gpu_va_base,
+                                                                  uint64_t size);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreatePlacedResource(
-    KraitD3D12DeviceXHandle device,
-    uint64_t gpu_va,
-    const struct KraitResourceDescX* desc,
-    KraitD3D12ResourceXHandle* out_resource);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreatePlacedResource(KraitD3D12DeviceXHandle device, uint64_t gpu_va,
+                                                                const struct KraitResourceDescX* desc,
+                                                                KraitD3D12ResourceXHandle* out_resource);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreateCommandQueue(
-    KraitD3D12DeviceXHandle device,
-    KraitD3D12CommandQueueXHandle* out_queue);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreateCommandQueue(KraitD3D12DeviceXHandle device,
+                                                              KraitD3D12CommandQueueXHandle* out_queue);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreateCommandList(
-    KraitD3D12DeviceXHandle device,
-    KraitD3D12CommandListXHandle* out_list);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreateCommandList(KraitD3D12DeviceXHandle device,
+                                                             KraitD3D12CommandListXHandle* out_list);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreateFence(
-    KraitD3D12DeviceXHandle device,
-    uint64_t initial_value,
-    KraitD3D12FenceXHandle* out_fence);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreateFence(KraitD3D12DeviceXHandle device, uint64_t initial_value,
+                                                       KraitD3D12FenceXHandle* out_fence);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XResetCommandList(KraitD3D12CommandListXHandle list);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCloseCommandList(KraitD3D12CommandListXHandle list);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XClearRenderTarget(
-    KraitD3D12CommandListXHandle list,
-    KraitD3D12ResourceXHandle target,
-    float r, float g, float b, float a);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XClearRenderTarget(KraitD3D12CommandListXHandle list,
+                                                             KraitD3D12ResourceXHandle target, float r, float g,
+                                                             float b, float a);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XUploadTiledTexture(
-    KraitD3D12CommandListXHandle list,
-    KraitD3D12ResourceXHandle dst_tex,
-    const void* tiled_src,
-    uint64_t tiled_src_size,
-    uint32_t mip_level,
-    uint32_t array_slice);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XUploadTiledTexture(KraitD3D12CommandListXHandle list,
+                                                              KraitD3D12ResourceXHandle dst_tex, const void* tiled_src,
+                                                              uint64_t tiled_src_size, uint32_t mip_level,
+                                                              uint32_t array_slice);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XWriteBufferImmediate(
-    KraitD3D12CommandListXHandle list,
-    KraitD3D12ResourceXHandle dst_buf,
-    uint64_t offset,
-    uint32_t value);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XWriteBufferImmediate(KraitD3D12CommandListXHandle list,
+                                                                KraitD3D12ResourceXHandle dst_buf, uint64_t offset,
+                                                                uint32_t value);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCopyBuffer(
-    KraitD3D12CommandListXHandle list,
-    KraitD3D12ResourceXHandle dst_buf,
-    uint64_t dst_offset,
-    KraitD3D12ResourceXHandle src_buf,
-    uint64_t src_offset,
-    uint64_t size);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCopyBuffer(KraitD3D12CommandListXHandle list,
+                                                      KraitD3D12ResourceXHandle dst_buf, uint64_t dst_offset,
+                                                      KraitD3D12ResourceXHandle src_buf, uint64_t src_offset,
+                                                      uint64_t size);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XFlushCpuCache(
-    KraitD3D12CommandListXHandle list,
-    uint64_t gpu_va,
-    uint64_t size);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XFlushCpuCache(KraitD3D12CommandListXHandle list, uint64_t gpu_va,
+                                                         uint64_t size);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XInsertWaitUntilIdle(KraitD3D12CommandListXHandle list);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XKickOff(KraitD3D12CommandListXHandle list);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XSuspend(KraitD3D12CommandListXHandle list);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XResume(KraitD3D12CommandListXHandle list);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XExecuteCommandLists(
-    KraitD3D12CommandQueueXHandle queue,
-    uint32_t count,
-    const KraitD3D12CommandListXHandle* lists);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XExecuteCommandLists(KraitD3D12CommandQueueXHandle queue, uint32_t count,
+                                                               const KraitD3D12CommandListXHandle* lists);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XSignalFence(
-    KraitD3D12CommandQueueXHandle queue,
-    KraitD3D12FenceXHandle fence,
-    uint64_t value);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XSignalFence(KraitD3D12CommandQueueXHandle queue,
+                                                       KraitD3D12FenceXHandle fence, uint64_t value);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI uint64_t D3D12XGetFenceCompletedValue(KraitD3D12FenceXHandle fence);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XWaitForFence(
-    KraitD3D12FenceXHandle fence,
-    uint64_t value,
-    uint64_t timeout_ns);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XWaitForFence(KraitD3D12FenceXHandle fence, uint64_t value,
+                                                        uint64_t timeout_ns);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XRegisterFrameEvents(
-    KraitD3D12CommandQueueXHandle queue,
-    uint64_t target_hz);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XRegisterFrameEvents(KraitD3D12CommandQueueXHandle queue, uint64_t target_hz);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XWaitFrameEvent(
-    KraitD3D12CommandQueueXHandle queue,
-    uint32_t event_type,
-    uint64_t* out_frame_index,
-    uint64_t* out_timestamp_ns);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XWaitFrameEvent(KraitD3D12CommandQueueXHandle queue, uint32_t event_type,
+                                                          uint64_t* out_frame_index, uint64_t* out_timestamp_ns);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XPresentX(
-    KraitD3D12CommandQueueXHandle queue,
-    const struct KraitPresentParamsX* params);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XPresentX(KraitD3D12CommandQueueXHandle queue,
+                                                    const struct KraitPresentParamsX* params);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XGetRuntimeStats(
-    struct KraitRuntimeStatsSnapshot* out_stats);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XGetRuntimeStats(struct KraitRuntimeStatsSnapshot* out_stats);
 
 #ifdef __cplusplus
 }
@@ -271,7 +232,7 @@ std::string GuidToString(const KraitGuid& g);
 bool GuidEquals(const KraitGuid& a, const KraitGuid& b);
 
 class KraitRuntimeStats {
-public:
+  public:
     static KraitRuntimeStats& Instance();
 
     void RecordFrameTimeMs(double ms);
@@ -288,7 +249,7 @@ public:
     bool ExportToFile(const std::string& path) const;
     void LogSummaryIfEnabled() const;
 
-private:
+  private:
     mutable std::mutex mutex_;
     std::vector<double> frame_times_ms_;
     uint64_t frames_presented_ = 0;
@@ -304,7 +265,7 @@ private:
 };
 
 class ComProxyBase {
-public:
+  public:
     explicit ComProxyBase(ComProxyKind kind) : kind_(kind) {}
     virtual ~ComProxyBase() = default;
 
@@ -313,13 +274,13 @@ public:
     uint32_t Release();
     virtual int32_t QueryInterface(const KraitGuid& iid, void** out_iface);
 
-private:
+  private:
     ComProxyKind kind_;
     std::atomic<uint32_t> ref_count_{1};
 };
 
 class D3D12ResourceXProxy : public ComProxyBase {
-public:
+  public:
     D3D12ResourceXProxy(D3D12DeviceXProxy* device, uint64_t gpu_va, const KraitResourceDescX& desc);
     ~D3D12ResourceXProxy() override;
 
@@ -347,7 +308,7 @@ public:
     void BindImage(VkImage img, VkDeviceMemory mem, VkImageView view, VkFormat fmt);
     void SetTextureLayout(const KraitXgTextureLayout& layout) { tex_layout_ = layout; }
 
-private:
+  private:
     D3D12DeviceXProxy* device_ = nullptr;
     uint64_t gpu_va_ = 0;
     uint64_t buffer_offset_ = 0;
@@ -366,7 +327,7 @@ private:
 };
 
 class D3D12FenceXProxy : public ComProxyBase {
-public:
+  public:
     D3D12FenceXProxy(D3D12DeviceXProxy* device, uint64_t initial_value);
     ~D3D12FenceXProxy() override;
 
@@ -379,7 +340,7 @@ public:
     bool WaitForValue(uint64_t value, uint64_t timeout_ns);
     void RegisterReadbackRange(uint64_t va, uint64_t size);
 
-private:
+  private:
     D3D12DeviceXProxy* device_ = nullptr;
     VkFence vk_fence_ = VK_NULL_HANDLE;
     mutable std::atomic<uint64_t> completed_value_{0};
@@ -389,7 +350,7 @@ private:
 };
 
 class D3D12GraphicsCommandListXProxy : public ComProxyBase {
-public:
+  public:
     explicit D3D12GraphicsCommandListXProxy(D3D12DeviceXProxy* device);
     ~D3D12GraphicsCommandListXProxy() override;
 
@@ -402,27 +363,13 @@ public:
     bool Reset();
     bool Close();
     bool ClearRenderTarget(D3D12ResourceXProxy* target, float r, float g, float b, float a);
-    bool UploadTiledTexture(
-        D3D12ResourceXProxy* dst_tex,
-        const void* tiled_src,
-        uint64_t tiled_src_size,
-        uint32_t mip_level,
-        uint32_t array_slice);
-    bool CompositeTexturedQuad(
-        D3D12ResourceXProxy* src_tex,
-        VkImage dst_image,
-        VkImageView dst_view,
-        uint32_t dst_width,
-        uint32_t dst_height,
-        const float tint[4],
-        bool clear_first);
+    bool UploadTiledTexture(D3D12ResourceXProxy* dst_tex, const void* tiled_src, uint64_t tiled_src_size,
+                            uint32_t mip_level, uint32_t array_slice);
+    bool CompositeTexturedQuad(D3D12ResourceXProxy* src_tex, VkImage dst_image, VkImageView dst_view,
+                               uint32_t dst_width, uint32_t dst_height, const float tint[4], bool clear_first);
     bool WriteBufferImmediate(D3D12ResourceXProxy* dst_buf, uint64_t offset, uint32_t value);
-    bool CopyBuffer(
-        D3D12ResourceXProxy* dst_buf,
-        uint64_t dst_offset,
-        D3D12ResourceXProxy* src_buf,
-        uint64_t src_offset,
-        uint64_t size);
+    bool CopyBuffer(D3D12ResourceXProxy* dst_buf, uint64_t dst_offset, D3D12ResourceXProxy* src_buf,
+                    uint64_t src_offset, uint64_t size);
     bool FlushCpuCache(uint64_t gpu_va, uint64_t size);
     bool InsertWaitUntilIdle();
     bool KickOff();
@@ -430,13 +377,14 @@ public:
     void Resume();
     void SetDebugLabel(int kind, const char* label, uint32_t color);
 
-private:
+  private:
     struct TempAllocation {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
     };
     void ReleaseTempAllocations();
-    bool AllocateStagingBuffer(uint64_t size, VkBufferUsageFlags usage, VkBuffer& out_buf, VkDeviceMemory& out_mem, void** out_mapped);
+    bool AllocateStagingBuffer(uint64_t size, VkBufferUsageFlags usage, VkBuffer& out_buf, VkDeviceMemory& out_mem,
+                               void** out_mapped);
     void TransitionImage(VkImage image, VkImageLayout old_layout, VkImageLayout new_layout);
 
     D3D12DeviceXProxy* device_ = nullptr;
@@ -447,7 +395,7 @@ private:
 };
 
 class D3D12CommandQueueXProxy : public ComProxyBase {
-public:
+  public:
     explicit D3D12CommandQueueXProxy(D3D12DeviceXProxy* device);
     ~D3D12CommandQueueXProxy() override;
 
@@ -466,7 +414,7 @@ public:
     const KraitHdr10Metadata& LastHdrMetadata() const { return last_hdr_; }
     bool HasLastHdrMetadata() const { return has_last_hdr_; }
 
-private:
+  private:
     bool EnsureSwapchainTarget(uint32_t width, uint32_t height);
     void DestroySwapchainTarget();
 
@@ -490,7 +438,7 @@ private:
 };
 
 class D3D12DeviceXProxy : public ComProxyBase {
-public:
+  public:
     explicit D3D12DeviceXProxy(uint32_t device_type);
     ~D3D12DeviceXProxy() override;
 
@@ -525,21 +473,11 @@ public:
     D3D12FenceXProxy* CreateFence(uint64_t initial_value);
 
     /* Direct SPIR-V pipeline creation matching the vkd3d_proton_xs interface. */
-    bool CreateComputePipelineSpirv(
-        const uint32_t* spirv_words,
-        size_t word_count,
-        const char* entry_point,
-        VkPipelineLayout layout,
-        VkPipeline* out_pipeline) const;
-    bool CreateGraphicsPipelineSpirv(
-        const uint32_t* vs_words,
-        size_t vs_word_count,
-        const uint32_t* fs_words,
-        size_t fs_word_count,
-        const char* entry_point,
-        VkFormat color_format,
-        VkPipelineLayout layout,
-        VkPipeline* out_pipeline) const;
+    bool CreateComputePipelineSpirv(const uint32_t* spirv_words, size_t word_count, const char* entry_point,
+                                    VkPipelineLayout layout, VkPipeline* out_pipeline) const;
+    bool CreateGraphicsPipelineSpirv(const uint32_t* vs_words, size_t vs_word_count, const uint32_t* fs_words,
+                                     size_t fs_word_count, const char* entry_point, VkFormat color_format,
+                                     VkPipelineLayout layout, VkPipeline* out_pipeline) const;
 
     PFN_vkCmdBeginDebugUtilsLabelEXT FnBeginLabel() const { return fn_begin_label_; }
     PFN_vkCmdEndDebugUtilsLabelEXT FnEndLabel() const { return fn_end_label_; }
@@ -551,12 +489,11 @@ public:
     /* Synchronous one-shot helper for internal transfers/tests. */
     bool RunImmediate(const std::function<void(VkCommandBuffer)>& record);
 
-private:
-    static VKAPI_ATTR VkBool32 VKAPI_CALL DebugCallback(
-        VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-        VkDebugUtilsMessageTypeFlagsEXT types,
-        const VkDebugUtilsMessengerCallbackDataEXT* data,
-        void* user_data);
+  private:
+    static VKAPI_ATTR VkBool32 VKAPI_CALL DebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                                        VkDebugUtilsMessageTypeFlagsEXT types,
+                                                        const VkDebugUtilsMessengerCallbackDataEXT* data,
+                                                        void* user_data);
 
     uint32_t device_type_ = KRAIT_CONSOLE_DEVICE_SERIES_X;
     VkInstance instance_ = VK_NULL_HANDLE;

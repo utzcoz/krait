@@ -7,7 +7,32 @@ on:
   pull_request:
 
 jobs:
-  build-and-verify:
+  format-and-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install formatting tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format
+          rustup component add rustfmt clippy
+
+      - name: Run clean-room, privacy, and comment hygiene checks
+        run: bash scripts/check_hygiene.sh
+
+      - name: Validate HEAD commit message
+        run: |
+          git log -1 --format=%B > /tmp/ci_commit_msg.txt
+          bash scripts/check_hygiene.sh --commit-msg /tmp/ci_commit_msg.txt
+
+      - name: Verify Rust and C/C++ formatting
+        run: bash scripts/check_format.sh
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  build-and-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,13 +52,14 @@ jobs:
           cargo build --workspace
           cargo test --workspace
 
-      - name: Configure, build, and test CMake
+      - name: Configure and build CMake
         run: |
           cmake -B build -G Ninja \
             -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
             -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
           cmake --build build
-          ctest --test-dir build --output-on-failure
 
-      - name: Run clean-room and comment hygiene checks
-        run: bash scripts/check_hygiene.sh
+      - name: Run CTest suite on headless Mesa lavapipe
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+        run: ctest --test-dir build --output-on-failure

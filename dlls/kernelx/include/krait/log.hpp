@@ -34,7 +34,7 @@ enum class LogChannel : size_t {
 };
 
 class KraitLogger {
-public:
+  public:
     static KraitLogger& Instance();
 
     void Configure(std::string_view spec, bool json_format = false);
@@ -50,7 +50,7 @@ public:
     static bool ParseChannel(std::string_view name, LogChannel& out);
     static bool ParseLevel(std::string_view name, LogLevel& out);
 
-private:
+  private:
     KraitLogger();
 
     mutable std::mutex mutex_;

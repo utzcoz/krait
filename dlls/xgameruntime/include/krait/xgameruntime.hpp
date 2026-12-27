@@ -74,78 +74,50 @@ typedef void(KRAIT_MS_ABI* KraitTaskQueueCallback)(void* context, uint32_t cance
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameRuntimeInitialize(void);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XGameRuntimeUninitialize(void);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XTaskQueueCreate(
-    uint32_t work_mode,
-    uint32_t completion_mode,
-    KraitTaskQueueHandle* out_queue);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XTaskQueueCreate(uint32_t work_mode, uint32_t completion_mode,
+                                                      KraitTaskQueueHandle* out_queue);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XTaskQueueCloseHandle(KraitTaskQueueHandle queue);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XTaskQueueSubmitCallback(
-    KraitTaskQueueHandle queue,
-    uint32_t port,
-    void* context,
-    KraitTaskQueueCallback callback);
-KRAIT_DLLEXPORT KRAIT_MS_ABI uint32_t XTaskQueueDispatch(
-    KraitTaskQueueHandle queue,
-    uint32_t port,
-    uint32_t timeout_ms);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XTaskQueueSubmitCallback(KraitTaskQueueHandle queue, uint32_t port, void* context,
+                                                              KraitTaskQueueCallback callback);
+KRAIT_DLLEXPORT KRAIT_MS_ABI uint32_t XTaskQueueDispatch(KraitTaskQueueHandle queue, uint32_t port,
+                                                         uint32_t timeout_ms);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAsyncGetStatus(struct KraitAsyncBlock* async, uint32_t wait);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserAddAsync(uint32_t options, struct KraitAsyncBlock* async);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserAddResult(struct KraitAsyncBlock* async, KraitUserHandle* out_user);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserGetId(KraitUserHandle user, uint64_t* out_xuid);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserGetGamertag(
-    KraitUserHandle user,
-    char* buffer,
-    uint64_t buffer_size,
-    uint64_t* out_used);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserGetGamertag(KraitUserHandle user, char* buffer, uint64_t buffer_size,
+                                                      uint64_t* out_used);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserGetState(KraitUserHandle user, uint32_t* out_state);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XUserCloseHandle(KraitUserHandle user);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveInitializeProvider(
-    KraitUserHandle user,
-    const char* scid,
-    uint32_t sync_on_demand,
-    KraitGameSaveProviderHandle* out_provider);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveInitializeProvider(KraitUserHandle user, const char* scid,
+                                                                 uint32_t sync_on_demand,
+                                                                 KraitGameSaveProviderHandle* out_provider);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XGameSaveCloseProvider(KraitGameSaveProviderHandle provider);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveCreateContainer(
-    KraitGameSaveProviderHandle provider,
-    const char* name,
-    KraitGameSaveContainerHandle* out_container);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveCreateContainer(KraitGameSaveProviderHandle provider, const char* name,
+                                                              KraitGameSaveContainerHandle* out_container);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XGameSaveCloseContainer(KraitGameSaveContainerHandle container);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveCreateUpdate(
-    KraitGameSaveContainerHandle container,
-    const char* display_name,
-    KraitGameSaveUpdateHandle* out_update);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveSubmitBlobWrite(
-    KraitGameSaveUpdateHandle update,
-    const char* blob_name,
-    const uint8_t* data,
-    uint64_t size);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveSubmitBlobDelete(
-    KraitGameSaveUpdateHandle update,
-    const char* blob_name);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveCreateUpdate(KraitGameSaveContainerHandle container,
+                                                           const char* display_name,
+                                                           KraitGameSaveUpdateHandle* out_update);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveSubmitBlobWrite(KraitGameSaveUpdateHandle update, const char* blob_name,
+                                                              const uint8_t* data, uint64_t size);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveSubmitBlobDelete(KraitGameSaveUpdateHandle update, const char* blob_name);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveSubmitUpdate(KraitGameSaveUpdateHandle update);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XGameSaveCloseUpdate(KraitGameSaveUpdateHandle update);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveReadBlobData(
-    KraitGameSaveContainerHandle container,
-    const char* blob_name,
-    uint8_t* buffer,
-    uint64_t buffer_size,
-    uint64_t* out_read);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveGetRemainingQuota(
-    KraitGameSaveProviderHandle provider,
-    int64_t* out_remaining_bytes);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveReadBlobData(KraitGameSaveContainerHandle container,
+                                                           const char* blob_name, uint8_t* buffer, uint64_t buffer_size,
+                                                           uint64_t* out_read);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveGetRemainingQuota(KraitGameSaveProviderHandle provider,
+                                                                int64_t* out_remaining_bytes);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreCreateContext(
-    KraitUserHandle user,
-    KraitStoreContextHandle* out_context);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreCreateContext(KraitUserHandle user, KraitStoreContextHandle* out_context);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XStoreCloseContext(KraitStoreContextHandle context);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreQueryGameLicenseAsync(
-    KraitStoreContextHandle context,
-    struct KraitAsyncBlock* async);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreQueryGameLicenseResult(
-    struct KraitAsyncBlock* async,
-    struct KraitStoreLicense* out_license);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreQueryGameLicenseAsync(KraitStoreContextHandle context,
+                                                                 struct KraitAsyncBlock* async);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreQueryGameLicenseResult(struct KraitAsyncBlock* async,
+                                                                  struct KraitStoreLicense* out_license);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XNetworkingGetConnectivityHint(struct KraitConnectivityHint* out_hint);
 

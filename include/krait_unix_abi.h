@@ -38,8 +38,8 @@ struct krait_uma_register_params {
     uint64_t size;
     uint32_t page_size_bytes;
     uint32_t win_protect;
-    int32_t  out_status;
-    int32_t  reserved;
+    int32_t out_status;
+    int32_t reserved;
 };
 
 struct krait_uma_query_params {
@@ -51,7 +51,7 @@ struct krait_uma_query_params {
     uint32_t out_flags;
     uint32_t out_page_size_bytes;
     uint32_t out_win_protect;
-    int32_t  out_status;
+    int32_t out_status;
 };
 
 struct krait_uma_range_params {
@@ -59,8 +59,8 @@ struct krait_uma_range_params {
     uint32_t win_protect;
     uint64_t base_va;
     uint64_t size;
-    int32_t  out_status;
-    int32_t  reserved;
+    int32_t out_status;
+    int32_t reserved;
 };
 
 #ifdef __cplusplus

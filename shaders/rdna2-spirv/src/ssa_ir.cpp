@@ -6,11 +6,8 @@
 
 namespace krait::shader {
 
-bool SsaIrBuilder::Build(
-    const ParsedShaderContainer& container,
-    const std::vector<Gfx10Instruction>& insts,
-    IrModule& out,
-    std::string& error) {
+bool SsaIrBuilder::Build(const ParsedShaderContainer& container, const std::vector<Gfx10Instruction>& insts,
+                         IrModule& out, std::string& error) {
     (void)error;
     out = {};
     out.stage = container.stage;
@@ -29,10 +26,8 @@ bool SsaIrBuilder::Build(
         } else if (ins.format == Gfx10Format::DS) {
             out.uses_lds = true;
         }
-        if (ins.opcode == Gfx10Opcode::V_READFIRSTLANE_B32 ||
-            ins.opcode == Gfx10Opcode::V_READLANE_B32 ||
-            ins.opcode == Gfx10Opcode::V_PERMLANE16_B32 ||
-            ins.opcode == Gfx10Opcode::V_MBCNT_LO_U32_B32) {
+        if (ins.opcode == Gfx10Opcode::V_READFIRSTLANE_B32 || ins.opcode == Gfx10Opcode::V_READLANE_B32 ||
+            ins.opcode == Gfx10Opcode::V_PERMLANE16_B32 || ins.opcode == Gfx10Opcode::V_MBCNT_LO_U32_B32) {
             out.uses_subgroup = true;
         }
         if (ins.opcode == Gfx10Opcode::IMAGE_BVH_INTERSECT_RAY) {
@@ -58,19 +53,22 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
         if (s0_lit && s1_lit) {
             if (ins.opcode == Gfx10Opcode::S_ADD_U32 || ins.opcode == Gfx10Opcode::V_ADD_NC_U32) {
                 ins.opcode = (ins.dst.kind == OperandKind::Sgpr) ? Gfx10Opcode::S_MOV_B32 : Gfx10Opcode::V_MOV_B32;
-                ins.src[0] = Gfx10Operand::Lit(static_cast<uint32_t>(ins.src[0].value) + static_cast<uint32_t>(ins.src[1].value));
+                ins.src[0] = Gfx10Operand::Lit(static_cast<uint32_t>(ins.src[0].value) +
+                                               static_cast<uint32_t>(ins.src[1].value));
                 ins.src[1] = {};
                 ins.src_count = 1;
                 mod.opt_stats.folded_constants += 1;
             } else if (ins.opcode == Gfx10Opcode::S_SUB_U32 || ins.opcode == Gfx10Opcode::V_SUB_NC_U32) {
                 ins.opcode = (ins.dst.kind == OperandKind::Sgpr) ? Gfx10Opcode::S_MOV_B32 : Gfx10Opcode::V_MOV_B32;
-                ins.src[0] = Gfx10Operand::Lit(static_cast<uint32_t>(ins.src[0].value) - static_cast<uint32_t>(ins.src[1].value));
+                ins.src[0] = Gfx10Operand::Lit(static_cast<uint32_t>(ins.src[0].value) -
+                                               static_cast<uint32_t>(ins.src[1].value));
                 ins.src[1] = {};
                 ins.src_count = 1;
                 mod.opt_stats.folded_constants += 1;
             } else if (ins.opcode == Gfx10Opcode::S_MUL_I32 || ins.opcode == Gfx10Opcode::V_MUL_LO_U32) {
                 ins.opcode = (ins.dst.kind == OperandKind::Sgpr) ? Gfx10Opcode::S_MOV_B32 : Gfx10Opcode::V_MOV_B32;
-                ins.src[0] = Gfx10Operand::Lit(static_cast<uint32_t>(ins.src[0].value) * static_cast<uint32_t>(ins.src[1].value));
+                ins.src[0] = Gfx10Operand::Lit(static_cast<uint32_t>(ins.src[0].value) *
+                                               static_cast<uint32_t>(ins.src[1].value));
                 ins.src[1] = {};
                 ins.src_count = 1;
                 mod.opt_stats.folded_constants += 1;
@@ -102,11 +100,13 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
             vcc_live = true;
         }
         if (ins.format == Gfx10Format::SOPC) {
-            if (!scc_live) mod.opt_stats.eliminated_flags += 1;
+            if (!scc_live)
+                mod.opt_stats.eliminated_flags += 1;
             scc_live = false;
         }
         if (ins.format == Gfx10Format::VOPC) {
-            if (!vcc_live) mod.opt_stats.eliminated_flags += 1;
+            if (!vcc_live)
+                mod.opt_stats.eliminated_flags += 1;
             vcc_live = false;
         }
     }

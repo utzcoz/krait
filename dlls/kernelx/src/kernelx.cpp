@@ -75,12 +75,11 @@ void krait_kernelx_init_from_env(void) {
     } else {
         krait::g_device_type.store(KRAIT_CONSOLE_DEVICE_SERIES_X, std::memory_order_relaxed);
     }
-    krait::KraitLogger::Instance().Log(
-        krait::LogChannel::Kernelx,
-        krait::LogLevel::Info,
-        krait::g_device_type.load(std::memory_order_relaxed) == KRAIT_CONSOLE_DEVICE_SERIES_S
-            ? "initialized with Series S hardware profile"
-            : "initialized with Series X hardware profile");
+    krait::KraitLogger::Instance().Log(krait::LogChannel::Kernelx, krait::LogLevel::Info,
+                                       krait::g_device_type.load(std::memory_order_relaxed) ==
+                                               KRAIT_CONSOLE_DEVICE_SERIES_S
+                                           ? "initialized with Series S hardware profile"
+                                           : "initialized with Series X hardware profile");
 }
 
 void krait_kernelx_set_profile(uint32_t device_type) {
@@ -94,85 +93,94 @@ void krait_kernelx_set_profile(uint32_t device_type) {
 void krait_kernelx_get_memory_budget(uint64_t* gpu_optimal_bytes, uint64_t* standard_bytes) {
     const uint32_t dev = krait::g_device_type.load(std::memory_order_relaxed);
     if (dev == KRAIT_CONSOLE_DEVICE_SERIES_S) {
-        if (gpu_optimal_bytes) *gpu_optimal_bytes = krait::kSeriesSGpuOptimal;
-        if (standard_bytes) *standard_bytes = krait::kSeriesSStandard;
+        if (gpu_optimal_bytes)
+            *gpu_optimal_bytes = krait::kSeriesSGpuOptimal;
+        if (standard_bytes)
+            *standard_bytes = krait::kSeriesSStandard;
     } else {
-        if (gpu_optimal_bytes) *gpu_optimal_bytes = krait::kSeriesXGpuOptimal;
-        if (standard_bytes) *standard_bytes = krait::kSeriesXStandard;
+        if (gpu_optimal_bytes)
+            *gpu_optimal_bytes = krait::kSeriesXGpuOptimal;
+        if (standard_bytes)
+            *standard_bytes = krait::kSeriesXStandard;
     }
 }
 
 int32_t krait_kernelx_unix_call(uint32_t op, void* params) {
     switch (op) {
-        case KRAIT_KX_INIT:
-            krait_kernelx_init_from_env();
-            return KRAIT_STATUS_SUCCESS;
+    case KRAIT_KX_INIT:
+        krait_kernelx_init_from_env();
+        return KRAIT_STATUS_SUCCESS;
 
-        case KRAIT_KX_UMA_REGISTER: {
-            if (!params) return KRAIT_STATUS_INVALID_PARAMETER;
-            auto* p = static_cast<krait_uma_register_params*>(params);
-            if (p->abi_version != KRAIT_UNIX_ABI_VERSION) {
-                p->out_status = KRAIT_STATUS_ABI_MISMATCH;
-                return KRAIT_STATUS_ABI_MISMATCH;
-            }
-            krait::UmaRegion r{};
-            r.base_va = p->base_va;
-            r.size = p->size;
-            r.page_size = p->page_size_bytes > 0 ? p->page_size_bytes : 4096u;
-            r.win_protect = p->win_protect;
-            r.flags = p->flags;
-            const bool ok = krait::UmaRegionRegistry::Instance().Register(std::move(r));
-            p->out_status = ok ? KRAIT_STATUS_SUCCESS : KRAIT_STATUS_INVALID_PARAMETER;
-            return p->out_status;
-        }
-
-        case KRAIT_KX_UMA_UNREGISTER: {
-            if (!params) return KRAIT_STATUS_INVALID_PARAMETER;
-            auto* p = static_cast<krait_uma_range_params*>(params);
-            if (p->abi_version != KRAIT_UNIX_ABI_VERSION) {
-                p->out_status = KRAIT_STATUS_ABI_MISMATCH;
-                return KRAIT_STATUS_ABI_MISMATCH;
-            }
-            const bool ok = krait::UmaRegionRegistry::Instance().Unregister(p->base_va);
-            p->out_status = ok ? KRAIT_STATUS_SUCCESS : KRAIT_STATUS_NOT_FOUND;
-            return p->out_status;
-        }
-
-        case KRAIT_KX_UMA_PROTECT: {
-            if (!params) return KRAIT_STATUS_INVALID_PARAMETER;
-            auto* p = static_cast<krait_uma_range_params*>(params);
-            if (p->abi_version != KRAIT_UNIX_ABI_VERSION) {
-                p->out_status = KRAIT_STATUS_ABI_MISMATCH;
-                return KRAIT_STATUS_ABI_MISMATCH;
-            }
-            const bool ok = krait::UmaRegionRegistry::Instance().UpdateProtect(p->base_va, p->size, p->win_protect);
-            p->out_status = ok ? KRAIT_STATUS_SUCCESS : KRAIT_STATUS_NOT_FOUND;
-            return p->out_status;
-        }
-
-        case KRAIT_KX_UMA_QUERY: {
-            if (!params) return KRAIT_STATUS_INVALID_PARAMETER;
-            auto* p = static_cast<krait_uma_query_params*>(params);
-            return XMemVirtualQuery(reinterpret_cast<const void*>(p->query_va), p);
-        }
-
-        case KRAIT_KX_UMA_PRE_KERNEL_IO: {
-            if (!params) return KRAIT_STATUS_INVALID_PARAMETER;
-            auto* p = static_cast<krait_uma_range_params*>(params);
-            if (p->abi_version != KRAIT_UNIX_ABI_VERSION) {
-                p->out_status = KRAIT_STATUS_ABI_MISMATCH;
-                return KRAIT_STATUS_ABI_MISMATCH;
-            }
-            const bool ok = krait::UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(p->base_va, p->size);
-            p->out_status = ok ? KRAIT_STATUS_SUCCESS : KRAIT_STATUS_NOT_FOUND;
-            return p->out_status;
-        }
-
-        case KRAIT_KX_UFFD_ENABLE:
-            return KRAIT_STATUS_NOT_SUPPORTED;
-
-        default:
+    case KRAIT_KX_UMA_REGISTER: {
+        if (!params)
             return KRAIT_STATUS_INVALID_PARAMETER;
+        auto* p = static_cast<krait_uma_register_params*>(params);
+        if (p->abi_version != KRAIT_UNIX_ABI_VERSION) {
+            p->out_status = KRAIT_STATUS_ABI_MISMATCH;
+            return KRAIT_STATUS_ABI_MISMATCH;
+        }
+        krait::UmaRegion r{};
+        r.base_va = p->base_va;
+        r.size = p->size;
+        r.page_size = p->page_size_bytes > 0 ? p->page_size_bytes : 4096u;
+        r.win_protect = p->win_protect;
+        r.flags = p->flags;
+        const bool ok = krait::UmaRegionRegistry::Instance().Register(std::move(r));
+        p->out_status = ok ? KRAIT_STATUS_SUCCESS : KRAIT_STATUS_INVALID_PARAMETER;
+        return p->out_status;
+    }
+
+    case KRAIT_KX_UMA_UNREGISTER: {
+        if (!params)
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        auto* p = static_cast<krait_uma_range_params*>(params);
+        if (p->abi_version != KRAIT_UNIX_ABI_VERSION) {
+            p->out_status = KRAIT_STATUS_ABI_MISMATCH;
+            return KRAIT_STATUS_ABI_MISMATCH;
+        }
+        const bool ok = krait::UmaRegionRegistry::Instance().Unregister(p->base_va);
+        p->out_status = ok ? KRAIT_STATUS_SUCCESS : KRAIT_STATUS_NOT_FOUND;
+        return p->out_status;
+    }
+
+    case KRAIT_KX_UMA_PROTECT: {
+        if (!params)
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        auto* p = static_cast<krait_uma_range_params*>(params);
+        if (p->abi_version != KRAIT_UNIX_ABI_VERSION) {
+            p->out_status = KRAIT_STATUS_ABI_MISMATCH;
+            return KRAIT_STATUS_ABI_MISMATCH;
+        }
+        const bool ok = krait::UmaRegionRegistry::Instance().UpdateProtect(p->base_va, p->size, p->win_protect);
+        p->out_status = ok ? KRAIT_STATUS_SUCCESS : KRAIT_STATUS_NOT_FOUND;
+        return p->out_status;
+    }
+
+    case KRAIT_KX_UMA_QUERY: {
+        if (!params)
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        auto* p = static_cast<krait_uma_query_params*>(params);
+        return XMemVirtualQuery(reinterpret_cast<const void*>(p->query_va), p);
+    }
+
+    case KRAIT_KX_UMA_PRE_KERNEL_IO: {
+        if (!params)
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        auto* p = static_cast<krait_uma_range_params*>(params);
+        if (p->abi_version != KRAIT_UNIX_ABI_VERSION) {
+            p->out_status = KRAIT_STATUS_ABI_MISMATCH;
+            return KRAIT_STATUS_ABI_MISMATCH;
+        }
+        const bool ok = krait::UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(p->base_va, p->size);
+        p->out_status = ok ? KRAIT_STATUS_SUCCESS : KRAIT_STATUS_NOT_FOUND;
+        return p->out_status;
+    }
+
+    case KRAIT_KX_UFFD_ENABLE:
+        return KRAIT_STATUS_NOT_SUPPORTED;
+
+    default:
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
 }
 
@@ -226,12 +234,11 @@ KRAIT_MS_ABI uint32_t KraitOrdinalPing(void) {
 }
 
 KRAIT_MS_ABI int32_t KraitTestReport(uint64_t signature) {
-    const uint64_t expected = static_cast<uint64_t>(XSystemGetDeviceType()) ^
-                              krait::kTestSignatureSeed ^
+    const uint64_t expected = static_cast<uint64_t>(XSystemGetDeviceType()) ^ krait::kTestSignatureSeed ^
                               static_cast<uint64_t>(krait::kOrdinalPingValue);
     if (signature == expected) {
-        krait::KraitLogger::Instance().Log(
-            krait::LogChannel::Kernelx, krait::LogLevel::Info, "KraitTestReport signature verified");
+        krait::KraitLogger::Instance().Log(krait::LogChannel::Kernelx, krait::LogLevel::Info,
+                                           "KraitTestReport signature verified");
         return 0;
     }
     return 1;

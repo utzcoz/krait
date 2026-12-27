@@ -27,7 +27,7 @@ struct ShaderCacheStats {
 };
 
 class ShaderDiskCache {
-public:
+  public:
     static uint32_t ComputeCrc32(const uint8_t* data, size_t size);
 
     bool Open(const std::string& file_path);
@@ -38,7 +38,7 @@ public:
     ShaderCacheStats Stats() const;
     const std::string& Path() const { return file_path_; }
 
-private:
+  private:
     bool LoadExistingLocked();
 
     mutable std::mutex mutex_;

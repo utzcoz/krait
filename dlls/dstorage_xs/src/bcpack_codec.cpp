@@ -34,23 +34,24 @@ void WriteU16(std::vector<uint8_t>& out, uint16_t v) {
 
 bool IsSupportedBcFormat(uint32_t xg_fmt, uint32_t& out_block_bytes) {
     switch (xg_fmt) {
-        case KRAIT_XG_FMT_BC1_UNORM:
-        case KRAIT_XG_FMT_BC4_UNORM:
-            out_block_bytes = 8u;
-            return true;
-        case KRAIT_XG_FMT_BC3_UNORM:
-        case KRAIT_XG_FMT_BC5_UNORM:
-        case KRAIT_XG_FMT_BC6H_UF16:
-        case KRAIT_XG_FMT_BC7_UNORM:
-            out_block_bytes = 16u;
-            return true;
-        default:
-            return false;
+    case KRAIT_XG_FMT_BC1_UNORM:
+    case KRAIT_XG_FMT_BC4_UNORM:
+        out_block_bytes = 8u;
+        return true;
+    case KRAIT_XG_FMT_BC3_UNORM:
+    case KRAIT_XG_FMT_BC5_UNORM:
+    case KRAIT_XG_FMT_BC6H_UF16:
+    case KRAIT_XG_FMT_BC7_UNORM:
+        out_block_bytes = 16u;
+        return true;
+    default:
+        return false;
     }
 }
 
 /* Normalize raw 256-symbol histogram to sum exactly to 4096 (nonzero for present symbols). */
-void BuildNormalizedFreqs(const uint8_t* data, size_t size, std::array<uint16_t, 256>& freqs, std::array<uint16_t, 256>& cum) {
+void BuildNormalizedFreqs(const uint8_t* data, size_t size, std::array<uint16_t, 256>& freqs,
+                          std::array<uint16_t, 256>& cum) {
     std::array<uint64_t, 256> counts{};
     for (size_t i = 0; i < size; ++i) {
         counts[data[i]] += 1;
@@ -60,9 +61,11 @@ void BuildNormalizedFreqs(const uint8_t* data, size_t size, std::array<uint16_t,
     size_t max_sym = 0;
     uint64_t max_count = 0;
     for (size_t s = 0; s < 256; ++s) {
-        if (counts[s] == 0) continue;
+        if (counts[s] == 0)
+            continue;
         uint32_t f = static_cast<uint32_t>((counts[s] * kRansScale) / size);
-        if (f == 0) f = 1;
+        if (f == 0)
+            f = 1;
         freqs[s] = static_cast<uint16_t>(f);
         total += f;
         if (counts[s] > max_count) {
@@ -79,7 +82,8 @@ void BuildNormalizedFreqs(const uint8_t* data, size_t size, std::array<uint16_t,
                 reduced = true;
             }
         }
-        if (!reduced) break;
+        if (!reduced)
+            break;
     }
     if (total < kRansScale) {
         freqs[max_sym] = static_cast<uint16_t>(freqs[max_sym] + (kRansScale - total));
@@ -100,14 +104,8 @@ struct BcpackPushConstants {
 
 } // namespace
 
-bool BcpackEncode(
-    uint32_t xg_format,
-    uint32_t width,
-    uint32_t height,
-    const uint8_t* raw_bc_blocks,
-    size_t raw_size,
-    std::vector<uint8_t>& out_packet,
-    std::string& error) {
+bool BcpackEncode(uint32_t xg_format, uint32_t width, uint32_t height, const uint8_t* raw_bc_blocks, size_t raw_size,
+                  std::vector<uint8_t>& out_packet, std::string& error) {
     uint32_t block_bytes = 0;
     if (!IsSupportedBcFormat(xg_format, block_bytes)) {
         error = "unsupported BCPack format";
@@ -225,11 +223,8 @@ bool BcpackParseHeader(const uint8_t* packet, size_t packet_size, BcpackHeader& 
     return out_header.version == 1u && out_header.stream_count > 0 && out_header.raw_size > 0;
 }
 
-bool BcpackDecodeCpu(
-    const uint8_t* packet,
-    size_t packet_size,
-    std::vector<uint8_t>& out_raw_blocks,
-    std::string& error) {
+bool BcpackDecodeCpu(const uint8_t* packet, size_t packet_size, std::vector<uint8_t>& out_raw_blocks,
+                     std::string& error) {
     BcpackHeader hdr{};
     if (!BcpackParseHeader(packet, packet_size, hdr)) {
         error = "invalid BCPack header";
@@ -292,23 +287,22 @@ bool BcpackGpuDecoder::Initialize(VkDevice device) {
     VkDescriptorSetLayoutBinding bindings[2]{};
     bindings[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo dsl_ci{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, bindings};
+    VkDescriptorSetLayoutCreateInfo dsl_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2,
+                                           bindings};
     if (vkCreateDescriptorSetLayout(device_, &dsl_ci, nullptr, &dsl_) != VK_SUCCESS) {
         Shutdown();
         return false;
     }
 
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(BcpackPushConstants)};
-    VkPipelineLayoutCreateInfo pl_ci{
-        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl_, 1, &pcr};
+    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl_, 1, &pcr};
     if (vkCreatePipelineLayout(device_, &pl_ci, nullptr, &pipeline_layout_) != VK_SUCCESS) {
         Shutdown();
         return false;
     }
 
-    VkShaderModuleCreateInfo sm_ci{
-        VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kBcpackDecodeSpv), kBcpackDecodeSpv};
+    VkShaderModuleCreateInfo sm_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(kBcpackDecodeSpv),
+                                   kBcpackDecodeSpv};
     VkShaderModule mod = VK_NULL_HANDLE;
     if (vkCreateShaderModule(device_, &sm_ci, nullptr, &mod) != VK_SUCCESS) {
         Shutdown();
@@ -330,16 +324,15 @@ bool BcpackGpuDecoder::Initialize(VkDevice device) {
 
     constexpr uint32_t kMaxSets = 64;
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxSets * 2};
-    VkDescriptorPoolCreateInfo dp_ci{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kMaxSets, 1, &ps};
+    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kMaxSets, 1, &ps};
     if (vkCreateDescriptorPool(device_, &dp_ci, nullptr, &pool_) != VK_SUCCESS) {
         Shutdown();
         return false;
     }
     std::vector<VkDescriptorSetLayout> layouts(kMaxSets, dsl_);
     sets_.resize(kMaxSets, VK_NULL_HANDLE);
-    VkDescriptorSetAllocateInfo ai{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool_, kMaxSets, layouts.data()};
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool_, kMaxSets,
+                                   layouts.data()};
     if (vkAllocateDescriptorSets(device_, &ai, sets_.data()) != VK_SUCCESS) {
         Shutdown();
         return false;
@@ -350,10 +343,14 @@ bool BcpackGpuDecoder::Initialize(VkDevice device) {
 
 void BcpackGpuDecoder::Shutdown() {
     if (device_ != VK_NULL_HANDLE) {
-        if (pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, pool_, nullptr);
-        if (pipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, pipeline_, nullptr);
-        if (pipeline_layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
-        if (dsl_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device_, dsl_, nullptr);
+        if (pool_ != VK_NULL_HANDLE)
+            vkDestroyDescriptorPool(device_, pool_, nullptr);
+        if (pipeline_ != VK_NULL_HANDLE)
+            vkDestroyPipeline(device_, pipeline_, nullptr);
+        if (pipeline_layout_ != VK_NULL_HANDLE)
+            vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
+        if (dsl_ != VK_NULL_HANDLE)
+            vkDestroyDescriptorSetLayout(device_, dsl_, nullptr);
     }
     pool_ = VK_NULL_HANDLE;
     pipeline_ = VK_NULL_HANDLE;
@@ -364,15 +361,9 @@ void BcpackGpuDecoder::Shutdown() {
     device_ = VK_NULL_HANDLE;
 }
 
-bool BcpackGpuDecoder::RecordDecode(
-    VkCommandBuffer cmd,
-    VkBuffer src_packet_buf,
-    uint64_t src_offset,
-    uint64_t src_size,
-    VkBuffer dst_raw_buf,
-    uint64_t dst_offset,
-    uint64_t dst_size,
-    const BcpackHeader& header) {
+bool BcpackGpuDecoder::RecordDecode(VkCommandBuffer cmd, VkBuffer src_packet_buf, uint64_t src_offset,
+                                    uint64_t src_size, VkBuffer dst_raw_buf, uint64_t dst_offset, uint64_t dst_size,
+                                    const BcpackHeader& header) {
     if (!IsReady() || header.stream_count == 0) {
         return false;
     }
@@ -382,8 +373,10 @@ bool BcpackGpuDecoder::RecordDecode(
     VkDescriptorBufferInfo s_info{src_packet_buf, src_offset, src_size};
     VkDescriptorBufferInfo d_info{dst_raw_buf, dst_offset, dst_size};
     VkWriteDescriptorSet writes[2]{};
-    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_info, nullptr};
-    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &d_info, nullptr};
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,     0,      0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &s_info, nullptr};
+    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,     1,      0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &d_info, nullptr};
     vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
 
     BcpackPushConstants pc{header.stream_count, header.raw_size, header.block_bytes, 0u};

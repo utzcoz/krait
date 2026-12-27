@@ -57,51 +57,32 @@ struct KraitDStorageErrorRecord {
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageGetFactory(KraitDStorageFactoryHandle* out_factory);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageReleaseFactory(KraitDStorageFactoryHandle factory);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageSetStagingBufferSize(
-    KraitDStorageFactoryHandle factory,
-    uint32_t size_bytes);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageOpenFile(
-    KraitDStorageFactoryHandle factory,
-    const char* path,
-    KraitDStorageFileHandle* out_file);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageSetStagingBufferSize(KraitDStorageFactoryHandle factory,
+                                                                  uint32_t size_bytes);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageOpenFile(KraitDStorageFactoryHandle factory, const char* path,
+                                                      KraitDStorageFileHandle* out_file);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageCloseFile(KraitDStorageFileHandle file);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageCreateQueue(
-    KraitDStorageFactoryHandle factory,
-    int32_t priority,
-    KraitD3D12DeviceXHandle device,
-    KraitDStorageQueueHandle* out_queue);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageCreateQueue(KraitDStorageFactoryHandle factory, int32_t priority,
+                                                         KraitD3D12DeviceXHandle device,
+                                                         KraitDStorageQueueHandle* out_queue);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageReleaseQueue(KraitDStorageQueueHandle queue);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageCreateStatusArray(
-    KraitDStorageFactoryHandle factory,
-    uint32_t capacity,
-    KraitDStorageStatusArrayHandle* out_status);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageCreateStatusArray(KraitDStorageFactoryHandle factory, uint32_t capacity,
+                                                               KraitDStorageStatusArrayHandle* out_status);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageReleaseStatusArray(KraitDStorageStatusArrayHandle status);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageIsComplete(
-    KraitDStorageStatusArrayHandle status,
-    uint32_t index);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageGetHResult(
-    KraitDStorageStatusArrayHandle status,
-    uint32_t index);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageIsComplete(KraitDStorageStatusArrayHandle status, uint32_t index);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageGetHResult(KraitDStorageStatusArrayHandle status, uint32_t index);
 
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageEnqueueRequest(
-    KraitDStorageQueueHandle queue,
-    const struct KraitDStorageRequest* request);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageEnqueueStatus(
-    KraitDStorageQueueHandle queue,
-    KraitDStorageStatusArrayHandle status,
-    uint32_t index);
-KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageEnqueueSignal(
-    KraitDStorageQueueHandle queue,
-    KraitD3D12FenceXHandle fence,
-    uint64_t value);
-KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageCancelRequestsWithTag(
-    KraitDStorageQueueHandle queue,
-    uint64_t mask,
-    uint64_t value);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageEnqueueRequest(KraitDStorageQueueHandle queue,
+                                                            const struct KraitDStorageRequest* request);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageEnqueueStatus(KraitDStorageQueueHandle queue,
+                                                           KraitDStorageStatusArrayHandle status, uint32_t index);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageEnqueueSignal(KraitDStorageQueueHandle queue, KraitD3D12FenceXHandle fence,
+                                                           uint64_t value);
+KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageCancelRequestsWithTag(KraitDStorageQueueHandle queue, uint64_t mask,
+                                                                uint64_t value);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageSubmit(KraitDStorageQueueHandle queue);
-KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageRetrieveErrorRecord(
-    KraitDStorageQueueHandle queue,
-    struct KraitDStorageErrorRecord* out_record);
+KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageRetrieveErrorRecord(KraitDStorageQueueHandle queue,
+                                                              struct KraitDStorageErrorRecord* out_record);
 
 #ifdef __cplusplus
 }
@@ -109,14 +90,15 @@ KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageRetrieveErrorRecord(
 namespace krait {
 
 class IoUringBackend {
-public:
+  public:
     IoUringBackend();
     ~IoUringBackend();
 
     bool UsingIoUring() const { return ring_fd_ >= 0; }
-    bool ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, size_t size, bool& out_used_direct, std::string& error);
+    bool ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, size_t size, bool& out_used_direct,
+                std::string& error);
 
-private:
+  private:
     bool InitRing(uint32_t entries);
     void ShutdownRing();
 

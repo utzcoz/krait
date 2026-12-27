@@ -52,15 +52,16 @@ int main() {
 
     /* 1. Raw read into UMA memory verifying MarkCpuRangeWritableBeforeKernelIo hook. */
     std::vector<uint8_t> raw_payload(8192);
-    for (size_t i = 0; i < raw_payload.size(); ++i) raw_payload[i] = static_cast<uint8_t>((i * 19u + 7u) & 0xFFu);
+    for (size_t i = 0; i < raw_payload.size(); ++i)
+        raw_payload[i] = static_cast<uint8_t>((i * 19u + 7u) & 0xFFu);
     const fs::path raw_path = tmp / "raw.bin";
     WriteFile(raw_path, raw_payload);
 
     KraitDStorageFileHandle raw_file = nullptr;
     assert(DStorageOpenFile(factory, raw_path.c_str(), &raw_file) == KRAIT_STATUS_SUCCESS);
 
-    void* uma_dst = XMemVirtualAlloc(
-        nullptr, 65536, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS, KRAIT_PAGE_READWRITE);
+    void* uma_dst = XMemVirtualAlloc(nullptr, 65536, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
+                                     KRAIT_PAGE_READWRITE);
     assert(uma_dst != nullptr);
     uint32_t old_prot = 0;
     assert(XMemVirtualProtect(uma_dst, 65536, KRAIT_PAGE_READONLY, &old_prot) == 1);
@@ -115,16 +116,13 @@ int main() {
     assert(order.size() == 2 && order[0] == 0x20 && order[1] == 0x10);
     auto snap = krait::UmaRegionRegistry::Instance().Lookup(reinterpret_cast<uint64_t>(uma_dst));
     assert(snap && snap->pre_io_writable_count >= 1);
-    std::cout << "[OK] dstorage_xs io_uring/fallback, priority ordering, cancel, zlib, fence, and PreKernelIo UMA hook\n";
+    std::cout
+        << "[OK] dstorage_xs io_uring/fallback, priority ordering, cancel, zlib, fence, and PreKernelIo UMA hook\n";
 
     /* 3. BCPack GPU Vulkan compute decode parity vs CPU for BC1, BC3, BC4, BC5, BC6H, BC7. */
     const uint32_t bc_formats[] = {
-        KRAIT_XG_FMT_BC1_UNORM,
-        KRAIT_XG_FMT_BC3_UNORM,
-        KRAIT_XG_FMT_BC4_UNORM,
-        KRAIT_XG_FMT_BC5_UNORM,
-        KRAIT_XG_FMT_BC6H_UF16,
-        KRAIT_XG_FMT_BC7_UNORM,
+        KRAIT_XG_FMT_BC1_UNORM, KRAIT_XG_FMT_BC3_UNORM, KRAIT_XG_FMT_BC4_UNORM,
+        KRAIT_XG_FMT_BC5_UNORM, KRAIT_XG_FMT_BC6H_UF16, KRAIT_XG_FMT_BC7_UNORM,
     };
     for (uint32_t fmt : bc_formats) {
         KraitXgFormatInfo fi{};
@@ -177,11 +175,12 @@ int main() {
         assert(XGGetFormatInfo(KRAIT_XG_FMT_BC7_UNORM, &fi) == KRAIT_STATUS_SUCCESS);
         const uint32_t row_pitch = layout.mips[0].width_elements * fi.bytes_per_element;
         std::vector<uint8_t> linear_bc(static_cast<size_t>(row_pitch) * layout.mips[0].height_elements);
-        for (size_t i = 0; i < linear_bc.size(); ++i) linear_bc[i] = static_cast<uint8_t>((i * 41u + 3u) & 0xFFu);
+        for (size_t i = 0; i < linear_bc.size(); ++i)
+            linear_bc[i] = static_cast<uint8_t>((i * 41u + 3u) & 0xFFu);
 
         std::vector<uint8_t> tiled_bc(layout.total_size_bytes, 0);
-        assert(krait::AddrLibGfx10::CopyLinearToTiledCpu(
-            xgd, layout, 0, 0, linear_bc.data(), row_pitch, tiled_bc.data(), tiled_bc.size()));
+        assert(krait::AddrLibGfx10::CopyLinearToTiledCpu(xgd, layout, 0, 0, linear_bc.data(), row_pitch,
+                                                         tiled_bc.data(), tiled_bc.size()));
 
         std::vector<uint8_t> packet;
         std::string err;

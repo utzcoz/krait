@@ -81,7 +81,8 @@ struct DStorageFactory {
     DStorageFactory() {
         if (const char* env = std::getenv("KRAIT_DSTORAGE_MAX_INFLIGHT_MB")) {
             const uint64_t mb = std::strtoull(env, nullptr, 10);
-            if (mb > 0) max_inflight_bytes = mb * 1024ull * 1024ull;
+            if (mb > 0)
+                max_inflight_bytes = mb * 1024ull * 1024ull;
         }
     }
 
@@ -115,7 +116,8 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
     if (req.compression == KRAIT_DSTORAGE_COMPRESSION_NONE) {
         bool used_direct = false;
         std::string err;
-        if (!factory->io.ReadAt(file->fd, file->direct_fd, req.file_offset, req.dst_buffer, req.file_size, used_direct, err)) {
+        if (!factory->io.ReadAt(file->fd, file->direct_fd, req.file_offset, req.dst_buffer, req.file_size, used_direct,
+                                err)) {
             record_err(KRAIT_STATUS_NOT_SUPPORTED, err);
             return;
         }
@@ -126,15 +128,17 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
     std::vector<uint8_t> compressed(req.file_size);
     bool used_direct = false;
     std::string err;
-    if (!factory->io.ReadAt(file->fd, file->direct_fd, req.file_offset, compressed.data(), req.file_size, used_direct, err)) {
+    if (!factory->io.ReadAt(file->fd, file->direct_fd, req.file_offset, compressed.data(), req.file_size, used_direct,
+                            err)) {
         record_err(KRAIT_STATUS_NOT_SUPPORTED, err);
         return;
     }
 
     if (req.compression == KRAIT_DSTORAGE_COMPRESSION_ZLIB) {
-        UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(
-            reinterpret_cast<uint64_t>(req.dst_buffer), req.dst_size);
-        if (!DStorageZlibDecompress(compressed.data(), compressed.size(), static_cast<uint8_t*>(req.dst_buffer), req.dst_size)) {
+        UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(reinterpret_cast<uint64_t>(req.dst_buffer),
+                                                                         req.dst_size);
+        if (!DStorageZlibDecompress(compressed.data(), compressed.size(), static_cast<uint8_t*>(req.dst_buffer),
+                                    req.dst_size)) {
             record_err(KRAIT_STATUS_INVALID_PARAMETER, "zlib decompression failed");
             return;
         }
@@ -157,16 +161,23 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
             const uint64_t raw_sz = hdr.raw_size;
 
             auto make_buf = [&](uint64_t sz, VkBuffer& buf, VkDeviceMemory& mem, void** mapped) -> bool {
-                VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz,
+                VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                       nullptr,
+                                       0,
+                                       sz,
                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                       VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-                if (vkCreateBuffer(dev->Device(), &bci, nullptr, &buf) != VK_SUCCESS) return false;
+                                       VK_SHARING_MODE_EXCLUSIVE,
+                                       0,
+                                       nullptr};
+                if (vkCreateBuffer(dev->Device(), &bci, nullptr, &buf) != VK_SUCCESS)
+                    return false;
                 VkMemoryRequirements mr{};
                 vkGetBufferMemoryRequirements(dev->Device(), buf, &mr);
-                const uint32_t mt = dev->FindMemoryType(
-                    mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                const uint32_t mt = dev->FindMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
                 VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
-                if (vkAllocateMemory(dev->Device(), &mai, nullptr, &mem) != VK_SUCCESS) return false;
+                if (vkAllocateMemory(dev->Device(), &mai, nullptr, &mem) != VK_SUCCESS)
+                    return false;
                 vkBindBufferMemory(dev->Device(), buf, mem, 0);
                 vkMapMemory(dev->Device(), mem, 0, sz, 0, mapped);
                 return true;
@@ -193,18 +204,22 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
                 dev->RunImmediate([&](VkCommandBuffer cmd) {
                     factory->bcpack_gpu.RecordDecode(cmd, s_buf, 0, src_sz, r_buf, 0, raw_sz, hdr);
                     if (do_detile && d_buf != VK_NULL_HANDLE) {
-                        VkBufferMemoryBarrier bmb{
-                            VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
-                            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, r_buf, 0, raw_sz};
-                        vkCmdPipelineBarrier(
-                            cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                            0, 0, nullptr, 1, &bmb, 0, nullptr);
+                        VkBufferMemoryBarrier bmb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                                  nullptr,
+                                                  VK_ACCESS_SHADER_WRITE_BIT,
+                                                  VK_ACCESS_SHADER_READ_BIT,
+                                                  VK_QUEUE_FAMILY_IGNORED,
+                                                  VK_QUEUE_FAMILY_IGNORED,
+                                                  r_buf,
+                                                  0,
+                                                  raw_sz};
+                        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &bmb, 0, nullptr);
                         KraitXgFormatInfo fi{};
                         AddrLibGfx10::QueryFormatInfo(req.tex_format, fi);
                         const uint32_t row_pitch = xg_layout.mips[0].width_elements * fi.bytes_per_element;
-                        dev->GpuDetiler().RecordConvert(
-                            cmd, r_buf, 0, raw_sz, d_buf, 0, raw_sz, xg_desc, xg_layout, 0, 0, row_pitch, false);
+                        dev->GpuDetiler().RecordConvert(cmd, r_buf, 0, raw_sz, d_buf, 0, raw_sz, xg_desc, xg_layout, 0,
+                                                        0, row_pitch, false);
                     }
                 });
 
@@ -214,15 +229,24 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
                 std::memcpy(req.dst_buffer, do_detile && d_ptr ? d_ptr : r_ptr, copy_sz);
                 decoded = true;
             }
-            if (d_ptr) vkUnmapMemory(dev->Device(), d_mem);
-            if (d_buf) vkDestroyBuffer(dev->Device(), d_buf, nullptr);
-            if (d_mem) vkFreeMemory(dev->Device(), d_mem, nullptr);
-            if (r_ptr) vkUnmapMemory(dev->Device(), r_mem);
-            if (r_buf) vkDestroyBuffer(dev->Device(), r_buf, nullptr);
-            if (r_mem) vkFreeMemory(dev->Device(), r_mem, nullptr);
-            if (s_ptr) vkUnmapMemory(dev->Device(), s_mem);
-            if (s_buf) vkDestroyBuffer(dev->Device(), s_buf, nullptr);
-            if (s_mem) vkFreeMemory(dev->Device(), s_mem, nullptr);
+            if (d_ptr)
+                vkUnmapMemory(dev->Device(), d_mem);
+            if (d_buf)
+                vkDestroyBuffer(dev->Device(), d_buf, nullptr);
+            if (d_mem)
+                vkFreeMemory(dev->Device(), d_mem, nullptr);
+            if (r_ptr)
+                vkUnmapMemory(dev->Device(), r_mem);
+            if (r_buf)
+                vkDestroyBuffer(dev->Device(), r_buf, nullptr);
+            if (r_mem)
+                vkFreeMemory(dev->Device(), r_mem, nullptr);
+            if (s_ptr)
+                vkUnmapMemory(dev->Device(), s_mem);
+            if (s_buf)
+                vkDestroyBuffer(dev->Device(), s_buf, nullptr);
+            if (s_mem)
+                vkFreeMemory(dev->Device(), s_mem, nullptr);
         }
 
         if (!decoded) {
@@ -274,7 +298,8 @@ std::vector<uint64_t> DStorageGetExecutionOrder() {
 extern "C" {
 
 KRAIT_MS_ABI int32_t DStorageGetFactory(KraitDStorageFactoryHandle* out_factory) {
-    if (!out_factory) return KRAIT_STATUS_INVALID_PARAMETER;
+    if (!out_factory)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     *out_factory = new krait::DStorageFactory();
     return KRAIT_STATUS_SUCCESS;
 }
@@ -288,19 +313,20 @@ KRAIT_MS_ABI void DStorageReleaseFactory(KraitDStorageFactoryHandle factory) {
 }
 
 KRAIT_MS_ABI int32_t DStorageSetStagingBufferSize(KraitDStorageFactoryHandle factory, uint32_t size_bytes) {
-    if (!factory || size_bytes == 0) return KRAIT_STATUS_INVALID_PARAMETER;
+    if (!factory || size_bytes == 0)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     static_cast<krait::DStorageFactory*>(factory)->staging_bytes = size_bytes;
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t DStorageOpenFile(
-    KraitDStorageFactoryHandle factory,
-    const char* path,
-    KraitDStorageFileHandle* out_file) {
+KRAIT_MS_ABI int32_t DStorageOpenFile(KraitDStorageFactoryHandle factory, const char* path,
+                                      KraitDStorageFileHandle* out_file) {
     (void)factory;
-    if (!path || !out_file) return KRAIT_STATUS_INVALID_PARAMETER;
+    if (!path || !out_file)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     const int fd = ::open(path, O_RDONLY);
-    if (fd < 0) return KRAIT_STATUS_NOT_FOUND;
+    if (fd < 0)
+        return KRAIT_STATUS_NOT_FOUND;
     const off_t sz = ::lseek(fd, 0, SEEK_END);
     if (sz < 0) {
         ::close(fd);
@@ -314,18 +340,19 @@ KRAIT_MS_ABI int32_t DStorageOpenFile(
 
 KRAIT_MS_ABI void DStorageCloseFile(KraitDStorageFileHandle file) {
     auto* f = static_cast<krait::DStorageFile*>(file);
-    if (!f) return;
-    if (f->direct_fd >= 0) ::close(f->direct_fd);
-    if (f->fd >= 0) ::close(f->fd);
+    if (!f)
+        return;
+    if (f->direct_fd >= 0)
+        ::close(f->direct_fd);
+    if (f->fd >= 0)
+        ::close(f->fd);
     delete f;
 }
 
-KRAIT_MS_ABI int32_t DStorageCreateQueue(
-    KraitDStorageFactoryHandle factory,
-    int32_t priority,
-    KraitD3D12DeviceXHandle device,
-    KraitDStorageQueueHandle* out_queue) {
-    if (!factory || !out_queue) return KRAIT_STATUS_INVALID_PARAMETER;
+KRAIT_MS_ABI int32_t DStorageCreateQueue(KraitDStorageFactoryHandle factory, int32_t priority,
+                                         KraitD3D12DeviceXHandle device, KraitDStorageQueueHandle* out_queue) {
+    if (!factory || !out_queue)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     auto* f = static_cast<krait::DStorageFactory*>(factory);
     auto* q = new krait::DStorageQueue();
     q->factory = f;
@@ -341,7 +368,8 @@ KRAIT_MS_ABI int32_t DStorageCreateQueue(
 
 KRAIT_MS_ABI void DStorageReleaseQueue(KraitDStorageQueueHandle queue) {
     auto* q = static_cast<krait::DStorageQueue*>(queue);
-    if (!q) return;
+    if (!q)
+        return;
     if (q->factory) {
         std::lock_guard<std::mutex> lock(q->factory->scheduler_mu);
         auto& qs = q->factory->queues;
@@ -350,12 +378,11 @@ KRAIT_MS_ABI void DStorageReleaseQueue(KraitDStorageQueueHandle queue) {
     delete q;
 }
 
-KRAIT_MS_ABI int32_t DStorageCreateStatusArray(
-    KraitDStorageFactoryHandle factory,
-    uint32_t capacity,
-    KraitDStorageStatusArrayHandle* out_status) {
+KRAIT_MS_ABI int32_t DStorageCreateStatusArray(KraitDStorageFactoryHandle factory, uint32_t capacity,
+                                               KraitDStorageStatusArrayHandle* out_status) {
     (void)factory;
-    if (!out_status || capacity == 0) return KRAIT_STATUS_INVALID_PARAMETER;
+    if (!out_status || capacity == 0)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     *out_status = new krait::DStorageStatusArray(capacity);
     return KRAIT_STATUS_SUCCESS;
 }
@@ -366,20 +393,22 @@ KRAIT_MS_ABI void DStorageReleaseStatusArray(KraitDStorageStatusArrayHandle stat
 
 KRAIT_MS_ABI int32_t DStorageIsComplete(KraitDStorageStatusArrayHandle status, uint32_t index) {
     auto* sa = static_cast<krait::DStorageStatusArray*>(status);
-    if (!sa || index >= sa->completed.size()) return 0;
+    if (!sa || index >= sa->completed.size())
+        return 0;
     return sa->completed[index].load(std::memory_order_acquire);
 }
 
 KRAIT_MS_ABI int32_t DStorageGetHResult(KraitDStorageStatusArrayHandle status, uint32_t index) {
     auto* sa = static_cast<krait::DStorageStatusArray*>(status);
-    if (!sa || index >= sa->results.size()) return KRAIT_STATUS_INVALID_PARAMETER;
+    if (!sa || index >= sa->results.size())
+        return KRAIT_STATUS_INVALID_PARAMETER;
     return sa->results[index].load(std::memory_order_acquire);
 }
 
-KRAIT_MS_ABI int32_t DStorageEnqueueRequest(
-    KraitDStorageQueueHandle queue,
-    const struct KraitDStorageRequest* request) {
-    if (!queue || !request) return KRAIT_STATUS_INVALID_PARAMETER;
+KRAIT_MS_ABI int32_t DStorageEnqueueRequest(KraitDStorageQueueHandle queue,
+                                            const struct KraitDStorageRequest* request) {
+    if (!queue || !request)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     auto* q = static_cast<krait::DStorageQueue*>(queue);
     krait::QueueItem item{};
     item.kind = krait::QueueItemKind::Request;
@@ -391,11 +420,10 @@ KRAIT_MS_ABI int32_t DStorageEnqueueRequest(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t DStorageEnqueueStatus(
-    KraitDStorageQueueHandle queue,
-    KraitDStorageStatusArrayHandle status,
-    uint32_t index) {
-    if (!queue || !status) return KRAIT_STATUS_INVALID_PARAMETER;
+KRAIT_MS_ABI int32_t DStorageEnqueueStatus(KraitDStorageQueueHandle queue, KraitDStorageStatusArrayHandle status,
+                                           uint32_t index) {
+    if (!queue || !status)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     auto* q = static_cast<krait::DStorageQueue*>(queue);
     krait::QueueItem item{};
     item.kind = krait::QueueItemKind::Status;
@@ -408,11 +436,10 @@ KRAIT_MS_ABI int32_t DStorageEnqueueStatus(
     return KRAIT_STATUS_SUCCESS;
 }
 
-KRAIT_MS_ABI int32_t DStorageEnqueueSignal(
-    KraitDStorageQueueHandle queue,
-    KraitD3D12FenceXHandle fence,
-    uint64_t value) {
-    if (!queue || !fence) return KRAIT_STATUS_INVALID_PARAMETER;
+KRAIT_MS_ABI int32_t DStorageEnqueueSignal(KraitDStorageQueueHandle queue, KraitD3D12FenceXHandle fence,
+                                           uint64_t value) {
+    if (!queue || !fence)
+        return KRAIT_STATUS_INVALID_PARAMETER;
     auto* q = static_cast<krait::DStorageQueue*>(queue);
     krait::QueueItem item{};
     item.kind = krait::QueueItemKind::Signal;
@@ -426,7 +453,8 @@ KRAIT_MS_ABI int32_t DStorageEnqueueSignal(
 }
 
 KRAIT_MS_ABI void DStorageCancelRequestsWithTag(KraitDStorageQueueHandle queue, uint64_t mask, uint64_t value) {
-    if (!queue) return;
+    if (!queue)
+        return;
     auto* q = static_cast<krait::DStorageQueue*>(queue);
     std::lock_guard<std::mutex> lock(q->mutex);
     for (auto& item : q->pending) {
@@ -437,7 +465,8 @@ KRAIT_MS_ABI void DStorageCancelRequestsWithTag(KraitDStorageQueueHandle queue, 
 }
 
 KRAIT_MS_ABI void DStorageSubmit(KraitDStorageQueueHandle queue) {
-    if (!queue) return;
+    if (!queue)
+        return;
     auto* q = static_cast<krait::DStorageQueue*>(queue);
     auto* f = q->factory;
 
@@ -457,7 +486,8 @@ KRAIT_MS_ABI void DStorageSubmit(KraitDStorageQueueHandle queue) {
     std::stable_sort(batch.begin(), batch.end(), [](const auto& a, const auto& b) {
         const int32_t pa = a.second.effective_priority + static_cast<int32_t>(a.second.age / 4u);
         const int32_t pb = b.second.effective_priority + static_cast<int32_t>(b.second.age / 4u);
-        if (pa != pb) return pa > pb;
+        if (pa != pb)
+            return pa > pb;
         return a.second.seq < b.second.seq;
     });
 
@@ -480,10 +510,10 @@ KRAIT_MS_ABI void DStorageSubmit(KraitDStorageQueueHandle queue) {
     }
 }
 
-KRAIT_MS_ABI void DStorageRetrieveErrorRecord(
-    KraitDStorageQueueHandle queue,
-    struct KraitDStorageErrorRecord* out_record) {
-    if (!queue || !out_record) return;
+KRAIT_MS_ABI void DStorageRetrieveErrorRecord(KraitDStorageQueueHandle queue,
+                                              struct KraitDStorageErrorRecord* out_record) {
+    if (!queue || !out_record)
+        return;
     auto* q = static_cast<krait::DStorageQueue*>(queue);
     std::lock_guard<std::mutex> lock(q->mutex);
     *out_record = q->last_error;
