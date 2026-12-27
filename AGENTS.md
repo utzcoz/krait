@@ -70,6 +70,18 @@ bash scripts/check_hygiene.sh
 - `tests/pe_subsystem/` — Synthetic `IMAGE_SUBSYSTEM_XBOX` (`14`) PE32+ verification harness.
 - `launcher/`, `wine-patches/`, `vkd3d-patches/`, `dlls/`, `shaders/`, `runtime/` — Compatibility runtime components (see [docs/README.md](./docs/README.md)).
 
+## CI Parity Policy (Mandatory)
+
+- Keep the local Rust `stable` toolchain up to date (`rustup update stable`), or verify with the newest installed Rust toolchain / `rust:latest` container so `rustfmt` and `cargo clippy --workspace --all-targets -- -D warnings` match GitHub Actions `ubuntu-latest`.
+- Keep C/C++ formatting compatible with both CI's Ubuntu `clang-format 18` and newer local `clang-format` versions.
+- Every commit and push must pass every CI gate:
+  - `bash scripts/check_hygiene.sh` (and `--commit-msg <file>` on the commit message)
+  - `bash scripts/check_format.sh`
+  - `cargo clippy --workspace --all-targets -- -D warnings` (plus newest installed Rust toolchain when newer than default)
+  - `cargo build --workspace` and `cargo test --workspace`
+  - CMake/CTest on both host Vulkan and headless Mesa `lavapipe` (`VK_ICD_FILENAMES` and `VK_DRIVER_FILES`)
+- When local compiler or formatter versions differ from Ubuntu CI (`ubuntu-latest`), run a clean `ubuntu:24.04` Docker verification mirroring `.github/workflows/ci.yml` before pushing.
+
 ## Commit Discipline
 
 - Commit one clean, self-contained unit of work per completed phase.

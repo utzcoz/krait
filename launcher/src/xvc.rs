@@ -116,11 +116,11 @@ impl Aes128 {
 
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         add_round_key(block, &self.round_keys[0]);
-        for round in 1..10 {
+        for rk in &self.round_keys[1..10] {
             sub_bytes(block);
             shift_rows(block);
             mix_columns(block);
-            add_round_key(block, &self.round_keys[round]);
+            add_round_key(block, rk);
         }
         sub_bytes(block);
         shift_rows(block);
@@ -129,10 +129,10 @@ impl Aes128 {
 
     pub fn decrypt_block(&self, block: &mut [u8; 16]) {
         add_round_key(block, &self.round_keys[10]);
-        for round in (1..10).rev() {
+        for rk in self.round_keys[1..10].iter().rev() {
             inv_shift_rows(block);
             inv_sub_bytes(block);
-            add_round_key(block, &self.round_keys[round]);
+            add_round_key(block, rk);
             inv_mix_columns(block);
         }
         inv_shift_rows(block);
@@ -196,7 +196,7 @@ fn inv_shift_rows(s: &mut [u8; 16]) {
 }
 
 fn mix_columns(s: &mut [u8; 16]) {
-    for col in s.chunks_exact_mut(4) {
+    for col in s.as_chunks_mut::<4>().0 {
         let (a0, a1, a2, a3) = (col[0], col[1], col[2], col[3]);
         col[0] = xtime(a0) ^ xtime(a1) ^ a1 ^ a2 ^ a3;
         col[1] = a0 ^ xtime(a1) ^ xtime(a2) ^ a2 ^ a3;
@@ -206,7 +206,7 @@ fn mix_columns(s: &mut [u8; 16]) {
 }
 
 fn inv_mix_columns(s: &mut [u8; 16]) {
-    for col in s.chunks_exact_mut(4) {
+    for col in s.as_chunks_mut::<4>().0 {
         let (a0, a1, a2, a3) = (col[0], col[1], col[2], col[3]);
         col[0] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
         col[1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
@@ -249,14 +249,12 @@ pub fn decrypt_page_xts(
     data_cipher: &Aes128,
 ) {
     let mut t = tweak.encrypt(tweak_cipher);
-    for chunk in page.chunks_exact_mut(16) {
-        let mut block = [0u8; 16];
-        block.copy_from_slice(chunk);
-        let mut v = u128::from_le_bytes(block) ^ t;
+    for chunk in page.as_chunks_mut::<16>().0 {
+        let mut v = u128::from_le_bytes(*chunk) ^ t;
         let mut tmp = v.to_le_bytes();
         data_cipher.decrypt_block(&mut tmp);
         v = u128::from_le_bytes(tmp) ^ t;
-        chunk.copy_from_slice(&v.to_le_bytes());
+        *chunk = v.to_le_bytes();
         t = gf_mul_x(t);
     }
 }
@@ -270,14 +268,12 @@ fn encrypt_page_xts(
     data_cipher: &Aes128,
 ) {
     let mut t = tweak.encrypt(tweak_cipher);
-    for chunk in page.chunks_exact_mut(16) {
-        let mut block = [0u8; 16];
-        block.copy_from_slice(chunk);
-        let mut v = u128::from_le_bytes(block) ^ t;
+    for chunk in page.as_chunks_mut::<16>().0 {
+        let mut v = u128::from_le_bytes(*chunk) ^ t;
         let mut tmp = v.to_le_bytes();
         data_cipher.encrypt_block(&mut tmp);
         v = u128::from_le_bytes(tmp) ^ t;
-        chunk.copy_from_slice(&v.to_le_bytes());
+        *chunk = v.to_le_bytes();
         t = gf_mul_x(t);
     }
 }
@@ -319,8 +315,8 @@ pub fn format_guid_le(raw: &[u8; 16]) -> String {
 
 fn decode_utf16le_trimmed(bytes: &[u8]) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let u = u16::from_le_bytes([pair[0], pair[1]]);
+    for pair in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*pair);
         if u == 0 {
             break;
         }

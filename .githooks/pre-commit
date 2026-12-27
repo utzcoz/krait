@@ -5,8 +5,38 @@ ROOT_DIR="$(git rev-parse --show-toplevel)"
 cd "$ROOT_DIR"
 
 bash "$ROOT_DIR/scripts/check_hygiene.sh" --staged
+bash "$ROOT_DIR/scripts/check_hygiene.sh"
 bash "$ROOT_DIR/scripts/check_format.sh"
 cargo clippy --workspace --all-targets -- -D warnings
+
+# Also lint/check formatting with the newest installed rustup toolchain so an older
+# default stable toolchain cannot mask lints enforced on GitHub Actions ubuntu-latest.
+if command -v rustup >/dev/null 2>&1; then
+    DEFAULT_VER="$(rustc --version | awk '{print $2}')"
+    NEWEST_TC=""
+    NEWEST_VER="$DEFAULT_VER"
+    while IFS= read -r tc; do
+        [[ -z "$tc" ]] && continue
+        tc_ver="$(rustc +"$tc" --version 2>/dev/null | awk '{print $2}' || true)"
+        [[ -z "$tc_ver" ]] && continue
+        if [[ "$(printf '%s\n%s\n' "$NEWEST_VER" "$tc_ver" | sort -V | tail -n 1)" == "$tc_ver" \
+              && "$tc_ver" != "$NEWEST_VER" ]]; then
+            NEWEST_VER="$tc_ver"
+            NEWEST_TC="$tc"
+        fi
+    done < <(rustup toolchain list | awk '{print $1}')
+
+    if [[ -n "$NEWEST_TC" ]]; then
+        echo "[pre-commit] Checking newest installed Rust toolchain: $NEWEST_TC ($NEWEST_VER)"
+        if cargo +"$NEWEST_TC" fmt --version >/dev/null 2>&1; then
+            cargo +"$NEWEST_TC" fmt --all -- --check
+        fi
+        if cargo +"$NEWEST_TC" clippy --version >/dev/null 2>&1; then
+            cargo +"$NEWEST_TC" clippy --workspace --all-targets -- -D warnings
+        fi
+    fi
+fi
+
 cargo build --workspace
 cargo test --workspace
 
@@ -17,12 +47,10 @@ if [[ ! -f "$ROOT_DIR/build/build.ninja" ]]; then
 fi
 cmake --build "$ROOT_DIR/build"
 
-if ! ctest --test-dir "$ROOT_DIR/build" --output-on-failure; then
-    LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
-    if [[ -z "$LVP_ICD" || ! -f "$LVP_ICD" ]]; then
-        echo "error: Mesa lavapipe ICD not found under /usr/share/vulkan/icd.d" >&2
-        exit 1
-    fi
+ctest --test-dir "$ROOT_DIR/build" --output-on-failure
+
+LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)"
+if [[ -n "$LVP_ICD" && -f "$LVP_ICD" ]]; then
     VK_ICD_FILENAMES="$LVP_ICD" VK_DRIVER_FILES="$LVP_ICD" \
         ctest --test-dir "$ROOT_DIR/build" --output-on-failure
 fi
