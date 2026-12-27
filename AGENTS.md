@@ -20,7 +20,7 @@ Krait is a GPL-3.0 Linux compatibility layer for Xbox Series X|S (Scarlett / Gam
 ## Privacy & No Local/Personal Information Policy (Mandatory)
 
 - **Never expose local or personal information in any tracked file or commit message.**
-  - Do not commit absolute local home paths (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`), local usernames, or hostnames. Use repo-relative paths, `~/...`, `$HOME/...`, or generic placeholders (`/path/to/...`).
+  - Do not commit absolute local home paths (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`), home-relative workspace/user directory paths (e.g., workspace, projects, repos, src, code, dev, Desktop, Documents, or Downloads under tilde or `$HOME`), local usernames, or hostnames. Use repository-relative paths, standard XDG runtime paths (`~/.local/share/...`, `~/.config/...`), or generic placeholders (`/path/to/...`).
   - Do not commit personal email addresses in tracked files, patch headers, or commit messages. Use `krait@example.org` in patches and documentation.
   - Do not commit private network IP addresses (outside RFC 5737 documentation ranges or loopback examples).
   - Do not commit API tokens, credentials, `.env` files, or private keys (`BEGIN ... PRIVATE KEY`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa`, `id_ed25519`, `*.kdbx`).

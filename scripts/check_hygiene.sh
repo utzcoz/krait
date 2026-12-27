@@ -25,6 +25,7 @@ fi
 FAIL=0
 
 LOCAL_PATH_RE='(/[h]ome/[A-Za-z0-9._-]+|/[U]sers/[A-Za-z0-9._-]+|[A-Za-z]:\\[U]sers\\[A-Za-z0-9._-]+)'
+HOME_DIR_PATH_RE='((~|\$HOME|\$\{HOME\})/([w]orkspace|[p]rojects?|[r]epos?|[s]rc|[c]ode|[d]ev|[d]esktop|[d]ocuments|[d]ownloads)(/|$|[[:space:]`'\''")]))'
 PRIV_KEY_RE='[B]EGIN (RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY'
 SECRET_RE='([g]hp_[A-Za-z0-9]{20,}|[g]ho_[A-Za-z0-9]{20,}|[g]ithub_pat_[A-Za-z0-9_]{20,}|[A]KIA[0-9A-Z]{16}|[s]k-[A-Za-z0-9]{20,}|[x]ox[baprs]-[A-Za-z0-9-]{10,}|[A]Iza[0-9A-Za-z_-]{35})'
 EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
@@ -40,6 +41,12 @@ scan_privacy_text_file() {
     matches=$(grep -nIE "$LOCAL_PATH_RE" "$file" || true)
     if [[ -n "$matches" ]]; then
         echo "error: local home path found in $file:" >&2
+        echo "$matches" >&2
+        FAIL=1
+    fi
+    matches=$(grep -niIE "$HOME_DIR_PATH_RE" "$file" || true)
+    if [[ -n "$matches" ]]; then
+        echo "error: home-relative workspace/user directory path found in $file:" >&2
         echo "$matches" >&2
         FAIL=1
     fi
@@ -194,6 +201,12 @@ if [[ "${#PRIVACY_TARGETS[@]}" -gt 0 ]]; then
     MATCHES=$(grep -rnIE "${EXCLUDE_ARGS[@]}" "$LOCAL_PATH_RE" "${PRIVACY_TARGETS[@]}" || true)
     if [[ -n "$MATCHES" ]]; then
         echo "error: local home path found:" >&2
+        echo "$MATCHES" >&2
+        FAIL=1
+    fi
+    MATCHES=$(grep -rniIE "${EXCLUDE_ARGS[@]}" "$HOME_DIR_PATH_RE" "${PRIVACY_TARGETS[@]}" || true)
+    if [[ -n "$MATCHES" ]]; then
+        echo "error: home-relative workspace/user directory path found:" >&2
         echo "$MATCHES" >&2
         FAIL=1
     fi
