@@ -54,6 +54,17 @@ firmware/
 keys/
 *.key
 
+# Secrets & local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+*.kdbx
+
 # Python / Tooling
 __pycache__/
 *.py[cod]

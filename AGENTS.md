@@ -17,6 +17,19 @@ Krait is a GPL-3.0 Linux compatibility layer for Xbox Series X|S (Scarlett / Gam
 - **Strict no-copy rule:** Do not copy, translate, or adapt source code from GPL-2.0-only `shadPS4` or closed-source `XWine1`.
 - **Clean-room rule:** Never commit Microsoft SDK headers, copyrighted DLLs, firmware blobs, retail keys, `.xvc`, `.xvd`, `.msixvc`, `.msixvc2`, or game assets.
 
+## Privacy & No Local/Personal Information Policy (Mandatory)
+
+- **Never expose local or personal information in any tracked file or commit message.**
+  - Do not commit absolute local home paths (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`), local usernames, or hostnames. Use repo-relative paths, `~/...`, `$HOME/...`, or generic placeholders (`/path/to/...`).
+  - Do not commit personal email addresses in tracked files, patch headers, or commit messages. Use `krait@example.org` in patches and documentation.
+  - Do not commit private network IP addresses (outside RFC 5737 documentation ranges or loopback examples).
+  - Do not commit API tokens, credentials, `.env` files, or private keys (`BEGIN ... PRIVATE KEY`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa`, `id_ed25519`, `*.kdbx`).
+- Enforce automatically with `bash scripts/check_hygiene.sh` (supports `--staged` and `--commit-msg <file>`) and the repository Git hooks in `.githooks/`.
+- Enable hooks once per clone with:
+  ```bash
+  git config core.hooksPath .githooks
+  ```
+
 ## Toolchain & Commands
 
 PE32+ cross-compilation uses the system LLVM toolchain (`/usr/bin/clang-22`, `/usr/bin/llvm-dlltool-22`, `/usr/bin/lld-link-22`). Host Rust builds use `cargo` and C/C++ builds use `cmake` + `ninja`.
@@ -45,5 +58,8 @@ bash scripts/check_hygiene.sh
 ## Commit Discipline
 
 - Commit one clean, self-contained unit of work per completed phase.
-- Every commit must build cleanly, pass all Rust and CTest checks, and pass `bash scripts/check_hygiene.sh`.
+- Write clear Conventional Commits (`type(scope): concise imperative summary`, no trailing period), followed by a blank line and a concise, informative body summarizing what changed, key technical decisions, and verification.
+- Enforce a **110-character maximum line length** on every line of every commit message (subject and body), validated automatically by `.githooks/commit-msg` via `bash scripts/check_hygiene.sh --commit-msg <file>`.
+- Enable repository hooks (`git config core.hooksPath .githooks`) so `pre-commit` and `commit-msg` privacy, hygiene, and commit-message checks run automatically on every commit.
+- Every commit must build cleanly, pass all Rust and CTest checks, and pass `bash scripts/check_hygiene.sh` with zero privacy or local-path exposure.
 - Keep `target/` and `build/` out of git (covered by `.gitignore`).
