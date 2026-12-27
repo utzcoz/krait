@@ -2,6 +2,8 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "krait/kernelx.hpp"
@@ -113,13 +115,27 @@ int main() {
 
     PIXBeginEvent(nullptr, 0xFF0000u, "Frame");
     PIXBeginEvent(nullptr, 0x00FF00u, "ShadowPass");
+    const std::string bc = krait::PixCurrentBreadcrumb();
+    if (bc != "Frame / ShadowPass") {
+        std::fprintf(stderr, "unexpected PIX breadcrumb: '%s'\n", bc.c_str());
+        assert(bc == "Frame / ShadowPass");
+    }
+    std::string worker_bc;
+    std::thread worker([&worker_bc]() {
+        PIXBeginEvent(nullptr, 0x112233u, "WorkerPass");
+        worker_bc = krait::PixCurrentBreadcrumb();
+        PIXEndEvent(nullptr);
+        assert(krait::PixCurrentBreadcrumb().empty());
+    });
+    worker.join();
+    assert(worker_bc == "WorkerPass");
     assert(krait::PixCurrentBreadcrumb() == "Frame / ShadowPass");
     PIXEndEvent(nullptr);
     assert(krait::PixCurrentBreadcrumb() == "Frame");
     PIXSetMarker(nullptr, 0x0000FFu, "Flush");
     PIXEndEvent(nullptr);
     assert(krait::PixCurrentBreadcrumb().empty());
-    assert(krait::PixMarkerCount() == 3);
+    assert(krait::PixMarkerCount() == 4);
 
     std::puts("kernelx_unit_test passed");
     return 0;
