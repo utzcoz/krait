@@ -59,6 +59,28 @@ fn format_json(exe_path: &Path, report: &PeReport, manifest: Option<&GameManifes
             Some(dn) => out.push_str(&format!("    \"display_name\": \"{}\",\n", json_escape(dn))),
             None => out.push_str("    \"display_name\": null,\n"),
         }
+        match &m.square_150_logo {
+            Some(v) => out.push_str(&format!(
+                "    \"square_150_logo\": \"{}\",\n",
+                json_escape(v)
+            )),
+            None => out.push_str("    \"square_150_logo\": null,\n"),
+        }
+        match &m.splash_screen_image {
+            Some(v) => out.push_str(&format!(
+                "    \"splash_screen_image\": \"{}\",\n",
+                json_escape(v)
+            )),
+            None => out.push_str("    \"splash_screen_image\": null,\n"),
+        }
+        match &m.store_id {
+            Some(v) => out.push_str(&format!("    \"store_id\": \"{}\",\n", json_escape(v))),
+            None => out.push_str("    \"store_id\": null,\n"),
+        }
+        match &m.msa_app_id {
+            Some(v) => out.push_str(&format!("    \"msa_app_id\": \"{}\",\n", json_escape(v))),
+            None => out.push_str("    \"msa_app_id\": null,\n"),
+        }
         out.push_str("    \"executables\": [");
         for (i, exe) in m.executables.iter().enumerate() {
             if i > 0 {
@@ -153,6 +175,18 @@ fn format_text(exe_path: &Path, report: &PeReport, manifest: Option<&GameManifes
         }
         if let Some(dn) = &m.display_name {
             out.push_str(&format!("  Name:    {dn}\n"));
+        }
+        if let Some(logo) = &m.square_150_logo {
+            out.push_str(&format!("  Logo:    {logo}\n"));
+        }
+        if let Some(splash) = &m.splash_screen_image {
+            out.push_str(&format!("  Splash:  {splash}\n"));
+        }
+        if let Some(sid) = &m.store_id {
+            out.push_str(&format!("  StoreId: {sid}\n"));
+        }
+        if let Some(app_id) = &m.msa_app_id {
+            out.push_str(&format!("  MSAApp:  {app_id}\n"));
         }
         for exe in &m.executables {
             out.push_str(&format!(

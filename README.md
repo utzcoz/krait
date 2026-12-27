@@ -127,8 +127,13 @@ git config core.hooksPath .githooks
 # Ahead-of-time shader pre-translation into the persistent SHA-256 disk cache
 ./target/debug/krait-run bake /path/to/unpacked-title --backend=spirv
 
-# Inspect an unencrypted .xvd / .msixvc package header
+# Inspect or unpack an unencrypted .xvd / .msixvc package
 ./target/debug/krait-run inspect-pkg /path/to/package.xvd
+./target/debug/krait-run unpack-pkg /path/to/package.xvd --out /path/to/unpacked
+
+# Check or initialize Xodus SISU authentication for online GDK titles
+./target/debug/krait-run xodus-status
+./target/debug/krait-run xodus-auth
 
 # Install desktop runner integrations (with optional Gamescope, HDR, and MangoHud)
 ./target/debug/krait-run install-steam-tool --gamescope --hdr --mangohud
@@ -167,6 +172,9 @@ git config core.hooksPath .githooks
 | `KRAIT_STATS_FILE` | `/path/to/stats.json` or `.csv` | Export runtime statistics snapshot |
 | `KRAIT_DSTORAGE_MAX_INFLIGHT_MB` | `256` (default) | In-flight memory cap for Velocity I/O scheduling |
 | `KRAIT_OFFLINE` | `1` (default) / `0` | Control offline-first `xgameruntime` profile mode |
+| `KRAIT_STORE_ID` | *(optional)* | Store product ID propagated from `MicrosoftGame.config` |
+| `KRAIT_MSA_APP_ID` | *(optional)* | Microsoft account app ID propagated from `MicrosoftGame.config` |
+| `KRAIT_XODUS_TOKEN` | *(optional)* | Online session token supplied by `xodus` when running with `--online` |
 
 ## Repository Layout
 

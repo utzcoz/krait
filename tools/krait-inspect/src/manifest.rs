@@ -19,6 +19,10 @@ pub struct GameManifest {
     pub identity: Option<IdentityInfo>,
     pub title_id: Option<String>,
     pub display_name: Option<String>,
+    pub square_150_logo: Option<String>,
+    pub splash_screen_image: Option<String>,
+    pub store_id: Option<String>,
+    pub msa_app_id: Option<String>,
     pub executables: Vec<ExecutableEntry>,
 }
 
@@ -96,9 +100,18 @@ pub fn parse_microsoft_game_config(xml: &str) -> GameManifest {
 
     let title_id = extract_element_text(xml, "TitleId");
 
-    let display_name = find_tags(xml, "ShellVisuals")
+    let shell_visuals = find_tags(xml, "ShellVisuals");
+    let display_name = shell_visuals
         .first()
         .and_then(|tag| extract_attr(tag, "DefaultDisplayName"));
+    let square_150_logo = shell_visuals
+        .first()
+        .and_then(|tag| extract_attr(tag, "Square150x150Logo"));
+    let splash_screen_image = shell_visuals
+        .first()
+        .and_then(|tag| extract_attr(tag, "SplashScreenImage"));
+    let store_id = extract_element_text(xml, "StoreId");
+    let msa_app_id = extract_element_text(xml, "MSAAppId");
 
     let executables = find_tags(xml, "Executable")
         .into_iter()
@@ -113,6 +126,10 @@ pub fn parse_microsoft_game_config(xml: &str) -> GameManifest {
         identity,
         title_id,
         display_name,
+        square_150_logo,
+        splash_screen_image,
+        store_id,
+        msa_app_id,
         executables,
     }
 }
@@ -131,11 +148,17 @@ mod tests {
     <Executable Name="TitleScarlett.exe" TargetDeviceFamily="Scarlett" Id="Game" />
     <Executable Name="TitlePC.exe" TargetDeviceFamily="PC" Id="Game" />
   </ExecutableList>
-  <ShellVisuals DefaultDisplayName="Krait &amp; Test" />
+  <ShellVisuals DefaultDisplayName="Krait &amp; Test" Square150x150Logo="logo.png" SplashScreenImage="splash.png" />
+  <StoreId>9NEXAMPLE123</StoreId>
+  <MSAAppId>0000000048123456</MSAAppId>
 </Game>"#;
         let m = parse_microsoft_game_config(xml);
         assert_eq!(m.title_id.as_deref(), Some("4B524149"));
         assert_eq!(m.display_name.as_deref(), Some("Krait & Test"));
+        assert_eq!(m.square_150_logo.as_deref(), Some("logo.png"));
+        assert_eq!(m.splash_screen_image.as_deref(), Some("splash.png"));
+        assert_eq!(m.store_id.as_deref(), Some("9NEXAMPLE123"));
+        assert_eq!(m.msa_app_id.as_deref(), Some("0000000048123456"));
         assert_eq!(m.identity.as_ref().unwrap().name, "Example.Title");
         assert_eq!(m.identity.as_ref().unwrap().version, "1.2.3.4");
         assert_eq!(m.executables.len(), 2);

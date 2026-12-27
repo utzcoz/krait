@@ -4,8 +4,13 @@ use krait_inspect::manifest::parse_microsoft_game_config;
 use krait_run::config::{
     default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily,
 };
-use krait_run::msixvc::{detect_xodus_binary, ensure_default_profile, inspect_package_file};
-use krait_run::overlay::{cleanup_fuse_mount, prepare_prefix, OverlayMode};
+use krait_run::msixvc::{
+    detect_xodus_binary, ensure_default_profile, inspect_package_file, load_xodus_session,
+    run_xodus_auth, unpack_unencrypted_xvd,
+};
+use krait_run::overlay::{
+    cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_options, OverlayMode,
+};
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
 use std::env;
@@ -14,7 +19,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|symlink|none] [--offline]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-msixvc>\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-msixvc>\n  krait-run unpack-pkg <xvd-or-msixvc> --out <dir>\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth [--data-dir <path>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+}
+
+fn is_steam_verb(arg: &str) -> bool {
+    matches!(
+        arg,
+        "run" | "waitforexitandrun" | "getcompatpath" | "getnativepath" | "runinprefix"
+    )
 }
 
 fn find_bake_bin(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -274,6 +286,61 @@ fn run() -> Result<i32, String> {
         return Ok(0);
     }
 
+    if args[0] == "unpack-pkg" {
+        let pkg = args
+            .get(1)
+            .ok_or("unpack-pkg requires a package file path")?;
+        let mut out_dir: Option<PathBuf> = None;
+        let mut j = 2;
+        while j < args.len() {
+            if args[j] == "--out" {
+                j += 1;
+                out_dir = Some(PathBuf::from(
+                    args.get(j).ok_or("--out requires a directory path")?,
+                ));
+            } else if let Some(v) = args[j].strip_prefix("--out=") {
+                out_dir = Some(PathBuf::from(v));
+            } else {
+                return Err(format!("unknown argument for unpack-pkg: {}", args[j]));
+            }
+            j += 1;
+        }
+        let dst = out_dir.ok_or("unpack-pkg requires --out <dir>")?;
+        let count = unpack_unencrypted_xvd(Path::new(pkg), &dst)?;
+        println!("Extracted {count} file(s) to {}", dst.display());
+        return Ok(0);
+    }
+
+    if args[0] == "xodus-status" {
+        let mut data_dir = default_data_dir();
+        if let Some(pos) = args.iter().position(|a| a == "--data-dir") {
+            if let Some(p) = args.get(pos + 1) {
+                data_dir = PathBuf::from(p);
+            }
+        }
+        println!("Xodus On PATH: {}", detect_xodus_binary());
+        match load_xodus_session(&data_dir) {
+            Some(s) => println!(
+                "Session:       present (gamertag={}, xuid={})",
+                s.gamertag, s.xuid
+            ),
+            None => println!("Session:       none"),
+        }
+        return Ok(0);
+    }
+
+    if args[0] == "xodus-auth" {
+        let mut data_dir = default_data_dir();
+        if let Some(pos) = args.iter().position(|a| a == "--data-dir") {
+            if let Some(p) = args.get(pos + 1) {
+                data_dir = PathBuf::from(p);
+            }
+        }
+        let out = run_xodus_auth(&data_dir)?;
+        println!("Saved Xodus session to {out}");
+        return Ok(0);
+    }
+
     let mut input: Option<PathBuf> = None;
     let mut target_family: Option<TargetFamily> = None;
     let mut profile = HardwareProfile::SeriesX;
@@ -281,11 +348,18 @@ fn run() -> Result<i32, String> {
     let mut host_bin: Option<PathBuf> = None;
     let mut data_dir = default_data_dir();
     let mut overlay_mode = OverlayMode::Auto;
+    let mut unsafe_rw_game_dir = false;
+    let mut clean_temp = false;
+    let mut steam_compat = false;
     let mut offline = true;
 
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if steam_compat && is_steam_verb(arg) {
+            i += 1;
+            continue;
+        }
         if let Some(val) = arg.strip_prefix("--target=") {
             target_family =
                 Some(TargetFamily::parse(val).ok_or_else(|| format!("invalid target: {val}"))?);
@@ -310,6 +384,12 @@ fn run() -> Result<i32, String> {
             data_dir = PathBuf::from(args.get(i).ok_or("--data-dir requires a path")?);
         } else if let Some(val) = arg.strip_prefix("--data-dir=") {
             data_dir = PathBuf::from(val);
+        } else if arg == "--unsafe-rw-game-dir" {
+            unsafe_rw_game_dir = true;
+        } else if arg == "--clean-temp" {
+            clean_temp = true;
+        } else if arg == "--steam-compat" {
+            steam_compat = true;
         } else if arg == "--offline" {
             offline = true;
         } else if arg == "--online" {
@@ -325,7 +405,7 @@ fn run() -> Result<i32, String> {
     }
 
     let input_path = input.ok_or_else(|| usage().to_owned())?;
-    let (source_dir, exe_name, title_id) = if input_path.is_dir() {
+    let (source_dir, exe_name, title_id, store_id, msa_app_id) = if input_path.is_dir() {
         let manifest_path = input_path.join("MicrosoftGame.config");
         if !manifest_path.is_file() {
             return Err(format!(
@@ -340,7 +420,13 @@ fn run() -> Result<i32, String> {
             .ok_or("no executable declared in MicrosoftGame.config")?;
         let exe_name = selected.name.clone();
         let tid = manifest.title_id.unwrap_or_else(|| "00000000".to_owned());
-        (input_path, exe_name, tid)
+        (
+            input_path,
+            exe_name,
+            tid,
+            manifest.store_id,
+            manifest.msa_app_id,
+        )
     } else if input_path.is_file() {
         let parent = input_path
             .parent()
@@ -350,15 +436,19 @@ fn run() -> Result<i32, String> {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .ok_or("invalid executable path")?;
-        let tid = if parent.join("MicrosoftGame.config").is_file() {
+        let manifest = if parent.join("MicrosoftGame.config").is_file() {
             let xml = fs::read_to_string(parent.join("MicrosoftGame.config")).unwrap_or_default();
-            parse_microsoft_game_config(&xml)
-                .title_id
-                .unwrap_or_else(|| "00000000".to_owned())
+            Some(parse_microsoft_game_config(&xml))
         } else {
-            "00000000".to_owned()
+            None
         };
-        (parent, name, tid)
+        let tid = manifest
+            .as_ref()
+            .and_then(|m| m.title_id.clone())
+            .unwrap_or_else(|| "00000000".to_owned());
+        let sid = manifest.as_ref().and_then(|m| m.store_id.clone());
+        let aid = manifest.as_ref().and_then(|m| m.msa_app_id.clone());
+        (parent, name, tid, sid, aid)
     } else {
         return Err(format!(
             "input path does not exist: {}",
@@ -366,10 +456,21 @@ fn run() -> Result<i32, String> {
         ));
     };
 
-    let layout = prepare_prefix(&data_dir, &title_id, &source_dir, overlay_mode)
-        .map_err(|e| format!("failed to prepare prefix: {e}"))?;
+    let layout = prepare_prefix_with_options(
+        &data_dir,
+        &title_id,
+        &source_dir,
+        overlay_mode,
+        unsafe_rw_game_dir,
+    )
+    .map_err(|e| format!("failed to prepare prefix: {e}"))?;
     let profile_dir = ensure_default_profile(&data_dir)
         .map_err(|e| format!("failed to initialize profile directory: {e}"))?;
+    let xodus_token = if !offline {
+        load_xodus_session(&data_dir).map(|s| s.token)
+    } else {
+        None
+    };
     let exe_path = layout.game_drive_dir.join(&exe_name);
     if !exe_path.exists() {
         cleanup_fuse_mount(&layout);
@@ -386,8 +487,8 @@ fn run() -> Result<i32, String> {
                 cleanup_fuse_mount(&layout);
                 "krait-host binary not found (pass --host-bin or set KRAIT_HOST_BIN)".to_owned()
             })?;
-            Command::new(host)
-                .arg(&exe_path)
+            let mut cmd = Command::new(host);
+            cmd.arg(&exe_path)
                 .env("KRAIT_PROFILE", profile.as_env())
                 .env("KRAIT_GAME_DIR", &layout.game_drive_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
@@ -395,29 +496,52 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_TEMP_DIR", &layout.temp_dir)
                 .env("KRAIT_SHADER_CACHE_DIR", &layout.shader_dir)
                 .env("KRAIT_IMPORT_REPORT", &import_report)
-                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
-                .status()
-                .map_err(|e| {
-                    cleanup_fuse_mount(&layout);
-                    format!("failed to spawn krait-host: {e}")
-                })?
+                .env("KRAIT_LOG_FILE", &layout.session_log_file)
+                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" });
+            if let Some(ref sid) = store_id {
+                cmd.env("KRAIT_STORE_ID", sid);
+            }
+            if let Some(ref aid) = msa_app_id {
+                cmd.env("KRAIT_MSA_APP_ID", aid);
+            }
+            if let Some(ref tok) = xodus_token {
+                cmd.env("KRAIT_XODUS_TOKEN", tok);
+            }
+            cmd.status().map_err(|e| {
+                cleanup_fuse_mount(&layout);
+                format!("failed to spawn krait-host: {e}")
+            })?
         }
-        RuntimeBackend::Wine => Command::new("wine")
-            .arg(&exe_path)
-            .env("WINEPREFIX", &layout.prefix_dir)
-            .env("KRAIT_PROFILE", profile.as_env())
-            .env("KRAIT_GAME_DIR", &layout.game_drive_dir)
-            .env("KRAIT_SAVE_DIR", &layout.save_dir)
-            .env("KRAIT_TEMP_DIR", &layout.temp_dir)
-            .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
-            .status()
-            .map_err(|e| {
+        RuntimeBackend::Wine => {
+            let mut cmd = Command::new("wine");
+            cmd.arg(&exe_path)
+                .env("WINEPREFIX", &layout.prefix_dir)
+                .env("KRAIT_PROFILE", profile.as_env())
+                .env("KRAIT_GAME_DIR", &layout.game_drive_dir)
+                .env("KRAIT_SAVE_DIR", &layout.save_dir)
+                .env("KRAIT_TEMP_DIR", &layout.temp_dir)
+                .env("KRAIT_LOG_FILE", &layout.session_log_file)
+                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" });
+            if let Some(ref sid) = store_id {
+                cmd.env("KRAIT_STORE_ID", sid);
+            }
+            if let Some(ref aid) = msa_app_id {
+                cmd.env("KRAIT_MSA_APP_ID", aid);
+            }
+            if let Some(ref tok) = xodus_token {
+                cmd.env("KRAIT_XODUS_TOKEN", tok);
+            }
+            cmd.status().map_err(|e| {
                 cleanup_fuse_mount(&layout);
                 format!("failed to spawn wine: {e}")
-            })?,
+            })?
+        }
     };
 
     cleanup_fuse_mount(&layout);
+    if clean_temp && status.success() {
+        cleanup_temp_dir(&layout);
+    }
     Ok(status.code().unwrap_or(1))
 }
 

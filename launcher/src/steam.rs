@@ -54,7 +54,7 @@ pub fn install_steam_compat_tool_with_preset(
         ""
     };
     let wrapper = format!(
-        "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-only\nset -euo pipefail\nshift || true\n{}exec {}\"{}\" \"$@\"\n",
+        "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-only\nset -euo pipefail\n{}exec {}\"{}\" --steam-compat \"$@\"\n",
         env_exports,
         gs_prefix,
         krait_run_bin.display()
