@@ -170,6 +170,7 @@ if [[ "$MODE" == "staged" ]]; then
 fi
 
 FORBIDDEN=$(find . -path ./.git -prune -o -path ./target -prune -o -path ./build -prune -o \
+    -path './third_party/*/target' -prune -o \
     \( -name '*.xvc' -o -name '*.xvd' -o -name '*.msixvc' -o -name '*.msixvc2' -o -name '*.xblk' -o -name '*.key' \
        -o -name '.env' -o \( -name '.env.*' ! -name '.env.example' \) \
        -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' \

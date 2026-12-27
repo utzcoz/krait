@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -199,28 +200,96 @@ pub fn load_xodus_session(data_dir: &Path) -> Option<XodusSession> {
     })
 }
 
-pub fn detect_xodus_binary() -> bool {
-    Command::new("xodus")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
-pub fn run_xodus_auth(data_dir: &Path) -> Result<String, String> {
-    if !detect_xodus_binary() {
-        return Err("xodus binary not found on PATH; install xodus for SISU authentication".into());
+fn find_xodus_binary_from(
+    override_path: Option<&Path>,
+    search_candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(path) = override_path {
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+        return None;
     }
-    let profile_dir = ensure_default_profile(data_dir)
-        .map_err(|e| format!("failed to prepare profile dir: {e}"))?;
-    let status = Command::new("xodus")
-        .args(["auth", "--output"])
-        .arg(profile_dir.join("xodus_session.json"))
+    for candidate in search_candidates {
+        if candidate.is_file() {
+            return Some(candidate.clone());
+        }
+    }
+    None
+}
+
+pub fn find_xodus_binary() -> Option<PathBuf> {
+    if let Some(env_val) = env::var_os("KRAIT_XODUS_BIN") {
+        let p = PathBuf::from(env_val);
+        if p.is_file() {
+            return Some(p);
+        }
+        return None;
+    }
+    if let Some(p) = find_in_path("xodus-cli") {
+        return Some(p);
+    }
+    if let Some(p) = find_in_path("xodus") {
+        return Some(p);
+    }
+    let mut candidates = Vec::new();
+    if let Some(home) = env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/bin/xodus-cli"));
+    }
+    candidates.push(PathBuf::from("third_party/xodus/target/release/xodus-cli"));
+    candidates.push(PathBuf::from("third_party/xodus/target/debug/xodus-cli"));
+    if let Ok(exe) = env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            candidates.push(ancestor.join("third_party/xodus/target/release/xodus-cli"));
+            candidates.push(ancestor.join("third_party/xodus/target/debug/xodus-cli"));
+        }
+    }
+    find_xodus_binary_from(None, &candidates)
+}
+
+pub fn detect_xodus_binary() -> bool {
+    find_xodus_binary().is_some()
+}
+
+pub fn xodus_submodule_present() -> bool {
+    Path::new("third_party/xodus/Cargo.toml").is_file()
+}
+
+pub fn run_xodus_auth(_data_dir: &Path) -> Result<String, String> {
+    let bin = find_xodus_binary().ok_or(
+        "xodus-cli binary not found; set KRAIT_XODUS_BIN, place xodus-cli in ~/.local/bin, or build third_party/xodus",
+    )?;
+    let status = Command::new(&bin)
+        .arg("login")
         .status()
-        .map_err(|e| format!("failed to execute xodus: {e}"))?;
+        .map_err(|e| format!("failed to execute {}: {e}", bin.display()))?;
     if !status.success() {
-        return Err("xodus authentication command failed".into());
+        return Err("xodus-cli login command failed".into());
     }
-    Ok(profile_dir.join("xodus_session.json").display().to_string())
+    Ok("xodus-cli login completed (credentials stored in system keyring)".into())
+}
+
+pub fn run_xodus_passthrough(subcommand: &str, extra_args: &[String]) -> Result<i32, String> {
+    let bin = find_xodus_binary().ok_or(
+        "xodus-cli binary not found; set KRAIT_XODUS_BIN, place xodus-cli in ~/.local/bin, or build third_party/xodus",
+    )?;
+    let status = Command::new(&bin)
+        .arg(subcommand)
+        .args(extra_args)
+        .status()
+        .map_err(|e| format!("failed to execute {} {subcommand}: {e}", bin.display()))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 #[cfg(test)]
@@ -307,6 +376,35 @@ mod tests {
         let enc_path = root.join("enc.xvd");
         fs::write(&enc_path, &pkg).unwrap();
         assert!(unpack_unencrypted_xvd(&enc_path, &out_dir).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_xodus_binary_from_override_and_candidates() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_xodus_find_{stamp}"));
+        fs::create_dir_all(&root).unwrap();
+        let fake_bin = root.join("xodus-cli");
+        fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let missing = root.join("does-not-exist");
+
+        assert_eq!(
+            find_xodus_binary_from(Some(&fake_bin), &[]),
+            Some(fake_bin.clone())
+        );
+        assert_eq!(
+            find_xodus_binary_from(Some(&missing), std::slice::from_ref(&fake_bin)),
+            None
+        );
+        assert_eq!(
+            find_xodus_binary_from(None, &[missing, fake_bin.clone()]),
+            Some(fake_bin)
+        );
+        assert_eq!(find_xodus_binary_from(None, &[]), None);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -13,7 +13,7 @@ Krait is licensed under **GPL-3.0-only** ([LICENSE](./LICENSE)), with upstreamab
 | [LLVM](https://github.com/llvm/llvm-project) | Apache-2.0 WITH LLVM-exception | Build toolchain (`clang`, `llvm-dlltool`, `lld-link`, `llvm-mc`) and AMDGPU ISA reference |
 | [DirectXShaderCompiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler) | NCSA / Apache-2.0 | HLSL compilation to DXIL and SPIR-V |
 | [POMXARK/bcpack-gpu-sdk](https://github.com/POMXARK/bcpack-gpu-sdk) | MIT OR Apache-2.0 | Clean-room BCPack (rANS + BC1–BC7) Vulkan 1.3 compute kernels |
-| [xodus-gaming/xodus](https://github.com/xodus-gaming/xodus) | GPL-3.0 | Xbox PC SISU authentication (`xal-rs`) and `MSIXVC` package handling |
+| [xodus-gaming/xodus](https://github.com/xodus-gaming/xodus) | GPL-3.0 | Xbox PC SISU authentication (`xal-rs`) and `MSIXVC` package handling (git submodule at `third_party/xodus/`) |
 | [xodus-gaming/xgameruntime](https://github.com/xodus-gaming/xgameruntime) | LGPL-2.1 | Wine/Proton `xgameruntime.dll` implementation |
 | [sammwyy/xvalkyrie](https://github.com/sammwyy/xvalkyrie) | GPL-3.0 | Scarlett/Durango compatibility layer and shader translation reference |
 | [PlutonusDev/OpenEra](https://github.com/PlutonusDev/OpenEra) | GPL-3.0 | Clean-room GameCore compatibility layer and shader cache reference |

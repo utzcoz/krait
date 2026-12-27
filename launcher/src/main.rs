@@ -5,8 +5,9 @@ use krait_run::config::{
     default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily,
 };
 use krait_run::msixvc::{
-    detect_xodus_binary, ensure_default_profile, inspect_package_file, load_xodus_session,
-    run_xodus_auth, unpack_unencrypted_xvd,
+    detect_xodus_binary, ensure_default_profile, find_xodus_binary, inspect_package_file,
+    load_xodus_session, run_xodus_auth, run_xodus_passthrough, unpack_unencrypted_xvd,
+    xodus_submodule_present,
 };
 use krait_run::overlay::{
     cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_options, OverlayMode,
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-msixvc>\n  krait-run unpack-pkg <xvd-or-msixvc> --out <dir>\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth [--data-dir <path>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-msixvc>\n  krait-run unpack-pkg <xvd-or-msixvc> --out <dir>\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
 }
 
 fn is_steam_verb(arg: &str) -> bool {
@@ -318,27 +319,50 @@ fn run() -> Result<i32, String> {
                 data_dir = PathBuf::from(p);
             }
         }
-        println!("Xodus On PATH: {}", detect_xodus_binary());
+        match find_xodus_binary() {
+            Some(path) => println!("Xodus Binary:    {}", path.display()),
+            None => println!("Xodus Binary:    not found"),
+        }
+        println!(
+            "Xodus Submodule: {}",
+            if xodus_submodule_present() {
+                "present (third_party/xodus)"
+            } else {
+                "not initialized"
+            }
+        );
         match load_xodus_session(&data_dir) {
             Some(s) => println!(
-                "Session:       present (gamertag={}, xuid={})",
+                "Session:         present (gamertag={}, xuid={})",
                 s.gamertag, s.xuid
             ),
-            None => println!("Session:       none"),
+            None => println!("Session:         none"),
         }
         return Ok(0);
     }
 
-    if args[0] == "xodus-auth" {
+    if args[0] == "xodus-auth" || args[0] == "xodus-login" {
         let mut data_dir = default_data_dir();
         if let Some(pos) = args.iter().position(|a| a == "--data-dir") {
             if let Some(p) = args.get(pos + 1) {
                 data_dir = PathBuf::from(p);
             }
         }
-        let out = run_xodus_auth(&data_dir)?;
-        println!("Saved Xodus session to {out}");
+        let msg = run_xodus_auth(&data_dir)?;
+        println!("{msg}");
         return Ok(0);
+    }
+
+    if args[0] == "xodus-download" {
+        return run_xodus_passthrough("download", &args[1..]);
+    }
+
+    if args[0] == "xodus-streaming" {
+        return run_xodus_passthrough("streaming", &args[1..]);
+    }
+
+    if args[0] == "xodus-extract" {
+        return run_xodus_passthrough("extract", &args[1..]);
     }
 
     let mut input: Option<PathBuf> = None;

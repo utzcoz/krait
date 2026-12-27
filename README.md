@@ -131,9 +131,12 @@ git config core.hooksPath .githooks
 ./target/debug/krait-run inspect-pkg /path/to/package.xvd
 ./target/debug/krait-run unpack-pkg /path/to/package.xvd --out /path/to/unpacked
 
-# Check or initialize Xodus SISU authentication for online GDK titles
+# Check, authenticate, download, stream-extract, or unpack via Xodus (xodus-cli)
 ./target/debug/krait-run xodus-status
 ./target/debug/krait-run xodus-auth
+./target/debug/krait-run xodus-streaming <product-id> /path/to/unpacked-title
+./target/debug/krait-run xodus-download <product-id>
+./target/debug/krait-run xodus-extract /path/to/package.msixvc /path/to/unpacked-title
 
 # Install desktop runner integrations (with optional Gamescope, HDR, and MangoHud)
 ./target/debug/krait-run install-steam-tool --gamescope --hdr --mangohud
@@ -177,6 +180,7 @@ git config core.hooksPath .githooks
 | `KRAIT_STORE_ID` | *(optional)* | Store product ID propagated from `MicrosoftGame.config` |
 | `KRAIT_MSA_APP_ID` | *(optional)* | Microsoft account app ID propagated from `MicrosoftGame.config` |
 | `KRAIT_XODUS_TOKEN` | *(optional)* | Online session token supplied by `xodus` when running with `--online` |
+| `KRAIT_XODUS_BIN` | *(optional)* | Explicit path to `xodus-cli` (otherwise searches `PATH`, `~/.local/bin/xodus-cli`, and `third_party/xodus/target/`) |
 
 ## Repository Layout
 
@@ -191,6 +195,7 @@ git config core.hooksPath .githooks
 | `shaders/rdna2-spirv/` | Container parser, GFX10.3 ISA decoder/assembler, SSA IR, direct SPIR-V 1.6 emitter, HLSL lifter, disk cache, and `krait-shader-bake` |
 | `wine-patches/` | Upstreamable `LGPL-2.1-or-later` Wine/Proton loader and API-set patches |
 | `vkd3d-patches/` | Upstreamable `LGPL-2.1-or-later` `vkd3d-proton` header (`vkd3d_proton_xs.h`) and patches |
+| `third_party/xodus/` | Optional `GPL-3.0` git submodule (`xodus-gaming/xodus`, initialize with `git submodule update --init --recursive`) |
 | `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`pe_subsystem`, `pe_loader_unit`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`) |
 | `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, `check_format.sh`, and `check_hygiene.sh` |
 | `docs/` | Subsystem design specifications ([docs/README.md](./docs/README.md)) |
