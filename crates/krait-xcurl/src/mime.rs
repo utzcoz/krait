@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use crate::{KraitCurlReadFn, KraitCurlSlist};
+use std::ffi::{c_char, c_int, c_void, CStr};
+use std::fs;
+use std::ptr;
+
+pub const CURL_ZERO_TERMINATED: usize = usize::MAX;
+
+pub const CURLFORM_COPYNAME: c_int = 1;
+pub const CURLFORM_PTRNAME: c_int = 2;
+pub const CURLFORM_NAMELENGTH: c_int = 3;
+pub const CURLFORM_COPYCONTENTS: c_int = 4;
+pub const CURLFORM_PTRCONTENTS: c_int = 5;
+pub const CURLFORM_CONTENTSLENGTH: c_int = 6;
+pub const CURLFORM_FILECONTENT: c_int = 7;
+pub const CURLFORM_FILE: c_int = 10;
+pub const CURLFORM_CONTENTTYPE: c_int = 14;
+pub const CURLFORM_FILENAME: c_int = 16;
+pub const CURLFORM_END: c_int = 17;
+
+pub type CurlMimeFreeFn = extern "win64" fn(arg: *mut c_void);
+pub type CurlFormGetCb =
+    extern "win64" fn(arg: *mut c_void, buf: *const c_char, len: usize) -> usize;
+
+pub struct CurlMimePartObj {
+    pub name: Option<String>,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub encoder: Option<String>,
+    pub headers: Vec<String>,
+    pub data: Vec<u8>,
+    pub file_path: Option<String>,
+    pub read_cb: Option<KraitCurlReadFn>,
+    pub read_arg: *mut c_void,
+    pub read_size: usize,
+    pub free_cb: Option<CurlMimeFreeFn>,
+    pub subparts: *mut CurlMimeObj,
+}
+
+unsafe impl Send for CurlMimePartObj {}
+
+impl Default for CurlMimePartObj {
+    fn default() -> Self {
+        Self {
+            name: None,
+            filename: None,
+            content_type: None,
+            encoder: None,
+            headers: Vec::new(),
+            data: Vec::new(),
+            file_path: None,
+            read_cb: None,
+            read_arg: ptr::null_mut(),
+            read_size: 0,
+            free_cb: None,
+            subparts: ptr::null_mut(),
+        }
+    }
+}
+
+impl Drop for CurlMimePartObj {
+    fn drop(&mut self) {
+        if let Some(f) = self.free_cb.take() {
+            f(self.read_arg);
+        }
+        if !self.subparts.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.subparts));
+            }
+            self.subparts = ptr::null_mut();
+        }
+    }
+}
+
+pub struct CurlMimeObj {
+    pub parts: Vec<Box<CurlMimePartObj>>,
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+impl CurlMimeObj {
+    pub fn encode_multipart(&self, boundary: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in &self.parts {
+            out.extend_from_slice(b"--");
+            out.extend_from_slice(boundary.as_bytes());
+            out.extend_from_slice(b"\r\n");
+
+            if let Some(ref name) = part.name {
+                let mut disp = format!("Content-Disposition: form-data; name=\"{name}\"");
+                if let Some(ref fname) = part.filename {
+                    disp.push_str(&format!("; filename=\"{fname}\""));
+                }
+                disp.push_str("\r\n");
+                out.extend_from_slice(disp.as_bytes());
+            }
+
+            if !part.subparts.is_null() {
+                let sub_boundary = format!("{boundary}_sub");
+                out.extend_from_slice(
+                    format!("Content-Type: multipart/mixed; boundary={sub_boundary}\r\n\r\n")
+                        .as_bytes(),
+                );
+                let sub = unsafe { &*part.subparts };
+                out.extend_from_slice(&sub.encode_multipart(&sub_boundary));
+                out.extend_from_slice(b"\r\n");
+                continue;
+            }
+
+            if let Some(ref ct) = part.content_type {
+                out.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
+            }
+            if let Some(ref enc) = part.encoder {
+                out.extend_from_slice(format!("Content-Transfer-Encoding: {enc}\r\n").as_bytes());
+            }
+            for h in &part.headers {
+                out.extend_from_slice(h.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(b"\r\n");
+
+            let raw_bytes = if let Some(ref fp) = part.file_path {
+                fs::read(fp).unwrap_or_default()
+            } else if let Some(cb) = part.read_cb {
+                let mut collected = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = cb(
+                        tmp.as_mut_ptr().cast::<c_char>(),
+                        1,
+                        tmp.len(),
+                        part.read_arg,
+                    );
+                    if n == 0 {
+                        break;
+                    }
+                    let take = n.min(tmp.len());
+                    collected.extend_from_slice(&tmp[..take]);
+                    if part.read_size > 0 && collected.len() >= part.read_size {
+                        collected.truncate(part.read_size);
+                        break;
+                    }
+                }
+                collected
+            } else {
+                part.data.clone()
+            };
+
+            if part
+                .encoder
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case("base64"))
+            {
+                out.extend_from_slice(base64_encode(&raw_bytes).as_bytes());
+            } else {
+                out.extend_from_slice(&raw_bytes);
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"--");
+        out.extend_from_slice(boundary.as_bytes());
+        out.extend_from_slice(b"--\r\n");
+        out
+    }
+}
+
+#[repr(C)]
+pub struct CurlHttpPost {
+    pub next: *mut CurlHttpPost,
+    pub name: *mut c_char,
+    pub namelength: i64,
+    pub contents: *mut c_char,
+    pub contentslength: i64,
+    pub buffer: *mut c_char,
+    pub bufferlength: i64,
+    pub contenttype: *mut c_char,
+    pub contentheader: *mut KraitCurlSlist,
+    pub more: *mut CurlHttpPost,
+    pub flags: i64,
+    pub showfilename: *mut c_char,
+    pub userp: *mut c_void,
+    pub contentlen: i64,
+}
+
+unsafe fn copy_optional_cstr(ptr_val: *const c_char, len_hint: Option<usize>) -> Option<String> {
+    if ptr_val.is_null() {
+        return None;
+    }
+    if let Some(len) = len_hint {
+        let slice = core::slice::from_raw_parts(ptr_val.cast::<u8>(), len);
+        Some(String::from_utf8_lossy(slice).into_owned())
+    } else {
+        Some(CStr::from_ptr(ptr_val).to_string_lossy().into_owned())
+    }
+}
+
+pub unsafe fn encode_httppost(mut cur: *const CurlHttpPost, boundary: &str) -> Vec<u8> {
+    let mut mime = CurlMimeObj { parts: Vec::new() };
+    while !cur.is_null() {
+        let p = &*cur;
+        let mut part = Box::new(CurlMimePartObj::default());
+        part.name = copy_optional_cstr(
+            p.name,
+            if p.namelength > 0 {
+                Some(p.namelength as usize)
+            } else {
+                None
+            },
+        );
+        part.filename = copy_optional_cstr(p.showfilename, None);
+        part.content_type = copy_optional_cstr(p.contenttype, None);
+        if !p.contents.is_null() {
+            let n = if p.contentslength > 0 {
+                p.contentslength as usize
+            } else {
+                CStr::from_ptr(p.contents).to_bytes().len()
+            };
+            part.data = core::slice::from_raw_parts(p.contents.cast::<u8>(), n).to_vec();
+        }
+        mime.parts.push(part);
+        cur = p.next;
+    }
+    mime.encode_multipart(boundary)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_init(_easy: *mut c_void) -> *mut CurlMimeObj {
+    Box::into_raw(Box::new(CurlMimeObj { parts: Vec::new() }))
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_free(mime: *mut CurlMimeObj) {
+    if !mime.is_null() {
+        drop(Box::from_raw(mime));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_addpart(mime: *mut CurlMimeObj) -> *mut CurlMimePartObj {
+    if mime.is_null() {
+        return ptr::null_mut();
+    }
+    let part = Box::new(CurlMimePartObj::default());
+    let raw: *mut CurlMimePartObj = (&*part as *const CurlMimePartObj).cast_mut();
+    (*mime).parts.push(part);
+    raw
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_name(
+    part: *mut CurlMimePartObj,
+    name: *const c_char,
+) -> c_int {
+    if part.is_null() {
+        return 43;
+    }
+    (*part).name = copy_optional_cstr(name, None);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_filename(
+    part: *mut CurlMimePartObj,
+    filename: *const c_char,
+) -> c_int {
+    if part.is_null() {
+        return 43;
+    }
+    (*part).filename = copy_optional_cstr(filename, None);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_type(
+    part: *mut CurlMimePartObj,
+    mimetype: *const c_char,
+) -> c_int {
+    if part.is_null() {
+        return 43;
+    }
+    (*part).content_type = copy_optional_cstr(mimetype, None);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_encoder(
+    part: *mut CurlMimePartObj,
+    encoding: *const c_char,
+) -> c_int {
+    if part.is_null() {
+        return 43;
+    }
+    let enc = copy_optional_cstr(encoding, None);
+    if let Some(ref e) = enc {
+        let lower = e.to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "binary" | "8bit" | "7bit" | "base64" | "quoted-printable"
+        ) {
+            return 43;
+        }
+    }
+    (*part).encoder = enc;
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_data(
+    part: *mut CurlMimePartObj,
+    data: *const c_char,
+    datasize: usize,
+) -> c_int {
+    if part.is_null() {
+        return 43;
+    }
+    (*part).file_path = None;
+    (*part).read_cb = None;
+    if data.is_null() {
+        (*part).data.clear();
+        return 0;
+    }
+    let len = if datasize == CURL_ZERO_TERMINATED {
+        CStr::from_ptr(data).to_bytes().len()
+    } else {
+        datasize
+    };
+    (*part).data = core::slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_data_cb(
+    part: *mut CurlMimePartObj,
+    datasize: i64,
+    readfunc: Option<KraitCurlReadFn>,
+    _seekfunc: *const c_void,
+    freefunc: Option<CurlMimeFreeFn>,
+    arg: *mut c_void,
+) -> c_int {
+    if part.is_null() {
+        return 43;
+    }
+    (*part).data.clear();
+    (*part).file_path = None;
+    (*part).read_cb = readfunc;
+    (*part).read_arg = arg;
+    (*part).read_size = if datasize > 0 { datasize as usize } else { 0 };
+    (*part).free_cb = freefunc;
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_filedata(
+    part: *mut CurlMimePartObj,
+    filename: *const c_char,
+) -> c_int {
+    if part.is_null() {
+        return 43;
+    }
+    let Some(path) = copy_optional_cstr(filename, None) else {
+        (*part).file_path = None;
+        return 0;
+    };
+    if (*part).filename.is_none() {
+        let base = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&path)
+            .to_owned();
+        (*part).filename = Some(base);
+    }
+    (*part).file_path = Some(path);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_headers(
+    part: *mut CurlMimePartObj,
+    headers: *mut KraitCurlSlist,
+    take_ownership: c_int,
+) -> c_int {
+    if part.is_null() {
+        return 43;
+    }
+    (*part).headers.clear();
+    let mut cur = headers;
+    while !cur.is_null() {
+        if !(*cur).data.is_null() {
+            (*part)
+                .headers
+                .push(CStr::from_ptr((*cur).data).to_string_lossy().into_owned());
+        }
+        cur = (*cur).next;
+    }
+    if take_ownership != 0 && !headers.is_null() {
+        crate::curl_slist_free_all(headers);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_mime_subparts(
+    part: *mut CurlMimePartObj,
+    subparts: *mut CurlMimeObj,
+) -> c_int {
+    if part.is_null() {
+        return 43;
+    }
+    if !(*part).subparts.is_null() {
+        drop(Box::from_raw((*part).subparts));
+    }
+    (*part).subparts = subparts;
+    0
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn curl_formadd(
+    httppost: *mut *mut CurlHttpPost,
+    last_post: *mut *mut CurlHttpPost,
+    k1: c_int,
+    v1: usize,
+    k2: c_int,
+    v2: usize,
+    k3: c_int,
+    v3: usize,
+    k4: c_int,
+    v4: usize,
+) -> c_int {
+    if httppost.is_null() || last_post.is_null() {
+        return 5;
+    }
+    let mut node = Box::new(CurlHttpPost {
+        next: ptr::null_mut(),
+        name: ptr::null_mut(),
+        namelength: 0,
+        contents: ptr::null_mut(),
+        contentslength: 0,
+        buffer: ptr::null_mut(),
+        bufferlength: 0,
+        contenttype: ptr::null_mut(),
+        contentheader: ptr::null_mut(),
+        more: ptr::null_mut(),
+        flags: 0,
+        showfilename: ptr::null_mut(),
+        userp: ptr::null_mut(),
+        contentlen: 0,
+    });
+
+    let pairs = [(k1, v1), (k2, v2), (k3, v3), (k4, v4)];
+    for (k, v) in pairs {
+        if k == CURLFORM_END {
+            break;
+        }
+        match k {
+            CURLFORM_COPYNAME | CURLFORM_PTRNAME => {
+                if v != 0 {
+                    let s = CStr::from_ptr(v as *const c_char);
+                    node.name = crate::url::malloc_bytes_with_nul(s.to_bytes());
+                }
+            }
+            CURLFORM_NAMELENGTH => node.namelength = v as i64,
+            CURLFORM_COPYCONTENTS | CURLFORM_PTRCONTENTS => {
+                if v != 0 {
+                    let s = CStr::from_ptr(v as *const c_char);
+                    node.contents = crate::url::malloc_bytes_with_nul(s.to_bytes());
+                }
+            }
+            CURLFORM_CONTENTSLENGTH => node.contentslength = v as i64,
+            CURLFORM_CONTENTTYPE => {
+                if v != 0 {
+                    let s = CStr::from_ptr(v as *const c_char);
+                    node.contenttype = crate::url::malloc_bytes_with_nul(s.to_bytes());
+                }
+            }
+            CURLFORM_FILENAME | CURLFORM_FILE | CURLFORM_FILECONTENT if v != 0 => {
+                let s = CStr::from_ptr(v as *const c_char);
+                node.showfilename = crate::url::malloc_bytes_with_nul(s.to_bytes());
+            }
+            _ => {}
+        }
+    }
+
+    let raw = Box::into_raw(node);
+    if (*httppost).is_null() {
+        *httppost = raw;
+    } else if !(*last_post).is_null() {
+        (*(*last_post)).next = raw;
+    } else {
+        let mut cur = *httppost;
+        while !(*cur).next.is_null() {
+            cur = (*cur).next;
+        }
+        (*cur).next = raw;
+    }
+    *last_post = raw;
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_formfree(mut form: *mut CurlHttpPost) {
+    while !form.is_null() {
+        let next = (*form).next;
+        if !(*form).name.is_null() {
+            libc::free((*form).name.cast());
+        }
+        if !(*form).contents.is_null() {
+            libc::free((*form).contents.cast());
+        }
+        if !(*form).contenttype.is_null() {
+            libc::free((*form).contenttype.cast());
+        }
+        if !(*form).showfilename.is_null() {
+            libc::free((*form).showfilename.cast());
+        }
+        drop(Box::from_raw(form));
+        form = next;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_formget(
+    form: *mut CurlHttpPost,
+    arg: *mut c_void,
+    append: Option<CurlFormGetCb>,
+) -> c_int {
+    if form.is_null() {
+        return 0;
+    }
+    let Some(cb) = append else {
+        return 1;
+    };
+    let encoded = encode_httppost(form, "KraitFormBoundary");
+    let written = cb(arg, encoded.as_ptr().cast::<c_char>(), encoded.len());
+    if written == encoded.len() {
+        0
+    } else {
+        1
+    }
+}

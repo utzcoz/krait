@@ -6,5 +6,6 @@ edition = "2021"
 license = "GPL-3.0-only"
 
 [dependencies]
+libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"

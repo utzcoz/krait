@@ -1,24 +1,65 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+pub mod date;
+pub mod mime;
+pub mod multi;
+pub mod url;
+
+pub use mime::{CurlHttpPost, CurlMimeObj, CurlMimePartObj};
+pub use multi::{CurlMsg, CurlMultiObj};
+pub use url::CurlUrlObj;
+
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, RootCertStore,
     SignatureScheme, StreamOwned,
 };
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type KraitCurlHandle = *mut c_void;
 pub type KraitCurlSlistHandle = *mut KraitCurlSlist;
 pub type KraitCurlWriteFn =
     extern "win64" fn(ptr: *const c_char, size: u64, nmemb: u64, userdata: *mut c_void) -> u64;
+pub type KraitCurlReadFn = extern "win64" fn(
+    buffer: *mut c_char,
+    size: usize,
+    nitems: usize,
+    userdata: *mut c_void,
+) -> usize;
 
+pub const CURLE_OK: c_int = 0;
+pub const CURLE_UNSUPPORTED_PROTOCOL: c_int = 1;
+pub const CURLE_FAILED_INIT: c_int = 2;
+pub const CURLE_URL_MALFORMAT: c_int = 3;
+pub const CURLE_COULDNT_RESOLVE_HOST: c_int = 6;
+pub const CURLE_COULDNT_CONNECT: c_int = 7;
+pub const CURLE_OUT_OF_MEMORY: c_int = 27;
+pub const CURLE_OPERATION_TIMEDOUT: c_int = 28;
+pub const CURLE_SSL_CONNECT_ERROR: c_int = 35;
+pub const CURLE_BAD_FUNCTION_ARGUMENT: c_int = 43;
+pub const CURLE_TOO_MANY_REDIRECTS: c_int = 47;
+pub const CURLE_UNKNOWN_OPTION: c_int = 48;
+pub const CURLE_GOT_NOTHING: c_int = 52;
+pub const CURLE_SEND_ERROR: c_int = 55;
+pub const CURLE_RECV_ERROR: c_int = 56;
+pub const CURLE_NOT_BUILT_IN: c_int = 4;
+
+pub const CURLSHE_OK: c_int = 0;
+pub const CURLSHE_BAD_OPTION: c_int = 1;
+pub const CURLSHE_INVALID: c_int = 3;
+
+pub const CURLSSLSET_OK: c_int = 0;
+pub const CURLSSLSET_UNKNOWN_BACKEND: c_int = 1;
+
+// Legacy KraitCurl options (preserved for compatibility).
 pub const KRAIT_CURLOPT_WRITEDATA: i32 = 10001;
 pub const KRAIT_CURLOPT_URL: i32 = 10002;
 pub const KRAIT_CURLOPT_POSTFIELDS: i32 = 10015;
@@ -30,45 +71,209 @@ pub const KRAIT_CURLOPT_POST: i32 = 47;
 pub const KRAIT_CURLOPT_FOLLOWLOCATION: i32 = 52;
 pub const KRAIT_CURLOPT_SSL_VERIFYPEER: i32 = 64;
 pub const KRAIT_CURLOPT_TIMEOUT_MS: i32 = 155;
-
 pub const KRAIT_CURLINFO_RESPONSE_CODE: i32 = 0x20_0002;
 
-pub struct KraitCurlSlist {
-    data: String,
-    next: *mut KraitCurlSlist,
+// Standard libcurl CURLOPT_* constants.
+pub const CURLOPT_WRITEDATA: c_int = 10001;
+pub const CURLOPT_URL: c_int = 10002;
+pub const CURLOPT_PORT: c_int = 3;
+pub const CURLOPT_READDATA: c_int = 10009;
+pub const CURLOPT_ERRORBUFFER: c_int = 10010;
+pub const CURLOPT_WRITEFUNCTION: c_int = 20011;
+pub const CURLOPT_READFUNCTION: c_int = 20012;
+pub const CURLOPT_POSTFIELDS: c_int = 10015;
+pub const CURLOPT_USERAGENT: c_int = 10018;
+pub const CURLOPT_HTTPHEADER: c_int = 10023;
+pub const CURLOPT_HTTPPOST: c_int = 10024;
+pub const CURLOPT_HEADERDATA: c_int = 10029;
+pub const CURLOPT_CUSTOMREQUEST: c_int = 10036;
+pub const CURLOPT_VERBOSE: c_int = 41;
+pub const CURLOPT_HEADER: c_int = 42;
+pub const CURLOPT_NOBODY: c_int = 44;
+pub const CURLOPT_UPLOAD: c_int = 46;
+pub const CURLOPT_POST: c_int = 47;
+pub const CURLOPT_FOLLOWLOCATION: c_int = 52;
+pub const CURLOPT_PUT: c_int = 54;
+pub const CURLOPT_POSTFIELDSIZE: c_int = 60;
+pub const CURLOPT_SSL_VERIFYPEER: c_int = 64;
+pub const CURLOPT_MAXREDIRS: c_int = 68;
+pub const CURLOPT_TIMEOUT: c_int = 13;
+pub const CURLOPT_CONNECTTIMEOUT: c_int = 78;
+pub const CURLOPT_HEADERFUNCTION: c_int = 20079;
+pub const CURLOPT_HTTPGET: c_int = 80;
+pub const CURLOPT_SSL_VERIFYHOST: c_int = 81;
+pub const CURLOPT_NOSIGNAL: c_int = 99;
+pub const CURLOPT_SHARE: c_int = 10100;
+pub const CURLOPT_ACCEPT_ENCODING: c_int = 10102;
+pub const CURLOPT_PRIVATE: c_int = 10103;
+pub const CURLOPT_COPYPOSTFIELDS: c_int = 10165;
+pub const CURLOPT_TIMEOUT_MS: c_int = 155;
+pub const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
+pub const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
+pub const CURLOPT_MIMEPOST: c_int = 10269;
+pub const CURLOPT_CURLU: c_int = 10282;
+
+// Standard libcurl CURLINFO_* constants.
+pub const CURLINFO_STRING: c_int = 0x10_0000;
+pub const CURLINFO_LONG: c_int = 0x20_0000;
+pub const CURLINFO_DOUBLE: c_int = 0x30_0000;
+pub const CURLINFO_OFF_T: c_int = 0x60_0000;
+
+pub const CURLINFO_EFFECTIVE_URL: c_int = CURLINFO_STRING + 1;
+pub const CURLINFO_RESPONSE_CODE: c_int = CURLINFO_LONG + 2;
+pub const CURLINFO_TOTAL_TIME: c_int = CURLINFO_DOUBLE + 3;
+pub const CURLINFO_SIZE_DOWNLOAD: c_int = CURLINFO_DOUBLE + 8;
+pub const CURLINFO_SIZE_DOWNLOAD_T: c_int = CURLINFO_OFF_T + 8;
+pub const CURLINFO_HEADER_SIZE: c_int = CURLINFO_LONG + 11;
+pub const CURLINFO_CONTENT_LENGTH_DOWNLOAD: c_int = CURLINFO_DOUBLE + 15;
+pub const CURLINFO_CONTENT_LENGTH_DOWNLOAD_T: c_int = CURLINFO_OFF_T + 15;
+pub const CURLINFO_CONTENT_TYPE: c_int = CURLINFO_STRING + 18;
+pub const CURLINFO_REDIRECT_COUNT: c_int = CURLINFO_LONG + 20;
+pub const CURLINFO_PRIVATE: c_int = CURLINFO_STRING + 21;
+pub const CURLINFO_SCHEME: c_int = CURLINFO_STRING + 49;
+
+pub const CURLVERSION_NOW: c_int = 10;
+
+static GLOBAL_SUSPENDED: AtomicBool = AtomicBool::new(false);
+static GLOBAL_REQUEST_LIMIT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn global_request_limit() -> usize {
+    GLOBAL_REQUEST_LIMIT.load(Ordering::Relaxed)
 }
 
-struct CurlEasyObj {
+#[repr(C)]
+pub struct KraitCurlSlist {
+    pub data: *mut c_char,
+    pub next: *mut KraitCurlSlist,
+}
+
+#[repr(C)]
+pub struct CurlVersionInfoData {
+    pub age: c_int,
+    pub version: *const c_char,
+    pub version_num: c_uint,
+    pub host: *const c_char,
+    pub features: c_int,
+    pub ssl_version: *const c_char,
+    pub ssl_version_num: c_long,
+    pub libz_version: *const c_char,
+    pub protocols: *const *const c_char,
+}
+
+pub struct CurlShareObj {
+    pub share_mask: usize,
+}
+
+#[derive(Clone)]
+pub struct CurlEasyObj {
     url: String,
+    port_override: Option<u16>,
     custom_method: String,
-    post_fields: String,
+    post_fields: Vec<u8>,
+    post_field_size: Option<usize>,
     headers: Vec<String>,
+    user_agent: String,
+    accept_encoding: String,
     is_post: bool,
     is_head: bool,
+    is_upload: bool,
     follow_location: bool,
+    max_redirs: i64,
+    include_header: bool,
+    verbose: bool,
+    no_signal: bool,
     write_fn: Option<KraitCurlWriteFn>,
     write_data: *mut c_void,
+    header_fn: Option<KraitCurlWriteFn>,
+    header_data: *mut c_void,
+    read_fn: Option<KraitCurlReadFn>,
+    read_data: *mut c_void,
+    error_buffer: *mut c_char,
+    private_data: *mut c_void,
+    share: *mut CurlShareObj,
+    mime_post: *mut CurlMimeObj,
+    http_post: *mut CurlHttpPost,
+    curlu: *mut CurlUrlObj,
     timeout_ms: u64,
+    connect_timeout_ms: u64,
     ssl_verify_peer: bool,
+    ssl_verify_host: bool,
     response_code: i64,
+    header_size: i64,
+    redirect_count: i64,
+    size_download: i64,
+    content_length_download: i64,
+    total_time_secs: f64,
+    effective_url: CString,
+    content_type: CString,
+    scheme: CString,
 }
+
+unsafe impl Send for CurlEasyObj {}
 
 impl Default for CurlEasyObj {
     fn default() -> Self {
         Self {
             url: String::new(),
+            port_override: None,
             custom_method: String::new(),
-            post_fields: String::new(),
+            post_fields: Vec::new(),
+            post_field_size: None,
             headers: Vec::new(),
+            user_agent: "Krait-XCurl/1.0".to_owned(),
+            accept_encoding: String::new(),
             is_post: false,
             is_head: false,
+            is_upload: false,
             follow_location: false,
+            max_redirs: 30,
+            include_header: false,
+            verbose: false,
+            no_signal: false,
             write_fn: None,
             write_data: ptr::null_mut(),
+            header_fn: None,
+            header_data: ptr::null_mut(),
+            read_fn: None,
+            read_data: ptr::null_mut(),
+            error_buffer: ptr::null_mut(),
+            private_data: ptr::null_mut(),
+            share: ptr::null_mut(),
+            mime_post: ptr::null_mut(),
+            http_post: ptr::null_mut(),
+            curlu: ptr::null_mut(),
             timeout_ms: 10_000,
+            connect_timeout_ms: 10_000,
             ssl_verify_peer: true,
+            ssl_verify_host: true,
             response_code: 0,
+            header_size: 0,
+            redirect_count: 0,
+            size_download: 0,
+            content_length_download: -1,
+            total_time_secs: 0.0,
+            effective_url: CString::default(),
+            content_type: CString::default(),
+            scheme: CString::default(),
         }
+    }
+}
+
+impl CurlEasyObj {
+    fn write_error(&self, msg: &str) {
+        if self.error_buffer.is_null() {
+            return;
+        }
+        let bytes = msg.as_bytes();
+        let copy_len = bytes.len().min(255);
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), self.error_buffer.cast::<u8>(), copy_len);
+            *self.error_buffer.add(copy_len) = 0;
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -79,7 +284,7 @@ struct ParsedUrl {
     path: String,
 }
 
-fn parse_http_url(url: &str) -> Option<ParsedUrl> {
+fn parse_http_url(url: &str, port_override: Option<u16>) -> Option<ParsedUrl> {
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else {
@@ -92,16 +297,23 @@ fn parse_http_url(url: &str) -> Option<ParsedUrl> {
     if authority.is_empty() {
         return None;
     }
-    let (host, port) = match authority.rfind(':') {
-        Some(idx) => {
-            let p = authority[idx + 1..].parse::<u16>().ok()?;
-            (authority[..idx].to_owned(), p)
+    let hostport = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    let (host, parsed_port) = match hostport.rfind(':') {
+        Some(idx) if !hostport[idx + 1..].contains(']') => {
+            let p = hostport[idx + 1..].parse::<u16>().ok()?;
+            (hostport[..idx].to_owned(), Some(p))
         }
-        None => (authority.to_owned(), if is_https { 443 } else { 80 }),
+        _ => (hostport.to_owned(), None),
     };
     if host.is_empty() {
         return None;
     }
+    let port = port_override
+        .or(parsed_port)
+        .unwrap_or(if is_https { 443 } else { 80 });
     Some(ParsedUrl {
         is_https,
         host,
@@ -222,93 +434,241 @@ fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn connect_tcp(host: &str, port: u16, timeout_ms: u64) -> Option<TcpStream> {
-    let timeout = Duration::from_millis(timeout_ms.max(1));
+fn connect_tcp(host: &str, port: u16, connect_ms: u64, io_ms: u64) -> Option<TcpStream> {
+    let c_to = Duration::from_millis(connect_ms.max(1));
+    let io_to = Duration::from_millis(io_ms.max(1));
     let addrs = (host, port).to_socket_addrs().ok()?;
     for addr in addrs {
-        if let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) {
-            let _ = stream.set_read_timeout(Some(timeout));
-            let _ = stream.set_write_timeout(Some(timeout));
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, c_to) {
+            let _ = stream.set_read_timeout(Some(io_to));
+            let _ = stream.set_write_timeout(Some(io_to));
             return Some(stream);
         }
     }
     None
 }
 
-fn perform_impl(easy: &mut CurlEasyObj) -> i32 {
+fn collect_upload_body(easy: &CurlEasyObj) -> (Vec<u8>, Option<String>) {
+    if !easy.mime_post.is_null() {
+        let boundary = "----KraitMimeBoundary7d9e";
+        let body = unsafe { (*easy.mime_post).encode_multipart(boundary) };
+        return (
+            body,
+            Some(format!("multipart/form-data; boundary={boundary}")),
+        );
+    }
+    if !easy.http_post.is_null() {
+        let boundary = "----KraitFormBoundary3a1f";
+        let body = unsafe { mime::encode_httppost(easy.http_post, boundary) };
+        return (
+            body,
+            Some(format!("multipart/form-data; boundary={boundary}")),
+        );
+    }
+    if let Some(read_fn) = easy.read_fn {
+        let mut body = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = read_fn(
+                tmp.as_mut_ptr().cast::<c_char>(),
+                1,
+                tmp.len(),
+                easy.read_data,
+            );
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n.min(tmp.len())]);
+        }
+        return (body, None);
+    }
+    let slice_len = easy.post_field_size.unwrap_or(easy.post_fields.len());
+    let len = slice_len.min(easy.post_fields.len());
+    (easy.post_fields[..len].to_vec(), None)
+}
+
+fn emit_header_lines(easy: &CurlEasyObj, resp_headers: &str) {
+    let cb = easy.header_fn.or(if easy.include_header {
+        easy.write_fn
+    } else {
+        None
+    });
+    let target_data = if easy.header_fn.is_some() {
+        easy.header_data
+    } else {
+        easy.write_data
+    };
+    let Some(hfn) = cb else {
+        return;
+    };
+    for line in resp_headers.split("\r\n") {
+        let mut with_crlf = String::with_capacity(line.len() + 2);
+        with_crlf.push_str(line);
+        with_crlf.push_str("\r\n");
+        hfn(
+            with_crlf.as_ptr().cast::<c_char>(),
+            1,
+            with_crlf.len() as u64,
+            target_data,
+        );
+    }
+    hfn(b"\r\n".as_ptr().cast::<c_char>(), 1, 2, target_data);
+}
+
+pub(crate) fn perform_easy_ptr(handle: *mut CurlEasyObj) -> c_int {
+    if handle.is_null() {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    unsafe { perform_impl(&mut *handle) }
+}
+
+fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
+    let start = Instant::now();
     easy.response_code = 0;
-    let mut current_url = easy.url.clone();
+    easy.header_size = 0;
+    easy.redirect_count = 0;
+    easy.size_download = 0;
+    easy.content_length_download = -1;
+    easy.content_type = CString::default();
+    easy.write_error("");
+
+    if GLOBAL_SUSPENDED.load(Ordering::Acquire) {
+        easy.write_error("XCurl is suspended");
+        return CURLE_COULDNT_CONNECT;
+    }
+
+    let initial_url = if !easy.curlu.is_null() {
+        unsafe { (*easy.curlu).render_url(0) }.unwrap_or_else(|_| easy.url.clone())
+    } else {
+        easy.url.clone()
+    };
+
+    let (mut body_to_send, multipart_ct) = collect_upload_body(easy);
     let mut method = if !easy.custom_method.is_empty() {
         easy.custom_method.clone()
     } else if easy.is_head {
         "HEAD".to_owned()
-    } else if easy.is_post || !easy.post_fields.is_empty() {
+    } else if easy.is_upload {
+        "PUT".to_owned()
+    } else if easy.is_post
+        || !body_to_send.is_empty()
+        || !easy.mime_post.is_null()
+        || !easy.http_post.is_null()
+    {
         "POST".to_owned()
     } else {
         "GET".to_owned()
     };
-    let mut body_to_send = easy.post_fields.clone();
 
-    for hop in 0..=5 {
-        let Some(parsed) = parse_http_url(&current_url) else {
-            return 3;
+    let mut current_url = initial_url;
+    let max_hops = if easy.max_redirs < 0 {
+        30
+    } else {
+        easy.max_redirs as usize
+    };
+
+    for hop in 0..=max_hops {
+        let Some(parsed) = parse_http_url(&current_url, easy.port_override) else {
+            easy.write_error("Malformed URL");
+            return CURLE_URL_MALFORMAT;
         };
-        let Some(stream) = connect_tcp(&parsed.host, parsed.port, easy.timeout_ms) else {
-            return 7;
+        easy.effective_url = CString::new(current_url.as_str()).unwrap_or_default();
+        easy.scheme = CString::new(if parsed.is_https { "https" } else { "http" }).unwrap();
+
+        let connect_ms = easy.connect_timeout_ms.min(easy.timeout_ms);
+        let Some(stream) = connect_tcp(&parsed.host, parsed.port, connect_ms, easy.timeout_ms)
+        else {
+            easy.write_error("Failed to connect to host");
+            return CURLE_COULDNT_CONNECT;
         };
 
-        let mut req = format!(
-            "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: Krait-XCurl/1.0\r\n",
-            parsed.path, parsed.host
+        let mut req_head = format!(
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: {}\r\n",
+            parsed.path, parsed.host, easy.user_agent
         );
+        if !easy.accept_encoding.is_empty() {
+            req_head.push_str(&format!("Accept-Encoding: {}\r\n", easy.accept_encoding));
+        }
         let mut has_content_len = false;
+        let mut has_content_type = false;
         for h in &easy.headers {
-            req.push_str(h);
-            req.push_str("\r\n");
+            req_head.push_str(h);
+            req_head.push_str("\r\n");
             if h.len() >= 15 && h[..15].eq_ignore_ascii_case("content-length:") {
                 has_content_len = true;
             }
+            if h.len() >= 13 && h[..13].eq_ignore_ascii_case("content-type:") {
+                has_content_type = true;
+            }
+        }
+        if let Some(ref ct) = multipart_ct {
+            if !has_content_type {
+                req_head.push_str(&format!("Content-Type: {ct}\r\n"));
+            }
         }
         if !body_to_send.is_empty() && !has_content_len {
-            req.push_str(&format!("Content-Length: {}\r\n", body_to_send.len()));
+            req_head.push_str(&format!("Content-Length: {}\r\n", body_to_send.len()));
         }
-        req.push_str("\r\n");
+        req_head.push_str("\r\n");
+
+        let mut req_bytes = req_head.into_bytes();
         if !body_to_send.is_empty() {
-            req.push_str(&body_to_send);
+            req_bytes.extend_from_slice(&body_to_send);
         }
 
         let mut response = Vec::new();
         if parsed.is_https {
             let Ok(server_name) = ServerName::try_from(parsed.host.clone()) else {
-                return 3;
+                easy.write_error("Invalid TLS server name");
+                return CURLE_URL_MALFORMAT;
             };
-            let cfg = build_tls_config(easy.ssl_verify_peer);
+            let cfg = build_tls_config(easy.ssl_verify_peer && easy.ssl_verify_host);
             let Ok(conn) = ClientConnection::new(cfg, server_name) else {
-                return 35;
+                easy.write_error("TLS handshake setup failed");
+                return CURLE_SSL_CONNECT_ERROR;
             };
             let mut tls = StreamOwned::new(conn, stream);
-            if tls.write_all(req.as_bytes()).is_err() || tls.flush().is_err() {
-                return 55;
+            if tls.write_all(&req_bytes).is_err() || tls.flush().is_err() {
+                easy.write_error("Failed sending TLS request");
+                return CURLE_SEND_ERROR;
             }
             let _ = tls.read_to_end(&mut response);
         } else {
             let mut sock = stream;
-            if sock.write_all(req.as_bytes()).is_err() || sock.flush().is_err() {
-                return 55;
+            if sock.write_all(&req_bytes).is_err() || sock.flush().is_err() {
+                easy.write_error("Failed sending HTTP request");
+                return CURLE_SEND_ERROR;
             }
             let _ = sock.read_to_end(&mut response);
         }
 
         let Some(sep) = response.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return 52;
+            easy.write_error("Empty HTTP response");
+            return CURLE_GOT_NOTHING;
         };
-        let resp_headers = String::from_utf8_lossy(&response[..sep]);
+        easy.header_size = (sep + 4) as i64;
+        let resp_headers = String::from_utf8_lossy(&response[..sep]).into_owned();
         let code = parse_status_code(&resp_headers);
         easy.response_code = code;
+        if let Some(ct) = find_header_value(&resp_headers, "content-type") {
+            easy.content_type = CString::new(ct).unwrap_or_default();
+        }
+        if let Some(cl) = find_header_value(&resp_headers, "content-length") {
+            if let Ok(n) = cl.parse::<i64>() {
+                easy.content_length_download = n;
+            }
+        }
+        emit_header_lines(easy, &resp_headers);
 
-        if easy.follow_location && matches!(code, 301 | 302 | 303 | 307 | 308) && hop < 5 {
+        if easy.follow_location && matches!(code, 301 | 302 | 303 | 307 | 308) {
+            if hop >= max_hops {
+                easy.total_time_secs = start.elapsed().as_secs_f64();
+                easy.write_error("Maximum redirects followed");
+                return CURLE_TOO_MANY_REDIRECTS;
+            }
             if let Some(loc) = find_header_value(&resp_headers, "location") {
                 if !loc.is_empty() {
+                    easy.redirect_count += 1;
                     if loc.starts_with("http://") || loc.starts_with("https://") {
                         current_url = loc;
                     } else {
@@ -338,6 +698,7 @@ fn perform_impl(easy: &mut CurlEasyObj) -> i32 {
         } else {
             raw_body.to_vec()
         };
+        easy.size_download = decoded.len() as i64;
         if method != "HEAD" && !decoded.is_empty() {
             if let Some(wfn) = easy.write_fn {
                 wfn(
@@ -348,22 +709,315 @@ fn perform_impl(easy: &mut CurlEasyObj) -> i32 {
                 );
             }
         }
-        return 0;
+        easy.total_time_secs = start.elapsed().as_secs_f64();
+        return CURLE_OK;
     }
-    47
+
+    easy.total_time_secs = start.elapsed().as_secs_f64();
+    CURLE_TOO_MANY_REDIRECTS
+}
+
+unsafe fn set_easy_opt_raw(easy: &mut CurlEasyObj, opt: c_int, value: usize) -> c_int {
+    let as_cstr = || -> String {
+        if value == 0 {
+            String::new()
+        } else {
+            CStr::from_ptr(value as *const c_char)
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    match opt {
+        CURLOPT_URL => {
+            easy.url = as_cstr();
+            CURLE_OK
+        }
+        CURLOPT_PORT => {
+            easy.port_override = if value == 0 { None } else { Some(value as u16) };
+            CURLE_OK
+        }
+        CURLOPT_USERAGENT => {
+            easy.user_agent = as_cstr();
+            CURLE_OK
+        }
+        CURLOPT_ACCEPT_ENCODING => {
+            easy.accept_encoding = as_cstr();
+            CURLE_OK
+        }
+        CURLOPT_CUSTOMREQUEST => {
+            easy.custom_method = as_cstr();
+            CURLE_OK
+        }
+        CURLOPT_POSTFIELDS => {
+            if value == 0 {
+                easy.post_fields.clear();
+            } else if let Some(sz) = easy.post_field_size {
+                easy.post_fields = core::slice::from_raw_parts(value as *const u8, sz).to_vec();
+            } else {
+                easy.post_fields = CStr::from_ptr(value as *const c_char).to_bytes().to_vec();
+            }
+            CURLE_OK
+        }
+        CURLOPT_COPYPOSTFIELDS => {
+            if value == 0 {
+                easy.post_fields.clear();
+            } else if let Some(sz) = easy.post_field_size {
+                easy.post_fields = core::slice::from_raw_parts(value as *const u8, sz).to_vec();
+            } else {
+                easy.post_fields = CStr::from_ptr(value as *const c_char).to_bytes().to_vec();
+            }
+            CURLE_OK
+        }
+        CURLOPT_POSTFIELDSIZE | CURLOPT_POSTFIELDSIZE_LARGE => {
+            let signed = value as isize;
+            if signed < 0 {
+                easy.post_field_size = None;
+            } else {
+                easy.post_field_size = Some(signed as usize);
+            }
+            CURLE_OK
+        }
+        CURLOPT_HTTPHEADER => {
+            easy.headers.clear();
+            let mut cur = value as *const KraitCurlSlist;
+            while !cur.is_null() {
+                if !(*cur).data.is_null() {
+                    easy.headers
+                        .push(CStr::from_ptr((*cur).data).to_string_lossy().into_owned());
+                }
+                cur = (*cur).next;
+            }
+            CURLE_OK
+        }
+        CURLOPT_WRITEDATA => {
+            easy.write_data = value as *mut c_void;
+            CURLE_OK
+        }
+        CURLOPT_WRITEFUNCTION => {
+            easy.write_fn = if value == 0 {
+                None
+            } else {
+                Some(std::mem::transmute::<usize, KraitCurlWriteFn>(value))
+            };
+            CURLE_OK
+        }
+        CURLOPT_HEADERDATA => {
+            easy.header_data = value as *mut c_void;
+            CURLE_OK
+        }
+        CURLOPT_HEADERFUNCTION => {
+            easy.header_fn = if value == 0 {
+                None
+            } else {
+                Some(std::mem::transmute::<usize, KraitCurlWriteFn>(value))
+            };
+            CURLE_OK
+        }
+        CURLOPT_READDATA => {
+            easy.read_data = value as *mut c_void;
+            CURLE_OK
+        }
+        CURLOPT_READFUNCTION => {
+            easy.read_fn = if value == 0 {
+                None
+            } else {
+                Some(std::mem::transmute::<usize, KraitCurlReadFn>(value))
+            };
+            CURLE_OK
+        }
+        CURLOPT_ERRORBUFFER => {
+            easy.error_buffer = value as *mut c_char;
+            CURLE_OK
+        }
+        CURLOPT_PRIVATE => {
+            easy.private_data = value as *mut c_void;
+            CURLE_OK
+        }
+        CURLOPT_SHARE => {
+            easy.share = value as *mut CurlShareObj;
+            CURLE_OK
+        }
+        CURLOPT_MIMEPOST => {
+            easy.mime_post = value as *mut CurlMimeObj;
+            CURLE_OK
+        }
+        CURLOPT_HTTPPOST => {
+            easy.http_post = value as *mut CurlHttpPost;
+            CURLE_OK
+        }
+        CURLOPT_CURLU => {
+            easy.curlu = value as *mut CurlUrlObj;
+            CURLE_OK
+        }
+        CURLOPT_POST => {
+            easy.is_post = value != 0;
+            CURLE_OK
+        }
+        CURLOPT_HTTPGET => {
+            if value != 0 {
+                easy.is_post = false;
+                easy.is_head = false;
+                easy.is_upload = false;
+                easy.custom_method.clear();
+            }
+            CURLE_OK
+        }
+        CURLOPT_NOBODY => {
+            easy.is_head = value != 0;
+            CURLE_OK
+        }
+        CURLOPT_PUT | CURLOPT_UPLOAD => {
+            easy.is_upload = value != 0;
+            CURLE_OK
+        }
+        CURLOPT_FOLLOWLOCATION => {
+            easy.follow_location = value != 0;
+            CURLE_OK
+        }
+        CURLOPT_MAXREDIRS => {
+            easy.max_redirs = value as isize as i64;
+            CURLE_OK
+        }
+        CURLOPT_HEADER => {
+            easy.include_header = value != 0;
+            CURLE_OK
+        }
+        CURLOPT_VERBOSE => {
+            easy.verbose = value != 0;
+            CURLE_OK
+        }
+        CURLOPT_NOSIGNAL => {
+            easy.no_signal = value != 0;
+            CURLE_OK
+        }
+        CURLOPT_TIMEOUT => {
+            let secs = value as isize as i64;
+            easy.timeout_ms = if secs > 0 {
+                (secs as u64).saturating_mul(1000)
+            } else {
+                10_000
+            };
+            CURLE_OK
+        }
+        CURLOPT_TIMEOUT_MS => {
+            let ms = value as isize as i64;
+            easy.timeout_ms = if ms > 0 { ms as u64 } else { 10_000 };
+            CURLE_OK
+        }
+        CURLOPT_CONNECTTIMEOUT => {
+            let secs = value as isize as i64;
+            easy.connect_timeout_ms = if secs > 0 {
+                (secs as u64).saturating_mul(1000)
+            } else {
+                10_000
+            };
+            CURLE_OK
+        }
+        CURLOPT_CONNECTTIMEOUT_MS => {
+            let ms = value as isize as i64;
+            easy.connect_timeout_ms = if ms > 0 { ms as u64 } else { 10_000 };
+            CURLE_OK
+        }
+        CURLOPT_SSL_VERIFYPEER => {
+            easy.ssl_verify_peer = value != 0;
+            CURLE_OK
+        }
+        CURLOPT_SSL_VERIFYHOST => {
+            easy.ssl_verify_host = value != 0;
+            CURLE_OK
+        }
+        _ => CURLE_UNKNOWN_OPTION,
+    }
+}
+
+// ---------- Standard XCurl.dll Global & Xbox Lifecycle Exports ----------
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_global_init(_flags: c_long) -> c_int {
+    CURLE_OK
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn KraitCurlSlistAppend(
+pub unsafe extern "win64" fn curl_global_init_mem(
+    _flags: c_long,
+    _m: *const c_void,
+    _f: *const c_void,
+    _r: *const c_void,
+    _s: *const c_void,
+    _c: *const c_void,
+) -> c_int {
+    CURLE_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_global_cleanup() {}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_global_sslset(
+    id: c_int,
+    name: *const c_char,
+    avail: *mut *const *const c_void,
+) -> c_int {
+    if !avail.is_null() {
+        *avail = ptr::null();
+    }
+    if id == 0 && !name.is_null() {
+        let s = CStr::from_ptr(name).to_string_lossy();
+        if s.eq_ignore_ascii_case("rustls") || s.eq_ignore_ascii_case("schannel") {
+            return CURLSSLSET_OK;
+        }
+        return CURLSSLSET_UNKNOWN_BACKEND;
+    }
+    CURLSSLSET_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn xcurl_global_init_mem(
+    _flags: c_long,
+    _m: *const c_void,
+    _f: *const c_void,
+    _r: *const c_void,
+    _s: *const c_void,
+    _c: *const c_void,
+) -> c_int {
+    CURLE_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn xcurl_global_suspend() -> c_int {
+    GLOBAL_SUSPENDED.store(true, Ordering::Release);
+    CURLE_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn xcurl_global_resume() -> c_int {
+    GLOBAL_SUSPENDED.store(false, Ordering::Release);
+    CURLE_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn xcurl_global_set_request_limit(limit: c_uint) -> c_int {
+    GLOBAL_REQUEST_LIMIT.store(limit as usize, Ordering::Relaxed);
+    CURLE_OK
+}
+
+// ---------- Standard XCurl.dll Slist Exports ----------
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_slist_append(
     list: KraitCurlSlistHandle,
     header: *const c_char,
 ) -> KraitCurlSlistHandle {
     if header.is_null() {
         return list;
     }
-    let text = CStr::from_ptr(header).to_string_lossy().into_owned();
+    let bytes = CStr::from_ptr(header).to_bytes();
+    let data = url::malloc_bytes_with_nul(bytes);
+    if data.is_null() {
+        return ptr::null_mut();
+    }
     let node = Box::into_raw(Box::new(KraitCurlSlist {
-        data: text,
+        data,
         next: ptr::null_mut(),
     }));
     if list.is_null() {
@@ -378,32 +1032,342 @@ pub unsafe extern "win64" fn KraitCurlSlistAppend(
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn KraitCurlSlistFreeAll(mut list: KraitCurlSlistHandle) {
+pub unsafe extern "win64" fn curl_slist_free_all(mut list: KraitCurlSlistHandle) {
     while !list.is_null() {
         let next = (*list).next;
+        if !(*list).data.is_null() {
+            libc::free((*list).data.cast());
+        }
         drop(Box::from_raw(list));
         list = next;
     }
 }
 
-#[no_mangle]
-pub unsafe extern "win64" fn KraitCurlGlobalInit(_flags: u64) -> i32 {
-    0
-}
+// ---------- Standard XCurl.dll Easy Exports ----------
 
 #[no_mangle]
-pub unsafe extern "win64" fn KraitCurlGlobalCleanup() {}
-
-#[no_mangle]
-pub unsafe extern "win64" fn KraitCurlEasyInit() -> KraitCurlHandle {
+pub unsafe extern "win64" fn curl_easy_init() -> KraitCurlHandle {
     Box::into_raw(Box::new(CurlEasyObj::default())).cast()
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn KraitCurlEasyCleanup(handle: KraitCurlHandle) {
+pub unsafe extern "win64" fn curl_easy_cleanup(handle: KraitCurlHandle) {
     if !handle.is_null() {
         drop(Box::from_raw(handle.cast::<CurlEasyObj>()));
     }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_duphandle(handle: KraitCurlHandle) -> KraitCurlHandle {
+    if handle.is_null() {
+        return ptr::null_mut();
+    }
+    let cloned = (*handle.cast::<CurlEasyObj>()).clone();
+    Box::into_raw(Box::new(cloned)).cast()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_reset(handle: KraitCurlHandle) {
+    if !handle.is_null() {
+        (*handle.cast::<CurlEasyObj>()).reset();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_setopt(
+    handle: KraitCurlHandle,
+    option: c_int,
+    value: usize,
+) -> c_int {
+    if handle.is_null() {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    set_easy_opt_raw(&mut *handle.cast::<CurlEasyObj>(), option, value)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_perform(handle: KraitCurlHandle) -> c_int {
+    perform_easy_ptr(handle.cast::<CurlEasyObj>())
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_getinfo(
+    handle: KraitCurlHandle,
+    info: c_int,
+    out_ptr: *mut c_void,
+) -> c_int {
+    if handle.is_null() || out_ptr.is_null() {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    let easy = &*handle.cast::<CurlEasyObj>();
+    match info {
+        CURLINFO_EFFECTIVE_URL => {
+            *out_ptr.cast::<*const c_char>() = easy.effective_url.as_ptr();
+            CURLE_OK
+        }
+        CURLINFO_CONTENT_TYPE => {
+            *out_ptr.cast::<*const c_char>() = if easy.content_type.as_bytes().is_empty() {
+                ptr::null()
+            } else {
+                easy.content_type.as_ptr()
+            };
+            CURLE_OK
+        }
+        CURLINFO_SCHEME => {
+            *out_ptr.cast::<*const c_char>() = easy.scheme.as_ptr();
+            CURLE_OK
+        }
+        CURLINFO_PRIVATE => {
+            *out_ptr.cast::<*mut c_void>() = easy.private_data;
+            CURLE_OK
+        }
+        CURLINFO_RESPONSE_CODE => {
+            *out_ptr.cast::<c_long>() = easy.response_code as c_long;
+            CURLE_OK
+        }
+        CURLINFO_HEADER_SIZE => {
+            *out_ptr.cast::<c_long>() = easy.header_size as c_long;
+            CURLE_OK
+        }
+        CURLINFO_REDIRECT_COUNT => {
+            *out_ptr.cast::<c_long>() = easy.redirect_count as c_long;
+            CURLE_OK
+        }
+        CURLINFO_TOTAL_TIME => {
+            *out_ptr.cast::<f64>() = easy.total_time_secs;
+            CURLE_OK
+        }
+        CURLINFO_SIZE_DOWNLOAD => {
+            *out_ptr.cast::<f64>() = easy.size_download as f64;
+            CURLE_OK
+        }
+        CURLINFO_SIZE_DOWNLOAD_T => {
+            *out_ptr.cast::<i64>() = easy.size_download;
+            CURLE_OK
+        }
+        CURLINFO_CONTENT_LENGTH_DOWNLOAD => {
+            *out_ptr.cast::<f64>() = easy.content_length_download as f64;
+            CURLE_OK
+        }
+        CURLINFO_CONTENT_LENGTH_DOWNLOAD_T => {
+            *out_ptr.cast::<i64>() = easy.content_length_download;
+            CURLE_OK
+        }
+        _ => CURLE_UNKNOWN_OPTION,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_escape(
+    _handle: KraitCurlHandle,
+    string: *const c_char,
+    length: c_int,
+) -> *mut c_char {
+    if string.is_null() {
+        return ptr::null_mut();
+    }
+    let bytes = if length > 0 {
+        core::slice::from_raw_parts(string.cast::<u8>(), length as usize)
+    } else {
+        CStr::from_ptr(string).to_bytes()
+    };
+    let encoded = url::percent_encode(bytes);
+    url::malloc_cstr(&encoded)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_unescape(
+    _handle: KraitCurlHandle,
+    string: *const c_char,
+    length: c_int,
+    outlength: *mut c_int,
+) -> *mut c_char {
+    if string.is_null() {
+        return ptr::null_mut();
+    }
+    let bytes = if length > 0 {
+        core::slice::from_raw_parts(string.cast::<u8>(), length as usize)
+    } else {
+        CStr::from_ptr(string).to_bytes()
+    };
+    let decoded = url::percent_decode(bytes);
+    if !outlength.is_null() {
+        *outlength = decoded.len() as c_int;
+    }
+    url::malloc_bytes_with_nul(&decoded)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_escape(string: *const c_char, length: c_int) -> *mut c_char {
+    curl_easy_escape(ptr::null_mut(), string, length)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_unescape(string: *const c_char, length: c_int) -> *mut c_char {
+    curl_easy_unescape(ptr::null_mut(), string, length, ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_free(p: *mut c_void) {
+    if !p.is_null() {
+        libc::free(p);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_strerror(code: c_int) -> *const c_char {
+    match code {
+        CURLE_OK => c"No error".as_ptr(),
+        CURLE_UNSUPPORTED_PROTOCOL => c"Unsupported protocol".as_ptr(),
+        CURLE_FAILED_INIT => c"Failed initialization".as_ptr(),
+        CURLE_URL_MALFORMAT => c"URL using bad/illegal format or missing URL".as_ptr(),
+        CURLE_NOT_BUILT_IN => c"Feature not built in".as_ptr(),
+        CURLE_COULDNT_RESOLVE_HOST => c"Could not resolve host name".as_ptr(),
+        CURLE_COULDNT_CONNECT => c"Could not connect to server".as_ptr(),
+        CURLE_OUT_OF_MEMORY => c"Out of memory".as_ptr(),
+        CURLE_OPERATION_TIMEDOUT => c"Timeout was reached".as_ptr(),
+        CURLE_SSL_CONNECT_ERROR => c"SSL connect error".as_ptr(),
+        CURLE_BAD_FUNCTION_ARGUMENT => c"Bad function argument".as_ptr(),
+        CURLE_TOO_MANY_REDIRECTS => c"Number of redirects hit maximum amount".as_ptr(),
+        CURLE_UNKNOWN_OPTION => c"Unknown option".as_ptr(),
+        CURLE_GOT_NOTHING => c"Server returned nothing (no headers, no data)".as_ptr(),
+        CURLE_SEND_ERROR => c"Failed sending data to the peer".as_ptr(),
+        CURLE_RECV_ERROR => c"Failure when receiving data from the peer".as_ptr(),
+        _ => c"Unknown error".as_ptr(),
+    }
+}
+
+// ---------- Standard XCurl.dll Share Exports ----------
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_share_init() -> *mut CurlShareObj {
+    Box::into_raw(Box::new(CurlShareObj { share_mask: 0 }))
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_share_cleanup(share: *mut CurlShareObj) -> c_int {
+    if share.is_null() {
+        return CURLSHE_INVALID;
+    }
+    drop(Box::from_raw(share));
+    CURLSHE_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_share_setopt(
+    share: *mut CurlShareObj,
+    option: c_int,
+    value: usize,
+) -> c_int {
+    if share.is_null() {
+        return CURLSHE_INVALID;
+    }
+    match option {
+        1 => {
+            (*share).share_mask |= 1usize << (value & 31);
+            CURLSHE_OK
+        }
+        2 => {
+            (*share).share_mask &= !(1usize << (value & 31));
+            CURLSHE_OK
+        }
+        3..=5 => CURLSHE_OK,
+        _ => CURLSHE_BAD_OPTION,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_share_strerror(code: c_int) -> *const c_char {
+    match code {
+        CURLSHE_OK => c"No error".as_ptr(),
+        CURLSHE_BAD_OPTION => c"Unknown share option".as_ptr(),
+        CURLSHE_INVALID => c"Invalid share handle".as_ptr(),
+        _ => c"CURLSHcode unknown".as_ptr(),
+    }
+}
+
+// ---------- Standard XCurl.dll Date & Version Exports ----------
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_getdate(p: *const c_char, _unused: *const i64) -> i64 {
+    if p.is_null() {
+        return -1;
+    }
+    let s = CStr::from_ptr(p).to_string_lossy();
+    date::parse_curl_date(&s)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_version() -> *const c_char {
+    c"Krait-XCurl/8.0.0 rustls".as_ptr()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_version_info(_age: c_int) -> *const CurlVersionInfoData {
+    #[allow(dead_code)]
+    struct SyncPtr(*const c_char);
+    unsafe impl Sync for SyncPtr {}
+    struct SyncProto(*const *const c_char);
+    unsafe impl Sync for SyncProto {}
+
+    static PROTOCOLS: [SyncPtr; 3] = [
+        SyncPtr(c"http".as_ptr()),
+        SyncPtr(c"https".as_ptr()),
+        SyncPtr(ptr::null()),
+    ];
+    static PROTO_LIST: SyncProto = SyncProto(PROTOCOLS.as_ptr().cast());
+
+    #[repr(transparent)]
+    struct SyncInfo(CurlVersionInfoData);
+    unsafe impl Sync for SyncInfo {}
+
+    static VERSION_INFO: SyncInfo = SyncInfo(CurlVersionInfoData {
+        age: CURLVERSION_NOW,
+        version: c"8.0.0".as_ptr(),
+        version_num: 0x0008_0000,
+        host: c"x86_64-pc-linux-gnu".as_ptr(),
+        features: (1 << 2) | (1 << 6), // SSL | ASYNCHDNS
+        ssl_version: c"rustls/0.23".as_ptr(),
+        ssl_version_num: 0,
+        libz_version: ptr::null(),
+        protocols: PROTO_LIST.0,
+    });
+    &VERSION_INFO.0
+}
+
+// ---------- Legacy KraitCurl* Exports (preserved for ABI compatibility) ----------
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitCurlSlistAppend(
+    list: KraitCurlSlistHandle,
+    header: *const c_char,
+) -> KraitCurlSlistHandle {
+    curl_slist_append(list, header)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitCurlSlistFreeAll(list: KraitCurlSlistHandle) {
+    curl_slist_free_all(list)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitCurlGlobalInit(flags: u64) -> i32 {
+    curl_global_init(flags as c_long)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitCurlGlobalCleanup() {
+    curl_global_cleanup()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitCurlEasyInit() -> KraitCurlHandle {
+    curl_easy_init()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitCurlEasyCleanup(handle: KraitCurlHandle) {
+    curl_easy_cleanup(handle)
 }
 
 #[no_mangle]
@@ -412,64 +1376,7 @@ pub unsafe extern "win64" fn KraitCurlEasySetOptPtr(
     opt: i32,
     value: *mut c_void,
 ) -> i32 {
-    if handle.is_null() {
-        return 1;
-    }
-    let easy = &mut *handle.cast::<CurlEasyObj>();
-    match opt {
-        KRAIT_CURLOPT_URL => {
-            easy.url = if value.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(value.cast::<c_char>())
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            0
-        }
-        KRAIT_CURLOPT_POSTFIELDS => {
-            easy.post_fields = if value.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(value.cast::<c_char>())
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            0
-        }
-        KRAIT_CURLOPT_CUSTOMREQUEST => {
-            easy.custom_method = if value.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(value.cast::<c_char>())
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            0
-        }
-        KRAIT_CURLOPT_HTTPHEADER => {
-            easy.headers.clear();
-            let mut cur = value.cast::<KraitCurlSlist>();
-            while !cur.is_null() {
-                easy.headers.push((*cur).data.clone());
-                cur = (*cur).next;
-            }
-            0
-        }
-        KRAIT_CURLOPT_WRITEDATA => {
-            easy.write_data = value;
-            0
-        }
-        KRAIT_CURLOPT_WRITEFUNCTION => {
-            easy.write_fn = if value.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute::<*mut c_void, KraitCurlWriteFn>(value))
-            };
-            0
-        }
-        _ => 1,
-    }
+    curl_easy_setopt(handle, opt, value as usize)
 }
 
 #[no_mangle]
@@ -478,41 +1385,12 @@ pub unsafe extern "win64" fn KraitCurlEasySetOptLong(
     opt: i32,
     value: i64,
 ) -> i32 {
-    if handle.is_null() {
-        return 1;
-    }
-    let easy = &mut *handle.cast::<CurlEasyObj>();
-    match opt {
-        KRAIT_CURLOPT_POST => {
-            easy.is_post = value != 0;
-            0
-        }
-        KRAIT_CURLOPT_NOBODY => {
-            easy.is_head = value != 0;
-            0
-        }
-        KRAIT_CURLOPT_FOLLOWLOCATION => {
-            easy.follow_location = value != 0;
-            0
-        }
-        KRAIT_CURLOPT_TIMEOUT_MS => {
-            easy.timeout_ms = if value > 0 { value as u64 } else { 10_000 };
-            0
-        }
-        KRAIT_CURLOPT_SSL_VERIFYPEER => {
-            easy.ssl_verify_peer = value != 0;
-            0
-        }
-        _ => 1,
-    }
+    curl_easy_setopt(handle, opt, value as usize)
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitCurlEasyPerform(handle: KraitCurlHandle) -> i32 {
-    if handle.is_null() {
-        return 1;
-    }
-    perform_impl(&mut *handle.cast::<CurlEasyObj>())
+    curl_easy_perform(handle)
 }
 
 #[no_mangle]
@@ -524,13 +1402,12 @@ pub unsafe extern "win64" fn KraitCurlEasyGetInfoLong(
     if handle.is_null() || out_value.is_null() {
         return 1;
     }
-    let easy = &*handle.cast::<CurlEasyObj>();
-    if info == KRAIT_CURLINFO_RESPONSE_CODE {
-        *out_value = easy.response_code;
-        0
-    } else {
-        1
+    let mut val: c_long = 0;
+    let rc = curl_easy_getinfo(handle, info, (&mut val as *mut c_long).cast());
+    if rc == CURLE_OK {
+        *out_value = val as i64;
     }
+    rc
 }
 
 #[no_mangle]
