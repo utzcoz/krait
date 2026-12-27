@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityInfo {
+    pub name: String,
+    pub publisher: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutableEntry {
+    pub name: String,
+    pub target_device_family: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameManifest {
+    pub identity: Option<IdentityInfo>,
+    pub title_id: Option<String>,
+    pub display_name: Option<String>,
+    pub executables: Vec<ExecutableEntry>,
+}
+
+fn unescape_xml(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_attr(tag: &str, attr: &str) -> Option<String> {
+    let mut rest = tag;
+    while let Some(pos) = rest.find(attr) {
+        let before_ok = pos == 0
+            || rest.as_bytes()[pos - 1].is_ascii_whitespace()
+            || rest.as_bytes()[pos - 1] == b'<';
+        let after = &rest[pos + attr.len()..];
+        if before_ok {
+            let trimmed = after.trim_start();
+            if let Some(after_eq) = trimmed.strip_prefix('=') {
+                let val_start = after_eq.trim_start();
+                if let Some(quote) = val_start.chars().next() {
+                    if quote == '"' || quote == '\'' {
+                        let inner = &val_start[1..];
+                        if let Some(end) = inner.find(quote) {
+                            return Some(unescape_xml(&inner[..end]));
+                        }
+                    }
+                }
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+fn extract_element_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(unescape_xml(xml[start..end].trim()))
+}
+
+fn find_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
+    let needle = format!("<{tag_name}");
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find(&needle) {
+        let start = pos + rel;
+        let next_idx = start + needle.len();
+        let next_ch = xml.as_bytes().get(next_idx).copied().unwrap_or(b' ');
+        let boundary_ok = next_ch.is_ascii_whitespace() || next_ch == b'>' || next_ch == b'/';
+        if let Some(end_rel) = xml[next_idx..].find('>') {
+            let end = next_idx + end_rel + 1;
+            if boundary_ok {
+                out.push(&xml[start..end]);
+            }
+            pos = end;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+pub fn parse_microsoft_game_config(xml: &str) -> GameManifest {
+    let identity = find_tags(xml, "Identity").first().map(|tag| IdentityInfo {
+        name: extract_attr(tag, "Name").unwrap_or_default(),
+        publisher: extract_attr(tag, "Publisher").unwrap_or_default(),
+        version: extract_attr(tag, "Version").unwrap_or_default(),
+    });
+
+    let title_id = extract_element_text(xml, "TitleId");
+
+    let display_name = find_tags(xml, "ShellVisuals")
+        .first()
+        .and_then(|tag| extract_attr(tag, "DefaultDisplayName"));
+
+    let executables = find_tags(xml, "Executable")
+        .into_iter()
+        .map(|tag| ExecutableEntry {
+            name: extract_attr(tag, "Name").unwrap_or_default(),
+            target_device_family: extract_attr(tag, "TargetDeviceFamily").unwrap_or_default(),
+            id: extract_attr(tag, "Id").unwrap_or_default(),
+        })
+        .collect();
+
+    GameManifest {
+        identity,
+        title_id,
+        display_name,
+        executables,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_smart_delivery_manifest() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Game configVersion="1">
+  <Identity Name="Example.Title" Publisher="CN=00000000-0000-0000-0000-000000000000" Version="1.2.3.4" />
+  <TitleId>4B524149</TitleId>
+  <ExecutableList>
+    <Executable Name="TitleScarlett.exe" TargetDeviceFamily="Scarlett" Id="Game" />
+    <Executable Name="TitlePC.exe" TargetDeviceFamily="PC" Id="Game" />
+  </ExecutableList>
+  <ShellVisuals DefaultDisplayName="Krait &amp; Test" />
+</Game>"#;
+        let m = parse_microsoft_game_config(xml);
+        assert_eq!(m.title_id.as_deref(), Some("4B524149"));
+        assert_eq!(m.display_name.as_deref(), Some("Krait & Test"));
+        assert_eq!(m.identity.as_ref().unwrap().name, "Example.Title");
+        assert_eq!(m.identity.as_ref().unwrap().version, "1.2.3.4");
+        assert_eq!(m.executables.len(), 2);
+        assert_eq!(m.executables[0].name, "TitleScarlett.exe");
+        assert_eq!(m.executables[0].target_device_family, "Scarlett");
+        assert_eq!(m.executables[1].target_device_family, "PC");
+    }
+}

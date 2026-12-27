@@ -1,0 +1,31 @@
+# Contributing to Krait
+
+Thank you for contributing to Krait. Before submitting a patch, review the clean-room, licensing, and engineering standards below.
+
+## Clean-Room & Legal Rules
+
+1. **No proprietary files:** Never commit Microsoft SDK headers, copyrighted DLLs, firmware images, encryption keys, `.xvc`/`.xvd`/`.msixvc`/`.msixvc2` packages, or extracted game assets.
+2. **License separation:**
+   - Core repository code (`include/`, `tools/`, `launcher/`, `dlls/`, `shaders/`, `runtime/`, `tests/`): **`GPL-3.0-only`**.
+   - Upstreamable patches (`wine-patches/`, `vkd3d-patches/`): **`LGPL-2.1-or-later`**.
+   - Every new source file must begin with the appropriate `SPDX-License-Identifier` header.
+3. **Incompatible projects:** Do not copy, translate, or port source code from **GPL-2.0-only `shadPS4`** or closed-source **`XWine1`**. Record any adapted code from GPL-3.0/LGPL-3.0/permissive projects in [THIRD-PARTY.md](./THIRD-PARTY.md).
+
+## Code Style & Comment Hygiene
+
+- **Rust:** Follow standard `rustfmt` conventions; prefer minimal external dependencies and clean error handling without unwrapping untrusted binary input.
+- **C / C++:** C11 and C++20 compiled with `-Wall -Wextra -Wpedantic`; fixed-width integers (`uint32_t`, `uint64_t`) across PE/Unix ABI boundaries.
+- **Comments:** Describe only current behavior, ABI contracts, and technical invariants. Do not put phase numbers, milestones, roadmap items, `TODO`, `FIXME`, or speculative future work in source files or comments.
+
+## Verification Checklist
+
+Run the full local suite before opening a PR or committing:
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cmake -B build -G Ninja -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect"
+cmake --build build
+ctest --test-dir build --output-on-failure
+bash scripts/check_hygiene.sh
+```

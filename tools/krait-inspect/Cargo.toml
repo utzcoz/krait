@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "krait-inspect"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "PE32/PE32+ analyzer, MicrosoftGame.config parser, and C++20 tracing stub generator"
+
+[dependencies]

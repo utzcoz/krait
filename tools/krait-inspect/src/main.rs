@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use krait_inspect::manifest::{parse_microsoft_game_config, GameManifest};
+use krait_inspect::pe::{parse_pe, ImportSymbol, PeReport};
+use krait_inspect::stubgen::write_stubs;
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_json(exe_path: &Path, report: &PeReport, manifest: Option<&GameManifest>) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"path\": \"{}\",\n",
+        json_escape(&exe_path.display().to_string())
+    ));
+    out.push_str(&format!("  \"machine\": \"{}\",\n", json_escape(&report.machine_name)));
+    out.push_str(&format!("  \"machine_id\": {},\n", report.machine));
+    out.push_str(&format!("  \"pe32_plus\": {},\n", report.is_pe32_plus));
+    out.push_str(&format!("  \"entry_point_rva\": {},\n", report.entry_point_rva));
+    out.push_str(&format!("  \"image_base\": {},\n", report.image_base));
+    out.push_str(&format!("  \"subsystem\": {},\n", report.subsystem));
+    out.push_str(&format!(
+        "  \"subsystem_name\": \"{}\",\n",
+        json_escape(&report.subsystem_name)
+    ));
+
+    if let Some(m) = manifest {
+        out.push_str("  \"manifest\": {\n");
+        match &m.title_id {
+            Some(id) => out.push_str(&format!("    \"title_id\": \"{}\",\n", json_escape(id))),
+            None => out.push_str("    \"title_id\": null,\n"),
+        }
+        match &m.display_name {
+            Some(dn) => out.push_str(&format!("    \"display_name\": \"{}\",\n", json_escape(dn))),
+            None => out.push_str("    \"display_name\": null,\n"),
+        }
+        out.push_str("    \"executables\": [");
+        for (i, exe) in m.executables.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "\n      {{\"name\": \"{}\", \"target_device_family\": \"{}\", \"id\": \"{}\"}}",
+                json_escape(&exe.name),
+                json_escape(&exe.target_device_family),
+                json_escape(&exe.id)
+            ));
+        }
+        if !m.executables.is_empty() {
+            out.push_str("\n    ");
+        }
+        out.push_str("]\n  },\n");
+    }
+
+    out.push_str("  \"imports\": [");
+    for (i, dll) in report.imports.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "\n    {{\n      \"dll\": \"{}\",\n      \"symbols\": [",
+            json_escape(&dll.name)
+        ));
+        for (j, sym) in dll.symbols.iter().enumerate() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            match sym {
+                ImportSymbol::Named { hint, name } => {
+                    out.push_str(&format!(
+                        "{{\"kind\": \"named\", \"hint\": {hint}, \"name\": \"{}\"}}",
+                        json_escape(name)
+                    ));
+                }
+                ImportSymbol::Ordinal(ord) => {
+                    out.push_str(&format!("{{\"kind\": \"ordinal\", \"ordinal\": {ord}}}"));
+                }
+            }
+        }
+        out.push_str("]\n    }");
+    }
+    if !report.imports.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("],\n");
+
+    out.push_str("  \"exports\": [");
+    for (i, exp) in report.exports.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let name_json = match &exp.name {
+            Some(n) => format!("\"{}\"", json_escape(n)),
+            None => "null".into(),
+        };
+        out.push_str(&format!(
+            "\n    {{\"ordinal\": {}, \"name\": {}, \"rva\": {}}}",
+            exp.ordinal, name_json, exp.rva
+        ));
+    }
+    if !report.exports.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("]\n}\n");
+    out
+}
+
+fn format_text(exe_path: &Path, report: &PeReport, manifest: Option<&GameManifest>) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Path:      {}\n", exe_path.display()));
+    out.push_str(&format!(
+        "Format:    {} ({})\n",
+        if report.is_pe32_plus { "PE32+" } else { "PE32" },
+        report.machine_name
+    ));
+    out.push_str(&format!(
+        "Subsystem: {} ({})\n",
+        report.subsystem_name, report.subsystem
+    ));
+    out.push_str(&format!(
+        "Entry RVA: 0x{:x}  ImageBase: 0x{:x}\n",
+        report.entry_point_rva, report.image_base
+    ));
+    if let Some(m) = manifest {
+        out.push_str("Manifest:  MicrosoftGame.config\n");
+        if let Some(id) = &m.title_id {
+            out.push_str(&format!("  TitleId: {id}\n"));
+        }
+        if let Some(dn) = &m.display_name {
+            out.push_str(&format!("  Name:    {dn}\n"));
+        }
+        for exe in &m.executables {
+            out.push_str(&format!(
+                "  Exec:    {} (TargetDeviceFamily={}, Id={})\n",
+                exe.name, exe.target_device_family, exe.id
+            ));
+        }
+    }
+    out.push_str(&format!("Imports ({} DLLs):\n", report.imports.len()));
+    for dll in &report.imports {
+        out.push_str(&format!("  {} ({} symbols)\n", dll.name, dll.symbols.len()));
+        for sym in &dll.symbols {
+            match sym {
+                ImportSymbol::Named { hint, name } => {
+                    out.push_str(&format!("    [hint {hint}] {name}\n"));
+                }
+                ImportSymbol::Ordinal(ord) => {
+                    out.push_str(&format!("    #{ord}\n"));
+                }
+            }
+        }
+    }
+    if !report.exports.is_empty() {
+        out.push_str(&format!("Exports ({} symbols):\n", report.exports.len()));
+        for exp in &report.exports {
+            let name = exp.name.as_deref().unwrap_or("<noname>");
+            out.push_str(&format!("  @{} {name} (0x{:x})\n", exp.ordinal, exp.rva));
+        }
+    }
+    out
+}
+
+fn parse_json_string(chars: &[char], idx: &mut usize) -> Option<String> {
+    while *idx < chars.len() && chars[*idx].is_whitespace() {
+        *idx += 1;
+    }
+    if chars.get(*idx) != Some(&'"') {
+        return None;
+    }
+    *idx += 1;
+    let mut s = String::new();
+    while *idx < chars.len() {
+        let ch = chars[*idx];
+        *idx += 1;
+        if ch == '"' {
+            return Some(s);
+        }
+        if ch == '\\' && *idx < chars.len() {
+            let esc = chars[*idx];
+            *idx += 1;
+            match esc {
+                '"' => s.push('"'),
+                '\\' => s.push('\\'),
+                'n' => s.push('\n'),
+                'r' => s.push('\r'),
+                't' => s.push('\t'),
+                other => s.push(other),
+            }
+        } else {
+            s.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_exports_matrix(json: &str) -> Result<HashMap<String, HashSet<String>>, String> {
+    let chars: Vec<char> = json.chars().collect();
+    let mut i = 0;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < chars.len() && chars[*idx].is_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    skip_ws(&mut i);
+    if chars.get(i) != Some(&'{') {
+        return Err("expected '{' in exports matrix JSON".into());
+    }
+    i += 1;
+
+    let mut map = HashMap::new();
+    loop {
+        skip_ws(&mut i);
+        if chars.get(i) == Some(&'}') {
+            break;
+        }
+        let key = parse_json_string(&chars, &mut i)
+            .ok_or_else(|| "expected DLL name key string".to_owned())?
+            .to_ascii_lowercase();
+        skip_ws(&mut i);
+        if chars.get(i) != Some(&':') {
+            return Err("expected ':' after DLL name key".into());
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if chars.get(i) != Some(&'[') {
+            return Err("expected '[' for export list".into());
+        }
+        i += 1;
+        let mut syms = HashSet::new();
+        loop {
+            skip_ws(&mut i);
+            if chars.get(i) == Some(&']') {
+                i += 1;
+                break;
+            }
+            let sym = parse_json_string(&chars, &mut i)
+                .ok_or_else(|| "expected symbol string in export list".to_owned())?;
+            syms.insert(sym);
+            skip_ws(&mut i);
+            if chars.get(i) == Some(&',') {
+                i += 1;
+            }
+        }
+        map.insert(key, syms);
+        skip_ws(&mut i);
+        if chars.get(i) == Some(&',') {
+            i += 1;
+        }
+    }
+    Ok(map)
+}
+
+fn print_diff_matrix(report: &PeReport, matrix_path: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(matrix_path)
+        .map_err(|e| format!("failed to read {}: {e}", matrix_path.display()))?;
+    let matrix = parse_exports_matrix(&text)?;
+
+    let mut implemented = 0usize;
+    let mut missing = 0usize;
+    println!("Import Matrix Diff ({}):", matrix_path.display());
+    for dll in &report.imports {
+        let key = dll.name.to_ascii_lowercase();
+        let avail = matrix.get(&key);
+        for sym in &dll.symbols {
+            let label = match sym {
+                ImportSymbol::Named { name, .. } => name.clone(),
+                ImportSymbol::Ordinal(ord) => format!("#{ord}"),
+            };
+            let present = avail.is_some_and(|set| set.contains(&label));
+            if present {
+                implemented += 1;
+            } else {
+                missing += 1;
+                println!("  MISSING {}::{}", dll.name, label);
+            }
+        }
+    }
+    println!("Summary: {implemented} implemented, {missing} missing");
+    Ok(())
+}
+
+fn resolve_target(path: &Path) -> Result<(PathBuf, Option<GameManifest>), String> {
+    if path.is_file() {
+        let sibling_manifest = path.parent().map(|p| p.join("MicrosoftGame.config"));
+        let manifest = sibling_manifest
+            .filter(|p| p.is_file())
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|xml| parse_microsoft_game_config(&xml));
+        return Ok((path.to_path_buf(), manifest));
+    }
+    if path.is_dir() {
+        let manifest_path = path.join("MicrosoftGame.config");
+        if manifest_path.is_file() {
+            let xml = fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+            let manifest = parse_microsoft_game_config(&xml);
+            let preferred = manifest
+                .executables
+                .iter()
+                .find(|e| e.target_device_family.eq_ignore_ascii_case("Scarlett"))
+                .or_else(|| {
+                    manifest
+                        .executables
+                        .iter()
+                        .find(|e| e.target_device_family.eq_ignore_ascii_case("PC"))
+                })
+                .or_else(|| manifest.executables.first());
+            if let Some(entry) = preferred {
+                let exe_path = path.join(&entry.name);
+                if exe_path.is_file() {
+                    return Ok((exe_path, Some(manifest)));
+                }
+                return Err(format!(
+                    "manifest executable not found: {}",
+                    exe_path.display()
+                ));
+            }
+            return Err("MicrosoftGame.config contains no Executable entries".into());
+        }
+        return Err(format!(
+            "no MicrosoftGame.config found in {}",
+            path.display()
+        ));
+    }
+    Err(format!("path does not exist: {}", path.display()))
+}
+
+fn usage() -> &'static str {
+    "Usage: krait-inspect <exe-or-dir> [--json] [--emit-stubs <out-dir>] [--diff-matrix <exports-json>]"
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", usage());
+        return Ok(());
+    }
+
+    let mut target: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut emit_stubs_dir: Option<PathBuf> = None;
+    let mut diff_matrix_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_mode = true,
+            "--emit-stubs" => {
+                i += 1;
+                let dir = args.get(i).ok_or("--emit-stubs requires a directory")?;
+                emit_stubs_dir = Some(PathBuf::from(dir));
+            }
+            "--diff-matrix" => {
+                i += 1;
+                let file = args.get(i).ok_or("--diff-matrix requires a JSON file")?;
+                diff_matrix_path = Some(PathBuf::from(file));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag: {flag}\n{}", usage()));
+            }
+            pos => {
+                if target.is_some() {
+                    return Err(format!("unexpected extra argument: {pos}\n{}", usage()));
+                }
+                target = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let target_path = target.ok_or_else(|| usage().to_owned())?;
+    let (exe_path, manifest) = resolve_target(&target_path)?;
+    let bytes =
+        fs::read(&exe_path).map_err(|e| format!("failed to read {}: {e}", exe_path.display()))?;
+    let report = parse_pe(&bytes).map_err(|e| format!("PE parse error: {e}"))?;
+
+    if json_mode {
+        print!("{}", format_json(&exe_path, &report, manifest.as_ref()));
+    } else {
+        print!("{}", format_text(&exe_path, &report, manifest.as_ref()));
+    }
+
+    if let Some(out_dir) = emit_stubs_dir {
+        let written = write_stubs(&report.imports, &out_dir)
+            .map_err(|e| format!("failed to emit stubs: {e}"))?;
+        if !json_mode {
+            println!("Generated {} stub files in {}", written.len(), out_dir.display());
+        }
+    }
+
+    if let Some(matrix_path) = diff_matrix_path {
+        print_diff_matrix(&report, &matrix_path)?;
+    }
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}

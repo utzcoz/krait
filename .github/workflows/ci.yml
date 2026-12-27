@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build python3 \
+            clang llvm lld \
+            libvulkan-dev spirv-tools \
+            mesa-vulkan-drivers
+
+      - name: Build and test Rust workspace
+        run: |
+          cargo build --workspace
+          cargo test --workspace
+
+      - name: Configure, build, and test CMake
+        run: |
+          cmake -B build -G Ninja -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+      - name: Run clean-room and comment hygiene checks
+        run: bash scripts/check_hygiene.sh

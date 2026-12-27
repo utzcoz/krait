@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::fmt;
+
+pub const IMAGE_SUBSYSTEM_XBOX: u16 = 14;
+const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
+const PE32_MAGIC: u16 = 0x010b;
+const PE32_PLUS_MAGIC: u16 = 0x020b;
+
+const DIR_INDEX_EXPORT: usize = 0;
+const DIR_INDEX_IMPORT: usize = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportSymbol {
+    Named { hint: u16, name: String },
+    Ordinal(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedDll {
+    pub name: String,
+    pub symbols: Vec<ImportSymbol>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedSymbol {
+    pub ordinal: u16,
+    pub name: Option<String>,
+    pub rva: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionInfo {
+    pub name: String,
+    pub virtual_address: u32,
+    pub virtual_size: u32,
+    pub raw_data_offset: u32,
+    pub raw_data_size: u32,
+    pub characteristics: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeReport {
+    pub machine: u16,
+    pub machine_name: String,
+    pub characteristics: u16,
+    pub is_pe32_plus: bool,
+    pub entry_point_rva: u32,
+    pub image_base: u64,
+    pub subsystem: u16,
+    pub subsystem_name: String,
+    pub sections: Vec<SectionInfo>,
+    pub imports: Vec<ImportedDll>,
+    pub exports: Vec<ExportedSymbol>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeError(pub String);
+
+impl fmt::Display for PeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for PeError {}
+
+fn read_u16(data: &[u8], off: usize) -> Result<u16, PeError> {
+    let bytes = data
+        .get(off..off + 2)
+        .ok_or_else(|| PeError(format!("out of bounds reading u16 at 0x{off:x}")))?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_u32(data: &[u8], off: usize) -> Result<u32, PeError> {
+    let bytes = data
+        .get(off..off + 4)
+        .ok_or_else(|| PeError(format!("out of bounds reading u32 at 0x{off:x}")))?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_u64(data: &[u8], off: usize) -> Result<u64, PeError> {
+    let bytes = data
+        .get(off..off + 8)
+        .ok_or_else(|| PeError(format!("out of bounds reading u64 at 0x{off:x}")))?;
+    Ok(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn read_cstr(data: &[u8], off: usize) -> Result<String, PeError> {
+    let slice = data
+        .get(off..)
+        .ok_or_else(|| PeError(format!("out of bounds reading cstr at 0x{off:x}")))?;
+    let end = slice
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| PeError(format!("unterminated string at 0x{off:x}")))?;
+    let limit = end.min(4096);
+    Ok(String::from_utf8_lossy(&slice[..limit]).into_owned())
+}
+
+pub fn machine_name(machine: u16) -> &'static str {
+    match machine {
+        IMAGE_FILE_MACHINE_I386 => "I386",
+        IMAGE_FILE_MACHINE_AMD64 => "AMD64",
+        IMAGE_FILE_MACHINE_ARM64 => "ARM64",
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn subsystem_name(subsystem: u16) -> &'static str {
+    match subsystem {
+        0 => "IMAGE_SUBSYSTEM_UNKNOWN",
+        1 => "IMAGE_SUBSYSTEM_NATIVE",
+        2 => "IMAGE_SUBSYSTEM_WINDOWS_GUI",
+        3 => "IMAGE_SUBSYSTEM_WINDOWS_CUI",
+        9 => "IMAGE_SUBSYSTEM_WINDOWS_CE_GUI",
+        10 => "IMAGE_SUBSYSTEM_EFI_APPLICATION",
+        14 => "IMAGE_SUBSYSTEM_XBOX",
+        16 => "IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION",
+        _ => "IMAGE_SUBSYSTEM_OTHER",
+    }
+}
+
+fn rva_to_offset(sections: &[SectionInfo], rva: u32, header_size: u32) -> Option<usize> {
+    if rva < header_size {
+        return Some(rva as usize);
+    }
+    for sec in sections {
+        let span = sec.virtual_size.max(sec.raw_data_size);
+        let end = sec.virtual_address.checked_add(span)?;
+        if rva >= sec.virtual_address && rva < end {
+            let delta = rva - sec.virtual_address;
+            if delta < sec.raw_data_size {
+                return sec.raw_data_offset.checked_add(delta).map(|v| v as usize);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_imports(
+    data: &[u8],
+    sections: &[SectionInfo],
+    header_size: u32,
+    is_pe32_plus: bool,
+    dir_rva: u32,
+    dir_size: u32,
+) -> Result<Vec<ImportedDll>, PeError> {
+    if dir_rva == 0 || dir_size == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(mut desc_off) = rva_to_offset(sections, dir_rva, header_size) else {
+        return Err(PeError(format!("invalid import directory RVA 0x{dir_rva:x}")));
+    };
+
+    let mut imports = Vec::new();
+    let max_descs = (dir_size as usize / 20).max(1).min(4096);
+    for _ in 0..max_descs {
+        if desc_off + 20 > data.len() {
+            break;
+        }
+        let orig_first_thunk = read_u32(data, desc_off)?;
+        let name_rva = read_u32(data, desc_off + 12)?;
+        let first_thunk = read_u32(data, desc_off + 16)?;
+        desc_off += 20;
+
+        if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+
+        let name_off = rva_to_offset(sections, name_rva, header_size)
+            .ok_or_else(|| PeError(format!("invalid import DLL name RVA 0x{name_rva:x}")))?;
+        let dll_name = read_cstr(data, name_off)?;
+
+        let thunk_rva = if orig_first_thunk != 0 {
+            orig_first_thunk
+        } else {
+            first_thunk
+        };
+
+        let mut symbols = Vec::new();
+        if let Some(mut thunk_off) = rva_to_offset(sections, thunk_rva, header_size) {
+            let entry_size = if is_pe32_plus { 8 } else { 4 };
+            for _ in 0..65536 {
+                if thunk_off + entry_size > data.len() {
+                    break;
+                }
+                let val = if is_pe32_plus {
+                    read_u64(data, thunk_off)?
+                } else {
+                    read_u32(data, thunk_off)? as u64
+                };
+                thunk_off += entry_size;
+                if val == 0 {
+                    break;
+                }
+                let ordinal_flag = if is_pe32_plus {
+                    1u64 << 63
+                } else {
+                    1u64 << 31
+                };
+                if (val & ordinal_flag) != 0 {
+                    symbols.push(ImportSymbol::Ordinal((val & 0xFFFF) as u16));
+                } else {
+                    let ibn_rva = (val & 0x7FFF_FFFF) as u32;
+                    let ibn_off = rva_to_offset(sections, ibn_rva, header_size).ok_or_else(|| {
+                        PeError(format!("invalid import-by-name RVA 0x{ibn_rva:x}"))
+                    })?;
+                    let hint = read_u16(data, ibn_off)?;
+                    let name = read_cstr(data, ibn_off + 2)?;
+                    symbols.push(ImportSymbol::Named { hint, name });
+                }
+            }
+        }
+
+        imports.push(ImportedDll {
+            name: dll_name,
+            symbols,
+        });
+    }
+
+    Ok(imports)
+}
+
+fn parse_exports(
+    data: &[u8],
+    sections: &[SectionInfo],
+    header_size: u32,
+    dir_rva: u32,
+    dir_size: u32,
+) -> Result<Vec<ExportedSymbol>, PeError> {
+    if dir_rva == 0 || dir_size < 40 {
+        return Ok(Vec::new());
+    }
+    let Some(off) = rva_to_offset(sections, dir_rva, header_size) else {
+        return Err(PeError(format!("invalid export directory RVA 0x{dir_rva:x}")));
+    };
+
+    let ordinal_base = read_u32(data, off + 16)?;
+    let num_functions = read_u32(data, off + 20)? as usize;
+    let num_names = read_u32(data, off + 24)? as usize;
+    let addr_of_functions_rva = read_u32(data, off + 28)?;
+    let addr_of_names_rva = read_u32(data, off + 32)?;
+    let addr_of_ordinals_rva = read_u32(data, off + 36)?;
+
+    let mut exports = Vec::new();
+    let Some(funcs_off) = rva_to_offset(sections, addr_of_functions_rva, header_size) else {
+        return Ok(exports);
+    };
+
+    let mut name_map = std::collections::HashMap::<usize, String>::new();
+    if let (Some(names_off), Some(ords_off)) = (
+        rva_to_offset(sections, addr_of_names_rva, header_size),
+        rva_to_offset(sections, addr_of_ordinals_rva, header_size),
+    ) {
+        let count = num_names.min(65536);
+        for i in 0..count {
+            if names_off + i * 4 + 4 > data.len() || ords_off + i * 2 + 2 > data.len() {
+                break;
+            }
+            let n_rva = read_u32(data, names_off + i * 4)?;
+            let ord_idx = read_u16(data, ords_off + i * 2)? as usize;
+            if let Some(n_off) = rva_to_offset(sections, n_rva, header_size) {
+                if let Ok(name) = read_cstr(data, n_off) {
+                    name_map.insert(ord_idx, name);
+                }
+            }
+        }
+    }
+
+    let func_count = num_functions.min(65536);
+    for i in 0..func_count {
+        if funcs_off + i * 4 + 4 > data.len() {
+            break;
+        }
+        let rva = read_u32(data, funcs_off + i * 4)?;
+        if rva == 0 {
+            continue;
+        }
+        let ordinal = (ordinal_base.wrapping_add(i as u32) & 0xFFFF) as u16;
+        exports.push(ExportedSymbol {
+            ordinal,
+            name: name_map.remove(&i),
+            rva,
+        });
+    }
+
+    Ok(exports)
+}
+
+pub fn parse_pe(data: &[u8]) -> Result<PeReport, PeError> {
+    if data.len() < 64 {
+        return Err(PeError("file too small for DOS header".into()));
+    }
+    if &data[0..2] != b"MZ" {
+        return Err(PeError("missing MZ DOS signature".into()));
+    }
+
+    let pe_off = read_u32(data, 0x3c)? as usize;
+    let sig = data
+        .get(pe_off..pe_off + 4)
+        .ok_or_else(|| PeError("invalid e_lfanew offset".into()))?;
+    if sig != b"PE\0\0" {
+        return Err(PeError("missing PE signature".into()));
+    }
+
+    let coff_off = pe_off + 4;
+    let machine = read_u16(data, coff_off)?;
+    let num_sections = read_u16(data, coff_off + 2)? as usize;
+    let size_of_opt_header = read_u16(data, coff_off + 16)? as usize;
+    let characteristics = read_u16(data, coff_off + 18)?;
+
+    let opt_off = coff_off + 20;
+    let magic = read_u16(data, opt_off)?;
+    let is_pe32_plus = match magic {
+        PE32_MAGIC => false,
+        PE32_PLUS_MAGIC => true,
+        _ => return Err(PeError(format!("unsupported PE optional header magic 0x{magic:x}"))),
+    };
+
+    let entry_point_rva = read_u32(data, opt_off + 16)?;
+    let image_base = if is_pe32_plus {
+        read_u64(data, opt_off + 24)?
+    } else {
+        read_u32(data, opt_off + 28)? as u64
+    };
+    let size_of_headers = read_u32(data, opt_off + 60)?;
+    let subsystem = read_u16(data, opt_off + 68)?;
+
+    let (num_rva_off, dirs_off) = if is_pe32_plus {
+        (opt_off + 108, opt_off + 112)
+    } else {
+        (opt_off + 92, opt_off + 96)
+    };
+    let num_dirs = if num_rva_off + 4 <= opt_off + size_of_opt_header {
+        read_u32(data, num_rva_off)? as usize
+    } else {
+        0
+    };
+
+    let read_dir = |idx: usize| -> Result<(u32, u32), PeError> {
+        if idx >= num_dirs {
+            return Ok((0, 0));
+        }
+        let off = dirs_off + idx * 8;
+        if off + 8 > opt_off + size_of_opt_header {
+            return Ok((0, 0));
+        }
+        Ok((read_u32(data, off)?, read_u32(data, off + 4)?))
+    };
+
+    let (export_rva, export_size) = read_dir(DIR_INDEX_EXPORT)?;
+    let (import_rva, import_size) = read_dir(DIR_INDEX_IMPORT)?;
+
+    let sec_table_off = opt_off + size_of_opt_header;
+    let mut sections = Vec::with_capacity(num_sections.min(256));
+    for i in 0..num_sections.min(256) {
+        let s_off = sec_table_off + i * 40;
+        let raw_name = data
+            .get(s_off..s_off + 8)
+            .ok_or_else(|| PeError(format!("truncated section header {i}")))?;
+        let name_end = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+        let name = String::from_utf8_lossy(&raw_name[..name_end]).into_owned();
+        sections.push(SectionInfo {
+            name,
+            virtual_size: read_u32(data, s_off + 8)?,
+            virtual_address: read_u32(data, s_off + 12)?,
+            raw_data_size: read_u32(data, s_off + 16)?,
+            raw_data_offset: read_u32(data, s_off + 20)?,
+            characteristics: read_u32(data, s_off + 36)?,
+        });
+    }
+
+    let imports = parse_imports(
+        data,
+        &sections,
+        size_of_headers,
+        is_pe32_plus,
+        import_rva,
+        import_size,
+    )?;
+    let exports = parse_exports(data, &sections, size_of_headers, export_rva, export_size)?;
+
+    Ok(PeReport {
+        machine,
+        machine_name: machine_name(machine).to_owned(),
+        characteristics,
+        is_pe32_plus,
+        entry_point_rva,
+        image_base,
+        subsystem,
+        subsystem_name: subsystem_name(subsystem).to_owned(),
+        sections,
+        imports,
+        exports,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_u16(buf: &mut [u8], off: usize, v: u16) {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn build_synthetic_xbox_pe() -> Vec<u8> {
+        let mut buf = vec![0u8; 0x600];
+        buf[0..2].copy_from_slice(b"MZ");
+        put_u32(&mut buf, 0x3c, 0x80);
+
+        let pe = 0x80;
+        buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        let coff = pe + 4;
+        put_u16(&mut buf, coff, IMAGE_FILE_MACHINE_AMD64);
+        put_u16(&mut buf, coff + 2, 1);
+        put_u16(&mut buf, coff + 16, 0xF0);
+        put_u16(&mut buf, coff + 18, 0x0022);
+
+        let opt = coff + 20;
+        put_u16(&mut buf, opt, PE32_PLUS_MAGIC);
+        put_u32(&mut buf, opt + 16, 0x1000);
+        put_u64(&mut buf, opt + 24, 0x140000000);
+        put_u32(&mut buf, opt + 60, 0x200);
+        put_u16(&mut buf, opt + 68, IMAGE_SUBSYSTEM_XBOX);
+        put_u32(&mut buf, opt + 108, 16);
+        put_u32(&mut buf, opt + 112 + DIR_INDEX_IMPORT * 8, 0x2000);
+        put_u32(&mut buf, opt + 112 + DIR_INDEX_IMPORT * 8 + 4, 40);
+
+        let sec = opt + 0xF0;
+        buf[sec..sec + 6].copy_from_slice(b".idata");
+        put_u32(&mut buf, sec + 8, 0x200);
+        put_u32(&mut buf, sec + 12, 0x2000);
+        put_u32(&mut buf, sec + 16, 0x200);
+        put_u32(&mut buf, sec + 20, 0x200);
+
+        let base = 0x200;
+        put_u32(&mut buf, base, 0x2040);
+        put_u32(&mut buf, base + 12, 0x2060);
+        put_u32(&mut buf, base + 16, 0x2040);
+
+        put_u64(&mut buf, base + 0x40, 0x2080);
+        put_u64(&mut buf, base + 0x48, (1u64 << 63) | 42);
+        put_u64(&mut buf, base + 0x50, 0);
+
+        buf[base + 0x60..base + 0x60 + 12].copy_from_slice(b"kernelx.dll\0");
+        put_u16(&mut buf, base + 0x80, 7);
+        buf[base + 0x82..base + 0x82 + 17].copy_from_slice(b"XMemVirtualAlloc\0");
+
+        buf
+    }
+
+    #[test]
+    fn parses_synthetic_xbox_pe32_plus() {
+        let data = build_synthetic_xbox_pe();
+        let report = parse_pe(&data).expect("valid PE32+");
+        assert_eq!(report.machine, IMAGE_FILE_MACHINE_AMD64);
+        assert_eq!(report.machine_name, "AMD64");
+        assert!(report.is_pe32_plus);
+        assert_eq!(report.subsystem, IMAGE_SUBSYSTEM_XBOX);
+        assert_eq!(report.subsystem_name, "IMAGE_SUBSYSTEM_XBOX");
+        assert_eq!(report.imports.len(), 1);
+        assert_eq!(report.imports[0].name, "kernelx.dll");
+        assert_eq!(
+            report.imports[0].symbols,
+            vec![
+                ImportSymbol::Named {
+                    hint: 7,
+                    name: "XMemVirtualAlloc".into(),
+                },
+                ImportSymbol::Ordinal(42),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_signature() {
+        let err = parse_pe(&[0u8; 128]).unwrap_err();
+        assert!(err.0.contains("MZ"));
+    }
+}
