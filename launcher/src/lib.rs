@@ -6,4 +6,5 @@ pub mod overlay;
 pub mod proton;
 pub mod runners;
 pub mod steam;
+pub mod xodus_bridge;
 pub mod xvc;

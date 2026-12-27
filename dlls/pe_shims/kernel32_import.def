@@ -5,10 +5,15 @@ EXPORTS
     HeapAlloc
     HeapFree
     CreateDirectoryA
+    RemoveDirectoryA
     CreateFileA
     ReadFile
     WriteFile
+    DeleteFileA
     GetFileSizeEx
+    FindFirstFileA
+    FindNextFileA
+    FindClose
     CloseHandle
     GetEnvironmentVariableA
     OutputDebugStringA
@@ -22,7 +27,9 @@ EXPORTS
     DeleteCriticalSection
     CreateEventA
     SetEvent
+    ResetEvent
     WaitForSingleObject
+    WaitForMultipleObjects
     CreateThread
     GetLastError
     SetLastError

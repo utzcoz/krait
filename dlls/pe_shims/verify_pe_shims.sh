@@ -6,7 +6,7 @@ INSPECT_BIN="$1"
 PE_DIR="$2"
 
 for spec in \
-    "xgameruntime.dll:XGameRuntimeInitialize:XUserAddAsync:XGameSaveInitializeProvider:XStoreQueryGameLicenseAsync" \
+    "xgameruntime.dll:XGameRuntimeInitialize:XTaskQueueCreateComposite:XTaskQueueRegisterWaiter:XAsyncRun:XAsyncGetResult:XUserAddAsync:XGameSaveInitializeProvider:XGameSaveDeleteContainer:XGameSaveGetContainerInfo:XGameSaveEnumerateContainerInfoByName:XGameSaveEnumerateBlobInfoByName:XStoreQueryGameLicenseAsync:InitializeApiImplEx2:QueryApiImpl:UninitializeApiImpl:XErrorReport" \
     "etwplus.dll:EtwEventRegister:EtwEventWrite:EtwEventUnregister" \
     "pixevt.dll:PIXBeginEvent:PIXEndEvent:PIXSetMarker"; do
     IFS=':' read -r dll_name syms <<< "$spec"

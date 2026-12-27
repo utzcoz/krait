@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityInfo {
     pub name: String,
@@ -134,9 +137,48 @@ pub fn parse_microsoft_game_config(xml: &str) -> GameManifest {
     }
 }
 
+/// Locates `MicrosoftGame.config` inside `dir`, matching case-insensitively on Linux filesystems.
+pub fn find_game_config(dir: &Path) -> Option<PathBuf> {
+    let canonical = dir.join("MicrosoftGame.config");
+    if canonical.is_file() {
+        return Some(canonical);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("MicrosoftGame.config"))
+        })
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn finds_microsoft_game_config_case_insensitively() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "krait-manifest-case-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("MicrosoftGame.Config");
+        fs::write(&cfg, "<Game></Game>").unwrap();
+        assert_eq!(find_game_config(&dir).as_deref(), Some(cfg.as_path()));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_smart_delivery_manifest() {

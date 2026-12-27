@@ -502,12 +502,9 @@ fn collect_pe_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_dir() {
+        if !ft.is_symlink() && ft.is_dir() {
             collect_pe_files(&path, out);
-        } else if ft.is_file()
+        } else if path.is_file()
             && path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -523,14 +520,9 @@ pub fn audit_game_dir(root: &Path) -> Result<GameAuditReport, String> {
         return Err(format!("game directory does not exist: {}", root.display()));
     }
 
-    let manifest_path = root.join("MicrosoftGame.config");
-    let manifest = if manifest_path.is_file() {
-        fs::read_to_string(&manifest_path)
-            .ok()
-            .map(|xml| parse_microsoft_game_config(&xml))
-    } else {
-        None
-    };
+    let manifest = crate::manifest::find_game_config(root)
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|xml| parse_microsoft_game_config(&xml));
 
     let mut pe_paths = Vec::new();
     collect_pe_files(root, &mut pe_paths);

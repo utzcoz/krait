@@ -82,6 +82,18 @@ bash scripts/check_hygiene.sh
   - CMake/CTest on both host Vulkan and headless Mesa `lavapipe` (`VK_ICD_FILENAMES` and `VK_DRIVER_FILES`)
 - When local compiler or formatter versions differ from Ubuntu CI (`ubuntu-latest`), run a clean `ubuntu:24.04` Docker verification mirroring `.github/workflows/ci.yml` before pushing.
 
+## Game Rendering Verification Policy (Mandatory)
+
+- Whenever a change affects runtime launch, PE shims, graphics/Vulkan/D3D12 translation, or real-title bringup, verification must not stop at process exit codes or unit tests alone.
+- Launch an available unpacked title through `krait-run` and confirm the process stays alive past graphics, swapchain, and audio initialization with zero unhandled exceptions or missing GDK/Win32 exports.
+- Confirm the title creates a visible window and renders valid, non-blank, non-corrupted frames by capturing a live screenshot to a temporary path outside the repository (for example, `spectacle` on Wayland or `import`/`xwd` on X11/XWayland) and visually inspecting the captured image to confirm real game UI and graphics are rendered.
+- Confirm ephemeral RAM overlays (`$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*`) are removed after exit, and never commit captured screenshots, runtime logs, or game assets into the repository.
+
+## Library Coverage Policy (Mandatory)
+
+- Whenever auditing or title bringup identifies a game runtime library (such as `xgameruntime.dll`, `XCurl.dll`, `libHttpClient.GDK.dll`, `GameInput`, `dstorage`, `XAudio2`, `etwplus.dll`, or `pixevt.dll`), implement high or full API coverage of that library's documented surface (all COM classes, interface versions, C exports, async/wait semantics, and struct ABI layouts) first, rather than patching only individual calls hit by a single title.
+- Validate full export tables, ABI layouts, and edge cases with automated tests before relying on the library for title bringup.
+
 ## Commit Discipline
 
 - Commit one clean, self-contained unit of work per completed phase.

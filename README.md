@@ -48,9 +48,9 @@ Krait operates strictly within clean-room boundaries: it contains **zero** Micro
 - **Console Audio (`dlls/xaudio2_x/`):** `XAudio2` mastering/submix/source voice mixing with FFmpeg `AV_CODEC_ID_XMA2` (`0x0166`), `libopus` Xbox Opus (`0x704F`), sample-accurate `PlayBegin`/`PlayLength`/`LoopBegin`/`LoopLength`/`LoopCount` windowing, and 5.1/7.1 spatial downmix to stereo.
 
 ### Xbox Services, Input & Linux Runner UX
-- **Shared GDK Stack:** Offline-first `dlls/xgameruntime/` (`XUser`, `XGameSave`, `XStore`, `XTaskQueue`, `XNetworking`), freestanding cross-compiled Wine/Proton PE32+ overrides in `dlls/pe_shims/` (`xgameruntime.dll`, `etwplus.dll`, `pixevt.dll`), OpenSSL-backed `dlls/xcurl/`, and `dlls/gameinput_x/` (gamepad state, rumble, impulse triggers, hot-plug callbacks, evdev enumeration).
-- **Launcher & Prefix Isolation (`launcher/`):** Parses `MicrosoftGame.config`, isolates writes via `fuse-overlayfs` or symlink overlays (`G:\`, `T:\`, `D:\`), inspects `.xvd`/`.msixvc` headers, and generates drop-in **Steam** (`Proton-Krait`), **Heroic**, and **Lutris** runners with `--gamescope`, `--hdr`, and `--mangohud` presets.
-- **Static Inspection (`tools/krait-inspect/`):** Pure-Rust PE32/PE32+ analyzer, `MicrosoftGame.config` parser, JSON export diffing, and C++20 tracing stub generator.
+- **Shared GDK Stack:** Offline-first `dlls/xgameruntime/` (`XUser`, `XGameSave`, `XStore`, `XTaskQueue`, `XNetworking`), freestanding cross-compiled Wine/Proton PE32+ overrides in `dlls/pe_shims/` (`xgameruntime.dll`, `etwplus.dll`, `pixevt.dll`) with all 6 GDK bootstrap exports (`InitializeApiImpl*`, `UninitializeApiImpl`, `QueryApiImpl`, `XErrorReport`), all 22 documented `QueryApiImpl` COM classes (+ `IXGameSaveImpl4`), multi-threaded `XTaskQueue` workers/waiters with non-recursive `Immediate` trampoline dispatch, real event-backed `XAsync`, and filesystem-backed `XGameSave`, plus OpenSSL-backed `dlls/xcurl/` and `dlls/gameinput_x/` (gamepad state, rumble, impulse triggers, hot-plug callbacks, evdev enumeration).
+- **Launcher & Prefix Isolation (`launcher/`):** Parses `MicrosoftGame.config` (case-insensitively on Linux), isolates writes via `fuse-overlayfs` or symlink overlays (`G:\`, `T:\`, `D:\`), transparently bridges Xodus-encrypted MSIXVC executables through RAM-only ephemeral overlays (`$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*`, cleaned up on exit), stages PE32+ shims into both the game directory and Proton/Wine `system32`, inspects `.xvd`/`.msixvc` headers, audits unpacked directories (`krait-run audit`), and generates drop-in **Steam** (`Proton-Krait`), **Heroic**, and **Lutris** runners with `--gamescope`, `--hdr`, and `--mangohud` presets.
+- **Static Inspection (`tools/krait-inspect/`):** Pure-Rust PE32/PE32+ analyzer, case-insensitive `MicrosoftGame.config` parser, recursive directory export auditor (`--audit`), JSON export diffing, and C++20 tracing stub generator.
 
 ## Architecture
 
@@ -124,8 +124,12 @@ git config core.hooksPath .githooks
 # Launch an unpacked GameCore title directory or PE32+ executable
 ./target/debug/krait-run /path/to/unpacked-title --profile=series-x --offline
 
-# Launch an Xbox PC GDK title through Proton (auto-detects Proton - Experimental and stages PE32+ shims)
-./target/debug/krait-run /path/to/unpacked-title --runtime=proton --proton-log --offline
+# Launch an Xbox PC GDK title through Proton (auto-detects Proton - Experimental, bridges encrypted MSIXVC executables in RAM, and stages PE32+ shims into game dir + system32)
+./target/debug/krait-run /path/to/unpacked-title --runtime=proton --market US --proton-log --offline
+
+# Recursively audit an unpacked title directory (supports encrypted MSIXVC titles via Xodus RAM bridge)
+./target/debug/krait-run audit /path/to/unpacked-title --market US
+./target/debug/krait-run audit /path/to/unpacked-title --json
 
 # Ahead-of-time shader pre-translation into the persistent SHA-256 disk cache
 ./target/debug/krait-run bake /path/to/unpacked-title --backend=spirv
@@ -194,8 +198,10 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `KRAIT_STATS_FILE` | `/path/to/stats.json` or `.csv` | Export runtime statistics snapshot |
 | `KRAIT_DSTORAGE_MAX_INFLIGHT_MB` | `256` (default) | In-flight memory cap for Velocity I/O scheduling |
 | `KRAIT_OFFLINE` | `1` (default) / `0` | Control offline-first `xgameruntime` profile mode |
+| `KRAIT_TITLE_ID` | *(optional)* | Title ID propagated from `MicrosoftGame.config` |
 | `KRAIT_STORE_ID` | *(optional)* | Store product ID propagated from `MicrosoftGame.config` |
 | `KRAIT_MSA_APP_ID` | *(optional)* | Microsoft account app ID propagated from `MicrosoftGame.config` |
+| `KRAIT_GDK_TRACE` | `0` (default) / `1` | Enable verbose `OutputDebugStringA` tracing inside the PE32+ `xgameruntime.dll` shim |
 | `KRAIT_XODUS_TOKEN` | *(optional)* | Online session token supplied by `xodus` when running with `--online` |
 | `KRAIT_XODUS_BIN` | *(optional)* | Explicit path to `xodus-cli` (otherwise searches `PATH`, `~/.local/bin/xodus-cli`, and `third_party/xodus/target/`) |
 | `KRAIT_ALLOW_XODUS_LOG` | `0` (default) / `1` | Preserve `XODUS_LOG` when invoking `xodus-cli` (stripped by default to avoid leaking tokens in trace logs) |

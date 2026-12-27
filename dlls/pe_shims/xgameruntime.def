@@ -4,19 +4,29 @@ EXPORTS
     XGameRuntimeInitialize
     XGameRuntimeUninitialize
     XTaskQueueCreate
+    XTaskQueueCreateComposite
+    XTaskQueueGetPort
     XTaskQueueDuplicateHandle
     XTaskQueueCloseHandle
     XTaskQueueSubmitCallback
     XTaskQueueSubmitDelayedCallback
     XTaskQueueDispatch
     XTaskQueueTerminate
+    XTaskQueueRegisterWaiter
+    XTaskQueueUnregisterWaiter
+    XTaskQueueRegisterMonitor
+    XTaskQueueUnregisterMonitor
     XTaskQueueGetCurrentProcessTaskQueue
     XTaskQueueSetCurrentProcessTaskQueue
     XAsyncGetStatus
     XAsyncGetResultSize
+    XAsyncCancel
+    XAsyncRun
     XAsyncBegin
+    XAsyncBeginAlloc
     XAsyncComplete
     XAsyncSchedule
+    XAsyncGetResult
     XUserAddAsync
     XUserAddResult
     XUserDuplicateHandle
@@ -56,8 +66,14 @@ EXPORTS
     XGameSaveGetRemainingQuota
     XGameSaveGetRemainingQuotaAsync
     XGameSaveGetRemainingQuotaResult
+    XGameSaveDeleteContainer
+    XGameSaveDeleteContainerAsync
+    XGameSaveDeleteContainerResult
+    XGameSaveGetContainerInfo
     XGameSaveEnumerateContainerInfo
+    XGameSaveEnumerateContainerInfoByName
     XGameSaveEnumerateBlobInfo
+    XGameSaveEnumerateBlobInfoByName
     XStoreCreateContext
     XStoreCloseContext
     XStoreQueryGameLicenseAsync
@@ -77,3 +93,9 @@ EXPORTS
     XSystemIsRemoteConnectEnabled
     XLaunchGetLaunchUri
     XGameGetXboxTitleId
+    InitializeApiImpl
+    InitializeApiImplEx
+    InitializeApiImplEx2
+    UninitializeApiImpl
+    QueryApiImpl
+    XErrorReport

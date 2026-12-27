@@ -342,16 +342,15 @@ fn print_diff_matrix(report: &PeReport, matrix_path: &Path) -> Result<(), String
 
 fn resolve_target(path: &Path) -> Result<(PathBuf, Option<GameManifest>), String> {
     if path.is_file() {
-        let sibling_manifest = path.parent().map(|p| p.join("MicrosoftGame.config"));
-        let manifest = sibling_manifest
-            .filter(|p| p.is_file())
+        let manifest = path
+            .parent()
+            .and_then(krait_inspect::manifest::find_game_config)
             .and_then(|p| fs::read_to_string(p).ok())
             .map(|xml| parse_microsoft_game_config(&xml));
         return Ok((path.to_path_buf(), manifest));
     }
     if path.is_dir() {
-        let manifest_path = path.join("MicrosoftGame.config");
-        if manifest_path.is_file() {
+        if let Some(manifest_path) = krait_inspect::manifest::find_game_config(path) {
             let xml = fs::read_to_string(&manifest_path)
                 .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
             let manifest = parse_microsoft_game_config(&xml);

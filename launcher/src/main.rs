@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use krait_inspect::manifest::parse_microsoft_game_config;
+use krait_inspect::manifest::{find_game_config, parse_microsoft_game_config};
 use krait_run::config::{
     default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily,
 };
@@ -18,6 +18,10 @@ use krait_run::proton::{
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
+use krait_run::xodus_bridge::{
+    decode_bridge_argv, exec_via_xodus_bridge, is_encrypted_xodus_exe, parse_wine_dll_file_map,
+    EphemeralRamOverlay, BRIDGE_ACTIVE_ENV, BRIDGE_ARGV_ENV,
+};
 use krait_run::xvc::{format_xvc_report, inspect_xvc_file};
 use std::env;
 use std::fs;
@@ -25,7 +29,122 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--no-pe-shims] [--start-xodus-service] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--no-pe-shims] [--start-xodus-service] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+}
+
+fn find_inspect_bin() -> Option<PathBuf> {
+    if let Ok(env_bin) = env::var("KRAIT_INSPECT_BIN") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(self_exe) = env::current_exe() {
+        if let Some(dir) = self_exe.parent() {
+            let sibling = dir.join("krait-inspect");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let dev_candidate = PathBuf::from("target/debug/krait-inspect");
+    if dev_candidate.is_file() {
+        return Some(dev_candidate);
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let cand = dir.join("krait-inspect");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn handle_audit(args: &[String], full_args: &[String]) -> Result<i32, String> {
+    let mut game_dir: Option<PathBuf> = None;
+    let mut market: Option<String> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--market" {
+            i += 1;
+            market = Some(args.get(i).ok_or("--market requires a value")?.clone());
+        } else if let Some(v) = a.strip_prefix("--market=") {
+            market = Some(v.to_owned());
+        } else if a == "--json" {
+            json = true;
+        } else if a.starts_with('-') {
+            return Err(format!("unknown flag for audit: {a}"));
+        } else if game_dir.is_none() {
+            game_dir = Some(PathBuf::from(a));
+        } else {
+            return Err(format!("unexpected extra argument for audit: {a}"));
+        }
+        i += 1;
+    }
+
+    let gdir = game_dir.ok_or("audit requires a game directory path")?;
+    if !gdir.is_dir() {
+        return Err(format!(
+            "audit game directory does not exist: {}",
+            gdir.display()
+        ));
+    }
+
+    let (title_id, exe_name) = if let Some(cfg_path) = find_game_config(&gdir) {
+        let xml = fs::read_to_string(cfg_path).unwrap_or_default();
+        let manifest = parse_microsoft_game_config(&xml);
+        let tid = manifest
+            .title_id
+            .clone()
+            .unwrap_or_else(|| "00000000".to_owned());
+        let exe = select_executable(&manifest, None).map(|e| e.name.clone());
+        (tid, exe)
+    } else {
+        ("00000000".to_owned(), None)
+    };
+
+    let needs_bridge = exe_name
+        .as_deref()
+        .is_some_and(|name| is_encrypted_xodus_exe(&gdir, &gdir.join(name)));
+    let _ram_overlay = if needs_bridge {
+        let Ok(raw_map) = env::var("WINE_DLL_FILE_MAP") else {
+            return exec_via_xodus_bridge(&gdir, market.as_deref(), full_args);
+        };
+        let mapped = parse_wine_dll_file_map(&raw_map, &gdir);
+        if mapped.is_empty() {
+            return Err(
+                "xodus-cli bridge provided no matching WINE_DLL_FILE_MAP entries".to_owned(),
+            );
+        }
+        Some(
+            EphemeralRamOverlay::create(&gdir, &title_id, mapped)
+                .map_err(|e| format!("failed to create ephemeral RAM overlay: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let effective_dir = _ram_overlay.as_ref().map_or(gdir.as_path(), |o| o.path());
+    let inspect_bin = find_inspect_bin()
+        .ok_or("krait-inspect binary not found (build workspace or set KRAIT_INSPECT_BIN)")?;
+    let mut cmd = Command::new(inspect_bin);
+    cmd.arg(effective_dir)
+        .arg("--audit")
+        .env_remove("WINE_DLL_FILE_MAP")
+        .env_remove(BRIDGE_ACTIVE_ENV)
+        .env_remove(BRIDGE_ARGV_ENV);
+    if json {
+        cmd.arg("--json");
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run krait-inspect: {e}"))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 fn is_steam_verb(arg: &str) -> bool {
@@ -114,8 +233,8 @@ fn handle_bake(args: &[String]) -> Result<i32, String> {
             gdir.display()
         ));
     }
-    let tid = if gdir.join("MicrosoftGame.config").is_file() {
-        let xml = fs::read_to_string(gdir.join("MicrosoftGame.config")).unwrap_or_default();
+    let tid = if let Some(cfg_path) = find_game_config(&gdir) {
+        let xml = fs::read_to_string(cfg_path).unwrap_or_default();
         parse_microsoft_game_config(&xml)
             .title_id
             .unwrap_or_else(|| "00000000".to_owned())
@@ -272,10 +391,22 @@ fn second_positional_arg(args: &[String]) -> Option<&str> {
 }
 
 fn run() -> Result<i32, String> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<String> = if env::var(BRIDGE_ACTIVE_ENV).ok().as_deref() == Some("1")
+        && env::var("WINE_DLL_FILE_MAP").is_ok()
+    {
+        let raw = env::var(BRIDGE_ARGV_ENV)
+            .map_err(|_| "bridge active without KRAIT_XODUS_BRIDGE_ARGV".to_owned())?;
+        decode_bridge_argv(&raw)?
+    } else {
+        env::args().skip(1).collect()
+    };
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{}", usage());
         return Ok(0);
+    }
+
+    if args[0] == "audit" {
+        return handle_audit(&args[1..], &args);
     }
 
     if args[0] == "install-steam-tool" {
@@ -420,6 +551,7 @@ fn run() -> Result<i32, String> {
     let mut profile = HardwareProfile::SeriesX;
     let mut runtime = RuntimeBackend::Native;
     let mut host_bin: Option<PathBuf> = None;
+    let mut market: Option<String> = None;
     let mut proton_dir: Option<PathBuf> = None;
     let mut pe_shims_dir: Option<PathBuf> = None;
     let mut proton_log = false;
@@ -458,6 +590,11 @@ fn run() -> Result<i32, String> {
             ));
         } else if let Some(val) = arg.strip_prefix("--host-bin=") {
             host_bin = Some(PathBuf::from(val));
+        } else if arg == "--market" {
+            i += 1;
+            market = Some(args.get(i).ok_or("--market requires a value")?.clone());
+        } else if let Some(val) = arg.strip_prefix("--market=") {
+            market = Some(val.to_owned());
         } else if arg == "--proton-dir" {
             i += 1;
             proton_dir = Some(PathBuf::from(
@@ -505,13 +642,8 @@ fn run() -> Result<i32, String> {
 
     let input_path = input.ok_or_else(|| usage().to_owned())?;
     let (source_dir, exe_name, title_id, store_id, msa_app_id) = if input_path.is_dir() {
-        let manifest_path = input_path.join("MicrosoftGame.config");
-        if !manifest_path.is_file() {
-            return Err(format!(
-                "MicrosoftGame.config not found in {}",
-                input_path.display()
-            ));
-        }
+        let manifest_path = find_game_config(&input_path)
+            .ok_or_else(|| format!("MicrosoftGame.config not found in {}", input_path.display()))?;
         let xml = fs::read_to_string(&manifest_path)
             .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
         let manifest = parse_microsoft_game_config(&xml);
@@ -535,12 +667,10 @@ fn run() -> Result<i32, String> {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .ok_or("invalid executable path")?;
-        let manifest = if parent.join("MicrosoftGame.config").is_file() {
-            let xml = fs::read_to_string(parent.join("MicrosoftGame.config")).unwrap_or_default();
-            Some(parse_microsoft_game_config(&xml))
-        } else {
-            None
-        };
+        let manifest = find_game_config(&parent).map(|cfg_path| {
+            let xml = fs::read_to_string(cfg_path).unwrap_or_default();
+            parse_microsoft_game_config(&xml)
+        });
         let tid = manifest
             .as_ref()
             .and_then(|m| m.title_id.clone())
@@ -555,14 +685,39 @@ fn run() -> Result<i32, String> {
         ));
     };
 
+    let needs_bridge = is_encrypted_xodus_exe(&source_dir, &source_dir.join(&exe_name));
+    let _ram_overlay = if needs_bridge {
+        let Ok(raw_map) = env::var("WINE_DLL_FILE_MAP") else {
+            return exec_via_xodus_bridge(&source_dir, market.as_deref(), &args);
+        };
+        let mapped = parse_wine_dll_file_map(&raw_map, &source_dir);
+        if mapped.is_empty() {
+            return Err(
+                "xodus-cli bridge provided no matching WINE_DLL_FILE_MAP entries".to_owned(),
+            );
+        }
+        Some(
+            EphemeralRamOverlay::create(&source_dir, &title_id, mapped)
+                .map_err(|e| format!("failed to create ephemeral RAM overlay: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let overlay_source_dir = _ram_overlay
+        .as_ref()
+        .map_or(source_dir.as_path(), |o| o.path());
     let layout = prepare_prefix_with_options(
         &data_dir,
         &title_id,
-        &source_dir,
+        overlay_source_dir,
         overlay_mode,
         unsafe_rw_game_dir,
     )
     .map_err(|e| format!("failed to prepare prefix: {e}"))?;
+    let effective_game_dir = _ram_overlay
+        .as_ref()
+        .map_or(layout.game_drive_dir.as_path(), |o| o.path());
     let profile_dir = ensure_default_profile(&data_dir)
         .map_err(|e| format!("failed to initialize profile directory: {e}"))?;
     let xodus_token = if !offline {
@@ -570,7 +725,7 @@ fn run() -> Result<i32, String> {
     } else {
         None
     };
-    let exe_path = layout.game_drive_dir.join(&exe_name);
+    let exe_path = effective_game_dir.join(&exe_name);
     if !exe_path.exists() {
         cleanup_fuse_mount(&layout);
         return Err(format!(
@@ -579,14 +734,21 @@ fn run() -> Result<i32, String> {
         ));
     }
 
+    let resolved_shims_dir =
+        if matches!(runtime, RuntimeBackend::Wine | RuntimeBackend::Proton) && !no_pe_shims {
+            find_pe_shims_dir(pe_shims_dir.as_deref())
+        } else {
+            None
+        };
+
     let import_report = layout.log_dir.join("unimplemented_imports.json");
     let mut staged_stems = Vec::new();
-    if matches!(runtime, RuntimeBackend::Wine | RuntimeBackend::Proton) && !no_pe_shims {
-        if overlay_mode == OverlayMode::None {
-            eprintln!("note: skipping PE shim staging because overlay=none");
-        } else if let Some(sdir) = find_pe_shims_dir(pe_shims_dir.as_deref()) {
-            let shim_dst = exe_path.parent().unwrap_or(&layout.game_drive_dir);
-            match stage_pe_shims(&sdir, shim_dst) {
+    if let Some(ref sdir) = resolved_shims_dir {
+        if _ram_overlay.is_none() && overlay_mode == OverlayMode::None {
+            eprintln!("note: skipping game-dir PE shim staging because overlay=none");
+        } else {
+            let shim_dst = exe_path.parent().unwrap_or(effective_game_dir);
+            match stage_pe_shims(sdir, shim_dst) {
                 Ok(stems) => staged_stems = stems,
                 Err(e) => eprintln!("warning: failed to stage PE shims: {e}"),
             }
@@ -633,17 +795,37 @@ fn run() -> Result<i32, String> {
             })?
         }
         RuntimeBackend::Wine => {
+            if let Some(ref sdir) = resolved_shims_dir {
+                let sys32 = layout.prefix_dir.join("drive_c/windows/system32");
+                if let Ok(stems) = stage_pe_shims(sdir, &sys32) {
+                    staged_stems.extend(stems);
+                    staged_stems.sort();
+                    staged_stems.dedup();
+                }
+            }
+            let wine_overrides = if staged_stems.is_empty() {
+                dll_overrides.clone()
+            } else {
+                Some(merge_winedlloverrides(
+                    env::var("WINEDLLOVERRIDES").ok().as_deref(),
+                    &staged_stems,
+                ))
+            };
             let mut cmd = Command::new("wine");
             cmd.arg(&exe_path)
-                .current_dir(&layout.game_drive_dir)
+                .current_dir(effective_game_dir)
                 .env("WINEPREFIX", &layout.prefix_dir)
                 .env("KRAIT_PROFILE", profile.as_env())
-                .env("KRAIT_GAME_DIR", &layout.game_drive_dir)
+                .env("KRAIT_TITLE_ID", &title_id)
+                .env("KRAIT_GAME_DIR", effective_game_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
                 .env("KRAIT_TEMP_DIR", &layout.temp_dir)
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
-                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" });
-            if let Some(ref ov) = dll_overrides {
+                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
+                .env_remove("WINE_DLL_FILE_MAP")
+                .env_remove(BRIDGE_ACTIVE_ENV)
+                .env_remove(BRIDGE_ARGV_ENV);
+            if let Some(ref ov) = wine_overrides {
                 cmd.env("WINEDLLOVERRIDES", ov);
             }
             if let Some(ref sid) = store_id {
@@ -667,6 +849,42 @@ fn run() -> Result<i32, String> {
             })?;
             let proton_bin = pdir.join("proton");
             let steam_dir = find_steam_client_dir();
+
+            if let Some(ref sdir) = resolved_shims_dir {
+                let sys32 = layout.prefix_dir.join("pfx/drive_c/windows/system32");
+                if !sys32.is_dir() {
+                    let _ = Command::new(&proton_bin)
+                        .args(["run", "cmd.exe", "/c", "exit", "0"])
+                        .env("STEAM_COMPAT_DATA_PATH", &layout.prefix_dir)
+                        .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_dir)
+                        .env("STEAM_COMPAT_APP_ID", "0")
+                        .env_remove("WINE_DLL_FILE_MAP")
+                        .env_remove(BRIDGE_ACTIVE_ENV)
+                        .env_remove(BRIDGE_ARGV_ENV)
+                        .status();
+                }
+                match stage_pe_shims(sdir, &sys32) {
+                    Ok(stems) => {
+                        staged_stems.extend(stems);
+                        staged_stems.sort();
+                        staged_stems.dedup();
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: failed to stage PE shims into {}: {e}",
+                            sys32.display()
+                        );
+                    }
+                }
+            }
+            let proton_overrides = if staged_stems.is_empty() {
+                dll_overrides.clone()
+            } else {
+                Some(merge_winedlloverrides(
+                    env::var("WINEDLLOVERRIDES").ok().as_deref(),
+                    &staged_stems,
+                ))
+            };
 
             let mut xodus_svc = if start_xodus_service {
                 if let Some(svc_bin) = find_xodus_service_binary() {
@@ -694,17 +912,21 @@ fn run() -> Result<i32, String> {
             let mut cmd = Command::new(&proton_bin);
             cmd.arg("run")
                 .arg(&exe_path)
-                .current_dir(&layout.game_drive_dir)
+                .current_dir(effective_game_dir)
                 .env("STEAM_COMPAT_DATA_PATH", &layout.prefix_dir)
                 .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_dir)
                 .env("STEAM_COMPAT_APP_ID", "0")
                 .env("KRAIT_PROFILE", profile.as_env())
-                .env("KRAIT_GAME_DIR", &layout.game_drive_dir)
+                .env("KRAIT_TITLE_ID", &title_id)
+                .env("KRAIT_GAME_DIR", effective_game_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
                 .env("KRAIT_TEMP_DIR", &layout.temp_dir)
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
-                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" });
-            if let Some(ref ov) = dll_overrides {
+                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
+                .env_remove("WINE_DLL_FILE_MAP")
+                .env_remove(BRIDGE_ACTIVE_ENV)
+                .env_remove(BRIDGE_ARGV_ENV);
+            if let Some(ref ov) = proton_overrides {
                 cmd.env("WINEDLLOVERRIDES", ov);
             }
             if proton_log {
