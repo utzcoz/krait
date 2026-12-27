@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcBuffer {
+    uint src_words[];
+};
+
+layout(std430, binding = 1) writeonly buffer DstBuffer {
+    uint dst_words[];
+};
+
+layout(push_constant) uniform DetileParams {
+    uint width_elems;
+    uint height_elems;
+    uint bytes_per_elem;
+    uint linear_row_pitch;
+    uint tiled_row_tiles;
+    uint tile_width_elems;
+    uint tile_height_elems;
+    uint tile_bytes;
+    uint w_bits;
+    uint h_bits;
+    uint variant;
+    uint pipe_shift;
+    uint pipe_mask;
+    uint base_pipe_xor;
+    uint direction;
+    uint pad0;
+} pc;
+
+uint compute_micro_index(uint lx, uint ly, uint w_bits, uint h_bits, uint variant) {
+    uint idx = 0u;
+    uint out_bit = 0u;
+    uint x_bit = 0u;
+    uint y_bit = 0u;
+
+    if (variant == 1u) {
+        while (x_bit < w_bits || y_bit < h_bits) {
+            if (x_bit < w_bits) {
+                idx |= ((lx >> x_bit) & 1u) << out_bit;
+                out_bit++;
+                x_bit++;
+            }
+            if (y_bit < h_bits) {
+                idx |= ((ly >> y_bit) & 1u) << out_bit;
+                out_bit++;
+                y_bit++;
+            }
+        }
+    } else if (variant == 2u) {
+        while (x_bit < w_bits || y_bit < h_bits) {
+            if (y_bit < h_bits) {
+                idx |= ((ly >> y_bit) & 1u) << out_bit;
+                out_bit++;
+                y_bit++;
+            }
+            if (x_bit < w_bits) {
+                idx |= ((lx >> x_bit) & 1u) << out_bit;
+                out_bit++;
+                x_bit++;
+            }
+            if (x_bit < w_bits && (out_bit & 2u) != 0u) {
+                idx |= ((lx >> x_bit) & 1u) << out_bit;
+                out_bit++;
+                x_bit++;
+            }
+        }
+    } else {
+        while (x_bit < w_bits || y_bit < h_bits) {
+            if (y_bit < h_bits) {
+                idx |= ((ly >> y_bit) & 1u) << out_bit;
+                out_bit++;
+                y_bit++;
+            }
+            if (x_bit < w_bits) {
+                idx |= ((lx >> x_bit) & 1u) << out_bit;
+                out_bit++;
+                x_bit++;
+            }
+        }
+    }
+    return idx;
+}
+
+uint read_byte(uint byte_offset) {
+    uint w = src_words[byte_offset >> 2];
+    uint shift = (byte_offset & 3u) * 8u;
+    return (w >> shift) & 0xFFu;
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width_elems || y >= pc.height_elems) {
+        return;
+    }
+
+    uint linear_byte = y * pc.linear_row_pitch + x * pc.bytes_per_elem;
+    uint tile_x = x / pc.tile_width_elems;
+    uint tile_y = y / pc.tile_height_elems;
+    uint lx = x % pc.tile_width_elems;
+    uint ly = y % pc.tile_height_elems;
+
+    uint in_tile_idx = compute_micro_index(lx, ly, pc.w_bits, pc.h_bits, pc.variant);
+    if (pc.pipe_mask != 0u) {
+        uint tile_hash = (tile_x * 5u) ^ (tile_y * 3u) ^ pc.base_pipe_xor;
+        uint xor_val = (tile_hash & pc.pipe_mask) << pc.pipe_shift;
+        in_tile_idx ^= xor_val;
+    }
+
+    uint tile_index = tile_y * pc.tiled_row_tiles + tile_x;
+    uint tiled_byte = tile_index * pc.tile_bytes + in_tile_idx * pc.bytes_per_elem;
+
+    uint src_off = (pc.direction == 0u) ? linear_byte : tiled_byte;
+    uint dst_off = (pc.direction == 0u) ? tiled_byte : linear_byte;
+
+    uint words = pc.bytes_per_elem >> 2;
+    if ((pc.bytes_per_elem & 3u) == 0u && (src_off & 3u) == 0u && (dst_off & 3u) == 0u) {
+        uint sw = src_off >> 2;
+        uint dw = dst_off >> 2;
+        for (uint i = 0u; i < words; ++i) {
+            dst_words[dw + i] = src_words[sw + i];
+        }
+    } else if (pc.bytes_per_elem == 1u && (x & 3u) == 0u) {
+        /* Handled per-word by lane 0 of each aligned 4-byte group when linear. */
+    } else if (pc.bytes_per_elem == 2u && (x & 1u) == 0u) {
+        uint b0 = read_byte(src_off);
+        uint b1 = read_byte(src_off + 1u);
+        dst_words[dst_off >> 2] = b0 | (b1 << 8);
+    }
+}

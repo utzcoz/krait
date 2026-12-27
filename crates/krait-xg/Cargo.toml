@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "krait-xg"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+krait-abi = { path = "../krait-abi" }
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }

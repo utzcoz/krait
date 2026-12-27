@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#![allow(non_snake_case, clippy::missing_safety_doc)]
+
+pub mod addrlib;
+pub mod detiler;
+
+pub use addrlib::*;
+pub use detiler::XgGpuDetiler;
+
+use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NOT_SUPPORTED, KRAIT_STATUS_SUCCESS};
+use std::ffi::c_void;
+
+pub type KraitXgComputerHandle = *mut c_void;
+
+struct XgTextureComputer {
+    desc: KraitXgTexture2DDesc,
+    layout: KraitXgTextureLayout,
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGGetFormatInfo(format: u32, out_info: *mut KraitXgFormatInfo) -> i32 {
+    if out_info.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    match AddrLibGfx10::query_format_info(format) {
+        Some(info) => {
+            *out_info = info;
+            KRAIT_STATUS_SUCCESS
+        }
+        None => KRAIT_STATUS_NOT_SUPPORTED,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGCreateTexture2DComputer(
+    desc: *const KraitXgTexture2DDesc,
+    device_type: u32,
+    out_computer: *mut KraitXgComputerHandle,
+) -> i32 {
+    if desc.is_null() || out_computer.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let desc_val = *desc;
+    let Some(layout) = AddrLibGfx10::compute_surface_layout(&desc_val, device_type) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let computer = Box::new(XgTextureComputer {
+        desc: desc_val,
+        layout,
+    });
+    *out_computer = Box::into_raw(computer).cast();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGReleaseTextureComputer(computer: KraitXgComputerHandle) {
+    if !computer.is_null() {
+        drop(Box::from_raw(computer.cast::<XgTextureComputer>()));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGSuggestSwizzleMode(
+    format: u32,
+    bind_flags: u32,
+    sample_count: u32,
+) -> u32 {
+    if sample_count > 1 {
+        return KRAIT_XG_SWIZZLE_64KB_R_X;
+    }
+    if (bind_flags & KRAIT_XG_BIND_DISPLAY) != 0 {
+        return KRAIT_XG_SWIZZLE_64KB_D_X;
+    }
+    if (bind_flags & (KRAIT_XG_BIND_RENDER_TARGET | KRAIT_XG_BIND_DEPTH_STENCIL)) != 0 {
+        return KRAIT_XG_SWIZZLE_64KB_R_X;
+    }
+    if let Some(info) = AddrLibGfx10::query_format_info(format) {
+        if info.is_block_compressed != 0 {
+            return KRAIT_XG_SWIZZLE_64KB_S_X;
+        }
+    }
+    KRAIT_XG_SWIZZLE_64KB_R_X
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGComputeTexture2DLayout(
+    computer: KraitXgComputerHandle,
+    out_layout: *mut KraitXgTextureLayout,
+) -> i32 {
+    if computer.is_null() || out_layout.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let c = &*computer.cast::<XgTextureComputer>();
+    *out_layout = c.layout;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGCopyTexture2DLinearToTiled(
+    computer: KraitXgComputerHandle,
+    mip_level: u32,
+    array_slice: u32,
+    linear_src: *const c_void,
+    linear_row_pitch: u32,
+    tiled_dst: *mut c_void,
+    tiled_dst_size: u64,
+) -> i32 {
+    if computer.is_null() || linear_src.is_null() || tiled_dst.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let c = &*computer.cast::<XgTextureComputer>();
+    if mip_level >= c.layout.mip_levels {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let m = &c.layout.mips[mip_level as usize];
+    let src_len = u64::from(linear_row_pitch) * u64::from(m.height_elements);
+    let src_slice = std::slice::from_raw_parts(linear_src.cast::<u8>(), src_len as usize);
+    let dst_slice = std::slice::from_raw_parts_mut(tiled_dst.cast::<u8>(), tiled_dst_size as usize);
+    if AddrLibGfx10::copy_linear_to_tiled_cpu(
+        &c.desc,
+        &c.layout,
+        mip_level,
+        array_slice,
+        src_slice,
+        linear_row_pitch,
+        dst_slice,
+    ) {
+        KRAIT_STATUS_SUCCESS
+    } else {
+        KRAIT_STATUS_INVALID_PARAMETER
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGCopyTexture2DTiledToLinear(
+    computer: KraitXgComputerHandle,
+    mip_level: u32,
+    array_slice: u32,
+    tiled_src: *const c_void,
+    tiled_src_size: u64,
+    linear_dst: *mut c_void,
+    linear_row_pitch: u32,
+) -> i32 {
+    if computer.is_null() || tiled_src.is_null() || linear_dst.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let c = &*computer.cast::<XgTextureComputer>();
+    if mip_level >= c.layout.mip_levels {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let m = &c.layout.mips[mip_level as usize];
+    let dst_len = u64::from(linear_row_pitch) * u64::from(m.height_elements);
+    let src_slice = std::slice::from_raw_parts(tiled_src.cast::<u8>(), tiled_src_size as usize);
+    let dst_slice = std::slice::from_raw_parts_mut(linear_dst.cast::<u8>(), dst_len as usize);
+    if AddrLibGfx10::copy_tiled_to_linear_cpu(
+        &c.desc,
+        &c.layout,
+        mip_level,
+        array_slice,
+        src_slice,
+        dst_slice,
+        linear_row_pitch,
+    ) {
+        KRAIT_STATUS_SUCCESS
+    } else {
+        KRAIT_STATUS_INVALID_PARAMETER
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGCreateTexture3DComputer(
+    desc: *const KraitXgTexture3DDesc,
+    device_type: u32,
+    out_computer: *mut KraitXgComputerHandle,
+) -> i32 {
+    if desc.is_null() || out_computer.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let d = *desc;
+    let Some(layout) = AddrLibGfx10::compute_surface_layout_3d(&d, device_type) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let computer = Box::new(XgTextureComputer {
+        desc: KraitXgTexture2DDesc {
+            width: d.width,
+            height: d.height,
+            array_size: d.depth,
+            mip_levels: d.mip_levels,
+            format: d.format,
+            swizzle_mode: d.swizzle_mode,
+            bind_flags: d.bind_flags,
+            sample_count: 1,
+        },
+        layout,
+    });
+    *out_computer = Box::into_raw(computer).cast();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGComputeTexture3DLayout(
+    computer: KraitXgComputerHandle,
+    out_layout: *mut KraitXgTextureLayout,
+) -> i32 {
+    XGComputeTexture2DLayout(computer, out_layout)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGCopyTexture3DLinearToTiled(
+    computer: KraitXgComputerHandle,
+    mip_level: u32,
+    depth_slice: u32,
+    linear_src: *const c_void,
+    linear_row_pitch: u32,
+    tiled_dst: *mut c_void,
+    tiled_dst_size: u64,
+) -> i32 {
+    XGCopyTexture2DLinearToTiled(
+        computer,
+        mip_level,
+        depth_slice,
+        linear_src,
+        linear_row_pitch,
+        tiled_dst,
+        tiled_dst_size,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGCopyTexture3DTiledToLinear(
+    computer: KraitXgComputerHandle,
+    mip_level: u32,
+    depth_slice: u32,
+    tiled_src: *const c_void,
+    tiled_src_size: u64,
+    linear_dst: *mut c_void,
+    linear_row_pitch: u32,
+) -> i32 {
+    XGCopyTexture2DTiledToLinear(
+        computer,
+        mip_level,
+        depth_slice,
+        tiled_src,
+        tiled_src_size,
+        linear_dst,
+        linear_row_pitch,
+    )
+}

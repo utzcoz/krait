@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "krait-d3d12"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+krait-abi = { path = "../krait-abi" }
+krait-xmem = { path = "../krait-xmem" }
+krait-kernelx = { path = "../krait-kernelx" }
+krait-telemetry = { path = "../krait-telemetry" }
+krait-xg = { path = "../krait-xg" }
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }
+libc = "0.2"
+
+[dev-dependencies]
+sha2 = "0.10"
