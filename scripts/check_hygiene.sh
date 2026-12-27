@@ -31,6 +31,7 @@ SECRET_RE='([g]hp_[A-Za-z0-9]{20,}|[g]ho_[A-Za-z0-9]{20,}|[g]ithub_pat_[A-Za-z0-
 EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 ALLOW_EMAIL_RE='(@[e]xample\.(org|com|net)|@[u]sers\.noreply\.github\.com)$'
 MARKER_RE='\b(TODO|FIXME|XXX|phase[[:space:]]*[0-9]|milestone[[:space:]]*[0-9]|roadmap|sprint[[:space:]]*[0-9]|will be implemented|planned for)\b'
+STAGE_WORD_RE='([s]tage[[:space:]_-]*[0-9]|two[- ][s]tage|five[- ][s]tage|multi[- ][s]tage)'
 
 scan_privacy_text_file() {
     local file="$1"
@@ -126,6 +127,18 @@ if [[ "$MODE" == "commit-msg" ]]; then
     fi
 
     scan_privacy_text_file "$CLEAN_MSG"
+    STAGE_HITS=$(grep -niIE "$STAGE_WORD_RE" "$CLEAN_MSG" || true)
+    if [[ -n "$STAGE_HITS" ]]; then
+        echo "error: disallowed numbered/pipeline stage wording found in commit message:" >&2
+        echo "$STAGE_HITS" >&2
+        FAIL=1
+    fi
+    MARKER_HITS=$(grep -nIE "$MARKER_RE" "$CLEAN_MSG" || true)
+    if [[ -n "$MARKER_HITS" ]]; then
+        echo "error: disallowed marker or schedule wording found in commit message:" >&2
+        echo "$MARKER_HITS" >&2
+        FAIL=1
+    fi
     if [[ "$FAIL" -ne 0 ]]; then
         exit 1
     fi
@@ -179,6 +192,24 @@ if [[ "${#SCAN_TARGETS[@]}" -gt 0 ]]; then
         "$MARKER_RE" "${SCAN_TARGETS[@]}" || true)
     if [[ -n "$MATCHES" ]]; then
         echo "error: disallowed marker or schedule wording found in code/comments:" >&2
+        echo "$MATCHES" >&2
+        FAIL=1
+    fi
+fi
+
+STAGE_TARGETS=()
+for path in PLAN.md README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md docs \
+            include tools launcher dlls runtime shaders tests wine-patches vkd3d-patches CMakeLists.txt Cargo.toml; do
+    if [[ -e "$path" ]]; then
+        STAGE_TARGETS+=("$path")
+    fi
+done
+
+if [[ "${#STAGE_TARGETS[@]}" -gt 0 ]]; then
+    MATCHES=$(grep -rniIE --exclude='*.exe' --exclude='*.lib' --exclude='*.obj' --exclude='*.o' --exclude='*.spv' \
+        "$STAGE_WORD_RE" "${STAGE_TARGETS[@]}" || true)
+    if [[ -n "$MATCHES" ]]; then
+        echo "error: disallowed numbered/pipeline stage wording found:" >&2
         echo "$MATCHES" >&2
         FAIL=1
     fi

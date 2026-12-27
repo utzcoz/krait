@@ -4,7 +4,7 @@ Krait is a GPL-3.0 Linux compatibility layer for Xbox Series X|S (Scarlett / Gam
 
 ## Code & Comment Policy (Mandatory)
 
-- **Do not mention phases, milestones, roadmap steps, sprint labels, or future/planned work anywhere in source code or code comments.**
+- **Do not mention phases, milestones, roadmap steps, sprint labels, numbered/pipeline stage labels, or future/planned work anywhere in source code, code comments, documentation, or commit messages.**
 - Do not write `TODO`, `FIXME`, `XXX`, or similar deferred-work markers in code or comments.
 - Comments must describe only current behavior, ABI contracts, and technical invariants.
 - This rule applies to all `.rs`, `.c`, `.cpp`, `.h`, `.hpp`, `.def`, `.sh`, `CMakeLists.txt`, and `Cargo.toml` files.
