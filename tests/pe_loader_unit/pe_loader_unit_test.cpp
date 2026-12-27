@@ -101,6 +101,7 @@ std::vector<uint8_t> BuildSyntheticPeWithTlsAndMissingImport() {
     WriteU16(pe, kRelocRva + 10, static_cast<uint16_t>((10u << 12) | 0x140u));
 
     // Entry point at kTextRva (x86-64 ms_abi):
+    // endbr64
     // sub rsp, 0x28
     // call qword ptr [rip + disp_to_iat]   (calls MissingStubFunc once)
     // call qword ptr [rip + disp_to_iat]   (calls MissingStubFunc twice)
@@ -108,6 +109,10 @@ std::vector<uint8_t> BuildSyntheticPeWithTlsAndMissingImport() {
     // add rsp, 0x28
     // ret
     size_t p = kTextRva;
+    pe[p++] = 0xF3;
+    pe[p++] = 0x0F;
+    pe[p++] = 0x1E;
+    pe[p++] = 0xFA;
     pe[p++] = 0x48;
     pe[p++] = 0x83;
     pe[p++] = 0xEC;
@@ -132,8 +137,12 @@ std::vector<uint8_t> BuildSyntheticPeWithTlsAndMissingImport() {
     pe[p++] = 0x28;
     pe[p++] = 0xC3;
 
-    // TLS callback at kTextRva + 0x40: writes 0x77 to kDataRva + 0x200, then ret.
+    // TLS callback at kTextRva + 0x40: endbr64, writes 0x77 to kDataRva + 0x200, then ret.
     size_t t = kTextRva + 0x40;
+    pe[t++] = 0xF3;
+    pe[t++] = 0x0F;
+    pe[t++] = 0x1E;
+    pe[t++] = 0xFA;
     pe[t++] = 0xC7;
     pe[t++] = 0x05;
     const int32_t tls_flag_disp = static_cast<int32_t>(kDataRva + 0x200) - static_cast<int32_t>(t + 8);

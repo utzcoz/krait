@@ -61,6 +61,11 @@ extern "C" KRAIT_MS_ABI void KraitRecordMissingImportCall(void* state_ptr, uint3
 void EmitMsAbiStub(uint8_t* dst, void* state_ptr, uint32_t slot_idx, void* helper_fn) {
 #if defined(__x86_64__)
     size_t pos = 0;
+    /* endbr64 */
+    dst[pos++] = 0xF3;
+    dst[pos++] = 0x0F;
+    dst[pos++] = 0x1E;
+    dst[pos++] = 0xFA;
     /* mov r8, [rsp] */
     dst[pos++] = 0x4C;
     dst[pos++] = 0x8B;

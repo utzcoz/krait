@@ -54,6 +54,8 @@ jobs:
 
       - name: Configure and build CMake
         run: |
+          uname -a
+          c++ --version
           cmake -B build -G Ninja \
             -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
             -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"

@@ -134,10 +134,17 @@ int main() {
     assert(krait::EtwEventCount() == 1);
 
     PIXBeginEvent(nullptr, 0xFF0000u, "Frame");
+    const std::string bc_frame = krait::PixCurrentBreadcrumb();
+    if (bc_frame != "Frame") {
+        std::fprintf(stderr, "unexpected PIX breadcrumb after Frame (len=%zu markers=%llu): '%s'\n", bc_frame.size(),
+                     static_cast<unsigned long long>(krait::PixMarkerCount()), bc_frame.c_str());
+        assert(bc_frame == "Frame");
+    }
     PIXBeginEvent(nullptr, 0x00FF00u, "ShadowPass");
     const std::string bc = krait::PixCurrentBreadcrumb();
     if (bc != "Frame / ShadowPass") {
-        std::fprintf(stderr, "unexpected PIX breadcrumb: '%s'\n", bc.c_str());
+        std::fprintf(stderr, "unexpected PIX breadcrumb (len=%zu markers=%llu): '%s'\n", bc.size(),
+                     static_cast<unsigned long long>(krait::PixMarkerCount()), bc.c_str());
         assert(bc == "Frame / ShadowPass");
     }
     std::string worker_bc;

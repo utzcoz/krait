@@ -5,6 +5,7 @@ target_link_libraries(kernelx_unit_test PRIVATE
     krait_kernelx
     krait_xmem
     krait_telemetry
+    Threads::Threads
 )
 
 add_test(NAME kernelx_unit_test COMMAND kernelx_unit_test)
