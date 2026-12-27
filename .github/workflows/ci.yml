@@ -12,11 +12,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install formatting tools
+      - name: Install formatting and shader tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-format
-          rustup component add rustfmt clippy
+          sudo apt-get install -y clang-format glslang-tools spirv-tools
+          rustup show
+          rustc --version
+          cargo clippy --version
 
       - name: Run clean-room, privacy, and comment hygiene checks
         run: bash scripts/check_hygiene.sh
@@ -47,10 +49,18 @@ jobs:
             zlib1g-dev libavcodec-dev libavutil-dev libopus-dev \
             mesa-vulkan-drivers
 
-      - name: Build and test Rust workspace
+      - name: Build and test Rust workspace on headless Mesa lavapipe
         run: |
+          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+          if [[ -z "$LVP_ICD" || ! -f "$LVP_ICD" ]]; then
+            echo "error: Mesa lavapipe ICD not found under /usr/share/vulkan/icd.d" >&2
+            ls -la /usr/share/vulkan/icd.d || true
+            exit 1
+          fi
+          echo "Using Mesa lavapipe ICD: $LVP_ICD"
           cargo build --workspace
-          cargo test --workspace
+          VK_ICD_FILENAMES="$LVP_ICD" VK_DRIVER_FILES="$LVP_ICD" \
+            cargo test --workspace
 
       - name: Configure and build CMake
         run: |

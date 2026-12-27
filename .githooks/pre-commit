@@ -52,5 +52,7 @@ ctest --test-dir "$ROOT_DIR/build" --output-on-failure
 LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)"
 if [[ -n "$LVP_ICD" && -f "$LVP_ICD" ]]; then
     VK_ICD_FILENAMES="$LVP_ICD" VK_DRIVER_FILES="$LVP_ICD" \
+        cargo test --workspace
+    VK_ICD_FILENAMES="$LVP_ICD" VK_DRIVER_FILES="$LVP_ICD" \
         ctest --test-dir "$ROOT_DIR/build" --output-on-failure
 fi

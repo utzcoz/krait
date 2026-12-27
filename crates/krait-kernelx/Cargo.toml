@@ -8,5 +8,7 @@ license = "GPL-3.0-only"
 [dependencies]
 krait-abi = { path = "../krait-abi" }
 krait-xmem = { path = "../krait-xmem" }
-krait-telemetry = { path = "../krait-telemetry" }
 libc = "0.2"
+
+[dev-dependencies]
+krait-telemetry = { path = "../krait-telemetry" }

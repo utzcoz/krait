@@ -72,7 +72,8 @@ bash scripts/check_hygiene.sh
 
 ## CI Parity Policy (Mandatory)
 
-- Keep the local Rust `stable` toolchain up to date (`rustup update stable`), or verify with the newest installed Rust toolchain / `rust:latest` container so `rustfmt` and `cargo clippy --workspace --all-targets -- -D warnings` match GitHub Actions `ubuntu-latest`.
+- `rust-toolchain.toml` pins the exact Rust toolchain (`rustc`, `rustfmt`, `clippy`) shared across local development, `.githooks/pre-commit`, and GitHub Actions `ubuntu-latest`.
+- Keep the local Rust `stable` toolchain up to date (`rustup update stable`) when bumping the pin so `rustfmt` and `cargo clippy --workspace --all-targets -- -D warnings` match GitHub Actions `ubuntu-latest`.
 - Keep C/C++ formatting compatible with both CI's Ubuntu `clang-format 18` and newer local `clang-format` versions.
 - Every commit and push must pass every CI gate:
   - `bash scripts/check_hygiene.sh` (and `--commit-msg <file>` on the commit message)
