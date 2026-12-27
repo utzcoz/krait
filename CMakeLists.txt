@@ -90,7 +90,7 @@ add_library(krait_gameinput STATIC
 target_include_directories(krait_gameinput PUBLIC
     "${CMAKE_SOURCE_DIR}/dlls/gameinput_x/include"
 )
-target_link_libraries(krait_gameinput PUBLIC krait_abi Threads::Threads)
+target_link_libraries(krait_gameinput PUBLIC krait_abi Threads::Threads ${CMAKE_DL_LIBS})
 
 set(KRAIT_GEN_SHADER_DIR "${CMAKE_BINARY_DIR}/generated_shaders")
 file(MAKE_DIRECTORY "${KRAIT_GEN_SHADER_DIR}")

@@ -325,6 +325,58 @@ void TestGameInput() {
     assert(std::fabs(observed.left_trigger - 0.3f) < 1e-5f);
     assert(std::fabs(observed.right_trigger - 0.95f) < 1e-5f);
 
+    KraitGameInputDeviceInfo info{};
+    assert(GameInputGetDeviceInfo(gi, dev_id, &info) == KRAIT_STATUS_SUCCESS);
+    assert(info.device_id == dev_id && info.connected == 1u);
+    assert((info.supported_kinds & KRAIT_GAMEINPUT_KIND_GAMEPAD) != 0u);
+    assert(info.vendor_id == 0x045Eu);
+
+    struct ReadingCbState {
+        uint32_t count = 0;
+        uint32_t last_kind = 0;
+    };
+    auto on_reading = [](uint64_t, void* ctx, uint32_t, uint32_t kind, uint64_t) KRAIT_MS_ABI {
+        auto* st = static_cast<ReadingCbState*>(ctx);
+        st->count += 1u;
+        st->last_kind = kind;
+    };
+    ReadingCbState rcb{};
+    uint64_t rtok = 0;
+    KraitGameInputDispatcherHandle disp = nullptr;
+    assert(GameInputCreateDispatcher(gi, &disp) == KRAIT_STATUS_SUCCESS);
+    assert(GameInputRegisterReadingCallback(gi, dev_id, KRAIT_GAMEINPUT_KIND_KEYBOARD | KRAIT_GAMEINPUT_KIND_MOUSE,
+                                            &rcb, +on_reading, &rtok) == KRAIT_STATUS_SUCCESS);
+
+    KraitKeyboardState kb{};
+    kb.keys[0x41] = 1u;
+    krait::VirtualGamepad::InjectKeyboardState(dev_id, kb);
+    KraitKeyboardState kb_out{};
+    assert(GameInputGetCurrentKeyboardReading(gi, dev_id, &kb_out) == KRAIT_STATUS_SUCCESS);
+    assert(kb_out.keys[0x41] == 1u);
+
+    KraitMouseState ms{};
+    ms.buttons = 1u;
+    ms.position_x = 120;
+    ms.position_y = -45;
+    ms.wheel_y = 3;
+    krait::VirtualGamepad::InjectMouseState(dev_id, ms);
+    KraitMouseState ms_out{};
+    assert(GameInputGetCurrentMouseReading(gi, dev_id, &ms_out) == KRAIT_STATUS_SUCCESS);
+    assert(ms_out.buttons == 1u && ms_out.position_x == 120 && ms_out.wheel_y == 3);
+
+    /* Queued until dispatched manually. */
+    assert(rcb.count == 0u);
+    uint32_t dispatched = 0;
+    assert(GameInputDispatchEvents(disp, 0, &dispatched) == KRAIT_STATUS_SUCCESS);
+    assert(dispatched == 2u && rcb.count == 2u && rcb.last_kind == KRAIT_GAMEINPUT_KIND_MOUSE);
+
+    GameInputUnregisterReadingCallback(gi, rtok);
+    GameInputReleaseDispatcher(disp);
+
+    char backend_name[32]{};
+    assert(GameInputProbeBackendName(backend_name, sizeof(backend_name)) == KRAIT_STATUS_SUCCESS);
+    assert(std::string(backend_name) == "evdev" || std::string(backend_name) == "sdl3");
+
     krait::VirtualGamepad::Detach(dev_id);
     assert(cb_state.disconnects == 1);
     GameInputUnregisterDeviceCallback(gi, token);

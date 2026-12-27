@@ -128,6 +128,68 @@ int main() {
     std::cout << "[OK] 5.1 and 7.1 spatial downmix to stereo\n";
 
     XAudio2DestroyVoice(opus_voice);
+
+    /* 5. Async Opus decode + submix routing + XAPO effect chain (Gain, Reverb, Volume Meter, Custom). */
+    KraitXAudio2VoiceHandle async_voice = nullptr;
+    assert(XAudio2CreateSourceVoice(engine, &opus_fmt, nullptr, 0, &async_voice) == KRAIT_STATUS_SUCCESS);
+    assert(XAudio2SetOutputVoice(async_voice, submix) == KRAIT_STATUS_SUCCESS);
+    assert(XAudio2SubmitSourceBufferAsync(async_voice, &ab) == KRAIT_STATUS_SUCCESS);
+    assert(XAudio2FlushAsyncDecode(engine) == KRAIT_STATUS_SUCCESS);
+    assert(XAudio2StartVoice(async_voice) == KRAIT_STATUS_SUCCESS);
+
+    uint32_t custom_calls = 0;
+    auto custom_fx = [](void* ctx, float* pcm, uint64_t frames) KRAIT_MS_ABI {
+        *static_cast<uint32_t*>(ctx) += 1u;
+        for (uint64_t i = 0; i < frames * 2u; ++i) {
+            pcm[i] *= 0.5f;
+        }
+    };
+    KraitXapoDesc chain[4]{};
+    chain[0] = {KRAIT_XAPO_GAIN, 1u, 1.5f, 0.0f, nullptr, nullptr};
+    chain[1] = {KRAIT_XAPO_REVERB, 1u, 0.25f, 0.45f, nullptr, nullptr};
+    chain[2] = {KRAIT_XAPO_CUSTOM, 1u, 0.0f, 0.0f, +custom_fx, &custom_calls};
+    chain[3] = {KRAIT_XAPO_VOLUME_METER, 1u, 0.0f, 0.0f, nullptr, nullptr};
+    assert(XAudio2SetEffectChain(submix, chain, 4u) == KRAIT_STATUS_SUCCESS);
+
+    std::vector<float> fx_out(orig.size(), 0.0f);
+    const uint64_t fx_frames = XAudio2RenderFrames(engine, fx_out.data(), kFrame * kNumFrames);
+    assert(fx_frames == static_cast<uint64_t>(kFrame * kNumFrames));
+    assert(custom_calls == 1u);
+    float rms_l = 0.0f, rms_r = 0.0f;
+    assert(XAudio2GetLastVolumeMeterRms(submix, &rms_l, &rms_r) == KRAIT_STATUS_SUCCESS);
+    assert(rms_l > 0.05f && rms_r > 0.05f);
+    XAudio2DestroyVoice(async_voice);
+    std::cout << "[OK] Async Opus decode, submix routing, and XAPO chain (RMS=" << rms_l << ")\n";
+
+    /* 6. X3DAudio attenuation, stereo/5.1 panning, and Doppler shift. */
+    KraitX3DHandle x3d_st = nullptr;
+    assert(X3DAudioInitialize(0x3u, 343.5f, &x3d_st) == KRAIT_STATUS_SUCCESS);
+    KraitX3DListener listener{{0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
+    KraitX3DEmitter right_near{
+        {0.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}, {5.0f, 0.0f, 0.0f}, {-20.0f, 0.0f, 0.0f}, 0.0f, 10.0f, 1.0f, 1u};
+    KraitX3DDspSettings dsp_near{};
+    assert(X3DAudioCalculate(x3d_st, &listener, &right_near, 0u, &dsp_near) == KRAIT_STATUS_SUCCESS);
+    assert(dsp_near.matrix_coefficients[1] > dsp_near.matrix_coefficients[0]);
+    assert(dsp_near.doppler_factor > 1.0f);
+
+    KraitX3DEmitter right_far = right_near;
+    right_far.position = {25.0f, 0.0f, 0.0f};
+    right_far.velocity = {0.0f, 0.0f, 0.0f};
+    KraitX3DDspSettings dsp_far{};
+    assert(X3DAudioCalculate(x3d_st, &listener, &right_far, 0u, &dsp_far) == KRAIT_STATUS_SUCCESS);
+    assert(dsp_far.matrix_coefficients[1] < dsp_near.matrix_coefficients[1]);
+    X3DAudioRelease(x3d_st);
+
+    KraitX3DHandle x3d_51 = nullptr;
+    assert(X3DAudioInitialize(0x3Fu, 343.5f, &x3d_51) == KRAIT_STATUS_SUCCESS);
+    KraitX3DEmitter front_emit{
+        {0.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 5.0f}, {0.0f, 0.0f, 0.0f}, 0.0f, 10.0f, 1.0f, 1u};
+    KraitX3DDspSettings dsp_51{};
+    assert(X3DAudioCalculate(x3d_51, &listener, &front_emit, 0u, &dsp_51) == KRAIT_STATUS_SUCCESS);
+    assert(dsp_51.dst_channel_count == 6u && dsp_51.matrix_coefficients[2] > 0.5f);
+    X3DAudioRelease(x3d_51);
+    std::cout << "[OK] X3DAudio stereo/5.1 panning, distance attenuation, and Doppler verified\n";
+
     XAudio2DestroyVoice(submix);
     XAudio2DestroyVoice(master);
     XAudio2Release(engine);

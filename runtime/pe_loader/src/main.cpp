@@ -140,14 +140,31 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
 
     symbols.RegisterNamed("gameinput.dll", "GameInputCreate", reinterpret_cast<void*>(&GameInputCreate));
     symbols.RegisterNamed("gameinput.dll", "GameInputRelease", reinterpret_cast<void*>(&GameInputRelease));
+    symbols.RegisterNamed("gameinput.dll", "GameInputGetDeviceInfo", reinterpret_cast<void*>(&GameInputGetDeviceInfo));
     symbols.RegisterNamed("gameinput.dll", "GameInputGetCurrentGamepadReading",
                           reinterpret_cast<void*>(&GameInputGetCurrentGamepadReading));
+    symbols.RegisterNamed("gameinput.dll", "GameInputGetCurrentKeyboardReading",
+                          reinterpret_cast<void*>(&GameInputGetCurrentKeyboardReading));
+    symbols.RegisterNamed("gameinput.dll", "GameInputGetCurrentMouseReading",
+                          reinterpret_cast<void*>(&GameInputGetCurrentMouseReading));
     symbols.RegisterNamed("gameinput.dll", "GameInputSetRumbleState",
                           reinterpret_cast<void*>(&GameInputSetRumbleState));
     symbols.RegisterNamed("gameinput.dll", "GameInputRegisterDeviceCallback",
                           reinterpret_cast<void*>(&GameInputRegisterDeviceCallback));
     symbols.RegisterNamed("gameinput.dll", "GameInputUnregisterDeviceCallback",
                           reinterpret_cast<void*>(&GameInputUnregisterDeviceCallback));
+    symbols.RegisterNamed("gameinput.dll", "GameInputRegisterReadingCallback",
+                          reinterpret_cast<void*>(&GameInputRegisterReadingCallback));
+    symbols.RegisterNamed("gameinput.dll", "GameInputUnregisterReadingCallback",
+                          reinterpret_cast<void*>(&GameInputUnregisterReadingCallback));
+    symbols.RegisterNamed("gameinput.dll", "GameInputCreateDispatcher",
+                          reinterpret_cast<void*>(&GameInputCreateDispatcher));
+    symbols.RegisterNamed("gameinput.dll", "GameInputDispatchEvents",
+                          reinterpret_cast<void*>(&GameInputDispatchEvents));
+    symbols.RegisterNamed("gameinput.dll", "GameInputReleaseDispatcher",
+                          reinterpret_cast<void*>(&GameInputReleaseDispatcher));
+    symbols.RegisterNamed("gameinput.dll", "GameInputProbeBackendName",
+                          reinterpret_cast<void*>(&GameInputProbeBackendName));
     symbols.RegisterNamed("gameinput.dll", "GameInputEnumerateEvdevDevices",
                           reinterpret_cast<void*>(&GameInputEnumerateEvdevDevices));
 
@@ -259,10 +276,21 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2DestroyVoice", reinterpret_cast<void*>(&XAudio2DestroyVoice));
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2SubmitSourceBuffer",
                           reinterpret_cast<void*>(&XAudio2SubmitSourceBuffer));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2SubmitSourceBufferAsync",
+                          reinterpret_cast<void*>(&XAudio2SubmitSourceBufferAsync));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2FlushAsyncDecode",
+                          reinterpret_cast<void*>(&XAudio2FlushAsyncDecode));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2SetOutputVoice", reinterpret_cast<void*>(&XAudio2SetOutputVoice));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2SetEffectChain", reinterpret_cast<void*>(&XAudio2SetEffectChain));
+    symbols.RegisterNamed("xaudio2_9.dll", "XAudio2GetLastVolumeMeterRms",
+                          reinterpret_cast<void*>(&XAudio2GetLastVolumeMeterRms));
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2StartVoice", reinterpret_cast<void*>(&XAudio2StartVoice));
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2StopVoice", reinterpret_cast<void*>(&XAudio2StopVoice));
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2SetVoiceVolume", reinterpret_cast<void*>(&XAudio2SetVoiceVolume));
     symbols.RegisterNamed("xaudio2_9.dll", "XAudio2RenderFrames", reinterpret_cast<void*>(&XAudio2RenderFrames));
+    symbols.RegisterNamed("xaudio2_9.dll", "X3DAudioInitialize", reinterpret_cast<void*>(&X3DAudioInitialize));
+    symbols.RegisterNamed("xaudio2_9.dll", "X3DAudioRelease", reinterpret_cast<void*>(&X3DAudioRelease));
+    symbols.RegisterNamed("xaudio2_9.dll", "X3DAudioCalculate", reinterpret_cast<void*>(&X3DAudioCalculate));
 }
 
 } // namespace

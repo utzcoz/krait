@@ -13,11 +13,64 @@ extern "C" {
 
 typedef void* KraitXAudio2Handle;
 typedef void* KraitXAudio2VoiceHandle;
+typedef void* KraitX3DHandle;
 
 #define KRAIT_WAVE_FORMAT_PCM 0x0001u
 #define KRAIT_WAVE_FORMAT_IEEE_FLOAT 0x0003u
 #define KRAIT_WAVE_FORMAT_XMA2 0x0166u
 #define KRAIT_WAVE_FORMAT_XBOX_OPUS 0x704Fu
+
+enum KraitXapoKind : uint32_t {
+    KRAIT_XAPO_NONE = 0u,
+    KRAIT_XAPO_GAIN = 1u,
+    KRAIT_XAPO_REVERB = 2u,
+    KRAIT_XAPO_VOLUME_METER = 3u,
+    KRAIT_XAPO_CUSTOM = 4u,
+};
+
+typedef void(KRAIT_MS_ABI* KraitXapoProcessCallback)(void* context, float* stereo_interleaved, uint64_t frame_count);
+
+struct KraitXapoDesc {
+    uint32_t kind;
+    uint32_t enabled;
+    float param0;
+    float param1;
+    KraitXapoProcessCallback custom_cb;
+    void* custom_ctx;
+};
+
+struct KraitVec3 {
+    float x;
+    float y;
+    float z;
+};
+
+struct KraitX3DListener {
+    struct KraitVec3 orient_front;
+    struct KraitVec3 orient_top;
+    struct KraitVec3 position;
+    struct KraitVec3 velocity;
+};
+
+struct KraitX3DEmitter {
+    struct KraitVec3 orient_front;
+    struct KraitVec3 orient_top;
+    struct KraitVec3 position;
+    struct KraitVec3 velocity;
+    float inner_radius;
+    float curve_distance_scaler;
+    float doppler_scaler;
+    uint32_t channel_count;
+};
+
+struct KraitX3DDspSettings {
+    uint32_t src_channel_count;
+    uint32_t dst_channel_count;
+    float matrix_coefficients[8];
+    float doppler_factor;
+    float emitter_to_listener_distance;
+    float lpf_direct_coefficient;
+};
 
 struct KraitWaveFormatEx {
     uint16_t format_tag;
@@ -70,11 +123,27 @@ KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2CreateSourceVoice(KraitXAudio2Handle
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XAudio2DestroyVoice(KraitXAudio2VoiceHandle voice);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2SubmitSourceBuffer(KraitXAudio2VoiceHandle voice,
                                                                const struct KraitAudioBuffer* buffer);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2SubmitSourceBufferAsync(KraitXAudio2VoiceHandle voice,
+                                                                    const struct KraitAudioBuffer* buffer);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2FlushAsyncDecode(KraitXAudio2Handle engine);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2SetOutputVoice(KraitXAudio2VoiceHandle voice,
+                                                           KraitXAudio2VoiceHandle target_voice);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2SetEffectChain(KraitXAudio2VoiceHandle voice,
+                                                           const struct KraitXapoDesc* effects, uint32_t effect_count);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2GetLastVolumeMeterRms(KraitXAudio2VoiceHandle voice, float* out_left_rms,
+                                                                  float* out_right_rms);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2StartVoice(KraitXAudio2VoiceHandle voice);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2StopVoice(KraitXAudio2VoiceHandle voice);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XAudio2SetVoiceVolume(KraitXAudio2VoiceHandle voice, float volume);
 KRAIT_DLLEXPORT KRAIT_MS_ABI uint64_t XAudio2RenderFrames(KraitXAudio2Handle engine, float* out_stereo_pcm,
                                                           uint64_t max_frames);
+
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t X3DAudioInitialize(uint32_t speaker_channel_mask, float speed_of_sound,
+                                                        KraitX3DHandle* out_handle);
+KRAIT_DLLEXPORT KRAIT_MS_ABI void X3DAudioRelease(KraitX3DHandle handle);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t X3DAudioCalculate(KraitX3DHandle handle, const struct KraitX3DListener* listener,
+                                                       const struct KraitX3DEmitter* emitter, uint32_t flags,
+                                                       struct KraitX3DDspSettings* out_dsp);
 
 #ifdef __cplusplus
 }
