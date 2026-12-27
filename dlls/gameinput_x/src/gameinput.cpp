@@ -40,7 +40,7 @@ std::unordered_map<uint32_t, DeviceRecord> g_devices;
 std::vector<CallbackEntry> g_callbacks;
 
 uint64_t MonotonicNowNs() {
-    struct timespec ts{};
+    timespec ts{};
     ::clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
 }

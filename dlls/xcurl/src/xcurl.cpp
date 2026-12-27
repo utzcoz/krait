@@ -62,7 +62,7 @@ bool ParseHttpUrl(const std::string& url, ParsedUrl& out) {
 }
 
 int ConnectTcp(const std::string& host, const std::string& port, int64_t timeout_ms) {
-    struct addrinfo hints{};
+    addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
@@ -77,7 +77,7 @@ int ConnectTcp(const std::string& host, const std::string& port, int64_t timeout
         if (fd < 0) {
             continue;
         }
-        struct timeval tv{};
+        timeval tv{};
         tv.tv_sec = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));

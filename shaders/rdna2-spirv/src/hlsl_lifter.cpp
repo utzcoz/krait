@@ -355,8 +355,8 @@ bool HlslLifterCompiler::LiftToHlsl(const ParsedShaderContainer& container, cons
             ss << "    " << d << " = krait_pk_fma_f16(" << s0 << ", " << s1 << ", " << s2 << ");\n";
             break;
         case Gfx10Opcode::V_PK_ADD_U16:
-            ss << "    " << d << " = (((" << s0 << " & 0xFFFFu) + (" << s1 << " & 0xFFFFu)) & 0xFFFFu)"
-               << " | ((((" << s0 << " >> 16) + (" << s1 << " >> 16)) & 0xFFFFu) << 16);\n";
+            ss << "    " << d << " = (((" << s0 << " & 0xFFFFu) + (" << s1 << " & 0xFFFFu)) & 0xFFFFu)";
+            ss << " | ((((" << s0 << " >> 16) + (" << s1 << " >> 16)) & 0xFFFFu) << 16);\n";
             break;
         case Gfx10Opcode::V_DOT2_F32_F16:
             ss << "    " << d << " = asuint(krait_dot2_f32_f16(" << s0 << ", " << s1 << ", asfloat(" << s2 << ")));\n";

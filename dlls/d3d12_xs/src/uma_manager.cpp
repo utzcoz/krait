@@ -35,7 +35,8 @@ SignalRegionSlot g_slots[kMaxSignalRegions];
 std::atomic<uint64_t> g_signal_fault_count{0};
 std::mutex g_sig_mutex;
 bool g_sig_installed = false;
-struct sigaction g_prev_sigsegv{};
+using SigAction = struct sigaction;
+SigAction g_prev_sigsegv{};
 
 void KraitUmaSigsegvHandler(int sig, siginfo_t* info, void* ucontext) {
     if (info && info->si_addr) {
@@ -83,7 +84,7 @@ void EnsureSigsegvHandlerInstalled() {
     if (g_sig_installed) {
         return;
     }
-    struct sigaction sa{};
+    SigAction sa{};
     sa.sa_sigaction = &KraitUmaSigsegvHandler;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
@@ -163,7 +164,7 @@ bool UmaMemoryManager::TryEnableUserfaultfd() {
     if (fd < 0) {
         return false;
     }
-    struct uffdio_api api{};
+    uffdio_api api{};
     api.api = UFFD_API;
     api.features = UFFD_FEATURE_PAGEFAULT_FLAG_WP;
     if (::ioctl(static_cast<int>(fd), UFFDIO_API, &api) != 0) {
@@ -176,14 +177,14 @@ bool UmaMemoryManager::TryEnableUserfaultfd() {
     std::lock_guard<std::mutex> lock(g_uffd_thread_mutex);
     g_uffd_thread = std::thread([this]() {
         while (!uffd_stop_.load(std::memory_order_acquire)) {
-            struct pollfd pfd{};
+            pollfd pfd{};
             pfd.fd = uffd_fd_;
             pfd.events = POLLIN;
             const int pr = ::poll(&pfd, 1, 20);
             if (pr <= 0 || !(pfd.revents & POLLIN)) {
                 continue;
             }
-            struct uffd_msg msg{};
+            uffd_msg msg{};
             const ssize_t n = ::read(uffd_fd_, &msg, sizeof(msg));
             if (n != static_cast<ssize_t>(sizeof(msg)) || msg.event != UFFD_EVENT_PAGEFAULT) {
                 continue;
@@ -193,7 +194,7 @@ bool UmaMemoryManager::TryEnableUserfaultfd() {
             const uint64_t aligned = addr & ~(static_cast<uint64_t>(ps) - 1u);
             UmaRegionRegistry::Instance().MarkCpuDirtyRange(aligned, ps);
 
-            struct uffdio_writeprotect wp{};
+            uffdio_writeprotect wp{};
             wp.range.start = aligned;
             wp.range.len = ps;
             wp.mode = 0;
@@ -491,7 +492,7 @@ bool UmaMemoryManager::MapTier2Shadow(uint64_t base_va, uint64_t size, TrackedRe
     }
 
     if (tracker_mode_ == UmaTrackerMode::UserfaultfdWp && uffd_fd_ >= 0) {
-        struct uffdio_register ureg{};
+        uffdio_register ureg{};
         ureg.range.start = base_va;
         ureg.range.len = size;
         ureg.mode = UFFDIO_REGISTER_MODE_WP;
@@ -507,7 +508,7 @@ void UmaMemoryManager::ArmWriteProtect(TrackedRegion& reg) {
         return;
     }
     if (reg.uffd_registered && uffd_fd_ >= 0) {
-        struct uffdio_writeprotect wp{};
+        uffdio_writeprotect wp{};
         wp.range.start = reg.base_va;
         wp.range.len = reg.size;
         wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
@@ -525,7 +526,7 @@ void UmaMemoryManager::DisarmWriteProtect(TrackedRegion& reg) {
         return;
     }
     if (reg.uffd_registered && uffd_fd_ >= 0) {
-        struct uffdio_writeprotect wp{};
+        uffdio_writeprotect wp{};
         wp.range.start = reg.base_va;
         wp.range.len = reg.size;
         wp.mode = 0;
@@ -541,7 +542,7 @@ void UmaMemoryManager::DestroyRegion(TrackedRegion& reg) {
         DisarmWriteProtect(reg);
     }
     if (reg.uffd_registered && uffd_fd_ >= 0) {
-        struct uffdio_range range{reg.base_va, reg.size};
+        uffdio_range range{reg.base_va, reg.size};
         ::ioctl(uffd_fd_, UFFDIO_UNREGISTER, &range);
         reg.uffd_registered = false;
     }

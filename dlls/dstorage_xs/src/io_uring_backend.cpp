@@ -46,7 +46,7 @@ IoUringBackend::~IoUringBackend() {
 }
 
 bool IoUringBackend::InitRing(uint32_t entries) {
-    struct io_uring_params params{};
+    io_uring_params params{};
     const long fd = ::syscall(__NR_io_uring_setup, entries, &params);
     if (fd < 0) {
         ring_fd_ = -1;

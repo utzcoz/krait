@@ -14,8 +14,9 @@ namespace krait {
 
 namespace {
 
-struct sigaction g_prev_segv{};
-struct sigaction g_prev_bus{};
+using SigAction = struct sigaction;
+SigAction g_prev_segv{};
+SigAction g_prev_bus{};
 
 void CrashSignalHandler(int sig, siginfo_t* info, void* uctx) {
     CrashContext ctx{};
@@ -33,7 +34,7 @@ void CrashSignalHandler(int sig, siginfo_t* info, void* uctx) {
     const ssize_t ignored = ::write(STDERR_FILENO, report.data(), report.size());
     (void)ignored;
 
-    const struct sigaction& prev = (sig == SIGBUS) ? g_prev_bus : g_prev_segv;
+    const SigAction& prev = (sig == SIGBUS) ? g_prev_bus : g_prev_segv;
     if ((prev.sa_flags & SA_SIGINFO) && prev.sa_sigaction) {
         prev.sa_sigaction(sig, info, uctx);
         return;
@@ -71,7 +72,7 @@ std::string FormatCrashReport(const CrashContext& ctx) {
 }
 
 void InstallCrashHandler() {
-    struct sigaction sa{};
+    SigAction sa{};
     sa.sa_sigaction = &CrashSignalHandler;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa.sa_mask);

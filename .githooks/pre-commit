@@ -18,6 +18,11 @@ fi
 cmake --build "$ROOT_DIR/build"
 
 if ! ctest --test-dir "$ROOT_DIR/build" --output-on-failure; then
-    VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+    LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+    if [[ -z "$LVP_ICD" || ! -f "$LVP_ICD" ]]; then
+        echo "error: Mesa lavapipe ICD not found under /usr/share/vulkan/icd.d" >&2
+        exit 1
+    fi
+    VK_ICD_FILENAMES="$LVP_ICD" VK_DRIVER_FILES="$LVP_ICD" \
         ctest --test-dir "$ROOT_DIR/build" --output-on-failure
 fi

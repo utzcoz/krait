@@ -206,7 +206,7 @@ KRAIT_MS_ABI int32_t KraitQueryPerformanceCounter(int64_t* out) {
     if (!out) {
         return 0;
     }
-    struct timespec ts{};
+    timespec ts{};
     if (::clock_gettime(CLOCK_MONOTONIC_RAW, &ts) != 0) {
         return 0;
     }
@@ -223,7 +223,7 @@ KRAIT_MS_ABI int32_t KraitQueryPerformanceFrequency(int64_t* out) {
 }
 
 KRAIT_MS_ABI void KraitSleep(uint32_t milliseconds) {
-    struct timespec req{};
+    timespec req{};
     req.tv_sec = static_cast<time_t>(milliseconds / 1000u);
     req.tv_nsec = static_cast<long>(milliseconds % 1000u) * 1000000L;
     ::nanosleep(&req, nullptr);

@@ -60,6 +60,13 @@ jobs:
           cmake --build build
 
       - name: Run CTest suite on headless Mesa lavapipe
-        env:
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
-        run: ctest --test-dir build --output-on-failure
+        run: |
+          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+          if [[ -z "$LVP_ICD" || ! -f "$LVP_ICD" ]]; then
+            echo "error: Mesa lavapipe ICD not found under /usr/share/vulkan/icd.d" >&2
+            ls -la /usr/share/vulkan/icd.d || true
+            exit 1
+          fi
+          echo "Using Mesa lavapipe ICD: $LVP_ICD"
+          VK_ICD_FILENAMES="$LVP_ICD" VK_DRIVER_FILES="$LVP_ICD" \
+            ctest --test-dir build --output-on-failure
