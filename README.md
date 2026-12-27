@@ -154,6 +154,8 @@ git config core.hooksPath .githooks
 | :--- | :--- | :--- |
 | `KRAIT_LOG` | `channel=level,...` (e.g. `d3d12xs=info,uma=warn`) | Per-channel structured logging (`loader`, `kernelx`, `uma`, `d3d12xs`, `xg`, `shader`, `dstorage`, `gdk`, `audio`, `input`) |
 | `KRAIT_LOG_FORMAT` | `text` / `json` | Switch log formatting |
+| `KRAIT_LOG_FILE` | `/path/to/session.log` | Mirror structured logs to a file in addition to `stderr` |
+| `KRAIT_TOPOLOGY` | `console` (default) / `host` | Report 7C/14T Zen 2 topology or actual host logical CPU count |
 | `KRAIT_PROFILE` | `series-x` (default) / `series-s` | Console hardware profile and memory budget |
 | `KRAIT_GPU_INDEX` | `0` (default) | Select Vulkan physical device index |
 | `KRAIT_UMA_MODE` | `auto` (default) / `tier1` / `tier2` | Force zero-copy host-import or shadow dirty-page UMA tracking |

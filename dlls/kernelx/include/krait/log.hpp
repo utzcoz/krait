@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -39,6 +40,7 @@ class KraitLogger {
 
     void Configure(std::string_view spec, bool json_format = false);
     void ConfigureFromEnv();
+    bool SetLogFile(const std::string& path);
     void SetChannelLevel(LogChannel channel, LogLevel level);
     LogLevel GetChannelLevel(LogChannel channel) const;
     bool ShouldLog(LogChannel channel, LogLevel level) const;
@@ -53,9 +55,12 @@ class KraitLogger {
   private:
     KraitLogger();
 
+    ~KraitLogger();
+
     mutable std::mutex mutex_;
     std::array<LogLevel, static_cast<size_t>(LogChannel::Count)> levels_{};
     bool json_format_ = false;
+    FILE* log_file_ = nullptr;
 };
 
 } // namespace krait

@@ -1,17 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "krait/kernelx.hpp"
 
+#include <fcntl.h>
+#include <linux/futex.h>
+#include <linux/userfaultfd.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 #include "krait/log.hpp"
 #include "krait/xmem.hpp"
+
+namespace fs = std::filesystem;
 
 namespace krait {
 
@@ -26,6 +43,242 @@ constexpr uint64_t kTestSignatureSeed = 0x4B52414954ULL;
 constexpr uint32_t kOrdinalPingValue = 0x00424242u;
 
 std::atomic<uint32_t> g_device_type{KRAIT_CONSOLE_DEVICE_SERIES_X};
+
+struct FiberObj {
+    ucontext_t ctx{};
+    std::vector<uint8_t> stack;
+    KraitFiberStartFn start_fn = nullptr;
+    void* param = nullptr;
+    bool is_thread_fiber = false;
+};
+
+struct FiberState {
+    std::mutex mutex;
+    std::unordered_map<std::thread::id, FiberObj*> current_fiber;
+};
+
+FiberState& GetFiberState() {
+    static FiberState state;
+    return state;
+}
+
+FiberObj* GetCurrentFiber() {
+    auto& st = GetFiberState();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    auto it = st.current_fiber.find(std::this_thread::get_id());
+    return it == st.current_fiber.end() ? nullptr : it->second;
+}
+
+void SetCurrentFiber(FiberObj* fiber) {
+    auto& st = GetFiberState();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (fiber) {
+        st.current_fiber[std::this_thread::get_id()] = fiber;
+    } else {
+        st.current_fiber.erase(std::this_thread::get_id());
+    }
+}
+
+void FiberEntryTrampoline(uint32_t lo, uint32_t hi) {
+    const uintptr_t ptr_val = static_cast<uintptr_t>(lo) | (static_cast<uintptr_t>(hi) << 32);
+    auto* fiber = reinterpret_cast<FiberObj*>(ptr_val);
+    if (fiber && fiber->start_fn) {
+        fiber->start_fn(fiber->param);
+    }
+}
+
+bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string ResolveCaseInsensitive(const fs::path& root, std::string_view rel) {
+    fs::path current = root;
+    size_t pos = 0;
+    while (pos < rel.size()) {
+        while (pos < rel.size() && (rel[pos] == '\\' || rel[pos] == '/')) {
+            ++pos;
+        }
+        if (pos >= rel.size()) {
+            break;
+        }
+        size_t end = pos;
+        while (end < rel.size() && rel[end] != '\\' && rel[end] != '/') {
+            ++end;
+        }
+        const std::string_view seg = rel.substr(pos, end - pos);
+        pos = end;
+        if (seg == ".") {
+            continue;
+        }
+        fs::path exact = current / std::string(seg);
+        std::error_code ec;
+        if (fs::exists(exact, ec)) {
+            current = std::move(exact);
+            continue;
+        }
+        bool matched = false;
+        if (fs::is_directory(current, ec)) {
+            for (const auto& entry : fs::directory_iterator(current, ec)) {
+                const std::string name = entry.path().filename().string();
+                if (EqualsIgnoreCase(name, seg)) {
+                    current = entry.path();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            current /= std::string(seg);
+        }
+    }
+    return current.string();
+}
+
+[[gnu::noinline]] int32_t ProbeUserfaultfd() {
+#ifdef UFFD_USER_MODE_ONLY
+    const long fd = ::syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
+#else
+    const long fd = ::syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK);
+#endif
+    if (fd < 0) {
+        return KRAIT_STATUS_NOT_SUPPORTED;
+    }
+    ::close(static_cast<int>(fd));
+    return KRAIT_STATUS_SUCCESS;
+}
+
+[[gnu::noinline]] int32_t ResolveGamePathImpl(const char* guest_path, char* out_host_path, uint64_t out_size) {
+    if (!guest_path || !out_host_path || out_size == 0) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    std::string_view sv(guest_path);
+    if (sv.size() < 2 || sv[1] != ':') {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(sv[0])));
+    const char* env_root = nullptr;
+    if (drive == 'G') {
+        env_root = std::getenv("KRAIT_GAME_DIR");
+    } else if (drive == 'T') {
+        env_root = std::getenv("KRAIT_TEMP_DIR");
+    } else if (drive == 'D') {
+        env_root = std::getenv("KRAIT_SAVE_DIR");
+    } else {
+        return KRAIT_STATUS_NOT_FOUND;
+    }
+    if (!env_root || env_root[0] == '\0') {
+        return KRAIT_STATUS_NOT_FOUND;
+    }
+    std::string_view rel = sv.substr(2);
+    const std::string resolved = ResolveCaseInsensitive(fs::path(env_root), rel);
+    if (resolved.size() + 1 > out_size) {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    std::memcpy(out_host_path, resolved.c_str(), resolved.size() + 1);
+    return KRAIT_STATUS_SUCCESS;
+}
+
+[[gnu::noinline]] void* ConvertThreadToFiberImpl(void* param) {
+    if (auto* existing = GetCurrentFiber()) {
+        existing->param = param;
+        return existing;
+    }
+    auto* fiber = new FiberObj();
+    fiber->param = param;
+    fiber->is_thread_fiber = true;
+    SetCurrentFiber(fiber);
+    return fiber;
+}
+
+[[gnu::noinline]] void* CreateFiberImpl(uint64_t stack_size, KraitFiberStartFn start_fn, void* param) {
+    if (!start_fn) {
+        return nullptr;
+    }
+    const size_t sz = std::max<size_t>(static_cast<size_t>(stack_size), 65536u);
+    auto* fiber = new FiberObj();
+    fiber->stack.resize(sz);
+    fiber->start_fn = start_fn;
+    fiber->param = param;
+    if (::getcontext(&fiber->ctx) != 0) {
+        delete fiber;
+        return nullptr;
+    }
+    fiber->ctx.uc_stack.ss_sp = fiber->stack.data();
+    fiber->ctx.uc_stack.ss_size = fiber->stack.size();
+    fiber->ctx.uc_link = nullptr;
+    const uintptr_t ptr_val = reinterpret_cast<uintptr_t>(fiber);
+    const uint32_t lo = static_cast<uint32_t>(ptr_val & 0xFFFFFFFFu);
+    const uint32_t hi = static_cast<uint32_t>((ptr_val >> 32) & 0xFFFFFFFFu);
+    ::makecontext(&fiber->ctx, reinterpret_cast<void (*)()>(&FiberEntryTrampoline), 2, lo, hi);
+    return fiber;
+}
+
+[[gnu::noinline]] void SwitchToFiberImpl(void* target_raw) {
+    auto* target = static_cast<FiberObj*>(target_raw);
+    auto* current = GetCurrentFiber();
+    if (!target || !current || target == current) {
+        return;
+    }
+    SetCurrentFiber(target);
+    ::swapcontext(&current->ctx, &target->ctx);
+}
+
+[[gnu::noinline]] void DeleteFiberImpl(void* fiber_raw) {
+    auto* fiber = static_cast<FiberObj*>(fiber_raw);
+    if (!fiber) {
+        return;
+    }
+    if (GetCurrentFiber() == fiber) {
+        SetCurrentFiber(nullptr);
+    }
+    delete fiber;
+}
+
+[[gnu::noinline]] void* GetFiberDataImpl() {
+    auto* fiber = GetCurrentFiber();
+    return fiber ? fiber->param : nullptr;
+}
+
+[[gnu::noinline]] int32_t GetLogicalProcessorInfoImpl(KraitProcessorRelation* out_entries, uint32_t max_entries,
+                                                      uint32_t* out_count) {
+    if (!out_count) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    const uint32_t logical = TopologyMapper::ReportedLogicalCpuCount();
+    const uint32_t cores = std::max(1u, (logical + 1u) / 2u);
+    const uint64_t all_mask = (logical >= 64u) ? ~0ULL : ((1ULL << logical) - 1ULL);
+
+    std::vector<KraitProcessorRelation> entries;
+    entries.reserve(cores + 1 + cores * 2 + 1);
+    for (uint32_t c = 0; c < cores; ++c) {
+        const uint32_t t0 = c * 2u;
+        const uint32_t t1 = c * 2u + 1u;
+        uint64_t mask = (t0 < 64u) ? (1ULL << t0) : 0ULL;
+        if (t1 < logical && t1 < 64u) {
+            mask |= (1ULL << t1);
+        }
+        entries.push_back(KraitProcessorRelation{KRAIT_RELATION_PROCESSOR_CORE, 0u, mask, 0u});
+        entries.push_back(KraitProcessorRelation{KRAIT_RELATION_CACHE, 1u, mask, 32u * 1024u});
+        entries.push_back(KraitProcessorRelation{KRAIT_RELATION_CACHE, 2u, mask, 512u * 1024u});
+    }
+    entries.push_back(KraitProcessorRelation{KRAIT_RELATION_CACHE, 3u, all_mask, 4u * 1024u * 1024u});
+    entries.push_back(KraitProcessorRelation{KRAIT_RELATION_PROCESSOR_PACKAGE, 0u, all_mask, 0u});
+
+    *out_count = static_cast<uint32_t>(entries.size());
+    if (!out_entries || max_entries < entries.size()) {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    std::memcpy(out_entries, entries.data(), entries.size() * sizeof(KraitProcessorRelation));
+    return KRAIT_STATUS_SUCCESS;
+}
 
 } // namespace
 
@@ -177,7 +430,7 @@ int32_t krait_kernelx_unix_call(uint32_t op, void* params) {
     }
 
     case KRAIT_KX_UFFD_ENABLE:
-        return KRAIT_STATUS_NOT_SUPPORTED;
+        return krait::ProbeUserfaultfd();
 
     default:
         return KRAIT_STATUS_INVALID_PARAMETER;
@@ -200,6 +453,34 @@ KRAIT_MS_ABI uint64_t KraitSetThreadAffinityMask(uint64_t guest_mask) {
     }
     ::sched_setaffinity(0, sizeof(set), &set);
     return host_mask;
+}
+
+KRAIT_MS_ABI uint32_t KraitSetThreadIdealProcessor(uint32_t guest_cpu) {
+    const uint32_t host_cpus = krait::TopologyMapper::HostLogicalCpuCount();
+    const uint32_t mapped = guest_cpu % host_cpus;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(mapped, &set);
+    ::sched_setaffinity(0, sizeof(set), &set);
+    return mapped;
+}
+
+KRAIT_MS_ABI int32_t KraitGetSystemInfo(struct KraitSystemInfo* out_info) {
+    if (!out_info) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    const uint32_t logical = krait::TopologyMapper::ReportedLogicalCpuCount();
+    out_info->processor_count = logical;
+    out_info->physical_core_count = std::max(1u, (logical + 1u) / 2u);
+    out_info->page_size = static_cast<uint32_t>(::sysconf(_SC_PAGESIZE));
+    out_info->allocation_granularity = 65536u;
+    krait_kernelx_get_memory_budget(&out_info->gpu_optimal_bytes, &out_info->standard_bytes);
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t KraitGetLogicalProcessorInformationEx(struct KraitProcessorRelation* out_entries,
+                                                           uint32_t max_entries, uint32_t* out_count) {
+    return krait::GetLogicalProcessorInfoImpl(out_entries, max_entries, out_count);
 }
 
 KRAIT_MS_ABI int32_t KraitQueryPerformanceCounter(int64_t* out) {
@@ -227,6 +508,68 @@ KRAIT_MS_ABI void KraitSleep(uint32_t milliseconds) {
     req.tv_sec = static_cast<time_t>(milliseconds / 1000u);
     req.tv_nsec = static_cast<long>(milliseconds % 1000u) * 1000000L;
     ::nanosleep(&req, nullptr);
+}
+
+KRAIT_MS_ABI int32_t KraitWaitOnAddress(volatile void* address, const void* compare_address, uint64_t address_size,
+                                        uint32_t timeout_ms) {
+    if (!address || !compare_address ||
+        (address_size != 1 && address_size != 2 && address_size != 4 && address_size != 8)) {
+        return 0;
+    }
+    if (std::memcmp(const_cast<const void*>(address), compare_address, static_cast<size_t>(address_size)) != 0) {
+        return 1;
+    }
+    uint32_t expected = 0;
+    std::memcpy(&expected, compare_address, std::min<size_t>(static_cast<size_t>(address_size), 4u));
+    timespec ts{};
+    timespec* ts_ptr = nullptr;
+    if (timeout_ms != 0xFFFFFFFFu) {
+        ts.tv_sec = static_cast<time_t>(timeout_ms / 1000u);
+        ts.tv_nsec = static_cast<long>(timeout_ms % 1000u) * 1000000L;
+        ts_ptr = &ts;
+    }
+    const long rc =
+        ::syscall(SYS_futex, reinterpret_cast<uintptr_t>(address), FUTEX_WAIT_PRIVATE, expected, ts_ptr, nullptr, 0);
+    if (rc == 0 || errno == EAGAIN) {
+        return 1;
+    }
+    return 0;
+}
+
+KRAIT_MS_ABI void KraitWakeByAddressSingle(void* address) {
+    if (address) {
+        ::syscall(SYS_futex, reinterpret_cast<uintptr_t>(address), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+}
+
+KRAIT_MS_ABI void KraitWakeByAddressAll(void* address) {
+    if (address) {
+        ::syscall(SYS_futex, reinterpret_cast<uintptr_t>(address), FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, nullptr, nullptr, 0);
+    }
+}
+
+KRAIT_MS_ABI void* KraitConvertThreadToFiber(void* param) {
+    return krait::ConvertThreadToFiberImpl(param);
+}
+
+KRAIT_MS_ABI void* KraitCreateFiber(uint64_t stack_size, KraitFiberStartFn start_fn, void* param) {
+    return krait::CreateFiberImpl(stack_size, start_fn, param);
+}
+
+KRAIT_MS_ABI void KraitSwitchToFiber(void* fiber) {
+    krait::SwitchToFiberImpl(fiber);
+}
+
+KRAIT_MS_ABI void KraitDeleteFiber(void* fiber) {
+    krait::DeleteFiberImpl(fiber);
+}
+
+KRAIT_MS_ABI void* KraitGetFiberData(void) {
+    return krait::GetFiberDataImpl();
+}
+
+KRAIT_MS_ABI int32_t KraitResolveGamePath(const char* guest_path, char* out_host_path, uint64_t out_size) {
+    return krait::ResolveGamePathImpl(guest_path, out_host_path, out_size);
 }
 
 KRAIT_MS_ABI uint32_t KraitOrdinalPing(void) {

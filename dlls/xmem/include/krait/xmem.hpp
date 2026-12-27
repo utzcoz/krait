@@ -86,6 +86,8 @@ KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XMemVirtualProtect(void* base, uint64_t siz
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XMemVirtualQuery(const void* addr, struct krait_uma_query_params* out);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void* XMemAlloc(uint64_t size, uint64_t attributes);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XMemFree(void* ptr, uint64_t attributes);
+KRAIT_DLLEXPORT KRAIT_MS_ABI void* KraitVirtualAlloc(void* base, uint64_t size, uint32_t alloc_type, uint32_t protect);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitVirtualFree(void* base, uint64_t size, uint32_t free_type);
 
 } // extern "C"
 

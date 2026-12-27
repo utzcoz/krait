@@ -300,8 +300,12 @@ KRAIT_MS_ABI void* XMemVirtualAlloc(void* base, uint64_t size, uint32_t alloc_ty
         return nullptr;
     }
 
-    const uint32_t logical_page =
-        (alloc_type & KRAIT_MEM_GRAPHICS) ? 65536u : static_cast<uint32_t>(krait::HostPageSize());
+    uint32_t logical_page = static_cast<uint32_t>(krait::HostPageSize());
+    if (alloc_type & KRAIT_MEM_LARGE_PAGES) {
+        logical_page = 2097152u;
+    } else if (alloc_type & KRAIT_MEM_GRAPHICS) {
+        logical_page = 65536u;
+    }
     const uint64_t aligned_size = (size + logical_page - 1) & ~(static_cast<uint64_t>(logical_page) - 1);
     const int posix_prot = krait::WinProtectToPosix(protect);
 
@@ -317,13 +321,21 @@ KRAIT_MS_ABI void* XMemVirtualAlloc(void* base, uint64_t size, uint32_t alloc_ty
     region.win_protect = protect;
     region.owned_mapping = true;
     if (alloc_type & KRAIT_MEM_GRAPHICS) {
-        region.flags |= KRAIT_UMA_MEM_GRAPHICS | KRAIT_UMA_PAGE_64K;
+        region.flags |= KRAIT_UMA_MEM_GRAPHICS;
+    }
+    if (alloc_type & KRAIT_MEM_LARGE_PAGES) {
+        region.flags |= KRAIT_UMA_PAGE_2M;
+    } else if (alloc_type & KRAIT_MEM_GRAPHICS) {
+        region.flags |= KRAIT_UMA_PAGE_64K;
     }
     if (protect & KRAIT_PAGE_GPU_COHERENT) {
         region.flags |= KRAIT_UMA_GPU_COHERENT;
     }
     if (protect & KRAIT_PAGE_GPU_READONLY) {
         region.flags |= KRAIT_UMA_GPU_READONLY;
+    }
+    if (protect & KRAIT_PAGE_WRITECOMBINE) {
+        region.flags |= KRAIT_UMA_WRITE_COMBINE;
     }
 
     if (!krait::UmaRegionRegistry::Instance().Register(std::move(region))) {
@@ -404,6 +416,17 @@ KRAIT_MS_ABI void* XMemAlloc(uint64_t size, uint64_t attributes) {
 KRAIT_MS_ABI void XMemFree(void* ptr, uint64_t attributes) {
     (void)attributes;
     XMemVirtualFree(ptr, 0, KRAIT_MEM_RELEASE);
+}
+
+KRAIT_MS_ABI void* KraitVirtualAlloc(void* base, uint64_t size, uint32_t alloc_type, uint32_t protect) {
+    if (alloc_type & KRAIT_MEM_GRAPHICS) {
+        return XMemVirtualAlloc(base, size, alloc_type, protect);
+    }
+    return XMemVirtualAlloc(base, size, alloc_type, protect);
+}
+
+KRAIT_MS_ABI int32_t KraitVirtualFree(void* base, uint64_t size, uint32_t free_type) {
+    return XMemVirtualFree(base, size, free_type);
 }
 
 } // extern "C"

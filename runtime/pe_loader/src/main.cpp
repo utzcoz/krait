@@ -29,6 +29,22 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("kernelx.dll", "XMemFree", reinterpret_cast<void*>(&XMemFree));
     symbols.RegisterNamed("kernelx.dll", "KraitSetThreadAffinityMask",
                           reinterpret_cast<void*>(&KraitSetThreadAffinityMask));
+    symbols.RegisterNamed("kernelx.dll", "KraitSetThreadIdealProcessor",
+                          reinterpret_cast<void*>(&KraitSetThreadIdealProcessor));
+    symbols.RegisterNamed("kernelx.dll", "KraitGetSystemInfo", reinterpret_cast<void*>(&KraitGetSystemInfo));
+    symbols.RegisterNamed("kernelx.dll", "KraitGetLogicalProcessorInformationEx",
+                          reinterpret_cast<void*>(&KraitGetLogicalProcessorInformationEx));
+    symbols.RegisterNamed("kernelx.dll", "KraitWaitOnAddress", reinterpret_cast<void*>(&KraitWaitOnAddress));
+    symbols.RegisterNamed("kernelx.dll", "KraitWakeByAddressSingle",
+                          reinterpret_cast<void*>(&KraitWakeByAddressSingle));
+    symbols.RegisterNamed("kernelx.dll", "KraitWakeByAddressAll", reinterpret_cast<void*>(&KraitWakeByAddressAll));
+    symbols.RegisterNamed("kernelx.dll", "KraitConvertThreadToFiber",
+                          reinterpret_cast<void*>(&KraitConvertThreadToFiber));
+    symbols.RegisterNamed("kernelx.dll", "KraitCreateFiber", reinterpret_cast<void*>(&KraitCreateFiber));
+    symbols.RegisterNamed("kernelx.dll", "KraitSwitchToFiber", reinterpret_cast<void*>(&KraitSwitchToFiber));
+    symbols.RegisterNamed("kernelx.dll", "KraitDeleteFiber", reinterpret_cast<void*>(&KraitDeleteFiber));
+    symbols.RegisterNamed("kernelx.dll", "KraitGetFiberData", reinterpret_cast<void*>(&KraitGetFiberData));
+    symbols.RegisterNamed("kernelx.dll", "KraitResolveGamePath", reinterpret_cast<void*>(&KraitResolveGamePath));
     symbols.RegisterNamed("kernelx.dll", "KraitQueryPerformanceCounter",
                           reinterpret_cast<void*>(&KraitQueryPerformanceCounter));
     symbols.RegisterNamed("kernelx.dll", "KraitQueryPerformanceFrequency",
@@ -43,6 +59,8 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("xmem.dll", "XMemVirtualQuery", reinterpret_cast<void*>(&XMemVirtualQuery));
     symbols.RegisterNamed("xmem.dll", "XMemAlloc", reinterpret_cast<void*>(&XMemAlloc));
     symbols.RegisterNamed("xmem.dll", "XMemFree", reinterpret_cast<void*>(&XMemFree));
+    symbols.RegisterNamed("xmem.dll", "KraitVirtualAlloc", reinterpret_cast<void*>(&KraitVirtualAlloc));
+    symbols.RegisterNamed("xmem.dll", "KraitVirtualFree", reinterpret_cast<void*>(&KraitVirtualFree));
 
     symbols.RegisterNamed("etwplus.dll", "EtwEventRegister", reinterpret_cast<void*>(&EtwEventRegister));
     symbols.RegisterNamed("etwplus.dll", "EtwEventWrite", reinterpret_cast<void*>(&EtwEventWrite));

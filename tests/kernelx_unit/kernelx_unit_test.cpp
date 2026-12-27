@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -10,6 +14,22 @@
 #include "krait/log.hpp"
 #include "krait/telemetry.hpp"
 #include "krait/xmem.hpp"
+
+namespace {
+
+struct FiberTestCtx {
+    void* main_fiber = nullptr;
+    int value = 0;
+};
+
+KRAIT_MS_ABI void TestFiberProc(void* param) {
+    auto* ctx = static_cast<FiberTestCtx*>(param);
+    assert(KraitGetFiberData() == ctx);
+    ctx->value = 42;
+    KraitSwitchToFiber(ctx->main_fiber);
+}
+
+} // namespace
 
 int main() {
     auto& reg = krait::UmaRegionRegistry::Instance();
@@ -136,6 +156,90 @@ int main() {
     PIXEndEvent(nullptr);
     assert(krait::PixCurrentBreadcrumb().empty());
     assert(krait::PixMarkerCount() == 4);
+
+    // Test 2 MiB large pages and write-combine UMA flags.
+    void* lp = XMemVirtualAlloc(nullptr, 4096ULL,
+                                KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS | KRAIT_MEM_LARGE_PAGES,
+                                KRAIT_PAGE_READWRITE | KRAIT_PAGE_WRITECOMBINE);
+    assert(lp != nullptr);
+    krait_uma_query_params lp_qp{};
+    lp_qp.abi_version = KRAIT_UNIX_ABI_VERSION;
+    assert(XMemVirtualQuery(lp, &lp_qp) == KRAIT_STATUS_SUCCESS);
+    assert(lp_qp.out_page_size_bytes == 2097152u);
+    assert(lp_qp.out_size == 2097152u);
+    assert((lp_qp.out_flags & KRAIT_UMA_PAGE_2M) != 0);
+    assert((lp_qp.out_flags & KRAIT_UMA_WRITE_COMBINE) != 0);
+    assert(XMemVirtualFree(lp, 0, KRAIT_MEM_RELEASE) == 1);
+
+    // Test ERA-compatible KraitVirtualAlloc / KraitVirtualFree.
+    void* era = KraitVirtualAlloc(nullptr, 4096ULL, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
+                                  KRAIT_PAGE_READWRITE);
+    assert(era != nullptr);
+    assert(KraitVirtualFree(era, 0, KRAIT_MEM_RELEASE) == 1);
+
+    // Test KRAIT_KX_UFFD_ENABLE probe returns a valid status code.
+    const int32_t uffd_rc = krait_kernelx_unix_call(KRAIT_KX_UFFD_ENABLE, nullptr);
+    assert(uffd_rc == KRAIT_STATUS_SUCCESS || uffd_rc == KRAIT_STATUS_NOT_SUPPORTED);
+
+    // Test system info, logical processor relations, and ideal processor mapping.
+    krait_kernelx_set_profile(KRAIT_CONSOLE_DEVICE_SERIES_X);
+    KraitSystemInfo si{};
+    assert(KraitGetSystemInfo(&si) == KRAIT_STATUS_SUCCESS);
+    assert(si.processor_count == 14u && si.physical_core_count == 7u);
+    assert(si.gpu_optimal_bytes == 10ULL * 1024 * 1024 * 1024);
+    uint32_t rel_count = 0;
+    assert(KraitGetLogicalProcessorInformationEx(nullptr, 0, &rel_count) == KRAIT_STATUS_NO_MEMORY);
+    assert(rel_count > 7u);
+    std::vector<KraitProcessorRelation> rels(rel_count);
+    assert(KraitGetLogicalProcessorInformationEx(rels.data(), rel_count, &rel_count) == KRAIT_STATUS_SUCCESS);
+    assert(rels[0].kind == KRAIT_RELATION_PROCESSOR_CORE);
+    assert(KraitSetThreadIdealProcessor(9) < krait::TopologyMapper::HostLogicalCpuCount());
+
+    // Test futex-backed WaitOnAddress / WakeByAddressSingle.
+    std::atomic<uint32_t> word{0};
+    std::thread waker([&word]() {
+        KraitSleep(10);
+        word.store(1, std::memory_order_release);
+        KraitWakeByAddressSingle(&word);
+    });
+    uint32_t expected = 0;
+    assert(KraitWaitOnAddress(&word, &expected, sizeof(expected), 1000) == 1);
+    waker.join();
+    assert(word.load() == 1);
+
+    // Test POSIX ucontext fibers.
+    FiberTestCtx fctx{};
+    fctx.main_fiber = KraitConvertThreadToFiber(&fctx);
+    assert(fctx.main_fiber != nullptr && KraitGetFiberData() == &fctx);
+    void* child = KraitCreateFiber(65536, &TestFiberProc, &fctx);
+    assert(child != nullptr);
+    KraitSwitchToFiber(child);
+    assert(fctx.value == 42);
+    KraitDeleteFiber(child);
+    KraitDeleteFiber(fctx.main_fiber);
+
+    // Test case-insensitive drive path mapping and log file mirroring.
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "krait_kx_path_test";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir / "Data" / "SubDir");
+    {
+        std::ofstream f(tmp_dir / "Data" / "SubDir" / "Asset.Bin");
+        f << "ok";
+    }
+    ::setenv("KRAIT_GAME_DIR", tmp_dir.c_str(), 1);
+    char host_buf[512]{};
+    assert(KraitResolveGamePath("G:\\data\\subdir\\asset.bin", host_buf, sizeof(host_buf)) == KRAIT_STATUS_SUCCESS);
+    assert(std::filesystem::exists(host_buf));
+
+    const auto log_path = tmp_dir / "session.log";
+    assert(logger.SetLogFile(log_path.string()));
+    logger.Configure("kernelx=info", true);
+    logger.Log(krait::LogChannel::Kernelx, krait::LogLevel::Info, "file-mirror-test");
+    assert(logger.SetLogFile(""));
+    std::ifstream lf(log_path);
+    std::string log_content((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+    assert(log_content.find("file-mirror-test") != std::string::npos);
+    std::filesystem::remove_all(tmp_dir);
 
     std::puts("kernelx_unit_test passed");
     return 0;

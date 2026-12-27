@@ -52,6 +52,27 @@ KraitLogger::KraitLogger() {
     levels_.fill(LogLevel::Warn);
 }
 
+KraitLogger::~KraitLogger() {
+    std::lock_guard lock(mutex_);
+    if (log_file_) {
+        std::fclose(log_file_);
+        log_file_ = nullptr;
+    }
+}
+
+bool KraitLogger::SetLogFile(const std::string& path) {
+    std::lock_guard lock(mutex_);
+    if (log_file_) {
+        std::fclose(log_file_);
+        log_file_ = nullptr;
+    }
+    if (path.empty()) {
+        return true;
+    }
+    log_file_ = std::fopen(path.c_str(), "ab");
+    return log_file_ != nullptr;
+}
+
 KraitLogger& KraitLogger::Instance() {
     static KraitLogger instance;
     return instance;
@@ -186,6 +207,11 @@ void KraitLogger::ConfigureFromEnv() {
     const char* fmt = std::getenv("KRAIT_LOG_FORMAT");
     const bool json = (fmt != nullptr && std::string_view(fmt) == "json");
     Configure(log_spec ? std::string_view(log_spec) : std::string_view("warn"), json);
+    if (const char* log_file = std::getenv("KRAIT_LOG_FILE")) {
+        if (log_file[0] != '\0') {
+            SetLogFile(log_file);
+        }
+    }
 }
 
 void KraitLogger::SetChannelLevel(LogChannel channel, LogLevel level) {
@@ -225,6 +251,10 @@ void KraitLogger::Log(LogChannel channel, LogLevel level, std::string_view messa
     const std::string line = FormatLine(channel, level, message);
     std::fwrite(line.data(), 1, line.size(), stderr);
     std::fflush(stderr);
+    if (log_file_) {
+        std::fwrite(line.data(), 1, line.size(), log_file_);
+        std::fflush(log_file_);
+    }
 }
 
 } // namespace krait
