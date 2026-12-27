@@ -161,6 +161,13 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
                           reinterpret_cast<void*>(&XGCopyTexture2DLinearToTiled));
     symbols.RegisterNamed("xg_xs.dll", "XGCopyTexture2DTiledToLinear",
                           reinterpret_cast<void*>(&XGCopyTexture2DTiledToLinear));
+    symbols.RegisterNamed("xg_xs.dll", "XGCreateTexture3DComputer",
+                          reinterpret_cast<void*>(&XGCreateTexture3DComputer));
+    symbols.RegisterNamed("xg_xs.dll", "XGComputeTexture3DLayout", reinterpret_cast<void*>(&XGComputeTexture3DLayout));
+    symbols.RegisterNamed("xg_xs.dll", "XGCopyTexture3DLinearToTiled",
+                          reinterpret_cast<void*>(&XGCopyTexture3DLinearToTiled));
+    symbols.RegisterNamed("xg_xs.dll", "XGCopyTexture3DTiledToLinear",
+                          reinterpret_cast<void*>(&XGCopyTexture3DTiledToLinear));
 
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XboxCreateDevice", reinterpret_cast<void*>(&D3D12XboxCreateDevice));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XQueryInterface", reinterpret_cast<void*>(&D3D12XQueryInterface));
@@ -175,6 +182,21 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
                           reinterpret_cast<void*>(&D3D12XCreateCommandQueue));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateCommandList", reinterpret_cast<void*>(&D3D12XCreateCommandList));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateFence", reinterpret_cast<void*>(&D3D12XCreateFence));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateComputePipelineStateSpirv",
+                          reinterpret_cast<void*>(&D3D12XCreateComputePipelineStateSpirv));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCreateGraphicsPipelineStateSpirv",
+                          reinterpret_cast<void*>(&D3D12XCreateGraphicsPipelineStateSpirv));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XSetPipelineState", reinterpret_cast<void*>(&D3D12XSetPipelineState));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XSetComputeRoot32BitConstants",
+                          reinterpret_cast<void*>(&D3D12XSetComputeRoot32BitConstants));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XSetGraphicsRoot32BitConstants",
+                          reinterpret_cast<void*>(&D3D12XSetGraphicsRoot32BitConstants));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XSetComputeRootBufferView",
+                          reinterpret_cast<void*>(&D3D12XSetComputeRootBufferView));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XSetGraphicsRootBufferView",
+                          reinterpret_cast<void*>(&D3D12XSetGraphicsRootBufferView));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XDispatch", reinterpret_cast<void*>(&D3D12XDispatch));
+    symbols.RegisterNamed("d3d12_xs.dll", "D3D12XDrawInstanced", reinterpret_cast<void*>(&D3D12XDrawInstanced));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XResetCommandList", reinterpret_cast<void*>(&D3D12XResetCommandList));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XCloseCommandList", reinterpret_cast<void*>(&D3D12XCloseCommandList));
     symbols.RegisterNamed("d3d12_xs.dll", "D3D12XClearRenderTarget", reinterpret_cast<void*>(&D3D12XClearRenderTarget));

@@ -25,6 +25,7 @@ typedef void* KraitD3D12ResourceXHandle;
 typedef void* KraitD3D12CommandQueueXHandle;
 typedef void* KraitD3D12CommandListXHandle;
 typedef void* KraitD3D12FenceXHandle;
+typedef void* KraitD3D12PipelineStateXHandle;
 
 #define KRAIT_E_NOINTERFACE ((int32_t)0x80004002u)
 
@@ -133,6 +134,7 @@ extern const struct KraitGuid KRAIT_IID_ID3D12CommandQueueX;
 extern const struct KraitGuid KRAIT_IID_ID3D12GraphicsCommandListX;
 extern const struct KraitGuid KRAIT_IID_ID3D12ResourceX;
 extern const struct KraitGuid KRAIT_IID_ID3D12FenceX;
+extern const struct KraitGuid KRAIT_IID_ID3D12PipelineStateX;
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XboxCreateDevice(uint32_t gpu_index, uint32_t device_type,
                                                            KraitD3D12DeviceXHandle* out_device);
@@ -159,6 +161,33 @@ KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreateCommandList(KraitD3D12DeviceXHa
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreateFence(KraitD3D12DeviceXHandle device, uint64_t initial_value,
                                                        KraitD3D12FenceXHandle* out_fence);
+
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreateComputePipelineStateSpirv(
+    KraitD3D12DeviceXHandle device, const uint32_t* spirv_words, uint64_t word_count, const char* entry_point,
+    uint32_t storage_buffer_bindings, uint32_t push_constant_bytes, KraitD3D12PipelineStateXHandle* out_pso);
+
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCreateGraphicsPipelineStateSpirv(
+    KraitD3D12DeviceXHandle device, const uint32_t* vs_words, uint64_t vs_word_count, const uint32_t* fs_words,
+    uint64_t fs_word_count, const char* entry_point, uint32_t color_xg_format, uint32_t push_constant_bytes,
+    KraitD3D12PipelineStateXHandle* out_pso);
+
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XSetPipelineState(KraitD3D12CommandListXHandle list,
+                                                            KraitD3D12PipelineStateXHandle pso);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XSetComputeRoot32BitConstants(KraitD3D12CommandListXHandle list,
+                                                                        uint32_t dword_offset, uint32_t num_dwords,
+                                                                        const uint32_t* data);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XSetGraphicsRoot32BitConstants(KraitD3D12CommandListXHandle list,
+                                                                         uint32_t dword_offset, uint32_t num_dwords,
+                                                                         const uint32_t* data);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XSetComputeRootBufferView(KraitD3D12CommandListXHandle list, uint32_t slot,
+                                                                    KraitD3D12ResourceXHandle buffer, uint64_t offset);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XSetGraphicsRootBufferView(KraitD3D12CommandListXHandle list, uint32_t slot,
+                                                                     KraitD3D12ResourceXHandle buffer, uint64_t offset);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XDispatch(KraitD3D12CommandListXHandle list, uint32_t gx, uint32_t gy,
+                                                    uint32_t gz);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XDrawInstanced(KraitD3D12CommandListXHandle list, uint32_t vertex_count,
+                                                         uint32_t instance_count, uint32_t start_vertex,
+                                                         uint32_t start_instance);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XResetCommandList(KraitD3D12CommandListXHandle list);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t D3D12XCloseCommandList(KraitD3D12CommandListXHandle list);
@@ -226,6 +255,7 @@ enum class ComProxyKind : uint32_t {
     CommandList = 3,
     Resource = 4,
     Fence = 5,
+    PipelineState = 6,
 };
 
 std::string GuidToString(const KraitGuid& g);
@@ -277,6 +307,34 @@ class ComProxyBase {
   private:
     ComProxyKind kind_;
     std::atomic<uint32_t> ref_count_{1};
+};
+
+class D3D12PipelineStateXProxy : public ComProxyBase {
+  public:
+    D3D12PipelineStateXProxy(D3D12DeviceXProxy* device, bool is_compute, VkPipeline pipeline, VkPipelineLayout layout,
+                             VkDescriptorSetLayout dsl, VkDescriptorPool pool, uint32_t binding_count,
+                             uint32_t push_constant_bytes);
+    ~D3D12PipelineStateXProxy() override;
+
+    int32_t QueryInterface(const KraitGuid& iid, void** out_iface) override;
+
+    bool IsCompute() const { return is_compute_; }
+    VkPipeline Pipeline() const { return pipeline_; }
+    VkPipelineLayout Layout() const { return layout_; }
+    VkDescriptorSetLayout DescLayout() const { return dsl_; }
+    VkDescriptorPool DescPool() const { return pool_; }
+    uint32_t BindingCount() const { return binding_count_; }
+    uint32_t PushConstantBytes() const { return push_constant_bytes_; }
+
+  private:
+    D3D12DeviceXProxy* device_ = nullptr;
+    bool is_compute_ = true;
+    VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
+    VkDescriptorPool pool_ = VK_NULL_HANDLE;
+    uint32_t binding_count_ = 0;
+    uint32_t push_constant_bytes_ = 0;
 };
 
 class D3D12ResourceXProxy : public ComProxyBase {
@@ -376,22 +434,38 @@ class D3D12GraphicsCommandListXProxy : public ComProxyBase {
     void Suspend();
     void Resume();
     void SetDebugLabel(int kind, const char* label, uint32_t color);
+    bool SetPipelineState(D3D12PipelineStateXProxy* pso);
+    bool SetRoot32BitConstants(bool compute, uint32_t dword_offset, uint32_t num_dwords, const uint32_t* data);
+    bool SetRootBufferView(bool compute, uint32_t slot, D3D12ResourceXProxy* buf, uint64_t offset);
+    bool Dispatch(uint32_t gx, uint32_t gy, uint32_t gz);
+    bool DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex, uint32_t start_instance);
 
   private:
     struct TempAllocation {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
     };
+    struct RootBufferBinding {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        uint64_t offset = 0;
+        uint64_t range = 0;
+    };
     void ReleaseTempAllocations();
     bool AllocateStagingBuffer(uint64_t size, VkBufferUsageFlags usage, VkBuffer& out_buf, VkDeviceMemory& out_mem,
                                void** out_mapped);
     void TransitionImage(VkImage image, VkImageLayout old_layout, VkImageLayout new_layout);
+    void BindRootState(bool compute);
 
     D3D12DeviceXProxy* device_ = nullptr;
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     bool open_ = false;
     std::vector<TempAllocation> temp_allocs_;
+    D3D12PipelineStateXProxy* bound_pso_ = nullptr;
+    uint32_t compute_constants_[64]{};
+    uint32_t graphics_constants_[64]{};
+    RootBufferBinding compute_buffers_[8]{};
+    RootBufferBinding graphics_buffers_[8]{};
 };
 
 class D3D12CommandQueueXProxy : public ComProxyBase {

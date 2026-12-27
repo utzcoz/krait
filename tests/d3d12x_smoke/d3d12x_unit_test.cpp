@@ -87,7 +87,41 @@ void TestXgRoundTripAllModes() {
     assert(XGSuggestSwizzleMode(KRAIT_XG_FMT_R8G8B8A8_UNORM, KRAIT_XG_BIND_DISPLAY, 1) == KRAIT_XG_SWIZZLE_64KB_D_X);
     assert(XGSuggestSwizzleMode(KRAIT_XG_FMT_R8G8B8A8_UNORM, KRAIT_XG_BIND_RENDER_TARGET, 1) ==
            KRAIT_XG_SWIZZLE_64KB_R_X);
-    std::cout << "[OK] xg_xs linear<->tiled round-trip (all modes, Series X/S, non-POT, mips, BC1/3/7)\n";
+
+    // Verify GF(2) XOR LUT matches ComputeSwizzledElemIndex across every tile coordinate.
+    krait::Gfx10TileParams tp{};
+    assert(krait::AddrLibGfx10::ComputeTileParams(KRAIT_XG_SWIZZLE_64KB_R_X, 4, KRAIT_CONSOLE_DEVICE_SERIES_X, tp));
+    const auto lut = krait::AddrLibGfx10::BuildSwizzleLut(tp);
+    for (uint32_t y = 0; y < tp.tile_height_elements; ++y) {
+        for (uint32_t x = 0; x < tp.tile_width_elements; ++x) {
+            assert((lut.ox[x] ^ lut.oy[y]) == krait::AddrLibGfx10::ComputeSwizzledElemIndex(tp, x, y, 0, 0, 0));
+        }
+    }
+
+    // Verify new formats (BC2, D32F, D24S8, R10G10B10A2, R11G11B10F) and 3D texture round-trip.
+    KraitXgFormatInfo df{};
+    assert(XGGetFormatInfo(KRAIT_XG_FMT_BC2_UNORM, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 16);
+    assert(XGGetFormatInfo(KRAIT_XG_FMT_D32_FLOAT, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 4);
+    assert(XGGetFormatInfo(KRAIT_XG_FMT_D24_UNORM_S8_UINT, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 4);
+    assert(XGGetFormatInfo(KRAIT_XG_FMT_R10G10B10A2_UNORM, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 4);
+    assert(XGGetFormatInfo(KRAIT_XG_FMT_R11G11B10_FLOAT, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 4);
+
+    KraitXgTexture3DDesc d3{32, 32, 4, 2, KRAIT_XG_FMT_R8G8B8A8_UNORM, KRAIT_XG_SWIZZLE_64KB_S_X, 0, 0};
+    KraitXgComputerHandle c3 = nullptr;
+    assert(XGCreateTexture3DComputer(&d3, KRAIT_CONSOLE_DEVICE_SERIES_X, &c3) == KRAIT_STATUS_SUCCESS);
+    KraitXgTextureLayout l3{};
+    assert(XGComputeTexture3DLayout(c3, &l3) == KRAIT_STATUS_SUCCESS && l3.array_size == 4);
+    std::vector<uint8_t> vol_tiled(l3.total_size_bytes, 0);
+    std::vector<uint8_t> slice_in(32 * 32 * 4, 0x5A);
+    std::vector<uint8_t> slice_out(32 * 32 * 4, 0);
+    assert(XGCopyTexture3DLinearToTiled(c3, 0, 2, slice_in.data(), 32 * 4, vol_tiled.data(), vol_tiled.size()) ==
+           KRAIT_STATUS_SUCCESS);
+    assert(XGCopyTexture3DTiledToLinear(c3, 0, 2, vol_tiled.data(), vol_tiled.size(), slice_out.data(), 32 * 4) ==
+           KRAIT_STATUS_SUCCESS);
+    assert(slice_out == slice_in);
+    XGReleaseTextureComputer(c3);
+
+    std::cout << "[OK] xg_xs linear<->tiled round-trip (all modes, LUTs, 3D textures, new formats)\n";
 }
 
 void TestXgGpuDetileParity(krait::D3D12DeviceXProxy* dev) {
@@ -304,6 +338,57 @@ void TestUmaTier2DirtyTrackingAndReadback() {
     D3D12XRelease(qi_out);
     KraitGuid unknown_iid = {0x11111111, 0x2222, 0x3333, {4, 5, 6, 7, 8, 9, 10, 11}};
     assert(D3D12XQueryInterface(dev_h, &unknown_iid, &qi_out) == KRAIT_E_NOINTERFACE);
+
+    /* Verify VSync frame pacing env mode returns monotonic timestamp. */
+    ::setenv("KRAIT_FRAME_PACING", "1", 1);
+    uint64_t paced_idx = 0, paced_ts = 0;
+    assert(D3D12XWaitFrameEvent(q, KRAIT_FRAME_EVENT_VSYNC, &paced_idx, &paced_ts) == KRAIT_STATUS_SUCCESS);
+    assert(paced_ts >= ts_ns);
+    ::unsetenv("KRAIT_FRAME_PACING");
+
+    /* Verify D3D12X PSO creation, inline root constants, root buffer view, and Dispatch. */
+    static const uint32_t kPushAddSpv[] = {
+        0x07230203u, 0x00010600u, 0x0008000bu, 0x0000001bu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+        0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+        0x0007000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000au, 0x0000000fu, 0x00060010u,
+        0x00000004u, 0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u, 0x000001c2u,
+        0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000008u, 0x00667542u, 0x00050006u,
+        0x00000008u, 0x00000000u, 0x61746164u, 0x00000000u, 0x00030005u, 0x0000000au, 0x00000000u, 0x00030005u,
+        0x0000000du, 0x00004350u, 0x00050006u, 0x0000000du, 0x00000000u, 0x5f646461u, 0x006c6176u, 0x00030005u,
+        0x0000000fu, 0x00006370u, 0x00040047u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00030047u, 0x00000008u,
+        0x00000002u, 0x00050048u, 0x00000008u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x0000000au,
+        0x00000021u, 0x00000000u, 0x00040047u, 0x0000000au, 0x00000022u, 0x00000000u, 0x00030047u, 0x0000000du,
+        0x00000002u, 0x00050048u, 0x0000000du, 0x00000000u, 0x00000023u, 0x00000000u, 0x00020013u, 0x00000002u,
+        0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x0003001du,
+        0x00000007u, 0x00000006u, 0x0003001eu, 0x00000008u, 0x00000007u, 0x00040020u, 0x00000009u, 0x0000000cu,
+        0x00000008u, 0x0004003bu, 0x00000009u, 0x0000000au, 0x0000000cu, 0x00040015u, 0x0000000bu, 0x00000020u,
+        0x00000001u, 0x0004002bu, 0x0000000bu, 0x0000000cu, 0x00000000u, 0x0003001eu, 0x0000000du, 0x00000006u,
+        0x00040020u, 0x0000000eu, 0x00000009u, 0x0000000du, 0x0004003bu, 0x0000000eu, 0x0000000fu, 0x00000009u,
+        0x00040020u, 0x00000010u, 0x00000009u, 0x00000006u, 0x00040020u, 0x00000013u, 0x0000000cu, 0x00000006u,
+        0x00040017u, 0x00000018u, 0x00000006u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x00000019u, 0x00000001u,
+        0x0006002cu, 0x00000018u, 0x0000001au, 0x00000019u, 0x00000019u, 0x00000019u, 0x00050036u, 0x00000002u,
+        0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x00050041u, 0x00000010u, 0x00000011u,
+        0x0000000fu, 0x0000000cu, 0x0004003du, 0x00000006u, 0x00000012u, 0x00000011u, 0x00060041u, 0x00000013u,
+        0x00000014u, 0x0000000au, 0x0000000cu, 0x0000000cu, 0x0004003du, 0x00000006u, 0x00000015u, 0x00000014u,
+        0x00050080u, 0x00000006u, 0x00000016u, 0x00000015u, 0x00000012u, 0x00060041u, 0x00000013u, 0x00000017u,
+        0x0000000au, 0x0000000cu, 0x0000000cu, 0x0003003eu, 0x00000017u, 0x00000016u, 0x000100fdu, 0x00010038u,
+    };
+    KraitD3D12PipelineStateXHandle pso = nullptr;
+    assert(D3D12XCreateComputePipelineStateSpirv(dev_h, kPushAddSpv, sizeof(kPushAddSpv) / 4u, "main", 1u, 4u, &pso) ==
+           KRAIT_STATUS_SUCCESS);
+    words[0] = 100u;
+    assert(D3D12XResetCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    assert(D3D12XSetPipelineState(cl, pso) == KRAIT_STATUS_SUCCESS);
+    const uint32_t add_val = 23u;
+    assert(D3D12XSetComputeRoot32BitConstants(cl, 0u, 1u, &add_val) == KRAIT_STATUS_SUCCESS);
+    assert(D3D12XSetComputeRootBufferView(cl, 0u, res_a, 0u) == KRAIT_STATUS_SUCCESS);
+    assert(D3D12XDispatch(cl, 1u, 1u, 1u) == KRAIT_STATUS_SUCCESS);
+    assert(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    assert(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
+    assert(dev->UmaManager().ReadbackGpuToHost(va, 16));
+    assert(words[0] == 123u);
+    D3D12XRelease(pso);
+    std::cout << "[OK] D3D12X PSO, inline root constants, root buffer view, and Dispatch verified\n";
 
     assert(dev->ValidationErrorCount() == 0);
 

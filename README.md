@@ -168,6 +168,7 @@ git config core.hooksPath .githooks
 | `KRAIT_SHADER_BACKEND` | `spirv` (default) / `hlsl` | Choose direct `GFX10.3 -> SPIR-V 1.6` emission or HLSL lifter compilation |
 | `KRAIT_VK_VALIDATION` | `0` (default) / `1` | Enable `VK_LAYER_KHRONOS_validation` when installed |
 | `KRAIT_PIX_LABELS` | `0` (default) / `1` | Forward `pixevt` markers to `VK_EXT_debug_utils` command-buffer labels |
+| `KRAIT_FRAME_PACING` | `0` (default) / `1` | Pace `D3D12XWaitFrameEvent` VSync waits to target refresh interval |
 | `KRAIT_STATS` | `0` (default) / `1` | Print frame-time, shader, UMA, and storage counters |
 | `KRAIT_STATS_FILE` | `/path/to/stats.json` or `.csv` | Export runtime statistics snapshot |
 | `KRAIT_DSTORAGE_MAX_INFLIGHT_MB` | `256` (default) | In-flight memory cap for Velocity I/O scheduling |

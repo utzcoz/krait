@@ -309,4 +309,37 @@ KRAIT_MS_ABI int32_t XGCopyTexture2DTiledToLinear(KraitXgComputerHandle computer
                : KRAIT_STATUS_INVALID_PARAMETER;
 }
 
+KRAIT_MS_ABI int32_t XGCreateTexture3DComputer(const struct KraitXgTexture3DDesc* desc, uint32_t device_type,
+                                               KraitXgComputerHandle* out_computer) {
+    if (!desc || !out_computer) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    auto computer = std::make_unique<krait::XgTextureComputer>();
+    computer->desc = {desc->width,  desc->height,       desc->depth,      desc->mip_levels,
+                      desc->format, desc->swizzle_mode, desc->bind_flags, 1u};
+    if (!krait::AddrLibGfx10::ComputeSurfaceLayout3D(*desc, device_type, computer->layout)) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_computer = computer.release();
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t XGComputeTexture3DLayout(KraitXgComputerHandle computer, struct KraitXgTextureLayout* out_layout) {
+    return XGComputeTexture2DLayout(computer, out_layout);
+}
+
+KRAIT_MS_ABI int32_t XGCopyTexture3DLinearToTiled(KraitXgComputerHandle computer, uint32_t mip_level,
+                                                  uint32_t depth_slice, const void* linear_src,
+                                                  uint32_t linear_row_pitch, void* tiled_dst, uint64_t tiled_dst_size) {
+    return XGCopyTexture2DLinearToTiled(computer, mip_level, depth_slice, linear_src, linear_row_pitch, tiled_dst,
+                                        tiled_dst_size);
+}
+
+KRAIT_MS_ABI int32_t XGCopyTexture3DTiledToLinear(KraitXgComputerHandle computer, uint32_t mip_level,
+                                                  uint32_t depth_slice, const void* tiled_src, uint64_t tiled_src_size,
+                                                  void* linear_dst, uint32_t linear_row_pitch) {
+    return XGCopyTexture2DTiledToLinear(computer, mip_level, depth_slice, tiled_src, tiled_src_size, linear_dst,
+                                        linear_row_pitch);
+}
+
 } // extern "C"

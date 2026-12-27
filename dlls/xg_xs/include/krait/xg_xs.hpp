@@ -44,6 +44,11 @@ enum KraitXgFormat : uint32_t {
     KRAIT_XG_FMT_BC5_UNORM = 11,
     KRAIT_XG_FMT_BC6H_UF16 = 12,
     KRAIT_XG_FMT_BC7_UNORM = 13,
+    KRAIT_XG_FMT_BC2_UNORM = 14,
+    KRAIT_XG_FMT_D32_FLOAT = 15,
+    KRAIT_XG_FMT_D24_UNORM_S8_UINT = 16,
+    KRAIT_XG_FMT_R10G10B10A2_UNORM = 17,
+    KRAIT_XG_FMT_R11G11B10_FLOAT = 18,
 };
 
 enum KraitXgBindFlags : uint32_t {
@@ -73,6 +78,17 @@ struct KraitXgTexture2DDesc {
     uint32_t swizzle_mode;
     uint32_t bind_flags;
     uint32_t sample_count;
+};
+
+struct KraitXgTexture3DDesc {
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t mip_levels;
+    uint32_t format;
+    uint32_t swizzle_mode;
+    uint32_t bind_flags;
+    uint32_t reserved;
 };
 
 struct KraitXgMipLayout {
@@ -125,6 +141,23 @@ KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGCopyTexture2DTiledToLinear(KraitXgCompute
                                                                   uint64_t tiled_src_size, void* linear_dst,
                                                                   uint32_t linear_row_pitch);
 
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGCreateTexture3DComputer(const struct KraitXgTexture3DDesc* desc,
+                                                               uint32_t device_type,
+                                                               KraitXgComputerHandle* out_computer);
+
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGComputeTexture3DLayout(KraitXgComputerHandle computer,
+                                                              struct KraitXgTextureLayout* out_layout);
+
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGCopyTexture3DLinearToTiled(KraitXgComputerHandle computer, uint32_t mip_level,
+                                                                  uint32_t depth_slice, const void* linear_src,
+                                                                  uint32_t linear_row_pitch, void* tiled_dst,
+                                                                  uint64_t tiled_dst_size);
+
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGCopyTexture3DTiledToLinear(KraitXgComputerHandle computer, uint32_t mip_level,
+                                                                  uint32_t depth_slice, const void* tiled_src,
+                                                                  uint64_t tiled_src_size, void* linear_dst,
+                                                                  uint32_t linear_row_pitch);
+
 #ifdef __cplusplus
 }
 
@@ -145,6 +178,11 @@ struct Gfx10TileParams {
     uint32_t variant = 0; /* 0 = standard (S), 1 = display (D), 2 = rotated (R) */
 };
 
+struct Gfx10SwizzleLut {
+    std::vector<uint32_t> ox;
+    std::vector<uint32_t> oy;
+};
+
 class AddrLibGfx10 {
   public:
     static constexpr uint64_t kGpuDetileThresholdBytes = 256ull * 1024ull;
@@ -152,11 +190,14 @@ class AddrLibGfx10 {
     static bool QueryFormatInfo(uint32_t format, KraitXgFormatInfo& out);
     static bool ComputeTileParams(uint32_t swizzle_mode, uint32_t bytes_per_element, uint32_t device_type,
                                   Gfx10TileParams& out);
+    static Gfx10SwizzleLut BuildSwizzleLut(const Gfx10TileParams& p);
     static uint32_t ComputeSwizzledElemIndex(const Gfx10TileParams& p, uint32_t lx, uint32_t ly, uint32_t tile_x,
                                              uint32_t tile_y, uint32_t base_pipe_xor);
     static uint32_t ComputePipeXorForMip(uint32_t swizzle_mode, uint32_t device_type, uint32_t mip_level,
                                          uint32_t array_slice);
     static bool ComputeSurfaceLayout(const KraitXgTexture2DDesc& desc, uint32_t device_type, KraitXgTextureLayout& out);
+    static bool ComputeSurfaceLayout3D(const KraitXgTexture3DDesc& desc, uint32_t device_type,
+                                       KraitXgTextureLayout& out);
 
     static bool CopyLinearToTiledCpu(const KraitXgTexture2DDesc& desc, const KraitXgTextureLayout& layout,
                                      uint32_t mip_level, uint32_t array_slice, const void* linear_src,
