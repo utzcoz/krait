@@ -19,12 +19,14 @@ Thank you for contributing to Krait. Before submitting a patch, review the clean
 
 ## Verification Checklist
 
-Run the full local suite before opening a PR or committing:
+Run the full local suite before opening a PR or committing, and keep [README.md](./README.md) release-ready and synchronized with any CLI, build, dependency, or subsystem changes:
 
 ```bash
 cargo build --workspace
 cargo test --workspace
-cmake -B build -G Ninja -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect"
+cmake -B build -G Ninja \
+  -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
+  -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
 cmake --build build
 ctest --test-dir build --output-on-failure
 bash scripts/check_hygiene.sh

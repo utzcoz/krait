@@ -181,7 +181,7 @@ if [[ -n "$FORBIDDEN" ]]; then
 fi
 
 SCAN_TARGETS=()
-for path in include tools launcher dlls runtime shaders tests wine-patches vkd3d-patches CMakeLists.txt Cargo.toml; do
+for path in README.md include tools launcher dlls runtime shaders tests wine-patches vkd3d-patches CMakeLists.txt Cargo.toml; do
     if [[ -e "$path" ]]; then
         SCAN_TARGETS+=("$path")
     fi

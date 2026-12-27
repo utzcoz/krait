@@ -30,6 +30,12 @@ Krait is a GPL-3.0 Linux compatibility layer for Xbox Series X|S (Scarlett / Gam
   git config core.hooksPath .githooks
   ```
 
+## Release-Ready Documentation Policy (Mandatory)
+
+- Keep [README.md](./README.md) accurate, complete, and release-ready on every commit.
+- Whenever a change adds, removes, or alters subsystems, CLI flags/subcommands, environment variables, build dependencies, test suites, or repository layout, update `README.md` in the **same commit**.
+- Never place draft banners, `TODO`/`FIXME` notes, schedule wording, or placeholder sections in `README.md`.
+
 ## Toolchain & Commands
 
 PE32+ cross-compilation uses the system LLVM toolchain (`/usr/bin/clang-22`, `/usr/bin/llvm-dlltool-22`, `/usr/bin/lld-link-22`). Host Rust builds use `cargo` and C/C++ builds use `cmake` + `ninja`.
@@ -40,7 +46,9 @@ cargo build --workspace
 cargo test --workspace
 
 # CMake + CTest
-cmake -B build -G Ninja -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect"
+cmake -B build -G Ninja \
+  -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
+  -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
 cmake --build build
 ctest --test-dir build --output-on-failure
 
@@ -50,6 +58,7 @@ bash scripts/check_hygiene.sh
 
 ## Architecture Quick Reference
 
+- `assets/` — Project icon assets (`krait-icon.png`, `krait-icon.svg`).
 - `include/` — Shared versioned C/C++ ABI headers (`krait_unix_abi.h`, `krait_pe_abi.h`).
 - `tools/krait-inspect/` — Pure-Rust PE32/PE32+ analyzer, `MicrosoftGame.config` parser, import matrix diffing, and C++20 tracing stub generator.
 - `tests/pe_subsystem/` — Synthetic `IMAGE_SUBSYSTEM_XBOX` (`14`) PE32+ verification harness.

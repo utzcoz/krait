@@ -1,34 +1,196 @@
-# Krait
+<p align="center">
+  <img src="assets/krait-icon.png" alt="Krait" width="144" height="144" />
+</p>
 
-**Krait** is a GPL-3.0 Linux compatibility layer for running **Xbox Series X|S (Scarlett / GameCore)** and **Xbox PC (GDK / MSIXVC)** games on Linux without CPU emulation—built on Wine/Proton, Vulkan 1.3, and clean-room system modules.
+<h1 align="center">Krait</h1>
 
-- **License:** [GPL-3.0](./LICENSE) (upstream Wine/vkd3d patches under **LGPL-2.1+**)
-- **Engineering Plan:** [PLAN.md](./PLAN.md)
-- **Design Docs:** [docs/README.md](./docs/README.md)
-- **Contributor & Agent Rules:** [CONTRIBUTING.md](./CONTRIBUTING.md) | [AGENTS.md](./AGENTS.md)
-- **Third-Party Inventory:** [THIRD-PARTY.md](./THIRD-PARTY.md)
+<p align="center">
+  <strong>Native Linux compatibility layer for Xbox Series X|S (Scarlett / GameCore) and Xbox PC (GDK / MSIXVC) software.</strong><br />
+  Built on Wine/Proton and Vulkan 1.3 without CPU emulation.
+</p>
 
-## Quickstart Build & Verification
+<p align="center">
+  <a href="./LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-2ECC71.svg" /></a>
+  <a href="./wine-patches/README.md"><img alt="Patches: LGPL-2.1-or-later" src="https://img.shields.io/badge/patches-LGPL--2.1--or--later-107C10.svg" /></a>
+  <img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-D93829.svg" />
+  <img alt="C++20 &amp; Rust" src="https://img.shields.io/badge/C%2B%2B20%20%26%20Rust-Linux%20x86--64-22303F.svg" />
+</p>
+
+---
+
+## Overview
+
+**Krait** executes native x86-64 Xbox Series X|S and Xbox PC binaries on Linux directly on top of Wine/Proton, Vulkan 1.3, and clean-room compatibility libraries—eliminating full CPU emulation overhead.
+
+Krait operates strictly within clean-room boundaries: it contains **zero** Microsoft SDK headers, copyrighted DLLs, firmware blobs, retail keys, or game assets, and does not decrypt retail `.xvc` hypervisor packages. Console compatibility targets user-supplied unpacked/decrypted titles, Dev Mode/homebrew builds, and synthetic clean-room test suites; Xbox PC (`MSIXVC`) integration targets user-owned packages.
+
+## Key Capabilities
+
+### Loader, KernelX & Unified Memory
+- **`IMAGE_SUBSYSTEM_XBOX` (`14`) PE32+ Loading:** Native host loader (`runtime/pe_loader/`) and upstreamable Wine patchset (`wine-patches/`) supporting GameCore API-set redirections, import/ordinal resolution, and structured import-gap reporting (`unimplemented_imports.json`).
+- **Zen 2 Topology & UMA Registry:** `dlls/kernelx/` and `dlls/xmem/` expose selectable Series X / Series S hardware profiles, 7-core / 14-thread affinity mapping, high-resolution QPC timing, `XMemVirtualAlloc`/`Free`/`Protect`/`Query`, and page-level dirty-range tracking.
+- **Telemetry & Crash Diagnostics:** `dlls/etwplus/`, `dlls/pixevt/`, and the chained `SIGSEGV`/`SIGBUS` crash handler emit faulting RIP/VA, `UmaRegionRegistry` annotations, and active PIX event breadcrumbs (with optional `VK_EXT_debug_utils` labels via `KRAIT_PIX_LABELS=1`).
+
+### D3D12.X Graphics, UMA Manager & Texture Tiling
+- **Pure COM Proxies (`dlls/d3d12_xs/`):** Wraps `DeviceX`, `CommandQueueX`, `CommandListX`, `ResourceX`, and `FenceX` with unknown-GUID diagnostics, `CreatePlacedResourceX` aliasing, `WriteBufferImmediate`, dynamic-rendering `PresentX` with HDR10 metadata and VRR frame-event pacing, and runtime telemetry (`KraitRuntimeStats`).
+- **Two-Tier UMA Memory Manager:** Uses zero-copy `VK_EXT_external_memory_host` mappings where available, with a lock-free `mprotect`/`SIGSEGV` dirty-page shadow fallback (and optional `UFFD_USER_MODE_ONLY` tracking) for discrete GPUs.
+- **GFX10.3 Texture Tiling (`dlls/xg_xs/`):** Clean-room `LINEAR`, `4KB`/`64KB` `S`/`D`/`R`, and `_T`/`_X` pipe-XOR swizzle layout computation for Series X and Series S across `R8`–`R32G32B32A32` and `BC1`–`BC7`, backed by CPU LUT conversion and a `spirv-val`-verified Vulkan 1.3 compute detiler.
+- **Upstream `vkd3d-proton` Hooks (`vkd3d-patches/`):** Isolated `LGPL-2.1-or-later` ABI header (`vkd3d_proton_xs.h`) and patches for direct SPIR-V PSO injection, UMA host-memory import, and `PresentX` swapchain configuration.
+
+### RDNA2 (GFX10.3) Shader Recompiler & Cache
+- **3-Lane Container Parser (`shaders/rdna2-spirv/`):** Strips Xbox metadata chunks from embedded-DXIL `DXBC` containers and parses precompiled `KRSH`/`SODB` RDNA2 ISA bundles with OpenSSL EVP SHA-256 cache keying.
+- **Dual-Path GFX10.3 Translation:** Ships a fast direct `GFX10.3 -> SSA IR -> SPIR-V 1.6` emitter (default) alongside an RDNA2-to-HLSL lifter (`KRAIT_SHADER_BACKEND=spirv|hlsl`), supporting ALU/FMA/VOP3P packed FP16 & dot ops, structured EXEC-mask CFG, LDS barriers, and Wave32/Wave64 subgroup operations.
+- **Advanced RDNA2 Features:** Emits Vulkan 1.3 SPIR-V 1.6 for Mesh Shaders (`SPV_EXT_mesh_shader`), VRS Tier 2 (`SPV_KHR_fragment_shading_rate`), Sampler Feedback Streaming (`OpAtomicUMin` feedback UAVs), and DXR 1.1 Ray Query (`SPV_KHR_ray_query`).
+- **Persistent Disk Cache & AOT Baking:** Append-only CRC32-checked `cache_v1.bin` paired with the multi-threaded `krait-shader-bake` tool and `krait-run bake`.
+
+### Velocity I/O & Console Audio
+- **Velocity I/O (`dlls/dstorage_xs/`):** Direct Linux `io_uring` async reads (`O_DIRECT` negotiation with buffered/`pread` fallback), mandatory `MarkCpuRangeWritableBeforeKernelIo` UMA hook, weighted priority scheduling with anti-starvation aging, tag cancellation, RFC 1950 `zlib`, and a multi-stream 12-bit rANS BCPack Vulkan 1.3 compute decoder (`BC1`/`BC3`/`BC4`/`BC5`/`BC6H`/`BC7`) chained with GFX10.3 detiling.
+- **Console Audio (`dlls/xaudio2_x/`):** `XAudio2` mastering/submix/source voice mixing with FFmpeg `AV_CODEC_ID_XMA2` (`0x0166`), `libopus` Xbox Opus (`0x704F`), sample-accurate `PlayBegin`/`PlayLength`/`LoopBegin`/`LoopLength`/`LoopCount` windowing, and 5.1/7.1 spatial downmix to stereo.
+
+### Xbox Services, Input & Linux Runner UX
+- **Shared GDK Stack:** Offline-first `dlls/xgameruntime/` (`XUser`, `XGameSave`, `XStore`, `XTaskQueue`, `XNetworking`), OpenSSL-backed `dlls/xcurl/`, and `dlls/gameinput_x/` (gamepad state, rumble, impulse triggers, hot-plug callbacks, evdev enumeration).
+- **Launcher & Prefix Isolation (`launcher/`):** Parses `MicrosoftGame.config`, isolates writes via `fuse-overlayfs` or symlink overlays (`G:\`, `T:\`, `D:\`), inspects `.xvd`/`.msixvc` headers, and generates drop-in **Steam** (`Proton-Krait`), **Heroic**, and **Lutris** runners with `--gamescope`, `--hdr`, and `--mangohud` presets.
+- **Static Inspection (`tools/krait-inspect/`):** Pure-Rust PE32/PE32+ analyzer, `MicrosoftGame.config` parser, JSON export diffing, and C++20 tracing stub generator.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    User["User / Steam / Heroic / Lutris"] --> Launcher["krait-run (MicrosoftGame.config, CoW Overlay, AOT Bake)"]
+    Launcher --> Loader["PE32+ Loader / Patched Wine (SUBSYSTEM_XBOX 14)"]
+    Loader --> KernelX["kernelx / xmem / etwplus / pixevt (UMA Registry & Zen 2 Topology)"]
+    Loader --> GDK["xgameruntime / XCurl / gameinput_x"]
+    Loader --> D3D12XS["d3d12_xs (COM Proxies, Two-Tier UMA Manager, PresentX)"]
+    Loader --> XGXS["xg_xs (GFX10.3 Tiling & Vulkan Compute Detiler)"]
+    Loader --> DSXS["dstorage_xs (io_uring, zlib, Vulkan BCPack Compute)"]
+    Loader --> Audio["xaudio2_x (XAudio2, FFmpeg XMA2, libopus)"]
+    D3D12XS --> Shaders["shaders/rdna2-spirv (DXIL Strip, Direct SPIR-V 1.6, HLSL Lifter, Cache)"]
+    Shaders --> Vulkan["Vulkan 1.3 (RADV / NVIDIA / Intel ANV / lavapipe)"]
+    D3D12XS --> Vulkan
+    XGXS --> Vulkan
+    DSXS --> Vulkan
+    KernelX --> Linux["Linux Kernel (io_uring, userfaultfd, SIGSEGV/SIGBUS)"]
+    Audio --> Linux
+```
+
+## Prerequisites
+
+Install the system build dependencies on Ubuntu/Debian (matching `.github/workflows/ci.yml`), plus a recent Rust toolchain (`rustc` / `cargo`):
 
 ```bash
-# Build and test Rust tools (krait-inspect)
+sudo apt-get update
+sudo apt-get install -y \
+  cmake ninja-build python3 \
+  clang llvm lld pkg-config \
+  libvulkan-dev spirv-tools glslang-tools libssl-dev \
+  zlib1g-dev libavcodec-dev libavutil-dev libopus-dev \
+  mesa-vulkan-drivers
+```
+
+## Building & Testing
+
+```bash
+# 1. Build and test Rust workspace (krait-inspect, krait-run)
 cargo build --workspace
 cargo test --workspace
 
-# Configure, build, and run CTest suite (synthetic IMAGE_SUBSYSTEM_XBOX PE harness)
-cmake -B build -G Ninja -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect"
+# 2. Configure, build, and run CTest suite (native host + PE32+ harnesses)
+cmake -B build -G Ninja \
+  -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
+  -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
 cmake --build build
 ctest --test-dir build --output-on-failure
 
-# Run clean-room and comment hygiene checks
+# 3. Run headless software Vulkan verification via Mesa lavapipe
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ctest --test-dir build --output-on-failure
+
+# 4. Run clean-room, privacy, and comment hygiene checks
 bash scripts/check_hygiene.sh
 ```
 
-## Current Components
+Enable repository Git hooks once per clone so pre-commit and commit-message checks run automatically:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+## Usage
+
+### Launching, Baking & Installing Runners (`krait-run`)
+
+```bash
+# Launch an unpacked GameCore title directory or PE32+ executable
+./target/debug/krait-run /path/to/unpacked-title --profile=series-x --offline
+
+# Ahead-of-time shader pre-translation into the persistent SHA-256 disk cache
+./target/debug/krait-run bake /path/to/unpacked-title --backend=spirv
+
+# Inspect an unencrypted .xvd / .msixvc package header
+./target/debug/krait-run inspect-pkg /path/to/package.xvd
+
+# Install desktop runner integrations (with optional Gamescope, HDR, and MangoHud)
+./target/debug/krait-run install-steam-tool --gamescope --hdr --mangohud
+./target/debug/krait-run install-heroic-tool --gamescope --hdr --mangohud
+./target/debug/krait-run install-lutris-runner --mangohud
+```
+
+### Inspecting PE Binaries (`krait-inspect`)
+
+```bash
+# Print PE32/PE32+ headers, subsystem, imports, exports, and MicrosoftGame.config
+./target/debug/krait-inspect /path/to/game.exe
+
+# Emit JSON report, C++20 tracing stubs, or diff against an exported symbol matrix
+./target/debug/krait-inspect /path/to/unpacked-title --json
+./target/debug/krait-inspect /path/to/game.exe --emit-stubs /path/to/stubs
+./target/debug/krait-inspect /path/to/game.exe --diff-matrix /path/to/exports.json
+```
+
+## Environment Variables
+
+| Variable | Values / Default | Purpose |
+| :--- | :--- | :--- |
+| `KRAIT_LOG` | `channel=level,...` (e.g. `d3d12xs=info,uma=warn`) | Per-channel structured logging (`loader`, `kernelx`, `uma`, `d3d12xs`, `xg`, `shader`, `dstorage`, `gdk`, `audio`, `input`) |
+| `KRAIT_LOG_FORMAT` | `text` / `json` | Switch log formatting |
+| `KRAIT_PROFILE` | `series-x` (default) / `series-s` | Console hardware profile and memory budget |
+| `KRAIT_GPU_INDEX` | `0` (default) | Select Vulkan physical device index |
+| `KRAIT_UMA_MODE` | `auto` (default) / `tier1` / `tier2` | Force zero-copy host-import or shadow dirty-page UMA tracking |
+| `KRAIT_UMA_TRACKER` | `mprotect` (default) / `uffd` | Select dirty-page fault tracker (`mprotect` + `SIGSEGV` or `UFFD_USER_MODE_ONLY`) |
+| `KRAIT_SHADER_BACKEND` | `spirv` (default) / `hlsl` | Choose direct `GFX10.3 -> SPIR-V 1.6` emission or HLSL lifter compilation |
+| `KRAIT_VK_VALIDATION` | `0` (default) / `1` | Enable `VK_LAYER_KHRONOS_validation` when installed |
+| `KRAIT_PIX_LABELS` | `0` (default) / `1` | Forward `pixevt` markers to `VK_EXT_debug_utils` command-buffer labels |
+| `KRAIT_STATS` | `0` (default) / `1` | Print frame-time, shader, UMA, and storage counters |
+| `KRAIT_STATS_FILE` | `/path/to/stats.json` or `.csv` | Export runtime statistics snapshot |
+| `KRAIT_DSTORAGE_MAX_INFLIGHT_MB` | `256` (default) | In-flight memory cap for Velocity I/O scheduling |
+| `KRAIT_OFFLINE` | `1` (default) / `0` | Control offline-first `xgameruntime` profile mode |
+
+## Repository Layout
 
 | Path | Description |
 | :--- | :--- |
-| `include/` | Shared C/C++ ABI headers (`krait_unix_abi.h`, `krait_pe_abi.h`) |
-| `tools/krait-inspect/` | PE32/PE32+ analyzer, `MicrosoftGame.config` parser, export diffing, and C++20 tracing stub generator |
-| `tests/pe_subsystem/` | Freestanding `IMAGE_SUBSYSTEM_XBOX` (`14`) PE32+ verification harness |
-| `scripts/check_hygiene.sh` | Clean-room file and source comment hygiene checker |
+| `assets/` | Project emblem (`krait-icon.png`, `krait-icon.svg`) |
+| `include/` | Shared versioned C/C++ ABI headers (`krait_unix_abi.h`, `krait_pe_abi.h`) |
+| `tools/krait-inspect/` | Pure-Rust PE32/PE32+ analyzer, manifest parser, export diffing, and stub generator |
+| `launcher/` | `krait-run` CLI, overlay prefix manager, `MSIXVC` inspector, and Steam/Heroic/Lutris installers |
+| `runtime/pe_loader/` | Native PE32+ host loader (`krait-host`) and chained `SIGSEGV`/`SIGBUS` crash handler |
+| `dlls/` | Compatibility modules: `kernelx`, `xmem`, `d3d12_xs`, `xg_xs`, `dstorage_xs`, `xaudio2_x`, `xgameruntime`, `xcurl`, `gameinput_x`, `etwplus`, `pixevt` |
+| `shaders/rdna2-spirv/` | Container parser, GFX10.3 ISA decoder/assembler, SSA IR, direct SPIR-V 1.6 emitter, HLSL lifter, disk cache, and `krait-shader-bake` |
+| `wine-patches/` | Upstreamable `LGPL-2.1-or-later` Wine/Proton loader and API-set patches |
+| `vkd3d-patches/` | Upstreamable `LGPL-2.1-or-later` `vkd3d-proton` header (`vkd3d_proton_xs.h`) and patches |
+| `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`pe_subsystem`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`) |
+| `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, and `check_hygiene.sh` |
+| `docs/` | Subsystem design specifications ([docs/README.md](./docs/README.md)) and [PLAN.md](./PLAN.md) |
+
+## Documentation & Contributing
+
+- **Design Specs:** [docs/README.md](./docs/README.md)
+- **Engineering Plan:** [PLAN.md](./PLAN.md)
+- **Contributing Guide:** [CONTRIBUTING.md](./CONTRIBUTING.md)
+- **Agent & Repository Rules:** [AGENTS.md](./AGENTS.md)
+- **Third-Party Notices & License Boundaries:** [THIRD-PARTY.md](./THIRD-PARTY.md)
+
+## License
+
+- Core Krait code (`include/`, `tools/`, `launcher/`, `runtime/`, `dlls/`, `shaders/`, `tests/`, `scripts/`, `assets/`) is licensed under **[GPL-3.0-only](./LICENSE)**.
+- Upstreamable patches under `wine-patches/` and `vkd3d-patches/` are isolated under **`LGPL-2.1-or-later`**.
+- **No-copy boundary:** No code is copied, translated, or adapted from GPL-2.0-only `shadPS4` or closed-source `XWine1`.
