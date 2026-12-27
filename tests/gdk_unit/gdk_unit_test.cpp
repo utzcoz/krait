@@ -97,6 +97,14 @@ void TestGameRuntime() {
     assert(std::string(gamertag) == "KraitPlayer");
     uint32_t state = 99;
     assert(XUserGetState(user, &state) == KRAIT_STATUS_SUCCESS && state == KRAIT_USER_STATE_SIGNED_IN);
+    char locale[32]{};
+    assert(XUserGetLocale(user, locale, sizeof(locale), &used) == KRAIT_STATUS_SUCCESS);
+    assert(std::string(locale) == "en-US");
+    KraitAsyncBlock tok_async{};
+    assert(XUserGetTokenAndSignatureAsync(user, "GET", "https://example.org", &tok_async) == KRAIT_STATUS_SUCCESS);
+    char tok_buf[128]{};
+    assert(XUserGetTokenAndSignatureResult(&tok_async, tok_buf, sizeof(tok_buf), &used) == KRAIT_STATUS_SUCCESS);
+    assert(std::string(tok_buf).find("offline") != std::string::npos);
     assert(fs::is_regular_file(tmp / "profile" / "profile.json"));
 
     // XGameSave atomic write, read, delete, and quota
@@ -123,6 +131,14 @@ void TestGameRuntime() {
     int64_t remaining = 0;
     assert(XGameSaveGetRemainingQuota(provider, &remaining) == KRAIT_STATUS_SUCCESS);
     assert(remaining > 0);
+    KraitGameSaveContainerInfo cinfo[4]{};
+    uint32_t ccount = 0;
+    assert(XGameSaveEnumerateContainerInfo(provider, nullptr, cinfo, 4, &ccount) == KRAIT_STATUS_SUCCESS);
+    assert(ccount == 1 && std::string(cinfo[0].name) == "slot0" && cinfo[0].blob_count == 1);
+    KraitGameSaveBlobInfo binfo[4]{};
+    uint32_t bcount = 0;
+    assert(XGameSaveEnumerateBlobInfo(container, "state", binfo, 4, &bcount) == KRAIT_STATUS_SUCCESS);
+    assert(bcount == 1 && std::string(binfo[0].name) == "state.bin" && binfo[0].size == payload.size());
 
     KraitGameSaveUpdateHandle del_update = nullptr;
     assert(XGameSaveCreateUpdate(container, "Delete", &del_update) == KRAIT_STATUS_SUCCESS);
@@ -143,6 +159,12 @@ void TestGameRuntime() {
     KraitStoreLicense lic{};
     assert(XStoreQueryGameLicenseResult(&lic_async, &lic) == KRAIT_STATUS_SUCCESS);
     assert(lic.is_active == 1 && lic.is_trial == 0 && lic.dlc_count == 1);
+    KraitAsyncBlock prod_async{};
+    assert(XStoreEnumerateProductsAsync(store, &prod_async) == KRAIT_STATUS_SUCCESS);
+    KraitStoreProductInfo prods[4]{};
+    uint32_t prod_count = 0;
+    assert(XStoreEnumerateProductsResult(&prod_async, prods, 4, &prod_count) == KRAIT_STATUS_SUCCESS);
+    assert(prod_count == 2 && prods[0].is_base_game == 1 && std::string(prods[1].store_id) == "pack1");
     XStoreCloseContext(store);
 
     // XNetworking offline hint
@@ -205,6 +227,64 @@ void TestXCurlLoopbackAndTls() {
 
     KraitCurlEasyCleanup(h);
     server.join();
+
+    // Test HTTP POST with custom header, 302 redirect, and chunked transfer decoding.
+    int srv2 = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv2 >= 0);
+    sockaddr_in addr2{};
+    addr2.sin_family = AF_INET;
+    addr2.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr2.sin_port = 0;
+    assert(::bind(srv2, reinterpret_cast<struct sockaddr*>(&addr2), sizeof(addr2)) == 0);
+    socklen_t len2 = sizeof(addr2);
+    assert(::getsockname(srv2, reinterpret_cast<struct sockaddr*>(&addr2), &len2) == 0);
+    assert(::listen(srv2, 2) == 0);
+    const uint16_t port2 = ntohs(addr2.sin_port);
+    std::string captured_req;
+    std::thread server2([srv2, &captured_req]() {
+        for (int i = 0; i < 2; ++i) {
+            const int client = ::accept(srv2, nullptr, nullptr);
+            if (client >= 0) {
+                char req[2048]{};
+                const ssize_t n = ::recv(client, req, sizeof(req) - 1, 0);
+                if (i == 0 && n > 0) {
+                    captured_req.assign(req, static_cast<size_t>(n));
+                    const std::string redir =
+                        "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    const ssize_t sent = ::send(client, redir.data(), redir.size(), 0);
+                    (void)sent;
+                } else {
+                    const std::string chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                                                "Connection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+                    const ssize_t sent = ::send(client, chunked.data(), chunked.size(), 0);
+                    (void)sent;
+                }
+                ::close(client);
+            }
+        }
+        ::close(srv2);
+    });
+    KraitCurlHandle h2 = KraitCurlEasyInit();
+    KraitCurlSlistHandle hdrs = KraitCurlSlistAppend(nullptr, "X-Krait-Test: yes");
+    const std::string url2 = "http://127.0.0.1:" + std::to_string(port2) + "/start";
+    std::string body2;
+    assert(KraitCurlEasySetOptPtr(h2, KRAIT_CURLOPT_URL, const_cast<char*>(url2.c_str())) == 0);
+    assert(KraitCurlEasySetOptLong(h2, KRAIT_CURLOPT_POST, 1) == 0);
+    assert(KraitCurlEasySetOptPtr(h2, KRAIT_CURLOPT_POSTFIELDS, const_cast<char*>("a=1")) == 0);
+    assert(KraitCurlEasySetOptPtr(h2, KRAIT_CURLOPT_HTTPHEADER, hdrs) == 0);
+    assert(KraitCurlEasySetOptLong(h2, KRAIT_CURLOPT_FOLLOWLOCATION, 1) == 0);
+    assert(KraitCurlEasySetOptPtr(h2, KRAIT_CURLOPT_WRITEFUNCTION, reinterpret_cast<void*>(&OnHttpWrite)) == 0);
+    assert(KraitCurlEasySetOptPtr(h2, KRAIT_CURLOPT_WRITEDATA, &body2) == 0);
+    assert(KraitCurlEasyPerform(h2) == 0);
+    assert(KraitCurlEasyGetInfoLong(h2, KRAIT_CURLINFO_RESPONSE_CODE, &code) == 0 && code == 200);
+    assert(body2 == "hello world");
+    assert(captured_req.find("POST /start") != std::string::npos);
+    assert(captured_req.find("X-Krait-Test: yes") != std::string::npos);
+    assert(captured_req.find("a=1") != std::string::npos);
+    KraitCurlSlistFreeAll(hdrs);
+    KraitCurlEasyCleanup(h2);
+    server2.join();
+
     KraitCurlGlobalCleanup();
 }
 

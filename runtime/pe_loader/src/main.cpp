@@ -85,6 +85,11 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("xgameruntime.dll", "XUserGetId", reinterpret_cast<void*>(&XUserGetId));
     symbols.RegisterNamed("xgameruntime.dll", "XUserGetGamertag", reinterpret_cast<void*>(&XUserGetGamertag));
     symbols.RegisterNamed("xgameruntime.dll", "XUserGetState", reinterpret_cast<void*>(&XUserGetState));
+    symbols.RegisterNamed("xgameruntime.dll", "XUserGetLocale", reinterpret_cast<void*>(&XUserGetLocale));
+    symbols.RegisterNamed("xgameruntime.dll", "XUserGetTokenAndSignatureAsync",
+                          reinterpret_cast<void*>(&XUserGetTokenAndSignatureAsync));
+    symbols.RegisterNamed("xgameruntime.dll", "XUserGetTokenAndSignatureResult",
+                          reinterpret_cast<void*>(&XUserGetTokenAndSignatureResult));
     symbols.RegisterNamed("xgameruntime.dll", "XUserCloseHandle", reinterpret_cast<void*>(&XUserCloseHandle));
     symbols.RegisterNamed("xgameruntime.dll", "XGameSaveInitializeProvider",
                           reinterpret_cast<void*>(&XGameSaveInitializeProvider));
@@ -104,15 +109,25 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("xgameruntime.dll", "XGameSaveReadBlobData", reinterpret_cast<void*>(&XGameSaveReadBlobData));
     symbols.RegisterNamed("xgameruntime.dll", "XGameSaveGetRemainingQuota",
                           reinterpret_cast<void*>(&XGameSaveGetRemainingQuota));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveEnumerateContainerInfo",
+                          reinterpret_cast<void*>(&XGameSaveEnumerateContainerInfo));
+    symbols.RegisterNamed("xgameruntime.dll", "XGameSaveEnumerateBlobInfo",
+                          reinterpret_cast<void*>(&XGameSaveEnumerateBlobInfo));
     symbols.RegisterNamed("xgameruntime.dll", "XStoreCreateContext", reinterpret_cast<void*>(&XStoreCreateContext));
     symbols.RegisterNamed("xgameruntime.dll", "XStoreCloseContext", reinterpret_cast<void*>(&XStoreCloseContext));
     symbols.RegisterNamed("xgameruntime.dll", "XStoreQueryGameLicenseAsync",
                           reinterpret_cast<void*>(&XStoreQueryGameLicenseAsync));
     symbols.RegisterNamed("xgameruntime.dll", "XStoreQueryGameLicenseResult",
                           reinterpret_cast<void*>(&XStoreQueryGameLicenseResult));
+    symbols.RegisterNamed("xgameruntime.dll", "XStoreEnumerateProductsAsync",
+                          reinterpret_cast<void*>(&XStoreEnumerateProductsAsync));
+    symbols.RegisterNamed("xgameruntime.dll", "XStoreEnumerateProductsResult",
+                          reinterpret_cast<void*>(&XStoreEnumerateProductsResult));
     symbols.RegisterNamed("xgameruntime.dll", "XNetworkingGetConnectivityHint",
                           reinterpret_cast<void*>(&XNetworkingGetConnectivityHint));
 
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlSlistAppend", reinterpret_cast<void*>(&KraitCurlSlistAppend));
+    symbols.RegisterNamed("XCurl.dll", "KraitCurlSlistFreeAll", reinterpret_cast<void*>(&KraitCurlSlistFreeAll));
     symbols.RegisterNamed("XCurl.dll", "KraitCurlGlobalInit", reinterpret_cast<void*>(&KraitCurlGlobalInit));
     symbols.RegisterNamed("XCurl.dll", "KraitCurlGlobalCleanup", reinterpret_cast<void*>(&KraitCurlGlobalCleanup));
     symbols.RegisterNamed("XCurl.dll", "KraitCurlEasyInit", reinterpret_cast<void*>(&KraitCurlEasyInit));

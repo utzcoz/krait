@@ -62,6 +62,25 @@ struct KraitStoreLicense {
     uint32_t reserved;
 };
 
+struct KraitGameSaveContainerInfo {
+    char name[128];
+    uint64_t total_size;
+    uint32_t blob_count;
+    uint32_t reserved;
+};
+
+struct KraitGameSaveBlobInfo {
+    char name[128];
+    uint64_t size;
+};
+
+struct KraitStoreProductInfo {
+    char store_id[64];
+    char title[128];
+    uint32_t is_base_game;
+    uint32_t is_owned;
+};
+
 struct KraitConnectivityHint {
     uint32_t connectivity_level;
     uint32_t network_initialized;
@@ -89,6 +108,12 @@ KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserGetId(KraitUserHandle user, uint64_t* 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserGetGamertag(KraitUserHandle user, char* buffer, uint64_t buffer_size,
                                                       uint64_t* out_used);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserGetState(KraitUserHandle user, uint32_t* out_state);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserGetLocale(KraitUserHandle user, char* buffer, uint64_t buffer_size,
+                                                    uint64_t* out_used);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserGetTokenAndSignatureAsync(KraitUserHandle user, const char* http_method,
+                                                                    const char* url, struct KraitAsyncBlock* async);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XUserGetTokenAndSignatureResult(struct KraitAsyncBlock* async, char* token_buf,
+                                                                     uint64_t token_buf_size, uint64_t* out_used);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XUserCloseHandle(KraitUserHandle user);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveInitializeProvider(KraitUserHandle user, const char* scid,
@@ -111,6 +136,14 @@ KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveReadBlobData(KraitGameSaveContaine
                                                            uint64_t* out_read);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveGetRemainingQuota(KraitGameSaveProviderHandle provider,
                                                                 int64_t* out_remaining_bytes);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveEnumerateContainerInfo(KraitGameSaveProviderHandle provider,
+                                                                     const char* prefix,
+                                                                     struct KraitGameSaveContainerInfo* out_items,
+                                                                     uint32_t max_items, uint32_t* out_count);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XGameSaveEnumerateBlobInfo(KraitGameSaveContainerHandle container,
+                                                                const char* prefix,
+                                                                struct KraitGameSaveBlobInfo* out_items,
+                                                                uint32_t max_items, uint32_t* out_count);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreCreateContext(KraitUserHandle user, KraitStoreContextHandle* out_context);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void XStoreCloseContext(KraitStoreContextHandle context);
@@ -118,6 +151,11 @@ KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreQueryGameLicenseAsync(KraitStoreConte
                                                                  struct KraitAsyncBlock* async);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreQueryGameLicenseResult(struct KraitAsyncBlock* async,
                                                                   struct KraitStoreLicense* out_license);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreEnumerateProductsAsync(KraitStoreContextHandle context,
+                                                                  struct KraitAsyncBlock* async);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XStoreEnumerateProductsResult(struct KraitAsyncBlock* async,
+                                                                   struct KraitStoreProductInfo* out_items,
+                                                                   uint32_t max_items, uint32_t* out_count);
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t XNetworkingGetConnectivityHint(struct KraitConnectivityHint* out_hint);
 

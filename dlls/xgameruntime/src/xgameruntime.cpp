@@ -59,6 +59,7 @@ struct TaskQueueObj {
 struct UserObj {
     uint64_t xuid = 0;
     std::string gamertag;
+    std::string locale = "en-US";
     uint32_t state = KRAIT_USER_STATE_SIGNED_IN;
 };
 
@@ -402,7 +403,7 @@ KRAIT_MS_ABI int32_t XUserAddAsync(uint32_t options, KraitAsyncBlock* async) {
         std::lock_guard lock(g_runtime_mutex);
         profile = g_profile;
     }
-    auto* user = new UserObj{profile.xuid, profile.gamertag, KRAIT_USER_STATE_SIGNED_IN};
+    auto* user = new UserObj{profile.xuid, profile.gamertag, profile.locale, KRAIT_USER_STATE_SIGNED_IN};
     CompleteAsync(async, KRAIT_STATUS_SUCCESS, user);
     return KRAIT_STATUS_SUCCESS;
 }
@@ -444,6 +445,72 @@ KRAIT_MS_ABI int32_t XUserGetState(KraitUserHandle user, uint32_t* out_state) {
     }
     *out_state = static_cast<UserObj*>(user)->state;
     return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t XUserGetLocale(KraitUserHandle user, char* buffer, uint64_t buffer_size, uint64_t* out_used) {
+    if (!user || !buffer || buffer_size == 0) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    const auto* u = static_cast<UserObj*>(user);
+    const size_t copy_len = std::min(u->locale.size(), static_cast<size_t>(buffer_size - 1));
+    std::memcpy(buffer, u->locale.data(), copy_len);
+    buffer[copy_len] = '\0';
+    if (out_used) {
+        *out_used = copy_len + 1;
+    }
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t XUserGetTokenAndSignatureAsync(KraitUserHandle user, const char* http_method, const char* url,
+                                                    KraitAsyncBlock* async) {
+    (void)http_method;
+    (void)url;
+    if (!user || !async) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    std::string token = "XBL3.0 x=offline;krait_local_token";
+    bool offline = true;
+    {
+        std::lock_guard lock(g_runtime_mutex);
+        offline = g_offline_mode;
+    }
+    if (!offline) {
+        if (const char* env_tok = std::getenv("KRAIT_XODUS_TOKEN")) {
+            if (env_tok[0] != '\0') {
+                token = env_tok;
+            }
+        } else {
+            std::lock_guard lock(g_runtime_mutex);
+            const fs::path sess = g_profile_dir / "xodus_session.json";
+            std::error_code ec;
+            if (fs::is_regular_file(sess, ec)) {
+                const std::string t = ExtractJsonString(ReadFileString(sess), "token");
+                if (!t.empty()) {
+                    token = t;
+                }
+            }
+        }
+    }
+    auto* heap_tok = new std::string(std::move(token));
+    CompleteAsync(async, KRAIT_STATUS_SUCCESS, heap_tok);
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, char* token_buf, uint64_t token_buf_size,
+                                                     uint64_t* out_used) {
+    if (!async || !async->result_ptr || !token_buf || token_buf_size == 0) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    auto* tok = static_cast<std::string*>(async->result_ptr);
+    const size_t copy_len = std::min(tok->size(), static_cast<size_t>(token_buf_size - 1));
+    std::memcpy(token_buf, tok->data(), copy_len);
+    token_buf[copy_len] = '\0';
+    if (out_used) {
+        *out_used = tok->size() + 1;
+    }
+    delete tok;
+    async->result_ptr = nullptr;
+    return async->status;
 }
 
 KRAIT_MS_ABI void XUserCloseHandle(KraitUserHandle user) {
@@ -612,6 +679,77 @@ KRAIT_MS_ABI int32_t XGameSaveGetRemainingQuota(KraitGameSaveProviderHandle prov
     return KRAIT_STATUS_SUCCESS;
 }
 
+KRAIT_MS_ABI int32_t XGameSaveEnumerateContainerInfo(KraitGameSaveProviderHandle provider, const char* prefix,
+                                                     KraitGameSaveContainerInfo* out_items, uint32_t max_items,
+                                                     uint32_t* out_count) {
+    if (!provider || !out_count) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    const auto* p = static_cast<SaveProviderObj*>(provider);
+    const std::string_view pfx = prefix ? std::string_view(prefix) : std::string_view{};
+    std::vector<KraitGameSaveContainerInfo> items;
+    std::error_code ec;
+    if (fs::is_directory(p->root_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(p->root_dir, ec)) {
+            if (!entry.is_directory(ec)) {
+                continue;
+            }
+            const std::string name = entry.path().filename().string();
+            if (!pfx.empty() && !name.starts_with(pfx)) {
+                continue;
+            }
+            KraitGameSaveContainerInfo info{};
+            std::strncpy(info.name, name.c_str(), sizeof(info.name) - 1);
+            for (const auto& f : fs::directory_iterator(entry.path(), ec)) {
+                if (f.is_regular_file(ec)) {
+                    info.blob_count += 1;
+                    info.total_size += f.file_size(ec);
+                }
+            }
+            items.push_back(info);
+        }
+    }
+    *out_count = static_cast<uint32_t>(items.size());
+    if (out_items && max_items > 0) {
+        const size_t n = std::min<size_t>(items.size(), max_items);
+        std::memcpy(out_items, items.data(), n * sizeof(KraitGameSaveContainerInfo));
+    }
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t XGameSaveEnumerateBlobInfo(KraitGameSaveContainerHandle container, const char* prefix,
+                                                KraitGameSaveBlobInfo* out_items, uint32_t max_items,
+                                                uint32_t* out_count) {
+    if (!container || !out_count) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    const auto* c = static_cast<SaveContainerObj*>(container);
+    const std::string_view pfx = prefix ? std::string_view(prefix) : std::string_view{};
+    std::vector<KraitGameSaveBlobInfo> items;
+    std::error_code ec;
+    if (fs::is_directory(c->dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(c->dir, ec)) {
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const std::string name = entry.path().filename().string();
+            if (!pfx.empty() && !name.starts_with(pfx)) {
+                continue;
+            }
+            KraitGameSaveBlobInfo info{};
+            std::strncpy(info.name, name.c_str(), sizeof(info.name) - 1);
+            info.size = entry.file_size(ec);
+            items.push_back(info);
+        }
+    }
+    *out_count = static_cast<uint32_t>(items.size());
+    if (out_items && max_items > 0) {
+        const size_t n = std::min<size_t>(items.size(), max_items);
+        std::memcpy(out_items, items.data(), n * sizeof(KraitGameSaveBlobInfo));
+    }
+    return KRAIT_STATUS_SUCCESS;
+}
+
 KRAIT_MS_ABI int32_t XStoreCreateContext(KraitUserHandle user, KraitStoreContextHandle* out_context) {
     if (!out_context) {
         return KRAIT_STATUS_INVALID_PARAMETER;
@@ -647,6 +785,59 @@ KRAIT_MS_ABI int32_t XStoreQueryGameLicenseResult(KraitAsyncBlock* async, KraitS
     auto* lic = static_cast<KraitStoreLicense*>(async->result_ptr);
     *out_license = *lic;
     delete lic;
+    async->result_ptr = nullptr;
+    return async->status;
+}
+
+KRAIT_MS_ABI int32_t XStoreEnumerateProductsAsync(KraitStoreContextHandle context, KraitAsyncBlock* async) {
+    if (!context || !async) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    auto* list = new std::vector<KraitStoreProductInfo>();
+    KraitStoreProductInfo base{};
+    const char* sid = std::getenv("KRAIT_STORE_ID");
+    std::strncpy(base.store_id, (sid && sid[0] != '\0') ? sid : "BASE_GAME", sizeof(base.store_id) - 1);
+    std::strncpy(base.title, "Base Title", sizeof(base.title) - 1);
+    base.is_base_game = 1u;
+    base.is_owned = 1u;
+    list->push_back(base);
+
+    {
+        std::lock_guard lock(g_runtime_mutex);
+        if (!g_game_dir.empty()) {
+            std::error_code ec;
+            const fs::path dlc_dir = g_game_dir / "DLC";
+            if (fs::is_directory(dlc_dir, ec)) {
+                for (const auto& entry : fs::directory_iterator(dlc_dir, ec)) {
+                    if (entry.is_directory(ec) || entry.is_regular_file(ec)) {
+                        KraitStoreProductInfo dlc{};
+                        const std::string name = entry.path().filename().string();
+                        std::strncpy(dlc.store_id, name.c_str(), sizeof(dlc.store_id) - 1);
+                        std::strncpy(dlc.title, name.c_str(), sizeof(dlc.title) - 1);
+                        dlc.is_base_game = 0u;
+                        dlc.is_owned = 1u;
+                        list->push_back(dlc);
+                    }
+                }
+            }
+        }
+    }
+    CompleteAsync(async, KRAIT_STATUS_SUCCESS, list);
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t XStoreEnumerateProductsResult(KraitAsyncBlock* async, KraitStoreProductInfo* out_items,
+                                                   uint32_t max_items, uint32_t* out_count) {
+    if (!async || !async->result_ptr || !out_count) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    auto* list = static_cast<std::vector<KraitStoreProductInfo>*>(async->result_ptr);
+    *out_count = static_cast<uint32_t>(list->size());
+    if (out_items && max_items > 0) {
+        const size_t n = std::min<size_t>(list->size(), max_items);
+        std::memcpy(out_items, list->data(), n * sizeof(KraitStoreProductInfo));
+    }
+    delete list;
     async->result_ptr = nullptr;
     return async->status;
 }
