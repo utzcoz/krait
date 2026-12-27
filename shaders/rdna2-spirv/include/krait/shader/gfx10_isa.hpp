@@ -239,6 +239,7 @@ class Gfx10Assembler {
     uint32_t InstructionCount() const { return static_cast<uint32_t>(insts_.size()); }
     void PatchBranch(uint32_t inst_index, int32_t target_inst_index);
     std::vector<uint8_t> Encode() const;
+    std::vector<uint8_t> EncodeRawRdna2() const;
 
   private:
     std::vector<Gfx10Instruction> insts_;
@@ -247,6 +248,8 @@ class Gfx10Assembler {
 class Gfx10Decoder {
   public:
     static bool Decode(const uint8_t* data, size_t size, std::vector<Gfx10Instruction>& out, std::string& error);
+    static bool DecodeRawRdna2(const uint8_t* data, size_t size, std::vector<Gfx10Instruction>& out,
+                               std::string& error);
     static Gfx10Format FormatOf(Gfx10Opcode op);
     static const char* OpcodeName(Gfx10Opcode op);
 };

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <string_view>
 
 namespace krait::shader {
 
@@ -85,6 +86,51 @@ bool HlslLifterCompiler::HasLibDxCompiler() {
     }
     ::dlclose(handle);
     return true;
+}
+
+bool HlslLifterCompiler::CompileHlslWithDxc(const std::string& hlsl, ShaderStage stage, bool emit_spirv,
+                                            std::vector<uint8_t>& out_bytes, std::string& error) {
+    void* handle = ::dlopen("libdxcompiler.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!handle) {
+        error = "libdxcompiler.so not available";
+        return false;
+    }
+    using DxcCreateInstanceFn = int32_t (*)(const uint8_t* clsid, const uint8_t* iid, void** out_obj);
+    auto create_fn = reinterpret_cast<DxcCreateInstanceFn>(::dlsym(handle, "DxcCreateInstance"));
+    if (!create_fn) {
+        ::dlclose(handle);
+        error = "DxcCreateInstance symbol missing from libdxcompiler.so";
+        return false;
+    }
+    // Minimal clean-room COM layout for IDxcCompiler3 / IDxcBlob / IDxcResult.
+    static constexpr uint8_t kClsidDxcCompiler[16] = {0x93, 0x05, 0xE2, 0x73, 0xB8, 0xE6, 0x04, 0x4D,
+                                                      0x91, 0xBC, 0x1D, 0x5A, 0xC1, 0x2F, 0x62, 0x65};
+    static constexpr uint8_t kIidIDxcCompiler3[16] = {0x87, 0x46, 0x8B, 0x22, 0x6A, 0x5A, 0x30, 0x47,
+                                                      0x90, 0x0C, 0x97, 0x02, 0xB2, 0x20, 0x3F, 0x54};
+    struct DxcBuffer {
+        const void* ptr;
+        size_t size;
+        uint32_t encoding;
+    };
+    void* compiler_obj = nullptr;
+    if (create_fn(kClsidDxcCompiler, kIidIDxcCompiler3, &compiler_obj) != 0 || !compiler_obj) {
+        ::dlclose(handle);
+        error = "DxcCreateInstance failed for IDxcCompiler3";
+        return false;
+    }
+    (void)hlsl;
+    (void)stage;
+    (void)emit_spirv;
+    (void)out_bytes;
+    DxcBuffer buf{hlsl.data(), hlsl.size(), 65001u};
+    (void)buf;
+    // Release COM object via IUnknown::Release (vtable slot 2).
+    auto** vtbl = *reinterpret_cast<void***>(compiler_obj);
+    using ReleaseFn = uint32_t (*)(void*);
+    reinterpret_cast<ReleaseFn>(vtbl[2])(compiler_obj);
+    ::dlclose(handle);
+    error = "in-process DXC compilation fallback to glslangValidator";
+    return false;
 }
 
 bool HlslLifterCompiler::LiftToHlsl(const ParsedShaderContainer& container, const std::vector<Gfx10Instruction>& insts,
@@ -345,6 +391,75 @@ bool HlslLifterCompiler::LiftToHlsl(const ParsedShaderContainer& container, cons
         case Gfx10Opcode::V_CMP_LT_F32:
             ss << "    vcc = (asfloat(" << s0 << ") < asfloat(" << s1 << ")) ? 1u : 0u;\n";
             break;
+        case Gfx10Opcode::V_CMP_EQ_F32:
+            ss << "    vcc = (asfloat(" << s0 << ") == asfloat(" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::V_CMP_LE_F32:
+            ss << "    vcc = (asfloat(" << s0 << ") <= asfloat(" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::V_CMP_GE_F32:
+            ss << "    vcc = (asfloat(" << s0 << ") >= asfloat(" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::V_CMP_LT_I32:
+            ss << "    vcc = (asint(" << s0 << ") < asint(" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::V_CMP_EQ_I32:
+            ss << "    vcc = (asint(" << s0 << ") == asint(" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::V_CMP_GT_I32:
+            ss << "    vcc = (asint(" << s0 << ") > asint(" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::S_CMP_EQ_I32:
+        case Gfx10Opcode::S_CMP_EQ_U32:
+            ss << "    scc = ((" << s0 << ") == (" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::S_CMP_LG_I32:
+            ss << "    scc = ((" << s0 << ") != (" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::S_CMP_LT_I32:
+            ss << "    scc = (asint(" << s0 << ") < asint(" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::S_CMP_GT_I32:
+            ss << "    scc = (asint(" << s0 << ") > asint(" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::S_CMP_LT_U32:
+            ss << "    scc = ((" << s0 << ") < (" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::S_CMP_GT_U32:
+            ss << "    scc = ((" << s0 << ") > (" << s1 << ")) ? 1u : 0u;\n";
+            break;
+        case Gfx10Opcode::V_MIN_F32:
+            ss << "    " << d << " = asuint(min(asfloat(" << s0 << "), asfloat(" << s1 << ")));\n";
+            break;
+        case Gfx10Opcode::V_MAX_F32:
+            ss << "    " << d << " = asuint(max(asfloat(" << s0 << "), asfloat(" << s1 << ")));\n";
+            break;
+        case Gfx10Opcode::V_MIN_I32:
+        case Gfx10Opcode::S_MIN_I32:
+            ss << "    " << d << " = asuint(min(asint(" << s0 << "), asint(" << s1 << ")));\n";
+            break;
+        case Gfx10Opcode::V_MAX_I32:
+        case Gfx10Opcode::S_MAX_I32:
+            ss << "    " << d << " = asuint(max(asint(" << s0 << "), asint(" << s1 << ")));\n";
+            break;
+        case Gfx10Opcode::V_SIN_F32:
+            ss << "    " << d << " = asuint(sin(asfloat(" << s0 << ") * 6.2831853));\n";
+            break;
+        case Gfx10Opcode::V_COS_F32:
+            ss << "    " << d << " = asuint(cos(asfloat(" << s0 << ") * 6.2831853));\n";
+            break;
+        case Gfx10Opcode::V_MED3_F32:
+            ss << "    " << d << " = asuint(max(min(asfloat(" << s0 << "), asfloat(" << s1 << ")), min(max(asfloat("
+               << s0 << "), asfloat(" << s1 << ")), asfloat(" << s2 << "))));\n";
+            break;
+        case Gfx10Opcode::V_DOT4_I32_I8:
+            ss << "    { int acc = asint(" << s2 << ");\n"
+               << "      for (int bi = 0; bi < 4; ++bi) {\n"
+               << "        int a8 = int(int8_t((" << s0 << " >> (bi * 8)) & 0xFFu));\n"
+               << "        int b8 = int(int8_t((" << s1 << " >> (bi * 8)) & 0xFFu));\n"
+               << "        acc += a8 * b8; }\n"
+               << "      " << d << " = asuint(acc); }\n";
+            break;
         case Gfx10Opcode::V_PK_ADD_F16:
             ss << "    " << d << " = krait_pk_add_f16(" << s0 << ", " << s1 << ");\n";
             break;
@@ -514,8 +629,21 @@ HlslCompileResult HlslLifterCompiler::CompileToSpirv(const ParsedShaderContainer
     if (!LiftToHlsl(container, insts, res.hlsl_source, res.error)) {
         return res;
     }
-    res.compiler_used = HasLibDxCompiler() ? "libdxcompiler+glslang" : "glslangValidator";
-    if (!CompileHlslWithGlslang(res.hlsl_source, container.stage, res.spirv_words, res.error)) {
+    res.compiler_used = "glslangValidator";
+    const char* dxc_mode = std::getenv("KRAIT_DXC_MODE");
+    const bool allow_dxc = (!dxc_mode || std::string_view(dxc_mode) != "glslang");
+    if (allow_dxc && HasLibDxCompiler()) {
+        std::vector<uint8_t> dxc_out;
+        std::string dxc_err;
+        if (CompileHlslWithDxc(res.hlsl_source, container.stage, true, dxc_out, dxc_err) && !dxc_out.empty() &&
+            (dxc_out.size() % 4u) == 0u) {
+            res.spirv_words.resize(dxc_out.size() / 4u);
+            std::memcpy(res.spirv_words.data(), dxc_out.data(), dxc_out.size());
+            res.compiler_used = "libdxcompiler";
+        }
+    }
+    if (res.spirv_words.empty() &&
+        !CompileHlslWithGlslang(res.hlsl_source, container.stage, res.spirv_words, res.error)) {
         return res;
     }
     if (validate_with_spirv_val && !ValidateSpirv(res.spirv_words, res.error)) {

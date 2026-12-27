@@ -456,6 +456,48 @@ int main(int argc, char** argv) {
         std::cout << "[OK] Direct SPIR-V Wave32 subgroup ops (V_READFIRSTLANE / V_MBCNT_LO) validated & executed\n";
     }
 
+    /* 2c-iii. Raw GFX10.3 binary ISA stream (no GFX1 magic) decode + HLSL/Direct SPIR-V parity. */
+    {
+        Gfx10Assembler raw_as;
+        raw_as.Emit(Gfx10Opcode::V_LSHLREV_B32, Gfx10Operand::Vgpr(1), Gfx10Operand::Int(2), Gfx10Operand::Vgpr(0));
+        raw_as.Emit(Gfx10Opcode::BUFFER_LOAD_DWORD, Gfx10Operand::Vgpr(2), Gfx10Operand::Vgpr(1), {}, {}, 0);
+        raw_as.Emit(Gfx10Opcode::S_WAITCNT);
+        raw_as.Emit(Gfx10Opcode::V_FMA_F32, Gfx10Operand::Vgpr(3), Gfx10Operand::Vgpr(2),
+                    Gfx10Operand::FloatBits(FloatToBits(2.0f)), Gfx10Operand::FloatBits(FloatToBits(1.0f)));
+        raw_as.Emit(Gfx10Opcode::V_MIN_F32, Gfx10Operand::Vgpr(3), Gfx10Operand::Vgpr(3),
+                    Gfx10Operand::FloatBits(FloatToBits(9.0f)));
+        raw_as.Emit(Gfx10Opcode::V_MAX_F32, Gfx10Operand::Vgpr(3), Gfx10Operand::Vgpr(3),
+                    Gfx10Operand::FloatBits(FloatToBits(3.0f)));
+        raw_as.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(3), {}, 0);
+        raw_as.Emit(Gfx10Opcode::S_ENDPGM);
+        const auto raw_bytes = raw_as.EncodeRawRdna2();
+        assert(raw_bytes.size() >= 4 && std::memcmp(raw_bytes.data(), "GFX1", 4) != 0);
+        std::vector<Gfx10Instruction> decoded_raw;
+        std::string dec_err;
+        if (!Gfx10Decoder::Decode(raw_bytes.data(), raw_bytes.size(), decoded_raw, dec_err)) {
+            std::cerr << "Raw GFX10.3 decode error: " << dec_err << "\n";
+            return 14;
+        }
+        assert(decoded_raw.size() == raw_as.InstructionCount());
+        assert(decoded_raw[3].opcode == Gfx10Opcode::V_FMA_F32);
+        const uint32_t wg[3] = {8, 1, 1};
+        const auto raw_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 2, wg, {}, raw_bytes);
+        const auto raw_hlsl = pipe.TranslateContainer(raw_krsh.data(), raw_krsh.size(), true);
+        if (!raw_hlsl.ok) {
+            std::cerr << "Raw GFX10.3 HLSL error: " << raw_hlsl.error << "\n";
+            return 15;
+        }
+        std::vector<uint32_t> raw_in(8);
+        for (uint32_t i = 0; i < 8; ++i)
+            raw_in[i] = FloatToBits(static_cast<float>(i));
+        const auto raw_res = RunComputeShader(dev, raw_hlsl.spirv_words, raw_in, 1);
+        for (uint32_t i = 0; i < 8; ++i) {
+            const float expected = std::max(3.0f, std::min(9.0f, static_cast<float>(i) * 2.0f + 1.0f));
+            assert(std::fabs(BitsToFloat(raw_res[i]) - expected) < 1e-4f);
+        }
+        std::cout << "[OK] Raw GFX10.3 binary ISA decode (no GFX1 magic) + HLSL Vulkan execution parity\n";
+    }
+
     /* 2d. VS + PS rendering pair via both HLSL and Direct SPIR-V. */
     TestVertexPixelPair(dev, pipe);
     TestVertexPixelPair(dev, pipe2);
@@ -502,8 +544,11 @@ int main(int argc, char** argv) {
         void* test_uma = XMemVirtualAlloc(nullptr, 65536, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
                                           KRAIT_PAGE_READWRITE);
         PIXBeginEvent(nullptr, 0xFF0000FFu, "ShadowPass");
-        const std::string report =
-            krait::FormatCrashReport(krait::CrashContext{11, reinterpret_cast<uint64_t>(test_uma) + 128, 0x401000});
+        krait::CrashContext crash_ctx{};
+        crash_ctx.signal_number = 11;
+        crash_ctx.fault_va = reinterpret_cast<uint64_t>(test_uma) + 128;
+        crash_ctx.instruction_ptr = 0x401000;
+        const std::string report = krait::FormatCrashReport(crash_ctx);
         PIXEndEvent(nullptr);
         XMemVirtualFree(test_uma, 0, KRAIT_MEM_RELEASE);
         assert(report.find("uma_region=base:") != std::string::npos);

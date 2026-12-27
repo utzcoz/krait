@@ -30,6 +30,8 @@ class HlslLifterCompiler {
                                             bool validate_with_spirv_val = true);
 
     static bool HasLibDxCompiler();
+    static bool CompileHlslWithDxc(const std::string& hlsl, ShaderStage stage, bool emit_spirv,
+                                   std::vector<uint8_t>& out_bytes, std::string& error);
     static bool CompileHlslWithGlslang(const std::string& hlsl, ShaderStage stage, std::vector<uint32_t>& out_spirv,
                                        std::string& error);
     static bool ValidateSpirv(const std::vector<uint32_t>& words, std::string& error);

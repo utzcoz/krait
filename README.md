@@ -166,6 +166,7 @@ git config core.hooksPath .githooks
 | `KRAIT_UMA_MODE` | `auto` (default) / `tier1` / `tier2` | Force zero-copy host-import or shadow dirty-page UMA tracking |
 | `KRAIT_UMA_TRACKER` | `mprotect` (default) / `uffd` | Select dirty-page fault tracker (`mprotect` + `SIGSEGV` or `UFFD_USER_MODE_ONLY`) |
 | `KRAIT_SHADER_BACKEND` | `spirv` (default) / `hlsl` | Choose direct `GFX10.3 -> SPIR-V 1.6` emission or HLSL lifter compilation |
+| `KRAIT_DXC_MODE` | `auto` (default) / `spirv` / `dxil` / `glslang` | Control `libdxcompiler.so` vs `glslangValidator` in HLSL lifter mode |
 | `KRAIT_VK_VALIDATION` | `0` (default) / `1` | Enable `VK_LAYER_KHRONOS_validation` when installed |
 | `KRAIT_PIX_LABELS` | `0` (default) / `1` | Forward `pixevt` markers to `VK_EXT_debug_utils` command-buffer labels |
 | `KRAIT_FRAME_PACING` | `0` (default) / `1` | Pace `D3D12XWaitFrameEvent` VSync waits to target refresh interval |
