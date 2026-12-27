@@ -10,13 +10,19 @@
 #include <string>
 #include <vector>
 
+#include "krait/crash_handler.hpp"
 #include "krait/d3d12_xs.hpp"
 #include "krait/kernelx.hpp"
 #include "krait/shader/container.hpp"
 #include "krait/shader/disk_cache.hpp"
 #include "krait/shader/gfx10_isa.hpp"
 #include "krait/shader/pipeline.hpp"
+#include "krait/shader/spirv_emit.hpp"
+#include "krait/shader/ssa_ir.hpp"
 #include "krait/shader/hlsl_lifter.hpp"
+#include "krait/telemetry.hpp"
+#include "krait/xmem.hpp"
+#include "vkd3d_proton_xs.h"
 
 namespace fs = std::filesystem;
 using namespace krait::shader;
@@ -277,7 +283,9 @@ void TestVertexPixelPair(krait::D3D12DeviceXProxy* dev, ShaderPipeline& pipe) {
     vkFreeMemory(dev->Device(), imem, nullptr);
     vkDestroyPipeline(dev->Device(), gp, nullptr);
     vkDestroyPipelineLayout(dev->Device(), pl, nullptr);
-    std::cout << "[OK] HLSL VS+PS pair passes spirv-val and renders golden cyan framebuffer\n";
+    std::cout << "[OK] "
+              << (pipe.PreferredBackend() == ShaderBackend::DirectSpirv ? "Direct SPIR-V" : "HLSL")
+              << " VS+PS pair passes spirv-val and renders golden cyan framebuffer\n";
 }
 
 } // namespace
@@ -312,54 +320,167 @@ int main(int argc, char** argv) {
     auto* dev = static_cast<krait::D3D12DeviceXProxy*>(dev_h);
 
     ShaderPipeline pipe;
+    pipe.SetPreferredBackend(ShaderBackend::Hlsl);
     const fs::path cache_file = tmp_dir / "cache_v1.bin";
     assert(pipe.OpenCache(cache_file.string()));
 
-    /* 2a. FMA compute shader. */
+    ShaderPipeline pipe2;
+    pipe2.SetPreferredBackend(ShaderBackend::DirectSpirv);
+    const fs::path cache_file2 = tmp_dir / "cache_v2.bin";
+    assert(pipe2.OpenCache(cache_file2.string()));
+
+    /* 2a. FMA compute shader: HLSL vs Direct SPIR-V parity & compile speedup. */
     const auto fma_krsh = BuildFmaComputeKrsh();
     const auto fma_out = pipe.TranslateContainer(fma_krsh.data(), fma_krsh.size(), true);
     assert(fma_out.ok && !fma_out.cache_hit);
+    const auto fma_s2 = pipe2.TranslateContainer(fma_krsh.data(), fma_krsh.size(), true);
+    if (!fma_s2.ok) {
+        std::cerr << "Direct SPIR-V FMA error: " << fma_s2.error << "\n";
+        return 10;
+    }
+    assert(fma_s2.compile_ms < fma_out.compile_ms);
     std::vector<uint32_t> fma_in(8);
     for (uint32_t i = 0; i < 8; ++i) fma_in[i] = FloatToBits(static_cast<float>(i));
     const auto fma_res = RunComputeShader(dev, fma_out.spirv_words, fma_in, 1);
+    const auto fma_res2 = RunComputeShader(dev, fma_s2.spirv_words, fma_in, 1);
+    assert(fma_res == fma_res2);
     for (uint32_t i = 0; i < 8; ++i) {
         const float expected = static_cast<float>(i) * 2.5f + 1.0f;
         assert(std::fabs(BitsToFloat(fma_res[i]) - expected) < 1e-4f);
     }
-    std::cout << "[OK] HLSL CS ALU/V_FMA_F32/MUBUF matches golden SSBO\n";
+    std::cout << "[OK] HLSL (" << fma_out.compile_ms << " ms) vs Direct SPIR-V ("
+              << fma_s2.compile_ms << " ms) CS FMA bit-exact parity\n";
 
-    /* 2b. EXEC-mask branch + LDS + S_BARRIER compute shader. */
+    /* 2b. EXEC-mask branch + LDS + S_BARRIER compute shader: HLSL vs Direct SPIR-V parity. */
     const auto lds_krsh = BuildExecBranchAndLdsKrsh();
     const auto lds_out = pipe.TranslateContainer(lds_krsh.data(), lds_krsh.size(), true);
     assert(lds_out.ok);
+    const auto lds_s2 = pipe2.TranslateContainer(lds_krsh.data(), lds_krsh.size(), true);
+    if (!lds_s2.ok) {
+        std::cerr << "Direct SPIR-V LDS error: " << lds_s2.error << "\n";
+        return 11;
+    }
     std::vector<uint32_t> lds_in(8, 0);
     const auto lds_res = RunComputeShader(dev, lds_out.spirv_words, lds_in, 1);
+    const auto lds_res2 = RunComputeShader(dev, lds_s2.spirv_words, lds_in, 1);
+    assert(lds_res == lds_res2);
     for (uint32_t i = 0; i < 8; ++i) {
         const uint32_t expected = (i + 10u) + (i > 3u ? 100u : 0u);
         assert(lds_res[i] == expected);
     }
-    std::cout << "[OK] HLSL CS EXEC-mask branch + DS LDS + S_BARRIER matches golden SSBO\n";
+    std::cout << "[OK] HLSL vs Direct SPIR-V CS EXEC-mask branch + DS LDS + S_BARRIER bit-exact parity\n";
 
-    /* 2c. VOP3P packed FP16 & dot2 compute shader. */
+    /* 2c. VOP3P packed FP16 & dot2 compute shader: HLSL vs Direct SPIR-V parity. */
     const auto vop3p_krsh = BuildVop3pKrsh();
     const auto vop3p_out = pipe.TranslateContainer(vop3p_krsh.data(), vop3p_krsh.size(), true);
     assert(vop3p_out.ok);
+    const auto vop3p_s2 = pipe2.TranslateContainer(vop3p_krsh.data(), vop3p_krsh.size(), true);
+    if (!vop3p_s2.ok) {
+        std::cerr << "Direct SPIR-V VOP3P error: " << vop3p_s2.error << "\n";
+        return 12;
+    }
     std::vector<uint32_t> vop3p_in(2, 0);
     const auto vop3p_res = RunComputeShader(dev, vop3p_out.spirv_words, vop3p_in, 1);
+    const auto vop3p_res2 = RunComputeShader(dev, vop3p_s2.spirv_words, vop3p_in, 1);
+    assert(vop3p_res == vop3p_res2);
     assert(std::fabs(F16ToFloat(static_cast<uint16_t>(vop3p_res[0] & 0xFFFFu)) - 4.5f) < 1e-2f);
     assert(std::fabs(F16ToFloat(static_cast<uint16_t>(vop3p_res[0] >> 16)) - 6.5f) < 1e-2f);
     assert(std::fabs(BitsToFloat(vop3p_res[1]) - 14.0f) < 1e-2f);
-    std::cout << "[OK] HLSL CS VOP3P (V_PK_ADD_F16 / V_DOT2_F32_F16) matches golden SSBO\n";
+    std::cout << "[OK] HLSL vs Direct SPIR-V CS VOP3P (V_PK_ADD_F16 / V_DOT2_F32_F16) bit-exact parity\n";
 
-    /* 2d. VS + PS rendering pair. */
+    /* 2c-ii. Wave32/Wave64 subgroup shader (V_READFIRSTLANE + V_MBCNT_LO). */
+    {
+        Gfx10Assembler sg;
+        sg.Emit(Gfx10Opcode::V_ADD_NC_U32, Gfx10Operand::Vgpr(4), Gfx10Operand::Vgpr(0), Gfx10Operand::Int(7));
+        sg.Emit(Gfx10Opcode::V_READFIRSTLANE_B32, Gfx10Operand::Sgpr(0), Gfx10Operand::Vgpr(4));
+        sg.Emit(Gfx10Opcode::V_MBCNT_LO_U32_B32, Gfx10Operand::Vgpr(5), Gfx10Operand::Lit(0xFFFFFFFFu));
+        sg.Emit(Gfx10Opcode::V_LSHLREV_B32, Gfx10Operand::Vgpr(6), Gfx10Operand::Int(2), Gfx10Operand::Vgpr(0));
+        sg.Emit(Gfx10Opcode::V_ADD_NC_U32, Gfx10Operand::Vgpr(7), Gfx10Operand::Sgpr(0), Gfx10Operand::Vgpr(5));
+        sg.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Vgpr(6), Gfx10Operand::Vgpr(7), {}, 0);
+        sg.Emit(Gfx10Opcode::S_ENDPGM);
+        const uint32_t wg[3] = {8, 1, 1};
+        const auto sg_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 2, wg, {}, sg.Encode());
+        const auto sg_s2 = pipe2.TranslateContainer(sg_krsh.data(), sg_krsh.size(), true);
+        if (!sg_s2.ok) {
+            std::cerr << "Direct SPIR-V subgroup error: " << sg_s2.error << "\n";
+            return 13;
+        }
+        const auto sg_res = RunComputeShader(dev, sg_s2.spirv_words, std::vector<uint32_t>(8, 0), 1);
+        assert(sg_res[0] == 7u);
+        std::cout << "[OK] Direct SPIR-V Wave32 subgroup ops (V_READFIRSTLANE / V_MBCNT_LO) validated & executed\n";
+    }
+
+    /* 2d. VS + PS rendering pair via both HLSL and Direct SPIR-V. */
     TestVertexPixelPair(dev, pipe);
+    TestVertexPixelPair(dev, pipe2);
+
+    /* 2e. Advanced RDNA2 features: MeshEXT, VRS Tier 2, Sampler Feedback, DXR 1.1 RayQuery. */
+    {
+        std::string verr;
+        const auto mesh_spv = DirectSpirvEmitter::EmitMeshShaderTriangleExt();
+        if (!HlslLifterCompiler::ValidateSpirv(mesh_spv, verr)) {
+            std::cerr << "MeshEXT validation error: " << verr << "\n";
+            return 20;
+        }
+        const auto vrs_spv = DirectSpirvEmitter::EmitVrsTier2VertexShader();
+        if (!HlslLifterCompiler::ValidateSpirv(vrs_spv, verr)) {
+            std::cerr << "VRS Tier 2 validation error: " << verr << "\n";
+            return 21;
+        }
+        const auto fb_spv = DirectSpirvEmitter::EmitSamplerFeedbackCompute(2u);
+        if (!HlslLifterCompiler::ValidateSpirv(fb_spv, verr)) {
+            std::cerr << "Sampler Feedback validation error: " << verr << "\n";
+            return 22;
+        }
+        const auto fb_res = RunComputeShader(dev, fb_spv, {5u}, 1);
+        assert(fb_res[0] == 2u);
+        const auto rq_spv = DirectSpirvEmitter::EmitRayQueryIntersectCompute();
+        if (!HlslLifterCompiler::ValidateSpirv(rq_spv, verr)) {
+            std::cerr << "RayQueryKHR validation error: " << verr << "\n";
+            return 23;
+        }
+        std::cout << "[OK] Advanced RDNA2 SPIR-V 1.6 (MeshEXT, VRS Tier 2, Sampler Feedback=min-mip 2, RayQueryKHR)\n";
+    }
+
+    /* 2f. vkd3d_proton_xs.h ABI & crash handler diagnostics & KRAIT_STATS. */
+    {
+        static_assert(VKD3D_PROTON_XS_ABI_VERSION == 1u, "ABI version mismatch");
+        vkd3d_xs_spirv_stage st{};
+        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        st.spirv_words = fma_s2.spirv_words.data();
+        st.spirv_word_count = fma_s2.spirv_words.size();
+        st.entry_point = "main";
+        st.subgroup_size = 32;
+        assert(st.spirv_word_count > 0);
+
+        void* test_uma = XMemVirtualAlloc(nullptr, 65536, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS, KRAIT_PAGE_READWRITE);
+        PIXBeginEvent(nullptr, 0xFF0000FFu, "ShadowPass");
+        const std::string report = krait::FormatCrashReport(krait::CrashContext{
+            11, reinterpret_cast<uint64_t>(test_uma) + 128, 0x401000});
+        PIXEndEvent(nullptr);
+        XMemVirtualFree(test_uma, 0, KRAIT_MEM_RELEASE);
+        assert(report.find("uma_region=base:") != std::string::npos);
+        assert(report.find("pix_breadcrumb=ShadowPass") != std::string::npos);
+
+        KraitRuntimeStatsSnapshot stats{};
+        assert(D3D12XGetRuntimeStats(&stats) == KRAIT_STATUS_SUCCESS);
+        assert(stats.hlsl_compile_ms > 0.0 && stats.spirv_compile_ms > 0.0);
+        std::cout << "[OK] vkd3d_proton_xs.h ABI, crash report formatter, and KRAIT_STATS verified\n";
+    }
 
     /* 3. SHA-256 disk cache reload hit & CRC32 corruption rejection. */
     {
         ShaderPipeline reload_pipe;
+        reload_pipe.SetPreferredBackend(ShaderBackend::Hlsl);
         assert(reload_pipe.OpenCache(cache_file.string()));
         const auto hit = reload_pipe.TranslateContainer(fma_krsh.data(), fma_krsh.size(), false);
         assert(hit.ok && hit.cache_hit && hit.spirv_words == fma_out.spirv_words);
+
+        ShaderPipeline reload_pipe2;
+        assert(reload_pipe2.PreferredBackend() == ShaderBackend::DirectSpirv);
+        assert(reload_pipe2.OpenCache(cache_file2.string()));
+        const auto hit2 = reload_pipe2.TranslateContainer(fma_krsh.data(), fma_krsh.size(), false);
+        assert(hit2.ok && hit2.cache_hit && hit2.spirv_words == fma_s2.spirv_words);
 
         /* Corrupt a byte inside a separate cache copy and verify entry rejection. */
         const fs::path bad_cache = tmp_dir / "bad_cache.bin";

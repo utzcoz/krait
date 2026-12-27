@@ -3,6 +3,7 @@
 #include <iostream>
 #include <string>
 
+#include "krait/crash_handler.hpp"
 #include "krait/d3d12_xs.hpp"
 #include "krait/dstorage_xs.hpp"
 #include "krait/gameinput.hpp"
@@ -174,6 +175,7 @@ int main(int argc, char** argv) {
     }
 
     krait_kernelx_init_from_env();
+    krait::InstallCrashHandler();
 
     krait::SymbolTable symbols;
     RegisterCoreSymbols(symbols);

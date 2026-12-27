@@ -3,4 +3,5 @@
 pub mod config;
 pub mod msixvc;
 pub mod overlay;
+pub mod runners;
 pub mod steam;

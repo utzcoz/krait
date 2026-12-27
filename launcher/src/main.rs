@@ -4,14 +4,15 @@ use krait_inspect::manifest::parse_microsoft_game_config;
 use krait_run::config::{default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily};
 use krait_run::msixvc::{detect_xodus_binary, ensure_default_profile, inspect_package_file};
 use krait_run::overlay::{cleanup_fuse_mount, prepare_prefix, OverlayMode};
-use krait_run::steam::install_steam_compat_tool;
+use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
+use krait_run::steam::install_steam_compat_tool_with_preset;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|symlink|none] [--offline]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-msixvc>\n  krait-run install-steam-tool [--dest <dir>]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|symlink|none] [--offline]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-msixvc>\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
 }
 
 fn find_bake_bin(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -143,8 +144,9 @@ fn find_host_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-fn handle_install_steam(args: &[String]) -> Result<(), String> {
+fn parse_runner_args(args: &[String], cmd: &str) -> Result<(Option<PathBuf>, RunnerPreset), String> {
     let mut dest: Option<PathBuf> = None;
+    let mut preset = RunnerPreset::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -155,10 +157,18 @@ fn handle_install_steam(args: &[String]) -> Result<(), String> {
             other if other.starts_with("--dest=") => {
                 dest = Some(PathBuf::from(&other["--dest=".len()..]));
             }
-            other => return Err(format!("unknown argument for install-steam-tool: {other}")),
+            "--gamescope" => preset.gamescope = true,
+            "--hdr" => preset.hdr = true,
+            "--mangohud" => preset.mangohud = true,
+            other => return Err(format!("unknown argument for {cmd}: {other}")),
         }
         i += 1;
     }
+    Ok((dest, preset))
+}
+
+fn handle_install_steam(args: &[String]) -> Result<(), String> {
+    let (dest, preset) = parse_runner_args(args, "install-steam-tool")?;
     let dest_root = dest.unwrap_or_else(|| {
         env::var("HOME")
             .map(PathBuf::from)
@@ -166,9 +176,45 @@ fn handle_install_steam(args: &[String]) -> Result<(), String> {
             .join(".local/share/Steam/compatibilitytools.d")
     });
     let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("krait-run"));
-    let installed = install_steam_compat_tool(&dest_root, &self_exe)
-        .map_err(|e| format!("failed to install Steam compatibility tool: {e}"))?;
+    let installed = install_steam_compat_tool_with_preset(
+        &dest_root,
+        &self_exe,
+        preset.gamescope,
+        preset.hdr,
+        preset.mangohud,
+    )
+    .map_err(|e| format!("failed to install Steam compatibility tool: {e}"))?;
     println!("Installed Proton-Krait to {}", installed.display());
+    Ok(())
+}
+
+fn handle_install_heroic(args: &[String]) -> Result<(), String> {
+    let (dest, preset) = parse_runner_args(args, "install-heroic-tool")?;
+    let dest_root = dest.unwrap_or_else(|| {
+        env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".config/heroic/tools/proton")
+    });
+    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("krait-run"));
+    let installed = install_heroic_tool(&dest_root, &self_exe, &preset)
+        .map_err(|e| format!("failed to install Heroic runner: {e}"))?;
+    println!("Installed Heroic Proton-Krait tool to {}", installed.display());
+    Ok(())
+}
+
+fn handle_install_lutris(args: &[String]) -> Result<(), String> {
+    let (dest, preset) = parse_runner_args(args, "install-lutris-runner")?;
+    let dest_root = dest.unwrap_or_else(|| {
+        env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".local/share/lutris/runners")
+    });
+    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("krait-run"));
+    let installed = install_lutris_runner(&dest_root, &self_exe, &preset)
+        .map_err(|e| format!("failed to install Lutris runner: {e}"))?;
+    println!("Installed Lutris Krait runner to {}", installed.display());
     Ok(())
 }
 
@@ -181,6 +227,16 @@ fn run() -> Result<i32, String> {
 
     if args[0] == "install-steam-tool" {
         handle_install_steam(&args[1..])?;
+        return Ok(0);
+    }
+
+    if args[0] == "install-heroic-tool" {
+        handle_install_heroic(&args[1..])?;
+        return Ok(0);
+    }
+
+    if args[0] == "install-lutris-runner" {
+        handle_install_lutris(&args[1..])?;
         return Ok(0);
     }
 

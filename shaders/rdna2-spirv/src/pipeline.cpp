@@ -6,16 +6,18 @@
 
 #include "krait/d3d12_xs.hpp"
 #include "krait/shader/gfx10_isa.hpp"
+#include "krait/shader/spirv_emit.hpp"
+#include "krait/shader/ssa_ir.hpp"
 #include "krait/shader/hlsl_lifter.hpp"
 
 namespace krait::shader {
 
 ShaderPipeline::ShaderPipeline() {
     if (const char* env = std::getenv("KRAIT_SHADER_BACKEND")) {
-        if (std::strcmp(env, "spirv") == 0) {
-            preferred_backend_ = ShaderBackend::DirectSpirv;
-        } else {
+        if (std::strcmp(env, "hlsl") == 0) {
             preferred_backend_ = ShaderBackend::Hlsl;
+        } else {
+            preferred_backend_ = ShaderBackend::DirectSpirv;
         }
     }
 }
@@ -51,8 +53,8 @@ ShaderCompileOutput ShaderPipeline::TranslateParsed(
         return out;
     }
 
-    const uint32_t backend_flags = static_cast<uint32_t>(ShaderBackend::Hlsl);
-    out.backend_used = ShaderBackend::Hlsl;
+    const uint32_t backend_flags = static_cast<uint32_t>(preferred_backend_);
+    out.backend_used = preferred_backend_;
     out.cache_key = ComputeShaderCacheKey(
         parsed.payload_bytes, parsed.root_sig_bytes, parsed.stage, kRecompilerVersion, backend_flags);
 
@@ -74,16 +76,34 @@ ShaderCompileOutput ShaderPipeline::TranslateParsed(
         return out;
     }
 
-    HlslCompileResult res = HlslLifterCompiler::CompileToSpirv(parsed, insts, validate_with_spirv_val);
-    out.hlsl_debug = std::move(res.hlsl_source);
-    out.compile_ms = res.compile_ms;
-    KraitRuntimeStats::Instance().RecordHlslCompileMs(res.compile_ms);
-    if (!res.ok) {
-        out.error = std::move(res.error);
-        return out;
+    if (preferred_backend_ == ShaderBackend::DirectSpirv) {
+        IrModule ir{};
+        if (!SsaIrBuilder::Build(parsed, insts, ir, out.error)) {
+            return out;
+        }
+        SpirvEmitResult res2 = DirectSpirvEmitter::EmitFromModule(ir);
+        out.compile_ms = res2.compile_ms;
+        KraitRuntimeStats::Instance().RecordSpirvCompileMs(res2.compile_ms);
+        if (!res2.ok) {
+            out.error = std::move(res2.error);
+            return out;
+        }
+        if (validate_with_spirv_val && !HlslLifterCompiler::ValidateSpirv(res2.spirv_words, out.error)) {
+            return out;
+        }
+        out.spirv_words = std::move(res2.spirv_words);
+    } else {
+        HlslCompileResult res = HlslLifterCompiler::CompileToSpirv(parsed, insts, validate_with_spirv_val);
+        out.hlsl_debug = std::move(res.hlsl_source);
+        out.compile_ms = res.compile_ms;
+        KraitRuntimeStats::Instance().RecordHlslCompileMs(res.compile_ms);
+        if (!res.ok) {
+            out.error = std::move(res.error);
+            return out;
+        }
+        out.spirv_words = std::move(res.spirv_words);
     }
 
-    out.spirv_words = std::move(res.spirv_words);
     if (cache_open_) {
         std::vector<uint8_t> raw(out.spirv_words.size() * 4);
         std::memcpy(raw.data(), out.spirv_words.data(), raw.size());

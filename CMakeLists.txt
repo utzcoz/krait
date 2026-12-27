@@ -165,10 +165,13 @@ add_library(krait_rdna2_shader STATIC
     shaders/rdna2-spirv/src/disk_cache.cpp
     shaders/rdna2-spirv/src/gfx10_isa.cpp
     shaders/rdna2-spirv/src/hlsl_lifter.cpp
+    shaders/rdna2-spirv/src/ssa_ir.cpp
+    shaders/rdna2-spirv/src/spirv_emit.cpp
     shaders/rdna2-spirv/src/pipeline.cpp
 )
 target_include_directories(krait_rdna2_shader PUBLIC
     "${CMAKE_SOURCE_DIR}/shaders/rdna2-spirv/include"
+    "${CMAKE_SOURCE_DIR}/vkd3d-patches/include"
 )
 target_link_libraries(krait_rdna2_shader PUBLIC
     krait_abi
@@ -229,11 +232,12 @@ target_link_libraries(krait_xaudio2_x PUBLIC
 
 add_library(krait_pe_loader STATIC
     runtime/pe_loader/src/pe_loader.cpp
+    runtime/pe_loader/src/crash_handler.cpp
 )
 target_include_directories(krait_pe_loader PUBLIC
     "${CMAKE_SOURCE_DIR}/runtime/pe_loader/include"
 )
-target_link_libraries(krait_pe_loader PUBLIC krait_abi)
+target_link_libraries(krait_pe_loader PUBLIC krait_abi krait_xmem krait_telemetry)
 
 add_executable(krait-host
     runtime/pe_loader/src/main.cpp

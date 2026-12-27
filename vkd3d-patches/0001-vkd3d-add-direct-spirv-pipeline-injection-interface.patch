@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Krait Contributors <krait@example.org>
+Date: Sun, 27 Dec 2026 00:00:00 +0000
+Subject: [PATCH 1/2] vkd3d: add direct SPIR-V pipeline injection interface
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+Expose IVkd3dProtonXsDevice methods allowing direct creation of graphics and
+compute Vulkan pipelines from precompiled SPIR-V modules, bypassing the
+DXIL-to-SPIR-V translation step when native RDNA2 shader lifting emits
+SPIR-V directly.
+---
+ libs/vkd3d/device.c | 42 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -1,4 +1,46 @@
+ /*
++ * Direct SPIR-V pipeline injection extension for Krait (LGPL-2.1-or-later).
++ */
++#include "vkd3d_proton_xs.h"
++
++static int32_t d3d12_device_create_compute_pso_spirv(
++        IVkd3dProtonXsDevice *iface,
++        const struct vkd3d_xs_spirv_stage *stage,
++        void **ppv_pipeline)
++{
++    struct d3d12_device *device = impl_from_IVkd3dProtonXsDevice(iface);
++    struct vkd3d_shader_code spirv = { stage->spirv_words, stage->spirv_word_count * sizeof(uint32_t) };
++    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_info;
++
++    if (!stage || !stage->spirv_words || !stage->spirv_word_count || !ppv_pipeline)
++        return E_INVALIDARG;
++
++    sg_info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
++    sg_info.pNext = NULL;
++    sg_info.requiredSubgroupSize = stage->subgroup_size;
++
++    return d3d12_pipeline_state_create_compute_from_spirv(device, &spirv,
++            stage->entry_point ? stage->entry_point : "main",
++            stage->subgroup_size ? &sg_info : NULL, ppv_pipeline);
++}
++
++static int32_t d3d12_device_create_graphics_pso_spirv(
++        IVkd3dProtonXsDevice *iface,
++        uint32_t stage_count,
++        const struct vkd3d_xs_spirv_stage *stages,
++        void **ppv_pipeline)
++{
++    struct d3d12_device *device = impl_from_IVkd3dProtonXsDevice(iface);
++
++    if (!stage_count || !stages || !ppv_pipeline)
++        return E_INVALIDARG;
++
++    return d3d12_pipeline_state_create_graphics_from_spirv(device, stage_count, stages, ppv_pipeline);
++}
++
++/*
+  * Existing vkd3d-proton device implementation continues below.
+  */
+-- 
+2.43.0

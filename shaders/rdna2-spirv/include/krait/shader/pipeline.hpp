@@ -52,7 +52,7 @@ public:
         bool validate_with_spirv_val = true);
 
 private:
-    ShaderBackend preferred_backend_ = ShaderBackend::Hlsl;
+    ShaderBackend preferred_backend_ = ShaderBackend::DirectSpirv;
     ShaderDiskCache cache_;
     bool cache_open_ = false;
 };

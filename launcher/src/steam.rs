@@ -6,6 +6,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub fn install_steam_compat_tool(dest_root: &Path, krait_run_bin: &Path) -> io::Result<PathBuf> {
+    install_steam_compat_tool_with_preset(dest_root, krait_run_bin, false, false, false)
+}
+
+pub fn install_steam_compat_tool_with_preset(
+    dest_root: &Path,
+    krait_run_bin: &Path,
+    gamescope: bool,
+    hdr: bool,
+    mangohud: bool,
+) -> io::Result<PathBuf> {
     let tool_dir = dest_root.join("Proton-Krait");
     fs::create_dir_all(&tool_dir)?;
 
@@ -29,8 +39,24 @@ pub fn install_steam_compat_tool(dest_root: &Path, krait_run_bin: &Path) -> io::
   "commandline" "/proton-krait %verb%"
 }
 "#;
+    let mut env_exports = String::new();
+    if mangohud {
+        env_exports.push_str("export MANGOHUD=1\n");
+    }
+    if hdr {
+        env_exports.push_str("export ENABLE_HDR_WSI=1\n");
+    }
+    let gs_prefix = if gamescope && hdr {
+        "gamescope --hdr-enabled -- "
+    } else if gamescope {
+        "gamescope -- "
+    } else {
+        ""
+    };
     let wrapper = format!(
-        "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-only\nset -euo pipefail\nshift || true\nexec \"{}\" \"$@\"\n",
+        "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-only\nset -euo pipefail\nshift || true\n{}exec {}\"{}\" \"$@\"\n",
+        env_exports,
+        gs_prefix,
         krait_run_bin.display()
     );
 
