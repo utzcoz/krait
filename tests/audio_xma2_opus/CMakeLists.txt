@@ -2,6 +2,7 @@
 
 add_executable(audio_unit_test audio_unit_test.cpp)
 target_link_libraries(audio_unit_test PRIVATE
+    krait_test_support
     krait_xaudio2_x
     PkgConfig::AVCODEC
     PkgConfig::AVUTIL

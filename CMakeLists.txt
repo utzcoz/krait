@@ -51,6 +51,9 @@ set(KRAIT_BAKE_BIN "${CMAKE_BINARY_DIR}/shaders/rdna2-spirv/krait-shader-bake" C
 add_library(krait_abi INTERFACE)
 target_include_directories(krait_abi INTERFACE "${CMAKE_SOURCE_DIR}/include")
 
+add_library(krait_test_support INTERFACE)
+target_include_directories(krait_test_support INTERFACE "${CMAKE_SOURCE_DIR}/tests/common")
+
 add_library(krait_xmem STATIC
     dlls/xmem/src/xmem.cpp
 )

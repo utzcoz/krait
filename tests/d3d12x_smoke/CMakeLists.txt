@@ -2,6 +2,7 @@
 
 add_executable(d3d12x_unit_test d3d12x_unit_test.cpp)
 target_link_libraries(d3d12x_unit_test PRIVATE
+    krait_test_support
     krait_d3d12_xs
     krait_xg_xs
     krait_xmem

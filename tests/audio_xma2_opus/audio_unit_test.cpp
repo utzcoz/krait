@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "krait_test_assert.hpp"
 #include <opus/opus.h>
 
-#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -19,7 +19,7 @@ int main() {
 
     int err = OPUS_OK;
     OpusEncoder* enc = opus_encoder_create(kRate, kCh, OPUS_APPLICATION_AUDIO, &err);
-    assert(enc && err == OPUS_OK);
+    KRAIT_CHECK(enc && err == OPUS_OK);
 
     std::vector<float> orig(kFrame * kNumFrames * kCh);
     std::vector<uint8_t> framed;
@@ -37,7 +37,7 @@ int main() {
         }
         uint8_t pkt[4000]{};
         const int bytes = opus_encode_float(enc, chunk.data(), kFrame, pkt, sizeof(pkt));
-        assert(bytes > 0);
+        KRAIT_CHECK(bytes > 0);
         const uint32_t len = static_cast<uint32_t>(bytes);
         const uint8_t* lb = reinterpret_cast<const uint8_t*>(&len);
         framed.insert(framed.end(), lb, lb + 4);
@@ -49,25 +49,25 @@ int main() {
     KraitXAudio2VoiceHandle master = nullptr;
     KraitXAudio2VoiceHandle submix = nullptr;
     KraitXAudio2VoiceHandle opus_voice = nullptr;
-    assert(XAudio2Create(&engine, 0) == KRAIT_STATUS_SUCCESS);
-    assert(XAudio2CreateMasteringVoice(engine, 2, kRate, &master) == KRAIT_STATUS_SUCCESS);
-    assert(XAudio2CreateSubmixVoice(engine, 2, kRate, &submix) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2Create(&engine, 0) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2CreateMasteringVoice(engine, 2, kRate, &master) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2CreateSubmixVoice(engine, 2, kRate, &submix) == KRAIT_STATUS_SUCCESS);
 
     KraitWaveFormatEx opus_fmt{};
     opus_fmt.format_tag = KRAIT_WAVE_FORMAT_XBOX_OPUS;
     opus_fmt.channels = kCh;
     opus_fmt.samples_per_sec = kRate;
-    assert(XAudio2CreateSourceVoice(engine, &opus_fmt, nullptr, 0, &opus_voice) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2CreateSourceVoice(engine, &opus_fmt, nullptr, 0, &opus_voice) == KRAIT_STATUS_SUCCESS);
 
     KraitAudioBuffer ab{};
     ab.audio_data = framed.data();
     ab.audio_bytes = static_cast<uint32_t>(framed.size());
-    assert(XAudio2SubmitSourceBuffer(opus_voice, &ab) == KRAIT_STATUS_SUCCESS);
-    assert(XAudio2StartVoice(opus_voice) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2SubmitSourceBuffer(opus_voice, &ab) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2StartVoice(opus_voice) == KRAIT_STATUS_SUCCESS);
 
     std::vector<float> rendered(orig.size(), 0.0f);
     const uint64_t got = XAudio2RenderFrames(engine, rendered.data(), kFrame * kNumFrames);
-    assert(got == static_cast<uint64_t>(kFrame * kNumFrames));
+    KRAIT_CHECK(got == static_cast<uint64_t>(kFrame * kNumFrames));
 
     /* Find best Opus codec delay alignment (typically 312 samples at 48 kHz) and verify SNR. */
     double best_snr = -100.0;
@@ -86,7 +86,7 @@ int main() {
                 best_snr = snr;
         }
     }
-    assert(best_snr > 30.0);
+    KRAIT_CHECK(best_snr > 30.0);
     std::cout << "[OK] Xbox Opus (0x704F) decode SNR=" << best_snr << " dB\n";
 
     /* 2. Exact PlayBegin/PlayLength/LoopBegin/LoopLength/LoopCount sample counts. */
@@ -97,12 +97,12 @@ int main() {
     }
     const auto win = krait::audio::ApplyPlayAndLoopWindow(ramp.data(), 100, 2, 10, 40, 20, 10, 2);
     /* Expect [10..30) (20) + 2*[20..30) (20) + [30..50) (20) = 60 frames = 120 floats. */
-    assert(win.size() == 120);
-    assert(win[0] == 10.0f && win[40] == 20.0f && win[60] == 20.0f && win[80] == 30.0f);
+    KRAIT_CHECK(win.size() == 120);
+    KRAIT_CHECK(win[0] == 10.0f && win[40] == 20.0f && win[60] == 20.0f && win[80] == 30.0f);
     std::cout << "[OK] Exact PlayBegin/PlayLength/LoopBegin/LoopLength/LoopCount windowing\n";
 
     /* 3. WAVE_FORMAT_XMA2 (0x0166) libavcodec decoder availability and lifecycle. */
-    assert(krait::audio::Xma2Decoder::CodecAvailable());
+    KRAIT_CHECK(krait::audio::Xma2Decoder::CodecAvailable());
     KraitWaveFormatEx xma_fmt{};
     xma_fmt.format_tag = KRAIT_WAVE_FORMAT_XMA2;
     xma_fmt.channels = 2;
@@ -112,8 +112,8 @@ int main() {
     extradata[0] = 1; /* num_streams = 1 (little-endian uint16_t) */
     extradata[1] = 0;
     KraitXAudio2VoiceHandle xma_voice = nullptr;
-    assert(XAudio2CreateSourceVoice(engine, &xma_fmt, extradata.data(), static_cast<uint32_t>(extradata.size()),
-                                    &xma_voice) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2CreateSourceVoice(engine, &xma_fmt, extradata.data(), static_cast<uint32_t>(extradata.size()),
+                                         &xma_voice) == KRAIT_STATUS_SUCCESS);
     XAudio2DestroyVoice(xma_voice);
     std::cout << "[OK] WAVE_FORMAT_XMA2 (0x0166) libavcodec decoder initialized cleanly\n";
 
@@ -121,21 +121,21 @@ int main() {
     const float f51[6] = {1.0f, 0.0f, 1.0f, 0.5f, 1.0f, 0.0f};
     float dl = 0.0f, dr = 0.0f;
     krait::audio::DownmixFrameToStereo(f51, 6, dl, dr);
-    assert(dl > 2.4f && dr > 0.7f && dl > dr);
+    KRAIT_CHECK(dl > 2.4f && dr > 0.7f && dl > dr);
     const float f71[8] = {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f};
     krait::audio::DownmixFrameToStereo(f71, 8, dl, dr);
-    assert(dr > 3.1f && dr > dl);
+    KRAIT_CHECK(dr > 3.1f && dr > dl);
     std::cout << "[OK] 5.1 and 7.1 spatial downmix to stereo\n";
 
     XAudio2DestroyVoice(opus_voice);
 
     /* 5. Async Opus decode + submix routing + XAPO effect chain (Gain, Reverb, Volume Meter, Custom). */
     KraitXAudio2VoiceHandle async_voice = nullptr;
-    assert(XAudio2CreateSourceVoice(engine, &opus_fmt, nullptr, 0, &async_voice) == KRAIT_STATUS_SUCCESS);
-    assert(XAudio2SetOutputVoice(async_voice, submix) == KRAIT_STATUS_SUCCESS);
-    assert(XAudio2SubmitSourceBufferAsync(async_voice, &ab) == KRAIT_STATUS_SUCCESS);
-    assert(XAudio2FlushAsyncDecode(engine) == KRAIT_STATUS_SUCCESS);
-    assert(XAudio2StartVoice(async_voice) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2CreateSourceVoice(engine, &opus_fmt, nullptr, 0, &async_voice) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2SetOutputVoice(async_voice, submix) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2SubmitSourceBufferAsync(async_voice, &ab) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2FlushAsyncDecode(engine) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2StartVoice(async_voice) == KRAIT_STATUS_SUCCESS);
 
     uint32_t custom_calls = 0;
     auto custom_fx = [](void* ctx, float* pcm, uint64_t frames) KRAIT_MS_ABI {
@@ -149,44 +149,44 @@ int main() {
     chain[1] = {KRAIT_XAPO_REVERB, 1u, 0.25f, 0.45f, nullptr, nullptr};
     chain[2] = {KRAIT_XAPO_CUSTOM, 1u, 0.0f, 0.0f, +custom_fx, &custom_calls};
     chain[3] = {KRAIT_XAPO_VOLUME_METER, 1u, 0.0f, 0.0f, nullptr, nullptr};
-    assert(XAudio2SetEffectChain(submix, chain, 4u) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XAudio2SetEffectChain(submix, chain, 4u) == KRAIT_STATUS_SUCCESS);
 
     std::vector<float> fx_out(orig.size(), 0.0f);
     const uint64_t fx_frames = XAudio2RenderFrames(engine, fx_out.data(), kFrame * kNumFrames);
-    assert(fx_frames == static_cast<uint64_t>(kFrame * kNumFrames));
-    assert(custom_calls == 1u);
+    KRAIT_CHECK(fx_frames == static_cast<uint64_t>(kFrame * kNumFrames));
+    KRAIT_CHECK(custom_calls == 1u);
     float rms_l = 0.0f, rms_r = 0.0f;
-    assert(XAudio2GetLastVolumeMeterRms(submix, &rms_l, &rms_r) == KRAIT_STATUS_SUCCESS);
-    assert(rms_l > 0.05f && rms_r > 0.05f);
+    KRAIT_CHECK(XAudio2GetLastVolumeMeterRms(submix, &rms_l, &rms_r) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(rms_l > 0.05f && rms_r > 0.05f);
     XAudio2DestroyVoice(async_voice);
     std::cout << "[OK] Async Opus decode, submix routing, and XAPO chain (RMS=" << rms_l << ")\n";
 
     /* 6. X3DAudio attenuation, stereo/5.1 panning, and Doppler shift. */
     KraitX3DHandle x3d_st = nullptr;
-    assert(X3DAudioInitialize(0x3u, 343.5f, &x3d_st) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(X3DAudioInitialize(0x3u, 343.5f, &x3d_st) == KRAIT_STATUS_SUCCESS);
     KraitX3DListener listener{{0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
     KraitX3DEmitter right_near{
         {0.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}, {5.0f, 0.0f, 0.0f}, {-20.0f, 0.0f, 0.0f}, 0.0f, 10.0f, 1.0f, 1u};
     KraitX3DDspSettings dsp_near{};
-    assert(X3DAudioCalculate(x3d_st, &listener, &right_near, 0u, &dsp_near) == KRAIT_STATUS_SUCCESS);
-    assert(dsp_near.matrix_coefficients[1] > dsp_near.matrix_coefficients[0]);
-    assert(dsp_near.doppler_factor > 1.0f);
+    KRAIT_CHECK(X3DAudioCalculate(x3d_st, &listener, &right_near, 0u, &dsp_near) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(dsp_near.matrix_coefficients[1] > dsp_near.matrix_coefficients[0]);
+    KRAIT_CHECK(dsp_near.doppler_factor > 1.0f);
 
     KraitX3DEmitter right_far = right_near;
     right_far.position = {25.0f, 0.0f, 0.0f};
     right_far.velocity = {0.0f, 0.0f, 0.0f};
     KraitX3DDspSettings dsp_far{};
-    assert(X3DAudioCalculate(x3d_st, &listener, &right_far, 0u, &dsp_far) == KRAIT_STATUS_SUCCESS);
-    assert(dsp_far.matrix_coefficients[1] < dsp_near.matrix_coefficients[1]);
+    KRAIT_CHECK(X3DAudioCalculate(x3d_st, &listener, &right_far, 0u, &dsp_far) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(dsp_far.matrix_coefficients[1] < dsp_near.matrix_coefficients[1]);
     X3DAudioRelease(x3d_st);
 
     KraitX3DHandle x3d_51 = nullptr;
-    assert(X3DAudioInitialize(0x3Fu, 343.5f, &x3d_51) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(X3DAudioInitialize(0x3Fu, 343.5f, &x3d_51) == KRAIT_STATUS_SUCCESS);
     KraitX3DEmitter front_emit{
         {0.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 5.0f}, {0.0f, 0.0f, 0.0f}, 0.0f, 10.0f, 1.0f, 1u};
     KraitX3DDspSettings dsp_51{};
-    assert(X3DAudioCalculate(x3d_51, &listener, &front_emit, 0u, &dsp_51) == KRAIT_STATUS_SUCCESS);
-    assert(dsp_51.dst_channel_count == 6u && dsp_51.matrix_coefficients[2] > 0.5f);
+    KRAIT_CHECK(X3DAudioCalculate(x3d_51, &listener, &front_emit, 0u, &dsp_51) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(dsp_51.dst_channel_count == 6u && dsp_51.matrix_coefficients[2] > 0.5f);
     X3DAudioRelease(x3d_51);
     std::cout << "[OK] X3DAudio stereo/5.1 panning, distance attenuation, and Doppler verified\n";
 

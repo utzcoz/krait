@@ -2,6 +2,7 @@
 
 add_executable(dstorage_unit_test dstorage_unit_test.cpp)
 target_link_libraries(dstorage_unit_test PRIVATE
+    krait_test_support
     krait_dstorage_xs
     krait_d3d12_xs
     krait_xg_xs

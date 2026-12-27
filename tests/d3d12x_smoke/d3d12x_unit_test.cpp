@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "krait_test_assert.hpp"
 #include <openssl/sha.h>
 
-#include <cassert>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -45,7 +45,7 @@ void TestXgRoundTripAllModes() {
     for (uint32_t prof : profiles) {
         for (uint32_t fmt : formats) {
             KraitXgFormatInfo fi{};
-            assert(XGGetFormatInfo(fmt, &fi) == KRAIT_STATUS_SUCCESS);
+            KRAIT_CHECK(XGGetFormatInfo(fmt, &fi) == KRAIT_STATUS_SUCCESS);
 
             for (uint32_t mode : modes) {
                 KraitXgTexture2DDesc desc{};
@@ -59,10 +59,10 @@ void TestXgRoundTripAllModes() {
                 desc.sample_count = 1;
 
                 KraitXgComputerHandle comp = nullptr;
-                assert(XGCreateTexture2DComputer(&desc, prof, &comp) == KRAIT_STATUS_SUCCESS);
+                KRAIT_CHECK(XGCreateTexture2DComputer(&desc, prof, &comp) == KRAIT_STATUS_SUCCESS);
                 KraitXgTextureLayout layout{};
-                assert(XGComputeTexture2DLayout(comp, &layout) == KRAIT_STATUS_SUCCESS);
-                assert(layout.total_size_bytes > 0);
+                KRAIT_CHECK(XGComputeTexture2DLayout(comp, &layout) == KRAIT_STATUS_SUCCESS);
+                KRAIT_CHECK(layout.total_size_bytes > 0);
 
                 std::vector<uint8_t> tiled(layout.total_size_bytes, 0xAA);
                 for (uint32_t mip = 0; mip < desc.mip_levels; ++mip) {
@@ -72,60 +72,66 @@ void TestXgRoundTripAllModes() {
                     for (size_t i = 0; i < src.size(); ++i) {
                         src[i] = static_cast<uint8_t>((i * 37u + mip * 13u + mode * 7u + prof) & 0xFFu);
                     }
-                    assert(XGCopyTexture2DLinearToTiled(comp, mip, 1, src.data(), row_bytes, tiled.data(),
-                                                        tiled.size()) == KRAIT_STATUS_SUCCESS);
+                    KRAIT_CHECK(XGCopyTexture2DLinearToTiled(comp, mip, 1, src.data(), row_bytes, tiled.data(),
+                                                             tiled.size()) == KRAIT_STATUS_SUCCESS);
                     std::vector<uint8_t> roundtrip(src.size(), 0);
-                    assert(XGCopyTexture2DTiledToLinear(comp, mip, 1, tiled.data(), tiled.size(), roundtrip.data(),
-                                                        row_bytes) == KRAIT_STATUS_SUCCESS);
-                    assert(roundtrip == src);
+                    KRAIT_CHECK(XGCopyTexture2DTiledToLinear(comp, mip, 1, tiled.data(), tiled.size(), roundtrip.data(),
+                                                             row_bytes) == KRAIT_STATUS_SUCCESS);
+                    KRAIT_CHECK(roundtrip == src);
                 }
                 XGReleaseTextureComputer(comp);
             }
         }
     }
-    assert(XGSuggestSwizzleMode(KRAIT_XG_FMT_BC7_UNORM, KRAIT_XG_BIND_SHADER_RESOURCE, 1) == KRAIT_XG_SWIZZLE_64KB_S_X);
-    assert(XGSuggestSwizzleMode(KRAIT_XG_FMT_R8G8B8A8_UNORM, KRAIT_XG_BIND_DISPLAY, 1) == KRAIT_XG_SWIZZLE_64KB_D_X);
-    assert(XGSuggestSwizzleMode(KRAIT_XG_FMT_R8G8B8A8_UNORM, KRAIT_XG_BIND_RENDER_TARGET, 1) ==
-           KRAIT_XG_SWIZZLE_64KB_R_X);
+    KRAIT_CHECK(XGSuggestSwizzleMode(KRAIT_XG_FMT_BC7_UNORM, KRAIT_XG_BIND_SHADER_RESOURCE, 1) ==
+                KRAIT_XG_SWIZZLE_64KB_S_X);
+    KRAIT_CHECK(XGSuggestSwizzleMode(KRAIT_XG_FMT_R8G8B8A8_UNORM, KRAIT_XG_BIND_DISPLAY, 1) ==
+                KRAIT_XG_SWIZZLE_64KB_D_X);
+    KRAIT_CHECK(XGSuggestSwizzleMode(KRAIT_XG_FMT_R8G8B8A8_UNORM, KRAIT_XG_BIND_RENDER_TARGET, 1) ==
+                KRAIT_XG_SWIZZLE_64KB_R_X);
 
     // Verify GF(2) XOR LUT matches ComputeSwizzledElemIndex across every tile coordinate.
     krait::Gfx10TileParams tp{};
-    assert(krait::AddrLibGfx10::ComputeTileParams(KRAIT_XG_SWIZZLE_64KB_R_X, 4, KRAIT_CONSOLE_DEVICE_SERIES_X, tp));
+    KRAIT_CHECK(
+        krait::AddrLibGfx10::ComputeTileParams(KRAIT_XG_SWIZZLE_64KB_R_X, 4, KRAIT_CONSOLE_DEVICE_SERIES_X, tp));
     const auto lut = krait::AddrLibGfx10::BuildSwizzleLut(tp);
     for (uint32_t y = 0; y < tp.tile_height_elements; ++y) {
         for (uint32_t x = 0; x < tp.tile_width_elements; ++x) {
-            assert((lut.ox[x] ^ lut.oy[y]) == krait::AddrLibGfx10::ComputeSwizzledElemIndex(tp, x, y, 0, 0, 0));
+            KRAIT_CHECK((lut.ox[x] ^ lut.oy[y]) == krait::AddrLibGfx10::ComputeSwizzledElemIndex(tp, x, y, 0, 0, 0));
         }
     }
 
     // Verify new formats (BC2, D32F, D24S8, R10G10B10A2, R11G11B10F) and 3D texture round-trip.
     KraitXgFormatInfo df{};
-    assert(XGGetFormatInfo(KRAIT_XG_FMT_BC2_UNORM, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 16);
-    assert(XGGetFormatInfo(KRAIT_XG_FMT_D32_FLOAT, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 4);
-    assert(XGGetFormatInfo(KRAIT_XG_FMT_D24_UNORM_S8_UINT, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 4);
-    assert(XGGetFormatInfo(KRAIT_XG_FMT_R10G10B10A2_UNORM, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 4);
-    assert(XGGetFormatInfo(KRAIT_XG_FMT_R11G11B10_FLOAT, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 4);
+    KRAIT_CHECK(XGGetFormatInfo(KRAIT_XG_FMT_BC2_UNORM, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 16);
+    KRAIT_CHECK(XGGetFormatInfo(KRAIT_XG_FMT_D32_FLOAT, &df) == KRAIT_STATUS_SUCCESS && df.bytes_per_element == 4);
+    KRAIT_CHECK(XGGetFormatInfo(KRAIT_XG_FMT_D24_UNORM_S8_UINT, &df) == KRAIT_STATUS_SUCCESS &&
+                df.bytes_per_element == 4);
+    KRAIT_CHECK(XGGetFormatInfo(KRAIT_XG_FMT_R10G10B10A2_UNORM, &df) == KRAIT_STATUS_SUCCESS &&
+                df.bytes_per_element == 4);
+    KRAIT_CHECK(XGGetFormatInfo(KRAIT_XG_FMT_R11G11B10_FLOAT, &df) == KRAIT_STATUS_SUCCESS &&
+                df.bytes_per_element == 4);
 
     KraitXgTexture3DDesc d3{32, 32, 4, 2, KRAIT_XG_FMT_R8G8B8A8_UNORM, KRAIT_XG_SWIZZLE_64KB_S_X, 0, 0};
     KraitXgComputerHandle c3 = nullptr;
-    assert(XGCreateTexture3DComputer(&d3, KRAIT_CONSOLE_DEVICE_SERIES_X, &c3) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XGCreateTexture3DComputer(&d3, KRAIT_CONSOLE_DEVICE_SERIES_X, &c3) == KRAIT_STATUS_SUCCESS);
     KraitXgTextureLayout l3{};
-    assert(XGComputeTexture3DLayout(c3, &l3) == KRAIT_STATUS_SUCCESS && l3.array_size == 4);
+    KRAIT_CHECK(XGComputeTexture3DLayout(c3, &l3) == KRAIT_STATUS_SUCCESS && l3.array_size == 4);
     std::vector<uint8_t> vol_tiled(l3.total_size_bytes, 0);
     std::vector<uint8_t> slice_in(32 * 32 * 4, 0x5A);
     std::vector<uint8_t> slice_out(32 * 32 * 4, 0);
-    assert(XGCopyTexture3DLinearToTiled(c3, 0, 2, slice_in.data(), 32 * 4, vol_tiled.data(), vol_tiled.size()) ==
-           KRAIT_STATUS_SUCCESS);
-    assert(XGCopyTexture3DTiledToLinear(c3, 0, 2, vol_tiled.data(), vol_tiled.size(), slice_out.data(), 32 * 4) ==
-           KRAIT_STATUS_SUCCESS);
-    assert(slice_out == slice_in);
+    KRAIT_CHECK(XGCopyTexture3DLinearToTiled(c3, 0, 2, slice_in.data(), 32 * 4, vol_tiled.data(), vol_tiled.size()) ==
+                KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XGCopyTexture3DTiledToLinear(c3, 0, 2, vol_tiled.data(), vol_tiled.size(), slice_out.data(), 32 * 4) ==
+                KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(slice_out == slice_in);
     XGReleaseTextureComputer(c3);
 
     std::cout << "[OK] xg_xs linear<->tiled round-trip (all modes, LUTs, 3D textures, new formats)\n";
 }
 
 void TestXgGpuDetileParity(krait::D3D12DeviceXProxy* dev) {
-    assert(dev->GpuDetiler().IsReady());
+    KRAIT_CHECK(dev->GpuDetiler().IsReady());
     KraitXgTexture2DDesc desc{};
     desc.width = 256;
     desc.height = 256;
@@ -137,10 +143,10 @@ void TestXgGpuDetileParity(krait::D3D12DeviceXProxy* dev) {
     desc.sample_count = 1;
 
     KraitXgTextureLayout layout{};
-    assert(krait::AddrLibGfx10::ComputeSurfaceLayout(desc, KRAIT_CONSOLE_DEVICE_SERIES_X, layout));
+    KRAIT_CHECK(krait::AddrLibGfx10::ComputeSurfaceLayout(desc, KRAIT_CONSOLE_DEVICE_SERIES_X, layout));
     const uint32_t row_bytes = 256 * 4;
     const uint64_t linear_bytes = static_cast<uint64_t>(row_bytes) * 256;
-    assert(linear_bytes >= krait::AddrLibGfx10::kGpuDetileThresholdBytes);
+    KRAIT_CHECK(linear_bytes >= krait::AddrLibGfx10::kGpuDetileThresholdBytes);
 
     std::vector<uint8_t> linear_src(linear_bytes);
     for (uint32_t y = 0; y < 256; ++y) {
@@ -153,15 +159,15 @@ void TestXgGpuDetileParity(krait::D3D12DeviceXProxy* dev) {
         }
     }
     std::vector<uint8_t> tiled(layout.total_size_bytes, 0);
-    assert(krait::AddrLibGfx10::CopyLinearToTiledCpu(desc, layout, 0, 0, linear_src.data(), row_bytes, tiled.data(),
-                                                     tiled.size()));
+    KRAIT_CHECK(krait::AddrLibGfx10::CopyLinearToTiledCpu(desc, layout, 0, 0, linear_src.data(), row_bytes,
+                                                          tiled.data(), tiled.size()));
 
     auto make_host_buf = [&](uint64_t sz, VkBuffer& buf, VkDeviceMemory& mem, void** mapped) {
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = sz;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        assert(vkCreateBuffer(dev->Device(), &bci, nullptr, &buf) == VK_SUCCESS);
+        KRAIT_CHECK(vkCreateBuffer(dev->Device(), &bci, nullptr, &buf) == VK_SUCCESS);
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(dev->Device(), buf, &req);
         const uint32_t mt = dev->FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -170,7 +176,7 @@ void TestXgGpuDetileParity(krait::D3D12DeviceXProxy* dev) {
         mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = mt;
-        assert(vkAllocateMemory(dev->Device(), &mai, nullptr, &mem) == VK_SUCCESS);
+        KRAIT_CHECK(vkAllocateMemory(dev->Device(), &mai, nullptr, &mem) == VK_SUCCESS);
         vkBindBufferMemory(dev->Device(), buf, mem, 0);
         vkMapMemory(dev->Device(), mem, 0, sz, 0, mapped);
     };
@@ -183,12 +189,12 @@ void TestXgGpuDetileParity(krait::D3D12DeviceXProxy* dev) {
     std::memcpy(src_ptr, tiled.data(), tiled.size());
     std::memset(dst_ptr, 0, linear_bytes);
 
-    assert(dev->RunImmediate([&](VkCommandBuffer cmd) {
-        assert(dev->GpuDetiler().RecordConvert(cmd, src_buf, 0, tiled.size(), dst_buf, 0, linear_bytes, desc, layout, 0,
-                                               0, row_bytes, false));
+    KRAIT_CHECK(dev->RunImmediate([&](VkCommandBuffer cmd) {
+        KRAIT_CHECK(dev->GpuDetiler().RecordConvert(cmd, src_buf, 0, tiled.size(), dst_buf, 0, linear_bytes, desc,
+                                                    layout, 0, 0, row_bytes, false));
     }));
 
-    assert(std::memcmp(dst_ptr, linear_src.data(), linear_bytes) == 0);
+    KRAIT_CHECK(std::memcmp(dst_ptr, linear_src.data(), linear_bytes) == 0);
 
     vkUnmapMemory(dev->Device(), src_mem);
     vkUnmapMemory(dev->Device(), dst_mem);
@@ -205,62 +211,62 @@ void TestUmaTier2DirtyTrackingAndReadback() {
     krait::UmaMemoryManager::ResetSignalFaultCount();
 
     KraitD3D12DeviceXHandle dev_h = nullptr;
-    assert(D3D12XboxCreateDevice(0, KRAIT_CONSOLE_DEVICE_SERIES_X, &dev_h) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XboxCreateDevice(0, KRAIT_CONSOLE_DEVICE_SERIES_X, &dev_h) == KRAIT_STATUS_SUCCESS);
     auto* dev = static_cast<krait::D3D12DeviceXProxy*>(dev_h);
-    assert(dev->Caps().uma_tier == static_cast<uint32_t>(krait::UmaTier::Tier2ShadowDirty));
+    KRAIT_CHECK(dev->Caps().uma_tier == static_cast<uint32_t>(krait::UmaTier::Tier2ShadowDirty));
 
     void* uma_mem = XMemVirtualAlloc(nullptr, 256 * 1024, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
                                      KRAIT_PAGE_READWRITE);
-    assert(uma_mem != nullptr);
+    KRAIT_CHECK(uma_mem != nullptr);
     const uint64_t va = reinterpret_cast<uint64_t>(uma_mem);
     auto* words = static_cast<uint32_t*>(uma_mem);
     words[0] = 0x11223344u;
 
-    assert(D3D12XConfigureVirtualMemory(dev_h, va, 256 * 1024) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XConfigureVirtualMemory(dev_h, va, 256 * 1024) == KRAIT_STATUS_SUCCESS);
 
     KraitResourceDescX bd{};
     bd.resource_type = KRAIT_D3D12_RES_BUFFER;
     bd.buffer_size = 4096;
     KraitD3D12ResourceXHandle res_a = nullptr;
     KraitD3D12ResourceXHandle res_b = nullptr;
-    assert(D3D12XCreatePlacedResource(dev_h, va, &bd, &res_a) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XCreatePlacedResource(dev_h, va, &bd, &res_b) == KRAIT_STATUS_SUCCESS);
-    assert(static_cast<krait::D3D12ResourceXProxy*>(res_b)->IsAliased());
+    KRAIT_CHECK(D3D12XCreatePlacedResource(dev_h, va, &bd, &res_a) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCreatePlacedResource(dev_h, va, &bd, &res_b) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(static_cast<krait::D3D12ResourceXProxy*>(res_b)->IsAliased());
 
     KraitD3D12CommandQueueXHandle q = nullptr;
     KraitD3D12CommandListXHandle cl = nullptr;
     KraitD3D12FenceXHandle fence = nullptr;
-    assert(D3D12XCreateCommandQueue(dev_h, &q) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XCreateCommandList(dev_h, &cl) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XCreateFence(dev_h, 0, &fence) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCreateCommandQueue(dev_h, &q) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCreateCommandList(dev_h, &cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCreateFence(dev_h, 0, &fence) == KRAIT_STATUS_SUCCESS);
 
     /* First submit uploads initial pages and write-protects the region. */
-    assert(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
 
     /* Trigger a real SIGSEGV dirty-page write fault. */
     const uint64_t faults_before = krait::UmaMemoryManager::SignalFaultCount();
     words[0] = 0xCAFEBABEu;
     const uint64_t faults_after = krait::UmaMemoryManager::SignalFaultCount();
-    assert(faults_after > faults_before);
+    KRAIT_CHECK(faults_after > faults_before);
 
     /* Record WriteBufferImmediate to offset 16 and verify GPU->CPU readback. */
-    assert(D3D12XResetCommandList(cl) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XWriteBufferImmediate(cl, res_a, 16, 0xDEADBEEFu) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XSignalFence(q, fence, 1) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XGetFenceCompletedValue(fence) == 1);
+    KRAIT_CHECK(D3D12XResetCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XWriteBufferImmediate(cl, res_a, 16, 0xDEADBEEFu) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XSignalFence(q, fence, 1) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XGetFenceCompletedValue(fence) == 1);
 
-    assert(dev->UmaManager().ReadbackGpuToHost(va, 32));
-    assert(words[0] == 0xCAFEBABEu);
-    assert(words[4] == 0xDEADBEEFu);
+    KRAIT_CHECK(dev->UmaManager().ReadbackGpuToHost(va, 32));
+    KRAIT_CHECK(words[0] == 0xCAFEBABEu);
+    KRAIT_CHECK(words[4] == 0xDEADBEEFu);
 
     /* Verify MarkCpuRangeWritableBeforeKernelIo keeps writes fault-free. */
     const uint64_t faults_pre_io = krait::UmaMemoryManager::SignalFaultCount();
-    assert(krait::UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(va + 65536, 4096));
+    KRAIT_CHECK(krait::UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(va + 65536, 4096));
     words[(65536) / 4] = 0x55AA55AAu;
-    assert(krait::UmaMemoryManager::SignalFaultCount() == faults_pre_io);
+    KRAIT_CHECK(krait::UmaMemoryManager::SignalFaultCount() == faults_pre_io);
 
     /* Test PresentX with an XG_XS SW_64KB_R_X tiled texture and golden SHA-256 readback. */
     constexpr uint32_t kW = 64, kH = 64;
@@ -272,13 +278,13 @@ void TestUmaTier2DirtyTrackingAndReadback() {
     td.format = KRAIT_XG_FMT_R8G8B8A8_UNORM;
     td.swizzle_mode = KRAIT_XG_SWIZZLE_64KB_R_X;
     KraitD3D12ResourceXHandle tex = nullptr;
-    assert(D3D12XCreatePlacedResource(dev_h, va + 65536, &td, &tex) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCreatePlacedResource(dev_h, va + 65536, &td, &tex) == KRAIT_STATUS_SUCCESS);
 
     KraitXgTexture2DDesc xgd{kW, kH, 1, 1, KRAIT_XG_FMT_R8G8B8A8_UNORM, KRAIT_XG_SWIZZLE_64KB_R_X, 0, 1};
     KraitXgComputerHandle comp = nullptr;
-    assert(XGCreateTexture2DComputer(&xgd, KRAIT_CONSOLE_DEVICE_SERIES_X, &comp) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XGCreateTexture2DComputer(&xgd, KRAIT_CONSOLE_DEVICE_SERIES_X, &comp) == KRAIT_STATUS_SUCCESS);
     KraitXgTextureLayout tl{};
-    assert(XGComputeTexture2DLayout(comp, &tl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XGComputeTexture2DLayout(comp, &tl) == KRAIT_STATUS_SUCCESS);
 
     std::vector<uint8_t> linear_tex(kW * kH * 4);
     for (uint32_t y = 0; y < kH; ++y) {
@@ -291,18 +297,18 @@ void TestUmaTier2DirtyTrackingAndReadback() {
         }
     }
     std::vector<uint8_t> tiled_tex(tl.total_size_bytes, 0);
-    assert(XGCopyTexture2DLinearToTiled(comp, 0, 0, linear_tex.data(), kW * 4, tiled_tex.data(), tiled_tex.size()) ==
-           KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(XGCopyTexture2DLinearToTiled(comp, 0, 0, linear_tex.data(), kW * 4, tiled_tex.data(),
+                                             tiled_tex.size()) == KRAIT_STATUS_SUCCESS);
     XGReleaseTextureComputer(comp);
 
-    assert(D3D12XResetCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XResetCommandList(cl) == KRAIT_STATUS_SUCCESS);
     PIXBeginEvent(cl, 0xFF00FF00u, "SmokeUpload");
-    assert(D3D12XUploadTiledTexture(cl, tex, tiled_tex.data(), tiled_tex.size(), 0, 0) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XUploadTiledTexture(cl, tex, tiled_tex.data(), tiled_tex.size(), 0, 0) == KRAIT_STATUS_SUCCESS);
     PIXEndEvent(cl);
-    assert(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
 
-    assert(D3D12XRegisterFrameEvents(q, 60) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XRegisterFrameEvents(q, 60) == KRAIT_STATUS_SUCCESS);
     KraitPresentParamsX pp{};
     pp.plane_count = 1;
     pp.swap_interval = 0;
@@ -315,35 +321,37 @@ void TestUmaTier2DirtyTrackingAndReadback() {
     pp.planes[0].tint[1] = 1.0f;
     pp.planes[0].tint[2] = 1.0f;
     pp.planes[0].tint[3] = 1.0f;
-    assert(D3D12XPresentX(q, &pp) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XPresentX(q, &pp) == KRAIT_STATUS_SUCCESS);
 
     uint64_t frame_idx = 0, ts_ns = 0;
-    assert(D3D12XWaitFrameEvent(q, KRAIT_FRAME_EVENT_PRESENT_COMPLETE, &frame_idx, &ts_ns) == KRAIT_STATUS_SUCCESS);
-    assert(frame_idx == 1 && ts_ns > 0);
+    KRAIT_CHECK(D3D12XWaitFrameEvent(q, KRAIT_FRAME_EVENT_PRESENT_COMPLETE, &frame_idx, &ts_ns) ==
+                KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(frame_idx == 1 && ts_ns > 0);
 
     std::vector<uint8_t> fb;
     uint32_t fb_w = 0, fb_h = 0;
-    assert(static_cast<krait::D3D12CommandQueueXProxy*>(q)->ReadbackPresentedFrame(fb, fb_w, fb_h));
-    assert(fb_w == kW && fb_h == kH && fb.size() == kW * kH * 4);
+    KRAIT_CHECK(static_cast<krait::D3D12CommandQueueXProxy*>(q)->ReadbackPresentedFrame(fb, fb_w, fb_h));
+    KRAIT_CHECK(fb_w == kW && fb_h == kH && fb.size() == kW * kH * 4);
     /* Verify top-left is yellow (255,255,64,255) and bottom-right is blue-ish (0,0,64,255). */
-    assert(fb[0] == 255 && fb[1] == 255 && fb[2] == 64 && fb[3] == 255);
+    KRAIT_CHECK(fb[0] == 255 && fb[1] == 255 && fb[2] == 64 && fb[3] == 255);
     const size_t br = ((kH - 1) * kW + (kW - 1)) * 4;
-    assert(fb[br + 0] == 0 && fb[br + 1] == 0 && fb[br + 2] == 64 && fb[br + 3] == 255);
+    KRAIT_CHECK(fb[br + 0] == 0 && fb[br + 1] == 0 && fb[br + 2] == 64 && fb[br + 3] == 255);
     const std::string hash = Sha256Hex(fb.data(), fb.size());
     std::cout << "[OK] PresentX golden framebuffer sha256=" << hash << "\n";
 
     /* Verify QueryInterface valid and unknown GUID behavior. */
     void* qi_out = nullptr;
-    assert(D3D12XQueryInterface(dev_h, &KRAIT_IID_ID3D12DeviceX, &qi_out) == KRAIT_STATUS_SUCCESS && qi_out == dev_h);
+    KRAIT_CHECK(D3D12XQueryInterface(dev_h, &KRAIT_IID_ID3D12DeviceX, &qi_out) == KRAIT_STATUS_SUCCESS &&
+                qi_out == dev_h);
     D3D12XRelease(qi_out);
     KraitGuid unknown_iid = {0x11111111, 0x2222, 0x3333, {4, 5, 6, 7, 8, 9, 10, 11}};
-    assert(D3D12XQueryInterface(dev_h, &unknown_iid, &qi_out) == KRAIT_E_NOINTERFACE);
+    KRAIT_CHECK(D3D12XQueryInterface(dev_h, &unknown_iid, &qi_out) == KRAIT_E_NOINTERFACE);
 
     /* Verify VSync frame pacing env mode returns monotonic timestamp. */
     ::setenv("KRAIT_FRAME_PACING", "1", 1);
     uint64_t paced_idx = 0, paced_ts = 0;
-    assert(D3D12XWaitFrameEvent(q, KRAIT_FRAME_EVENT_VSYNC, &paced_idx, &paced_ts) == KRAIT_STATUS_SUCCESS);
-    assert(paced_ts >= ts_ns);
+    KRAIT_CHECK(D3D12XWaitFrameEvent(q, KRAIT_FRAME_EVENT_VSYNC, &paced_idx, &paced_ts) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(paced_ts >= ts_ns);
     ::unsetenv("KRAIT_FRAME_PACING");
 
     /* Verify D3D12X PSO creation, inline root constants, root buffer view, and Dispatch. */
@@ -374,23 +382,23 @@ void TestUmaTier2DirtyTrackingAndReadback() {
         0x0000000au, 0x0000000cu, 0x0000000cu, 0x0003003eu, 0x00000017u, 0x00000016u, 0x000100fdu, 0x00010038u,
     };
     KraitD3D12PipelineStateXHandle pso = nullptr;
-    assert(D3D12XCreateComputePipelineStateSpirv(dev_h, kPushAddSpv, sizeof(kPushAddSpv) / 4u, "main", 1u, 4u, &pso) ==
-           KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCreateComputePipelineStateSpirv(dev_h, kPushAddSpv, sizeof(kPushAddSpv) / 4u, "main", 1u, 4u,
+                                                      &pso) == KRAIT_STATUS_SUCCESS);
     words[0] = 100u;
-    assert(D3D12XResetCommandList(cl) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XSetPipelineState(cl, pso) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XResetCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XSetPipelineState(cl, pso) == KRAIT_STATUS_SUCCESS);
     const uint32_t add_val = 23u;
-    assert(D3D12XSetComputeRoot32BitConstants(cl, 0u, 1u, &add_val) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XSetComputeRootBufferView(cl, 0u, res_a, 0u) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XDispatch(cl, 1u, 1u, 1u) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
-    assert(dev->UmaManager().ReadbackGpuToHost(va, 16));
-    assert(words[0] == 123u);
+    KRAIT_CHECK(D3D12XSetComputeRoot32BitConstants(cl, 0u, 1u, &add_val) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XSetComputeRootBufferView(cl, 0u, res_a, 0u) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XDispatch(cl, 1u, 1u, 1u) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(dev->UmaManager().ReadbackGpuToHost(va, 16));
+    KRAIT_CHECK(words[0] == 123u);
     D3D12XRelease(pso);
     std::cout << "[OK] D3D12X PSO, inline root constants, root buffer view, and Dispatch verified\n";
 
-    assert(dev->ValidationErrorCount() == 0);
+    KRAIT_CHECK(dev->ValidationErrorCount() == 0);
 
     TestXgGpuDetileParity(dev);
 

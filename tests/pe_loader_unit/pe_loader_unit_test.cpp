@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include <cassert>
+#include "krait_test_assert.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -165,23 +165,23 @@ int main() {
     krait::SymbolTable symbols;
     krait::LoadedPe image;
     std::string error;
-    assert(krait::PeLoader::LoadBuffer(pe_bytes.data(), pe_bytes.size(), symbols, image, error));
-    assert(image.tls_callbacks.size() == 1);
-    assert(image.unresolved_imports.size() == 1);
+    KRAIT_CHECK(krait::PeLoader::LoadBuffer(pe_bytes.data(), pe_bytes.size(), symbols, image, error));
+    KRAIT_CHECK(image.tls_callbacks.size() == 1);
+    KRAIT_CHECK(image.unresolved_imports.size() == 1);
 
     const int32_t rc = krait::PeLoader::Execute(image);
-    assert(rc == 0x77); // Proves TLS callback executed before entry point.
+    KRAIT_CHECK(rc == 0x77); // Proves TLS callback executed before entry point.
 
     const auto report_path = std::filesystem::temp_directory_path() / "krait_pe_loader_report.json";
-    assert(krait::PeLoader::WriteImportReport(image, report_path.string()));
-    assert(image.unresolved_imports[0].call_count == 2);
-    assert(image.unresolved_imports[0].first_caller_rva > 0x1000u &&
-           image.unresolved_imports[0].first_caller_rva < 0x1040u);
+    KRAIT_CHECK(krait::PeLoader::WriteImportReport(image, report_path.string()));
+    KRAIT_CHECK(image.unresolved_imports[0].call_count == 2);
+    KRAIT_CHECK(image.unresolved_imports[0].first_caller_rva > 0x1000u &&
+                image.unresolved_imports[0].first_caller_rva < 0x1040u);
 
     std::ifstream in(report_path);
     const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    assert(json.find("\"call_count\": 2") != std::string::npos);
-    assert(json.find("\"first_caller_rva\":") != std::string::npos);
+    KRAIT_CHECK(json.find("\"call_count\": 2") != std::string::npos);
+    KRAIT_CHECK(json.find("\"first_caller_rva\":") != std::string::npos);
     std::filesystem::remove(report_path);
 
     // Verify crash report formatter includes registers, UMA region, PIX breadcrumb, and backtrace.
@@ -200,10 +200,10 @@ int main() {
     const std::string report = krait::FormatCrashReport(ctx);
     PIXEndEvent(nullptr);
     XMemVirtualFree(mem, 0, KRAIT_MEM_RELEASE);
-    assert(report.find("regs: rsp=0x1000") != std::string::npos);
-    assert(report.find("uma_region=base:") != std::string::npos);
-    assert(report.find("pix_breadcrumb=LoaderTest") != std::string::npos);
-    assert(report.find("<pe_image>+0x1010") != std::string::npos);
+    KRAIT_CHECK(report.find("regs: rsp=0x1000") != std::string::npos);
+    KRAIT_CHECK(report.find("uma_region=base:") != std::string::npos);
+    KRAIT_CHECK(report.find("pix_breadcrumb=LoaderTest") != std::string::npos);
+    KRAIT_CHECK(report.find("<pe_image>+0x1010") != std::string::npos);
 
     std::puts("pe_loader_unit_test passed");
     return 0;

@@ -1337,7 +1337,9 @@ bool D3D12DeviceXProxy::Initialize(uint32_t gpu_index) {
     caps_.api_version_minor = VK_API_VERSION_MINOR(props2.properties.apiVersion);
     caps_.vendor_id = props2.properties.vendorID;
     caps_.device_id = props2.properties.deviceID;
-    std::strncpy(caps_.device_name, props2.properties.deviceName, sizeof(caps_.device_name) - 1);
+    const size_t name_len = strnlen(props2.properties.deviceName, sizeof(caps_.device_name) - 1);
+    std::memcpy(caps_.device_name, props2.properties.deviceName, name_len);
+    caps_.device_name[name_len] = '\0';
     caps_.min_subgroup_size = subgroup_props.minSubgroupSize;
     caps_.max_subgroup_size = subgroup_props.maxSubgroupSize;
 

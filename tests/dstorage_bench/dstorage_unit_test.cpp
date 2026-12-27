@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include <cassert>
+#include "krait_test_assert.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -23,9 +23,9 @@ namespace {
 
 void WriteFile(const fs::path& p, const std::vector<uint8_t>& bytes) {
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
-    assert(f.good());
+    KRAIT_CHECK(f.good());
     f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    assert(f.good());
+    KRAIT_CHECK(f.good());
 }
 
 } // namespace
@@ -37,19 +37,19 @@ int main() {
     fs::create_directories(tmp);
 
     KraitD3D12DeviceXHandle dev_h = nullptr;
-    assert(D3D12XboxCreateDevice(0, KRAIT_CONSOLE_DEVICE_SERIES_X, &dev_h) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XboxCreateDevice(0, KRAIT_CONSOLE_DEVICE_SERIES_X, &dev_h) == KRAIT_STATUS_SUCCESS);
 
     KraitDStorageFactoryHandle factory = nullptr;
-    assert(DStorageGetFactory(&factory) == KRAIT_STATUS_SUCCESS);
-    assert(DStorageSetStagingBufferSize(factory, 16 * 1024 * 1024) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageGetFactory(&factory) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageSetStagingBufferSize(factory, 16 * 1024 * 1024) == KRAIT_STATUS_SUCCESS);
 
     KraitDStorageQueueHandle q_lo = nullptr, q_rt = nullptr;
-    assert(DStorageCreateQueue(factory, KRAIT_DSTORAGE_PRIORITY_LOW, dev_h, &q_lo) == KRAIT_STATUS_SUCCESS);
-    assert(DStorageCreateQueue(factory, KRAIT_DSTORAGE_PRIORITY_REALTIME, dev_h, &q_rt) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageCreateQueue(factory, KRAIT_DSTORAGE_PRIORITY_LOW, dev_h, &q_lo) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageCreateQueue(factory, KRAIT_DSTORAGE_PRIORITY_REALTIME, dev_h, &q_rt) == KRAIT_STATUS_SUCCESS);
     KraitDStorageStatusArrayHandle status = nullptr;
-    assert(DStorageCreateStatusArray(factory, 4, &status) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageCreateStatusArray(factory, 4, &status) == KRAIT_STATUS_SUCCESS);
     KraitD3D12FenceXHandle fence = nullptr;
-    assert(D3D12XCreateFence(dev_h, 0, &fence) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCreateFence(dev_h, 0, &fence) == KRAIT_STATUS_SUCCESS);
 
     /* 1. Raw read into UMA memory verifying MarkCpuRangeWritableBeforeKernelIo hook. */
     std::vector<uint8_t> raw_payload(8192);
@@ -59,21 +59,21 @@ int main() {
     WriteFile(raw_path, raw_payload);
 
     KraitDStorageFileHandle raw_file = nullptr;
-    assert(DStorageOpenFile(factory, raw_path.c_str(), &raw_file) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageOpenFile(factory, raw_path.c_str(), &raw_file) == KRAIT_STATUS_SUCCESS);
 
     void* uma_dst = XMemVirtualAlloc(nullptr, 65536, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
                                      KRAIT_PAGE_READWRITE);
-    assert(uma_dst != nullptr);
+    KRAIT_CHECK(uma_dst != nullptr);
     uint32_t old_prot = 0;
-    assert(XMemVirtualProtect(uma_dst, 65536, KRAIT_PAGE_READONLY, &old_prot) == 1);
+    KRAIT_CHECK(XMemVirtualProtect(uma_dst, 65536, KRAIT_PAGE_READONLY, &old_prot) == 1);
 
     /* 2. Priority scheduling + cancellation + Zlib decompression. */
     std::vector<uint8_t> zlib_blob;
-    assert(krait::DStorageZlibCompress(raw_payload.data(), raw_payload.size(), zlib_blob));
+    KRAIT_CHECK(krait::DStorageZlibCompress(raw_payload.data(), raw_payload.size(), zlib_blob));
     const fs::path zlib_path = tmp / "zlib.bin";
     WriteFile(zlib_path, zlib_blob);
     KraitDStorageFileHandle zlib_file = nullptr;
-    assert(DStorageOpenFile(factory, zlib_path.c_str(), &zlib_file) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageOpenFile(factory, zlib_path.c_str(), &zlib_file) == KRAIT_STATUS_SUCCESS);
 
     std::vector<uint8_t> zlib_out(raw_payload.size(), 0);
     std::vector<uint8_t> cancel_out(raw_payload.size(), 0xCC);
@@ -99,24 +99,24 @@ int main() {
     req_rt.cancellation_tag = 0x20;
 
     krait::DStorageResetExecutionOrder();
-    assert(DStorageEnqueueRequest(q_lo, &req_lo) == KRAIT_STATUS_SUCCESS);
-    assert(DStorageEnqueueRequest(q_lo, &req_cancel) == KRAIT_STATUS_SUCCESS);
-    assert(DStorageEnqueueRequest(q_rt, &req_rt) == KRAIT_STATUS_SUCCESS);
-    assert(DStorageEnqueueStatus(q_rt, status, 0) == KRAIT_STATUS_SUCCESS);
-    assert(DStorageEnqueueSignal(q_rt, fence, 7) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageEnqueueRequest(q_lo, &req_lo) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageEnqueueRequest(q_lo, &req_cancel) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageEnqueueRequest(q_rt, &req_rt) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageEnqueueStatus(q_rt, status, 0) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(DStorageEnqueueSignal(q_rt, fence, 7) == KRAIT_STATUS_SUCCESS);
     DStorageCancelRequestsWithTag(q_lo, 0xFFFF, 0xDEAD);
     DStorageSubmit(q_rt);
 
-    assert(DStorageIsComplete(status, 0) == 1);
-    assert(DStorageGetHResult(status, 0) == KRAIT_STATUS_SUCCESS);
-    assert(D3D12XGetFenceCompletedValue(fence) == 7);
-    assert(std::memcmp(uma_dst, raw_payload.data(), raw_payload.size()) == 0);
-    assert(zlib_out == raw_payload);
-    assert(cancel_out[0] == 0xCC);
+    KRAIT_CHECK(DStorageIsComplete(status, 0) == 1);
+    KRAIT_CHECK(DStorageGetHResult(status, 0) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XGetFenceCompletedValue(fence) == 7);
+    KRAIT_CHECK(std::memcmp(uma_dst, raw_payload.data(), raw_payload.size()) == 0);
+    KRAIT_CHECK(zlib_out == raw_payload);
+    KRAIT_CHECK(cancel_out[0] == 0xCC);
     const auto order = krait::DStorageGetExecutionOrder();
-    assert(order.size() == 2 && order[0] == 0x20 && order[1] == 0x10);
+    KRAIT_CHECK(order.size() == 2 && order[0] == 0x20 && order[1] == 0x10);
     auto snap = krait::UmaRegionRegistry::Instance().Lookup(reinterpret_cast<uint64_t>(uma_dst));
-    assert(snap && snap->pre_io_writable_count >= 1);
+    KRAIT_CHECK(snap && snap->pre_io_writable_count >= 1);
     std::cout
         << "[OK] dstorage_xs io_uring/fallback, priority ordering, cancel, zlib, fence, and PreKernelIo UMA hook\n";
 
@@ -127,7 +127,7 @@ int main() {
     };
     for (uint32_t fmt : bc_formats) {
         KraitXgFormatInfo fi{};
-        assert(XGGetFormatInfo(fmt, &fi) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(XGGetFormatInfo(fmt, &fi) == KRAIT_STATUS_SUCCESS);
         constexpr uint32_t kW = 64, kH = 64;
         const size_t raw_sz = static_cast<size_t>((kW / 4) * (kH / 4)) * fi.bytes_per_element;
         std::vector<uint8_t> raw_bc(raw_sz);
@@ -137,15 +137,15 @@ int main() {
 
         std::vector<uint8_t> packet;
         std::string err;
-        assert(krait::BcpackEncode(fmt, kW, kH, raw_bc.data(), raw_bc.size(), packet, err));
+        KRAIT_CHECK(krait::BcpackEncode(fmt, kW, kH, raw_bc.data(), raw_bc.size(), packet, err));
         std::vector<uint8_t> cpu_dec;
-        assert(krait::BcpackDecodeCpu(packet.data(), packet.size(), cpu_dec, err));
-        assert(cpu_dec == raw_bc);
+        KRAIT_CHECK(krait::BcpackDecodeCpu(packet.data(), packet.size(), cpu_dec, err));
+        KRAIT_CHECK(cpu_dec == raw_bc);
 
         const fs::path bp_path = tmp / ("bc_" + std::to_string(fmt) + ".bcpk");
         WriteFile(bp_path, packet);
         KraitDStorageFileHandle bp_file = nullptr;
-        assert(DStorageOpenFile(factory, bp_path.c_str(), &bp_file) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageOpenFile(factory, bp_path.c_str(), &bp_file) == KRAIT_STATUS_SUCCESS);
 
         std::vector<uint8_t> gpu_dec(raw_sz, 0);
         KraitDStorageRequest bp_req{};
@@ -159,9 +159,9 @@ int main() {
         bp_req.tex_format = fmt;
         bp_req.detile_swizzle_mode = KRAIT_XG_SWIZZLE_LINEAR;
 
-        assert(DStorageEnqueueRequest(q_rt, &bp_req) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageEnqueueRequest(q_rt, &bp_req) == KRAIT_STATUS_SUCCESS);
         DStorageSubmit(q_rt);
-        assert(gpu_dec == raw_bc);
+        KRAIT_CHECK(gpu_dec == raw_bc);
         DStorageCloseFile(bp_file);
     }
     std::cout << "[OK] BCPack Vulkan 1.3 compute decode matches CPU bit-for-bit across BC1/BC3/BC4/BC5/BC6H/BC7\n";
@@ -171,25 +171,25 @@ int main() {
         constexpr uint32_t kW = 256, kH = 256;
         KraitXgTexture2DDesc xgd{kW, kH, 1, 1, KRAIT_XG_FMT_BC7_UNORM, KRAIT_XG_SWIZZLE_64KB_S_X, 0, 1};
         KraitXgTextureLayout layout{};
-        assert(krait::AddrLibGfx10::ComputeSurfaceLayout(xgd, KRAIT_CONSOLE_DEVICE_SERIES_X, layout));
+        KRAIT_CHECK(krait::AddrLibGfx10::ComputeSurfaceLayout(xgd, KRAIT_CONSOLE_DEVICE_SERIES_X, layout));
         KraitXgFormatInfo fi{};
-        assert(XGGetFormatInfo(KRAIT_XG_FMT_BC7_UNORM, &fi) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(XGGetFormatInfo(KRAIT_XG_FMT_BC7_UNORM, &fi) == KRAIT_STATUS_SUCCESS);
         const uint32_t row_pitch = layout.mips[0].width_elements * fi.bytes_per_element;
         std::vector<uint8_t> linear_bc(static_cast<size_t>(row_pitch) * layout.mips[0].height_elements);
         for (size_t i = 0; i < linear_bc.size(); ++i)
             linear_bc[i] = static_cast<uint8_t>((i * 41u + 3u) & 0xFFu);
 
         std::vector<uint8_t> tiled_bc(layout.total_size_bytes, 0);
-        assert(krait::AddrLibGfx10::CopyLinearToTiledCpu(xgd, layout, 0, 0, linear_bc.data(), row_pitch,
-                                                         tiled_bc.data(), tiled_bc.size()));
+        KRAIT_CHECK(krait::AddrLibGfx10::CopyLinearToTiledCpu(xgd, layout, 0, 0, linear_bc.data(), row_pitch,
+                                                              tiled_bc.data(), tiled_bc.size()));
 
         std::vector<uint8_t> packet;
         std::string err;
-        assert(krait::BcpackEncode(KRAIT_XG_FMT_BC7_UNORM, kW, kH, tiled_bc.data(), tiled_bc.size(), packet, err));
+        KRAIT_CHECK(krait::BcpackEncode(KRAIT_XG_FMT_BC7_UNORM, kW, kH, tiled_bc.data(), tiled_bc.size(), packet, err));
         const fs::path chained_path = tmp / "bc7_tiled.bcpk";
         WriteFile(chained_path, packet);
         KraitDStorageFileHandle cf = nullptr;
-        assert(DStorageOpenFile(factory, chained_path.c_str(), &cf) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageOpenFile(factory, chained_path.c_str(), &cf) == KRAIT_STATUS_SUCCESS);
 
         std::vector<uint8_t> out_linear(tiled_bc.size(), 0);
         KraitDStorageRequest req{};
@@ -202,9 +202,9 @@ int main() {
         req.tex_width = kW;
         req.tex_height = kH;
         req.tex_format = KRAIT_XG_FMT_BC7_UNORM;
-        assert(DStorageEnqueueRequest(q_rt, &req) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageEnqueueRequest(q_rt, &req) == KRAIT_STATUS_SUCCESS);
         DStorageSubmit(q_rt);
-        assert(std::memcmp(out_linear.data(), linear_bc.data(), linear_bc.size()) == 0);
+        KRAIT_CHECK(std::memcmp(out_linear.data(), linear_bc.data(), linear_bc.size()) == 0);
         DStorageCloseFile(cf);
     }
     std::cout << "[OK] Chained BCPack + GFX10.3 addrlib detile compute pass matches reference bit-for-bit\n";
@@ -221,13 +221,13 @@ int main() {
             zreq.dst_buffer = outs[i].data();
             zreq.dst_size = static_cast<uint32_t>(outs[i].size());
             zreq.cancellation_tag = 0x100u + i;
-            assert(DStorageEnqueueRequest(q_rt, &zreq) == KRAIT_STATUS_SUCCESS);
+            KRAIT_CHECK(DStorageEnqueueRequest(q_rt, &zreq) == KRAIT_STATUS_SUCCESS);
         }
         DStorageSubmit(q_rt);
         for (uint32_t i = 0; i < 8; ++i) {
-            assert(outs[i] == raw_payload);
+            KRAIT_CHECK(outs[i] == raw_payload);
         }
-        assert(krait::DStorageLastParallelBatchSize() >= 2u);
+        KRAIT_CHECK(krait::DStorageLastParallelBatchSize() >= 2u);
         std::cout << "[OK] Parallel Zlib worker pool batch (" << krait::DStorageLastParallelBatchSize()
                   << " requests) verified\n";
     }
@@ -236,15 +236,15 @@ int main() {
     {
         ::setenv("KRAIT_DSTORAGE_MAX_INFLIGHT_MB", "1", 1);
         KraitDStorageFactoryHandle bf = nullptr;
-        assert(DStorageGetFactory(&bf) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageGetFactory(&bf) == KRAIT_STATUS_SUCCESS);
         KraitDStorageQueueHandle b_lo = nullptr, b_hi = nullptr;
-        assert(DStorageCreateQueue(bf, KRAIT_DSTORAGE_PRIORITY_LOW, dev_h, &b_lo) == KRAIT_STATUS_SUCCESS);
-        assert(DStorageCreateQueue(bf, KRAIT_DSTORAGE_PRIORITY_HIGH, dev_h, &b_hi) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageCreateQueue(bf, KRAIT_DSTORAGE_PRIORITY_LOW, dev_h, &b_lo) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageCreateQueue(bf, KRAIT_DSTORAGE_PRIORITY_HIGH, dev_h, &b_hi) == KRAIT_STATUS_SUCCESS);
         std::vector<uint8_t> big(600u * 1024u, 0x5Au);
         const fs::path big_path = tmp / "big_wave.bin";
         WriteFile(big_path, big);
         KraitDStorageFileHandle big_f = nullptr;
-        assert(DStorageOpenFile(bf, big_path.c_str(), &big_f) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageOpenFile(bf, big_path.c_str(), &big_f) == KRAIT_STATUS_SUCCESS);
 
         std::vector<std::vector<uint8_t>> b_outs(4, std::vector<uint8_t>(big.size(), 0));
         krait::DStorageResetExecutionOrder();
@@ -256,12 +256,12 @@ int main() {
             breq.dst_buffer = b_outs[i].data();
             breq.dst_size = static_cast<uint32_t>(big.size());
             breq.cancellation_tag = 0x200u + i;
-            assert(DStorageEnqueueRequest(i == 0 ? b_lo : b_hi, &breq) == KRAIT_STATUS_SUCCESS);
+            KRAIT_CHECK(DStorageEnqueueRequest(i == 0 ? b_lo : b_hi, &breq) == KRAIT_STATUS_SUCCESS);
         }
         DStorageSubmit(b_hi);
         const auto border = krait::DStorageGetExecutionOrder();
-        assert(border.size() == 4);
-        assert(b_outs[0] == big && b_outs[3] == big);
+        KRAIT_CHECK(border.size() == 4);
+        KRAIT_CHECK(b_outs[0] == big && b_outs[3] == big);
         DStorageCloseFile(big_f);
         DStorageReleaseQueue(b_hi);
         DStorageReleaseQueue(b_lo);
@@ -275,30 +275,30 @@ int main() {
         constexpr uint32_t kW = 256, kH = 256;
         KraitXgTexture2DDesc xgd{kW, kH, 1, 1, KRAIT_XG_FMT_BC7_UNORM, KRAIT_XG_SWIZZLE_64KB_S_X, 0, 1};
         KraitXgTextureLayout layout{};
-        assert(krait::AddrLibGfx10::ComputeSurfaceLayout(xgd, KRAIT_CONSOLE_DEVICE_SERIES_X, layout));
+        KRAIT_CHECK(krait::AddrLibGfx10::ComputeSurfaceLayout(xgd, KRAIT_CONSOLE_DEVICE_SERIES_X, layout));
         KraitXgFormatInfo fi{};
-        assert(XGGetFormatInfo(KRAIT_XG_FMT_BC7_UNORM, &fi) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(XGGetFormatInfo(KRAIT_XG_FMT_BC7_UNORM, &fi) == KRAIT_STATUS_SUCCESS);
         const uint32_t row_pitch = layout.mips[0].width_elements * fi.bytes_per_element;
         std::vector<uint8_t> linear_bc(static_cast<size_t>(row_pitch) * layout.mips[0].height_elements);
         for (size_t i = 0; i < linear_bc.size(); ++i)
             linear_bc[i] = static_cast<uint8_t>((i * 53u + 11u) & 0xFFu);
 
         std::vector<uint8_t> tiled_bc(layout.total_size_bytes, 0);
-        assert(krait::AddrLibGfx10::CopyLinearToTiledCpu(xgd, layout, 0, 0, linear_bc.data(), row_pitch,
-                                                         tiled_bc.data(), tiled_bc.size()));
+        KRAIT_CHECK(krait::AddrLibGfx10::CopyLinearToTiledCpu(xgd, layout, 0, 0, linear_bc.data(), row_pitch,
+                                                              tiled_bc.data(), tiled_bc.size()));
 
         std::vector<uint8_t> packet;
         std::string err;
-        assert(krait::BcpackEncode(KRAIT_XG_FMT_BC7_UNORM, kW, kH, tiled_bc.data(), tiled_bc.size(), packet, err));
+        KRAIT_CHECK(krait::BcpackEncode(KRAIT_XG_FMT_BC7_UNORM, kW, kH, tiled_bc.data(), tiled_bc.size(), packet, err));
         const fs::path img_path = tmp / "bc7_gpu_img.bcpk";
         WriteFile(img_path, packet);
         KraitDStorageFileHandle img_f = nullptr;
-        assert(DStorageOpenFile(factory, img_path.c_str(), &img_f) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageOpenFile(factory, img_path.c_str(), &img_f) == KRAIT_STATUS_SUCCESS);
 
         void* img_uma =
             XMemVirtualAlloc(nullptr, layout.total_size_bytes,
                              KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS, KRAIT_PAGE_READWRITE);
-        assert(img_uma != nullptr);
+        KRAIT_CHECK(img_uma != nullptr);
         KraitResourceDescX rdesc{};
         rdesc.resource_type = KRAIT_D3D12_RES_TEXTURE2D;
         rdesc.width = kW;
@@ -307,8 +307,8 @@ int main() {
         rdesc.format = KRAIT_XG_FMT_BC7_UNORM;
         rdesc.swizzle_mode = KRAIT_XG_SWIZZLE_64KB_S_X;
         KraitD3D12ResourceXHandle gpu_img = nullptr;
-        assert(D3D12XCreatePlacedResource(dev_h, reinterpret_cast<uint64_t>(img_uma), &rdesc, &gpu_img) ==
-               KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(D3D12XCreatePlacedResource(dev_h, reinterpret_cast<uint64_t>(img_uma), &rdesc, &gpu_img) ==
+                    KRAIT_STATUS_SUCCESS);
 
         KraitDStorageRequest greq{};
         greq.file = img_f;
@@ -322,7 +322,7 @@ int main() {
         greq.tex_format = KRAIT_XG_FMT_BC7_UNORM;
         greq.dst_resource = gpu_img;
         greq.dst_offset = 0;
-        assert(DStorageEnqueueRequest(q_rt, &greq) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageEnqueueRequest(q_rt, &greq) == KRAIT_STATUS_SUCCESS);
         DStorageSubmit(q_rt);
 
         auto* dev = static_cast<krait::D3D12DeviceXProxy*>(dev_h);
@@ -337,13 +337,13 @@ int main() {
                                VK_SHARING_MODE_EXCLUSIVE,
                                0,
                                nullptr};
-        assert(vkCreateBuffer(dev->Device(), &bci, nullptr, &rb_buf) == VK_SUCCESS);
+        KRAIT_CHECK(vkCreateBuffer(dev->Device(), &bci, nullptr, &rb_buf) == VK_SUCCESS);
         VkMemoryRequirements mr{};
         vkGetBufferMemoryRequirements(dev->Device(), rb_buf, &mr);
         const uint32_t mt = dev->FindMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
-        assert(vkAllocateMemory(dev->Device(), &mai, nullptr, &rb_mem) == VK_SUCCESS);
+        KRAIT_CHECK(vkAllocateMemory(dev->Device(), &mai, nullptr, &rb_mem) == VK_SUCCESS);
         vkBindBufferMemory(dev->Device(), rb_buf, rb_mem, 0);
 
         dev->RunImmediate([&](VkCommandBuffer cmd) {
@@ -370,7 +370,7 @@ int main() {
         });
         void* rb_ptr = nullptr;
         vkMapMemory(dev->Device(), rb_mem, 0, linear_bc.size(), 0, &rb_ptr);
-        assert(std::memcmp(rb_ptr, linear_bc.data(), linear_bc.size()) == 0);
+        KRAIT_CHECK(std::memcmp(rb_ptr, linear_bc.data(), linear_bc.size()) == 0);
         vkUnmapMemory(dev->Device(), rb_mem);
         vkDestroyBuffer(dev->Device(), rb_buf, nullptr);
         vkFreeMemory(dev->Device(), rb_mem, nullptr);

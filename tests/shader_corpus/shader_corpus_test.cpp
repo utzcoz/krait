@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include <cassert>
+#include "krait_test_assert.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -72,7 +72,7 @@ std::vector<uint32_t> RunComputeShader(krait::D3D12DeviceXProxy* dev, const std:
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = byte_size;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    assert(vkCreateBuffer(dev->Device(), &bci, nullptr, &buf) == VK_SUCCESS);
+    KRAIT_CHECK(vkCreateBuffer(dev->Device(), &bci, nullptr, &buf) == VK_SUCCESS);
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(dev->Device(), buf, &req);
     const uint32_t mt = dev->FindMemoryType(req.memoryTypeBits,
@@ -81,7 +81,7 @@ std::vector<uint32_t> RunComputeShader(krait::D3D12DeviceXProxy* dev, const std:
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = mt;
-    assert(vkAllocateMemory(dev->Device(), &mai, nullptr, &mem) == VK_SUCCESS);
+    KRAIT_CHECK(vkAllocateMemory(dev->Device(), &mai, nullptr, &mem) == VK_SUCCESS);
     vkBindBufferMemory(dev->Device(), buf, mem, 0);
 
     void* mapped = nullptr;
@@ -91,26 +91,26 @@ std::vector<uint32_t> RunComputeShader(krait::D3D12DeviceXProxy* dev, const std:
     VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo dsl_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
-    assert(vkCreateDescriptorSetLayout(dev->Device(), &dsl_ci, nullptr, &dsl) == VK_SUCCESS);
+    KRAIT_CHECK(vkCreateDescriptorSetLayout(dev->Device(), &dsl_ci, nullptr, &dsl) == VK_SUCCESS);
     VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
     VkPipelineLayout pl = VK_NULL_HANDLE;
-    assert(vkCreatePipelineLayout(dev->Device(), &pl_ci, nullptr, &pl) == VK_SUCCESS);
+    KRAIT_CHECK(vkCreatePipelineLayout(dev->Device(), &pl_ci, nullptr, &pl) == VK_SUCCESS);
     VkPipeline pipe = VK_NULL_HANDLE;
-    assert(dev->CreateComputePipelineSpirv(spv.data(), spv.size(), "main", pl, &pipe));
+    KRAIT_CHECK(dev->CreateComputePipelineSpirv(spv.data(), spv.size(), "main", pl, &pipe));
 
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
     VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &ps};
     VkDescriptorPool dp = VK_NULL_HANDLE;
-    assert(vkCreateDescriptorPool(dev->Device(), &dp_ci, nullptr, &dp) == VK_SUCCESS);
+    KRAIT_CHECK(vkCreateDescriptorPool(dev->Device(), &dp_ci, nullptr, &dp) == VK_SUCCESS);
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp, 1, &dsl};
     VkDescriptorSet ds = VK_NULL_HANDLE;
-    assert(vkAllocateDescriptorSets(dev->Device(), &dsai, &ds) == VK_SUCCESS);
+    KRAIT_CHECK(vkAllocateDescriptorSets(dev->Device(), &dsai, &ds) == VK_SUCCESS);
     VkDescriptorBufferInfo bi{buf, 0, byte_size};
     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds,  0,      0, 1,
                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &bi, nullptr};
     vkUpdateDescriptorSets(dev->Device(), 1, &w, 0, nullptr);
 
-    assert(dev->RunImmediate([&](VkCommandBuffer cmd) {
+    KRAIT_CHECK(dev->RunImmediate([&](VkCommandBuffer cmd) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
         vkCmdDispatch(cmd, dispatch_x, 1, 1);
@@ -206,17 +206,17 @@ void TestVertexPixelPair(krait::D3D12DeviceXProxy* dev, ShaderPipeline& pipe) {
     const auto ps_krsh = SerializeKrshContainer(ShaderStage::Pixel, 32, 0, wg, {}, ps.Encode());
 
     const auto vs_out = pipe.TranslateContainer(vs_krsh.data(), vs_krsh.size(), true);
-    assert(vs_out.ok && !vs_out.spirv_words.empty());
+    KRAIT_CHECK(vs_out.ok && !vs_out.spirv_words.empty());
     const auto ps_out = pipe.TranslateContainer(ps_krsh.data(), ps_krsh.size(), true);
-    assert(ps_out.ok && !ps_out.spirv_words.empty());
+    KRAIT_CHECK(ps_out.ok && !ps_out.spirv_words.empty());
 
     VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 0, nullptr};
     VkPipelineLayout pl = VK_NULL_HANDLE;
-    assert(vkCreatePipelineLayout(dev->Device(), &pl_ci, nullptr, &pl) == VK_SUCCESS);
+    KRAIT_CHECK(vkCreatePipelineLayout(dev->Device(), &pl_ci, nullptr, &pl) == VK_SUCCESS);
     VkPipeline gp = VK_NULL_HANDLE;
-    assert(dev->CreateGraphicsPipelineSpirv(vs_out.spirv_words.data(), vs_out.spirv_words.size(),
-                                            ps_out.spirv_words.data(), ps_out.spirv_words.size(), "main",
-                                            VK_FORMAT_R8G8B8A8_UNORM, pl, &gp));
+    KRAIT_CHECK(dev->CreateGraphicsPipelineSpirv(vs_out.spirv_words.data(), vs_out.spirv_words.size(),
+                                                 ps_out.spirv_words.data(), ps_out.spirv_words.size(), "main",
+                                                 VK_FORMAT_R8G8B8A8_UNORM, pl, &gp));
 
     VkImage img = VK_NULL_HANDLE;
     VkDeviceMemory imem = VK_NULL_HANDLE;
@@ -236,17 +236,17 @@ void TestVertexPixelPair(krait::D3D12DeviceXProxy* dev, ShaderPipeline& pipe) {
                           0,
                           nullptr,
                           VK_IMAGE_LAYOUT_UNDEFINED};
-    assert(vkCreateImage(dev->Device(), &ici, nullptr, &img) == VK_SUCCESS);
+    KRAIT_CHECK(vkCreateImage(dev->Device(), &ici, nullptr, &img) == VK_SUCCESS);
     VkMemoryRequirements ireq{};
     vkGetImageMemoryRequirements(dev->Device(), img, &ireq);
     VkMemoryAllocateInfo imai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ireq.size,
                               dev->FindMemoryType(ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-    assert(vkAllocateMemory(dev->Device(), &imai, nullptr, &imem) == VK_SUCCESS);
+    KRAIT_CHECK(vkAllocateMemory(dev->Device(), &imai, nullptr, &imem) == VK_SUCCESS);
     vkBindImageMemory(dev->Device(), img, imem, 0);
     VkImageViewCreateInfo ivci{
         VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {},
         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    assert(vkCreateImageView(dev->Device(), &ivci, nullptr, &iv) == VK_SUCCESS);
+    KRAIT_CHECK(vkCreateImageView(dev->Device(), &ivci, nullptr, &iv) == VK_SUCCESS);
 
     VkBuffer rb = VK_NULL_HANDLE;
     VkDeviceMemory rb_mem = VK_NULL_HANDLE;
@@ -258,13 +258,13 @@ void TestVertexPixelPair(krait::D3D12DeviceXProxy* dev, ShaderPipeline& pipe) {
                            VK_SHARING_MODE_EXCLUSIVE,
                            0,
                            nullptr};
-    assert(vkCreateBuffer(dev->Device(), &bci, nullptr, &rb) == VK_SUCCESS);
+    KRAIT_CHECK(vkCreateBuffer(dev->Device(), &bci, nullptr, &rb) == VK_SUCCESS);
     VkMemoryRequirements breq{};
     vkGetBufferMemoryRequirements(dev->Device(), rb, &breq);
     VkMemoryAllocateInfo bmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, breq.size,
                               dev->FindMemoryType(breq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
-    assert(vkAllocateMemory(dev->Device(), &bmai, nullptr, &rb_mem) == VK_SUCCESS);
+    KRAIT_CHECK(vkAllocateMemory(dev->Device(), &bmai, nullptr, &rb_mem) == VK_SUCCESS);
     vkBindBufferMemory(dev->Device(), rb, rb_mem, 0);
 
     dev->RunImmediate([&](VkCommandBuffer cmd) {
@@ -319,7 +319,7 @@ void TestVertexPixelPair(krait::D3D12DeviceXProxy* dev, ShaderPipeline& pipe) {
 
     uint8_t* ptr = nullptr;
     vkMapMemory(dev->Device(), rb_mem, 0, 16 * 16 * 4, 0, reinterpret_cast<void**>(&ptr));
-    assert(ptr[0] == 0 && ptr[1] == 255 && ptr[2] == 255 && ptr[3] == 255);
+    KRAIT_CHECK(ptr[0] == 0 && ptr[1] == 255 && ptr[2] == 255 && ptr[3] == 255);
     vkUnmapMemory(dev->Device(), rb_mem);
 
     vkDestroyBuffer(dev->Device(), rb, nullptr);
@@ -353,46 +353,46 @@ int main(int argc, char** argv) {
     });
     ParsedShaderContainer stripped{};
     std::string err;
-    assert(ParseShaderContainer(dxbc.data(), dxbc.size(), stripped, err));
-    assert(stripped.lane == ContainerLane::DxilStrip);
-    assert(stripped.stripped_chunks.size() == 3);
-    assert(stripped.payload_bytes.size() < dxbc.size());
+    KRAIT_CHECK(ParseShaderContainer(dxbc.data(), dxbc.size(), stripped, err));
+    KRAIT_CHECK(stripped.lane == ContainerLane::DxilStrip);
+    KRAIT_CHECK(stripped.stripped_chunks.size() == 3);
+    KRAIT_CHECK(stripped.payload_bytes.size() < dxbc.size());
     std::cout << "[OK] Lane 1 DXBC embedded-DXIL Xbox metadata stripping\n";
 
     /* 2. Open Vulkan device and run HLSL shader corpus. */
     KraitD3D12DeviceXHandle dev_h = nullptr;
-    assert(D3D12XboxCreateDevice(0, KRAIT_CONSOLE_DEVICE_SERIES_X, &dev_h) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XboxCreateDevice(0, KRAIT_CONSOLE_DEVICE_SERIES_X, &dev_h) == KRAIT_STATUS_SUCCESS);
     auto* dev = static_cast<krait::D3D12DeviceXProxy*>(dev_h);
 
     ShaderPipeline pipe;
     pipe.SetPreferredBackend(ShaderBackend::Hlsl);
     const fs::path cache_file = tmp_dir / "cache_v1.bin";
-    assert(pipe.OpenCache(cache_file.string()));
+    KRAIT_CHECK(pipe.OpenCache(cache_file.string()));
 
     ShaderPipeline pipe2;
     pipe2.SetPreferredBackend(ShaderBackend::DirectSpirv);
     const fs::path cache_file2 = tmp_dir / "cache_v2.bin";
-    assert(pipe2.OpenCache(cache_file2.string()));
+    KRAIT_CHECK(pipe2.OpenCache(cache_file2.string()));
 
     /* 2a. FMA compute shader: HLSL vs Direct SPIR-V parity & compile speedup. */
     const auto fma_krsh = BuildFmaComputeKrsh();
     const auto fma_out = pipe.TranslateContainer(fma_krsh.data(), fma_krsh.size(), true);
-    assert(fma_out.ok && !fma_out.cache_hit);
+    KRAIT_CHECK(fma_out.ok && !fma_out.cache_hit);
     const auto fma_s2 = pipe2.TranslateContainer(fma_krsh.data(), fma_krsh.size(), true);
     if (!fma_s2.ok) {
         std::cerr << "Direct SPIR-V FMA error: " << fma_s2.error << "\n";
         return 10;
     }
-    assert(fma_s2.compile_ms < fma_out.compile_ms);
+    KRAIT_CHECK(fma_s2.compile_ms < fma_out.compile_ms);
     std::vector<uint32_t> fma_in(8);
     for (uint32_t i = 0; i < 8; ++i)
         fma_in[i] = FloatToBits(static_cast<float>(i));
     const auto fma_res = RunComputeShader(dev, fma_out.spirv_words, fma_in, 1);
     const auto fma_res2 = RunComputeShader(dev, fma_s2.spirv_words, fma_in, 1);
-    assert(fma_res == fma_res2);
+    KRAIT_CHECK(fma_res == fma_res2);
     for (uint32_t i = 0; i < 8; ++i) {
         const float expected = static_cast<float>(i) * 2.5f + 1.0f;
-        assert(std::fabs(BitsToFloat(fma_res[i]) - expected) < 1e-4f);
+        KRAIT_CHECK(std::fabs(BitsToFloat(fma_res[i]) - expected) < 1e-4f);
     }
     std::cout << "[OK] HLSL (" << fma_out.compile_ms << " ms) vs Direct SPIR-V (" << fma_s2.compile_ms
               << " ms) CS FMA bit-exact parity\n";
@@ -400,7 +400,7 @@ int main(int argc, char** argv) {
     /* 2b. EXEC-mask branch + LDS + S_BARRIER compute shader: HLSL vs Direct SPIR-V parity. */
     const auto lds_krsh = BuildExecBranchAndLdsKrsh();
     const auto lds_out = pipe.TranslateContainer(lds_krsh.data(), lds_krsh.size(), true);
-    assert(lds_out.ok);
+    KRAIT_CHECK(lds_out.ok);
     const auto lds_s2 = pipe2.TranslateContainer(lds_krsh.data(), lds_krsh.size(), true);
     if (!lds_s2.ok) {
         std::cerr << "Direct SPIR-V LDS error: " << lds_s2.error << "\n";
@@ -409,17 +409,17 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> lds_in(8, 0);
     const auto lds_res = RunComputeShader(dev, lds_out.spirv_words, lds_in, 1);
     const auto lds_res2 = RunComputeShader(dev, lds_s2.spirv_words, lds_in, 1);
-    assert(lds_res == lds_res2);
+    KRAIT_CHECK(lds_res == lds_res2);
     for (uint32_t i = 0; i < 8; ++i) {
         const uint32_t expected = (i + 10u) + (i > 3u ? 100u : 0u);
-        assert(lds_res[i] == expected);
+        KRAIT_CHECK(lds_res[i] == expected);
     }
     std::cout << "[OK] HLSL vs Direct SPIR-V CS EXEC-mask branch + DS LDS + S_BARRIER bit-exact parity\n";
 
     /* 2c. VOP3P packed FP16 & dot2 compute shader: HLSL vs Direct SPIR-V parity. */
     const auto vop3p_krsh = BuildVop3pKrsh();
     const auto vop3p_out = pipe.TranslateContainer(vop3p_krsh.data(), vop3p_krsh.size(), true);
-    assert(vop3p_out.ok);
+    KRAIT_CHECK(vop3p_out.ok);
     const auto vop3p_s2 = pipe2.TranslateContainer(vop3p_krsh.data(), vop3p_krsh.size(), true);
     if (!vop3p_s2.ok) {
         std::cerr << "Direct SPIR-V VOP3P error: " << vop3p_s2.error << "\n";
@@ -428,10 +428,10 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> vop3p_in(2, 0);
     const auto vop3p_res = RunComputeShader(dev, vop3p_out.spirv_words, vop3p_in, 1);
     const auto vop3p_res2 = RunComputeShader(dev, vop3p_s2.spirv_words, vop3p_in, 1);
-    assert(vop3p_res == vop3p_res2);
-    assert(std::fabs(F16ToFloat(static_cast<uint16_t>(vop3p_res[0] & 0xFFFFu)) - 4.5f) < 1e-2f);
-    assert(std::fabs(F16ToFloat(static_cast<uint16_t>(vop3p_res[0] >> 16)) - 6.5f) < 1e-2f);
-    assert(std::fabs(BitsToFloat(vop3p_res[1]) - 14.0f) < 1e-2f);
+    KRAIT_CHECK(vop3p_res == vop3p_res2);
+    KRAIT_CHECK(std::fabs(F16ToFloat(static_cast<uint16_t>(vop3p_res[0] & 0xFFFFu)) - 4.5f) < 1e-2f);
+    KRAIT_CHECK(std::fabs(F16ToFloat(static_cast<uint16_t>(vop3p_res[0] >> 16)) - 6.5f) < 1e-2f);
+    KRAIT_CHECK(std::fabs(BitsToFloat(vop3p_res[1]) - 14.0f) < 1e-2f);
     std::cout << "[OK] HLSL vs Direct SPIR-V CS VOP3P (V_PK_ADD_F16 / V_DOT2_F32_F16) bit-exact parity\n";
 
     /* 2c-ii. Wave32/Wave64 subgroup shader (V_READFIRSTLANE + V_MBCNT_LO). */
@@ -452,7 +452,7 @@ int main(int argc, char** argv) {
             return 13;
         }
         const auto sg_res = RunComputeShader(dev, sg_s2.spirv_words, std::vector<uint32_t>(8, 0), 1);
-        assert(sg_res[0] == 7u);
+        KRAIT_CHECK(sg_res[0] == 7u);
         std::cout << "[OK] Direct SPIR-V Wave32 subgroup ops (V_READFIRSTLANE / V_MBCNT_LO) validated & executed\n";
     }
 
@@ -471,15 +471,15 @@ int main(int argc, char** argv) {
         raw_as.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(3), {}, 0);
         raw_as.Emit(Gfx10Opcode::S_ENDPGM);
         const auto raw_bytes = raw_as.EncodeRawRdna2();
-        assert(raw_bytes.size() >= 4 && std::memcmp(raw_bytes.data(), "GFX1", 4) != 0);
+        KRAIT_CHECK(raw_bytes.size() >= 4 && std::memcmp(raw_bytes.data(), "GFX1", 4) != 0);
         std::vector<Gfx10Instruction> decoded_raw;
         std::string dec_err;
         if (!Gfx10Decoder::Decode(raw_bytes.data(), raw_bytes.size(), decoded_raw, dec_err)) {
             std::cerr << "Raw GFX10.3 decode error: " << dec_err << "\n";
             return 14;
         }
-        assert(decoded_raw.size() == raw_as.InstructionCount());
-        assert(decoded_raw[3].opcode == Gfx10Opcode::V_FMA_F32);
+        KRAIT_CHECK(decoded_raw.size() == raw_as.InstructionCount());
+        KRAIT_CHECK(decoded_raw[3].opcode == Gfx10Opcode::V_FMA_F32);
         const uint32_t wg[3] = {8, 1, 1};
         const auto raw_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 2, wg, {}, raw_bytes);
         const auto raw_hlsl = pipe.TranslateContainer(raw_krsh.data(), raw_krsh.size(), true);
@@ -493,7 +493,7 @@ int main(int argc, char** argv) {
         const auto raw_res = RunComputeShader(dev, raw_hlsl.spirv_words, raw_in, 1);
         for (uint32_t i = 0; i < 8; ++i) {
             const float expected = std::max(3.0f, std::min(9.0f, static_cast<float>(i) * 2.0f + 1.0f));
-            assert(std::fabs(BitsToFloat(raw_res[i]) - expected) < 1e-4f);
+            KRAIT_CHECK(std::fabs(BitsToFloat(raw_res[i]) - expected) < 1e-4f);
         }
         std::cout << "[OK] Raw GFX10.3 binary ISA decode (no GFX1 magic) + HLSL Vulkan execution parity\n";
     }
@@ -519,7 +519,7 @@ int main(int argc, char** argv) {
             return 16;
         }
         const auto lp_res = RunComputeShader(dev, lp_s2.spirv_words, {0u}, 1);
-        assert(lp_res[0] == 55u);
+        KRAIT_CHECK(lp_res[0] == 55u);
         std::cout << "[OK] Direct SPIR-V OpLoopMerge structured loop sum(1..10) = 55\n";
     }
 
@@ -564,11 +564,11 @@ int main(int argc, char** argv) {
         std::vector<Gfx10Instruction> decoded;
         std::string derr;
         const auto enc = alu.Encode();
-        assert(Gfx10Decoder::Decode(enc.data(), enc.size(), decoded, derr));
+        KRAIT_CHECK(Gfx10Decoder::Decode(enc.data(), enc.size(), decoded, derr));
         IrModule ir{};
-        assert(SsaIrBuilder::Build(pc, decoded, ir, derr));
-        assert(ir.insts.size() < decoded.size());
-        assert(ir.opt_stats.eliminated_dead_ops >= 3);
+        KRAIT_CHECK(SsaIrBuilder::Build(pc, decoded, ir, derr));
+        KRAIT_CHECK(ir.insts.size() < decoded.size());
+        KRAIT_CHECK(ir.opt_stats.eliminated_dead_ops >= 3);
 
         const uint32_t wg[3] = {1, 1, 1};
         const auto alu_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 0, wg, {}, enc);
@@ -578,12 +578,12 @@ int main(int argc, char** argv) {
             return 17;
         }
         const auto alu_res = RunComputeShader(dev, alu_s2.spirv_words, std::vector<uint32_t>(6, 0), 1);
-        assert(alu_res[0] == 55u);
-        assert(alu_res[1] == 27u);
-        assert(std::fabs(BitsToFloat(alu_res[2]) - 6.0f) < 1e-4f);
-        assert(std::fabs(BitsToFloat(alu_res[3]) - 4.0f) < 1e-4f);
-        assert(std::fabs(BitsToFloat(alu_res[4]) - 0.0f) < 1e-4f);
-        assert(alu_res[5] == 8u);
+        KRAIT_CHECK(alu_res[0] == 55u);
+        KRAIT_CHECK(alu_res[1] == 27u);
+        KRAIT_CHECK(std::fabs(BitsToFloat(alu_res[2]) - 6.0f) < 1e-4f);
+        KRAIT_CHECK(std::fabs(BitsToFloat(alu_res[3]) - 4.0f) < 1e-4f);
+        KRAIT_CHECK(std::fabs(BitsToFloat(alu_res[4]) - 0.0f) < 1e-4f);
+        KRAIT_CHECK(alu_res[5] == 8u);
         std::cout << "[OK] Direct SPIR-V ALU opcodes and IR compaction (" << decoded.size() << " -> " << ir.insts.size()
                   << " insts) verified\n";
     }
@@ -634,7 +634,7 @@ int main(int argc, char** argv) {
             return 22;
         }
         const auto fb_res = RunComputeShader(dev, fb_spv, {5u}, 1);
-        assert(fb_res[0] == 2u);
+        KRAIT_CHECK(fb_res[0] == 2u);
         const auto rq_spv = DirectSpirvEmitter::EmitRayQueryIntersectCompute();
         if (!HlslLifterCompiler::ValidateSpirv(rq_spv, verr)) {
             std::cerr << "RayQueryKHR validation error: " << verr << "\n";
@@ -652,7 +652,7 @@ int main(int argc, char** argv) {
         st.spirv_word_count = fma_s2.spirv_words.size();
         st.entry_point = "main";
         st.subgroup_size = 32;
-        assert(st.spirv_word_count > 0);
+        KRAIT_CHECK(st.spirv_word_count > 0);
 
         void* test_uma = XMemVirtualAlloc(nullptr, 65536, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
                                           KRAIT_PAGE_READWRITE);
@@ -664,12 +664,12 @@ int main(int argc, char** argv) {
         const std::string report = krait::FormatCrashReport(crash_ctx);
         PIXEndEvent(nullptr);
         XMemVirtualFree(test_uma, 0, KRAIT_MEM_RELEASE);
-        assert(report.find("uma_region=base:") != std::string::npos);
-        assert(report.find("pix_breadcrumb=ShadowPass") != std::string::npos);
+        KRAIT_CHECK(report.find("uma_region=base:") != std::string::npos);
+        KRAIT_CHECK(report.find("pix_breadcrumb=ShadowPass") != std::string::npos);
 
         KraitRuntimeStatsSnapshot stats{};
-        assert(D3D12XGetRuntimeStats(&stats) == KRAIT_STATUS_SUCCESS);
-        assert(stats.hlsl_compile_ms > 0.0 && stats.spirv_compile_ms > 0.0);
+        KRAIT_CHECK(D3D12XGetRuntimeStats(&stats) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(stats.hlsl_compile_ms > 0.0 && stats.spirv_compile_ms > 0.0);
         std::cout << "[OK] vkd3d_proton_xs.h ABI, crash report formatter, and KRAIT_STATS verified\n";
     }
 
@@ -677,15 +677,15 @@ int main(int argc, char** argv) {
     {
         ShaderPipeline reload_pipe;
         reload_pipe.SetPreferredBackend(ShaderBackend::Hlsl);
-        assert(reload_pipe.OpenCache(cache_file.string()));
+        KRAIT_CHECK(reload_pipe.OpenCache(cache_file.string()));
         const auto hit = reload_pipe.TranslateContainer(fma_krsh.data(), fma_krsh.size(), false);
-        assert(hit.ok && hit.cache_hit && hit.spirv_words == fma_out.spirv_words);
+        KRAIT_CHECK(hit.ok && hit.cache_hit && hit.spirv_words == fma_out.spirv_words);
 
         ShaderPipeline reload_pipe2;
-        assert(reload_pipe2.PreferredBackend() == ShaderBackend::DirectSpirv);
-        assert(reload_pipe2.OpenCache(cache_file2.string()));
+        KRAIT_CHECK(reload_pipe2.PreferredBackend() == ShaderBackend::DirectSpirv);
+        KRAIT_CHECK(reload_pipe2.OpenCache(cache_file2.string()));
         const auto hit2 = reload_pipe2.TranslateContainer(fma_krsh.data(), fma_krsh.size(), false);
-        assert(hit2.ok && hit2.cache_hit && hit2.spirv_words == fma_s2.spirv_words);
+        KRAIT_CHECK(hit2.ok && hit2.cache_hit && hit2.spirv_words == fma_s2.spirv_words);
 
         /* Corrupt a byte inside a separate cache copy and verify entry rejection. */
         const fs::path bad_cache = tmp_dir / "bad_cache.bin";
@@ -697,8 +697,8 @@ int main(int argc, char** argv) {
             f.write(&flip, 1);
         }
         ShaderDiskCache dc;
-        assert(dc.Open(bad_cache.string()));
-        assert(dc.Stats().corrupt_entries_skipped >= 1);
+        KRAIT_CHECK(dc.Open(bad_cache.string()));
+        KRAIT_CHECK(dc.Stats().corrupt_entries_skipped >= 1);
     }
     std::cout << "[OK] SHA-256 disk cache persistence, hit-rate, and CRC32 corruption rejection\n";
 
@@ -724,12 +724,12 @@ int main(int argc, char** argv) {
         }
         const std::string cmd = "\"" + krait_run + "\" bake \"" + game_dir.string() + "\" --data-dir \"" +
                                 data_dir.string() + "\" --bake-bin \"" + bake_bin + "\" --backend=hlsl --threads=2";
-        assert(std::system(cmd.c_str()) == 0);
+        KRAIT_CHECK(std::system(cmd.c_str()) == 0);
         const fs::path baked_cache = data_dir / "shaders" / "CAFEBABE" / "cache_v1.bin";
-        assert(fs::exists(baked_cache));
+        KRAIT_CHECK(fs::exists(baked_cache));
         ShaderDiskCache dc;
-        assert(dc.Open(baked_cache.string()));
-        assert(dc.Stats().entry_count == 3);
+        KRAIT_CHECK(dc.Open(baked_cache.string()));
+        KRAIT_CHECK(dc.Stats().entry_count == 3);
         std::cout << "[OK] krait-run bake pre-translated 3 shaders across 2 worker threads\n";
     }
 

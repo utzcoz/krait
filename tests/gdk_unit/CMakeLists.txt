@@ -2,6 +2,7 @@
 
 add_executable(gdk_unit_test gdk_unit_test.cpp)
 target_link_libraries(gdk_unit_test PRIVATE
+    krait_test_support
     krait_xgameruntime
     krait_xcurl
     krait_gameinput

@@ -2,6 +2,7 @@
 
 add_executable(pe_loader_unit_test pe_loader_unit_test.cpp)
 target_link_libraries(pe_loader_unit_test PRIVATE
+    krait_test_support
     krait_pe_loader
     krait_xmem
     krait_telemetry
