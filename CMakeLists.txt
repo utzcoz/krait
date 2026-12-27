@@ -11,6 +11,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_compile_options(-Wall -Wextra -Wpedantic)
 
 find_package(Vulkan REQUIRED)
+find_package(Threads REQUIRED)
 enable_testing()
 
 find_program(KRAIT_CLANG_PE NAMES clang-22 clang PATHS /usr/bin NO_DEFAULT_PATH)
@@ -29,8 +30,55 @@ if(NOT KRAIT_LLD_LINK)
 endif()
 
 set(KRAIT_INSPECT_BIN "${CMAKE_SOURCE_DIR}/target/debug/krait-inspect" CACHE FILEPATH "Path to krait-inspect binary")
+set(KRAIT_RUN_BIN "${CMAKE_SOURCE_DIR}/target/debug/krait-run" CACHE FILEPATH "Path to krait-run binary")
 
 add_library(krait_abi INTERFACE)
 target_include_directories(krait_abi INTERFACE "${CMAKE_SOURCE_DIR}/include")
 
+add_library(krait_xmem STATIC
+    dlls/xmem/src/xmem.cpp
+)
+target_include_directories(krait_xmem PUBLIC
+    "${CMAKE_SOURCE_DIR}/dlls/xmem/include"
+)
+target_link_libraries(krait_xmem PUBLIC krait_abi Threads::Threads)
+
+add_library(krait_kernelx STATIC
+    dlls/kernelx/src/log.cpp
+    dlls/kernelx/src/kernelx.cpp
+)
+target_include_directories(krait_kernelx PUBLIC
+    "${CMAKE_SOURCE_DIR}/dlls/kernelx/include"
+)
+target_link_libraries(krait_kernelx PUBLIC krait_abi krait_xmem Threads::Threads)
+
+add_library(krait_telemetry STATIC
+    dlls/etwplus/src/etwplus.cpp
+    dlls/pixevt/src/pixevt.cpp
+)
+target_include_directories(krait_telemetry PUBLIC
+    "${CMAKE_SOURCE_DIR}/dlls/pixevt/include"
+)
+target_link_libraries(krait_telemetry PUBLIC krait_abi Threads::Threads)
+
+add_library(krait_pe_loader STATIC
+    runtime/pe_loader/src/pe_loader.cpp
+)
+target_include_directories(krait_pe_loader PUBLIC
+    "${CMAKE_SOURCE_DIR}/runtime/pe_loader/include"
+)
+target_link_libraries(krait_pe_loader PUBLIC krait_abi)
+
+add_executable(krait-host
+    runtime/pe_loader/src/main.cpp
+)
+set_target_properties(krait-host PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/runtime/pe_loader")
+target_link_libraries(krait-host PRIVATE
+    krait_pe_loader
+    krait_kernelx
+    krait_xmem
+    krait_telemetry
+)
+
 add_subdirectory(tests/pe_subsystem)
+add_subdirectory(tests/kernelx_unit)

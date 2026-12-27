@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use krait_inspect::manifest::parse_microsoft_game_config;
+use krait_run::config::{default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily};
+use krait_run::overlay::{cleanup_fuse_mount, prepare_prefix, OverlayMode};
+use krait_run::steam::install_steam_compat_tool;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+fn usage() -> &'static str {
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine] [--host-bin <path>] [--data-dir <path>] [--overlay=auto|fuse|symlink|none] [--offline]\n  krait-run install-steam-tool [--dest <dir>]"
+}
+
+fn find_host_bin(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        return None;
+    }
+    if let Ok(env_bin) = env::var("KRAIT_HOST_BIN") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(self_exe) = env::current_exe() {
+        if let Some(dir) = self_exe.parent() {
+            let sibling = dir.join("krait-host");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let build_candidate = PathBuf::from("build/runtime/pe_loader/krait-host");
+    if build_candidate.is_file() {
+        return Some(build_candidate);
+    }
+    None
+}
+
+fn handle_install_steam(args: &[String]) -> Result<(), String> {
+    let mut dest: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dest" => {
+                i += 1;
+                dest = args.get(i).map(PathBuf::from);
+            }
+            other if other.starts_with("--dest=") => {
+                dest = Some(PathBuf::from(&other["--dest=".len()..]));
+            }
+            other => return Err(format!("unknown argument for install-steam-tool: {other}")),
+        }
+        i += 1;
+    }
+    let dest_root = dest.unwrap_or_else(|| {
+        env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".local/share/Steam/compatibilitytools.d")
+    });
+    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("krait-run"));
+    let installed = install_steam_compat_tool(&dest_root, &self_exe)
+        .map_err(|e| format!("failed to install Steam compatibility tool: {e}"))?;
+    println!("Installed Proton-Krait to {}", installed.display());
+    Ok(())
+}
+
+fn run() -> Result<i32, String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", usage());
+        return Ok(0);
+    }
+
+    if args[0] == "install-steam-tool" {
+        handle_install_steam(&args[1..])?;
+        return Ok(0);
+    }
+
+    let mut input: Option<PathBuf> = None;
+    let mut target_family: Option<TargetFamily> = None;
+    let mut profile = HardwareProfile::SeriesX;
+    let mut runtime = RuntimeBackend::Native;
+    let mut host_bin: Option<PathBuf> = None;
+    let mut data_dir = default_data_dir();
+    let mut overlay_mode = OverlayMode::Auto;
+    let mut offline = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--target=") {
+            target_family = Some(TargetFamily::parse(val).ok_or_else(|| format!("invalid target: {val}"))?);
+        } else if let Some(val) = arg.strip_prefix("--profile=") {
+            profile = HardwareProfile::parse(val).ok_or_else(|| format!("invalid profile: {val}"))?;
+        } else if let Some(val) = arg.strip_prefix("--runtime=") {
+            runtime = RuntimeBackend::parse(val).ok_or_else(|| format!("invalid runtime: {val}"))?;
+        } else if let Some(val) = arg.strip_prefix("--overlay=") {
+            overlay_mode = OverlayMode::parse(val).ok_or_else(|| format!("invalid overlay mode: {val}"))?;
+        } else if arg == "--host-bin" {
+            i += 1;
+            host_bin = Some(PathBuf::from(args.get(i).ok_or("--host-bin requires a path")?));
+        } else if let Some(val) = arg.strip_prefix("--host-bin=") {
+            host_bin = Some(PathBuf::from(val));
+        } else if arg == "--data-dir" {
+            i += 1;
+            data_dir = PathBuf::from(args.get(i).ok_or("--data-dir requires a path")?);
+        } else if let Some(val) = arg.strip_prefix("--data-dir=") {
+            data_dir = PathBuf::from(val);
+        } else if arg == "--offline" {
+            offline = true;
+        } else if arg == "--online" {
+            offline = false;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag: {arg}\n{}", usage()));
+        } else if input.is_none() {
+            input = Some(PathBuf::from(arg));
+        } else {
+            return Err(format!("unexpected extra argument: {arg}\n{}", usage()));
+        }
+        i += 1;
+    }
+
+    let input_path = input.ok_or_else(|| usage().to_owned())?;
+    let (source_dir, exe_name, title_id) = if input_path.is_dir() {
+        let manifest_path = input_path.join("MicrosoftGame.config");
+        if !manifest_path.is_file() {
+            return Err(format!(
+                "MicrosoftGame.config not found in {}",
+                input_path.display()
+            ));
+        }
+        let xml = fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+        let manifest = parse_microsoft_game_config(&xml);
+        let selected = select_executable(&manifest, target_family)
+            .ok_or("no executable declared in MicrosoftGame.config")?;
+        let exe_name = selected.name.clone();
+        let tid = manifest.title_id.unwrap_or_else(|| "00000000".to_owned());
+        (input_path, exe_name, tid)
+    } else if input_path.is_file() {
+        let parent = input_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let name = input_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .ok_or("invalid executable path")?;
+        let tid = if parent.join("MicrosoftGame.config").is_file() {
+            let xml = fs::read_to_string(parent.join("MicrosoftGame.config")).unwrap_or_default();
+            parse_microsoft_game_config(&xml)
+                .title_id
+                .unwrap_or_else(|| "00000000".to_owned())
+        } else {
+            "00000000".to_owned()
+        };
+        (parent, name, tid)
+    } else {
+        return Err(format!("input path does not exist: {}", input_path.display()));
+    };
+
+    let layout = prepare_prefix(&data_dir, &title_id, &source_dir, overlay_mode)
+        .map_err(|e| format!("failed to prepare prefix: {e}"))?;
+    let exe_path = layout.game_drive_dir.join(&exe_name);
+    if !exe_path.exists() {
+        cleanup_fuse_mount(&layout);
+        return Err(format!("selected executable not found: {}", exe_path.display()));
+    }
+
+    let import_report = layout.log_dir.join("unimplemented_imports.json");
+    let status = match runtime {
+        RuntimeBackend::Native => {
+            let host = find_host_bin(host_bin.as_deref()).ok_or_else(|| {
+                cleanup_fuse_mount(&layout);
+                "krait-host binary not found (pass --host-bin or set KRAIT_HOST_BIN)".to_owned()
+            })?;
+            Command::new(host)
+                .arg(&exe_path)
+                .env("KRAIT_PROFILE", profile.as_env())
+                .env("KRAIT_GAME_DIR", &layout.game_drive_dir)
+                .env("KRAIT_SAVE_DIR", &layout.save_dir)
+                .env("KRAIT_TEMP_DIR", &layout.temp_dir)
+                .env("KRAIT_SHADER_CACHE_DIR", &layout.shader_dir)
+                .env("KRAIT_IMPORT_REPORT", &import_report)
+                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
+                .status()
+                .map_err(|e| {
+                    cleanup_fuse_mount(&layout);
+                    format!("failed to spawn krait-host: {e}")
+                })?
+        }
+        RuntimeBackend::Wine => Command::new("wine")
+            .arg(&exe_path)
+            .env("WINEPREFIX", &layout.prefix_dir)
+            .env("KRAIT_PROFILE", profile.as_env())
+            .env("KRAIT_GAME_DIR", &layout.game_drive_dir)
+            .env("KRAIT_SAVE_DIR", &layout.save_dir)
+            .env("KRAIT_TEMP_DIR", &layout.temp_dir)
+            .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
+            .status()
+            .map_err(|e| {
+                cleanup_fuse_mount(&layout);
+                format!("failed to spawn wine: {e}")
+            })?,
+    };
+
+    cleanup_fuse_mount(&layout);
+    Ok(status.code().unwrap_or(1))
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code as u8),
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}

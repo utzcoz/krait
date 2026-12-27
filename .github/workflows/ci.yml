@@ -28,7 +28,9 @@ jobs:
 
       - name: Configure, build, and test CMake
         run: |
-          cmake -B build -G Ninja -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect"
+          cmake -B build -G Ninja \
+            -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
+            -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
           cmake --build build
           ctest --test-dir build --output-on-failure
 

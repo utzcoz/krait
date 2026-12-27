@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "krait-run"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Krait launcher for Xbox Series X|S and Xbox PC GDK titles on Linux"
+
+[dependencies]
+krait-inspect = { path = "../tools/krait-inspect" }
