@@ -338,3 +338,227 @@ fn test_winml_model_session_binding_tensor_evaluate() {
         assert_eq!(LearningModelClose(model), S_OK);
     }
 }
+
+#[test]
+fn test_dml_expanded_operators_and_vulkan_compute_parity() {
+    unsafe {
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            DMLCreateDeviceX(ptr::null_mut(), 0, &IID_IDML_DEVICE1, &mut dev_raw),
+            S_OK
+        );
+        let dev = dev_raw as *mut DmlComObj;
+
+        // GELU
+        let mut gelu = DmlOperatorDesc {
+            op_type: DML_OPERATOR_ACTIVATION_GELU,
+            input_count: 1,
+            output_desc: DmlBufferTensorDesc {
+                dimension_count: 1,
+                sizes: [4, 1, 1, 1],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut out = vec![0u8; 16];
+        run_op(dev, &gelu, &[to_bytes(&[-2.0, -1.0, 0.0, 2.0])], &mut out);
+        let gv = from_bytes(&out);
+        assert!((gv[0] - (-0.045_402)).abs() < 1e-3);
+        assert!((gv[1] - (-0.158_808)).abs() < 1e-3);
+        assert!((gv[2] - 0.0).abs() < 1e-5);
+        assert!((gv[3] - 1.954_598).abs() < 1e-3);
+        assert_eq!(DMLGetLastDispatchBackend(), DML_DISPATCH_BACKEND_CPU);
+
+        // MaxPool 2x2 and AvgPool 2x2 on 1x1x4x4 -> 1x1x2x2
+        let pool_in = to_bytes(&[
+            1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0, 9.0, 10.0, 13.0, 14.0, 11.0, 12.0, 15.0, 16.0,
+        ]);
+        gelu.op_type = DML_OPERATOR_MAX_POOLING;
+        gelu.input_descs[0].dimension_count = 4;
+        gelu.input_descs[0].sizes = [1, 1, 4, 4];
+        gelu.output_desc.dimension_count = 4;
+        gelu.output_desc.sizes = [1, 1, 2, 2];
+        run_op(dev, &gelu, std::slice::from_ref(&pool_in), &mut out);
+        assert_eq!(from_bytes(&out), vec![4.0, 8.0, 12.0, 16.0]);
+
+        gelu.op_type = DML_OPERATOR_AVERAGE_POOLING;
+        run_op(dev, &gelu, &[pool_in], &mut out);
+        assert_eq!(from_bytes(&out), vec![2.5, 6.5, 10.5, 14.5]);
+
+        // BatchNorm (1x2x1x2) computed mean/var
+        let bn = DmlOperatorDesc {
+            op_type: DML_OPERATOR_BATCH_NORMALIZATION,
+            alpha: 1e-5,
+            input_count: 1,
+            input_descs: [
+                DmlBufferTensorDesc {
+                    dimension_count: 4,
+                    sizes: [1, 2, 1, 2],
+                    ..Default::default()
+                },
+                DmlBufferTensorDesc::default(),
+                DmlBufferTensorDesc::default(),
+            ],
+            output_desc: DmlBufferTensorDesc {
+                dimension_count: 4,
+                sizes: [1, 2, 1, 2],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        run_op(dev, &bn, &[to_bytes(&[1.0, 3.0, 10.0, 14.0])], &mut out);
+        let bnv = from_bytes(&out);
+        assert!((bnv[0] + 1.0).abs() < 1e-3);
+        assert!((bnv[1] - 1.0).abs() < 1e-3);
+        assert!((bnv[2] + 1.0).abs() < 1e-3);
+        assert!((bnv[3] - 1.0).abs() < 1e-3);
+
+        // LayerNorm (2x2)
+        let mut ln = DmlOperatorDesc {
+            op_type: DML_OPERATOR_LAYER_NORMALIZATION,
+            alpha: 1e-5,
+            input_count: 1,
+            ..Default::default()
+        };
+        ln.input_descs[0].dimension_count = 2;
+        ln.input_descs[0].sizes = [2, 2, 1, 1];
+        ln.output_desc.dimension_count = 2;
+        ln.output_desc.sizes = [2, 2, 1, 1];
+        run_op(dev, &ln, &[to_bytes(&[2.0, 4.0, 5.0, 9.0])], &mut out);
+        let lnv = from_bytes(&out);
+        assert!((lnv[0] + 1.0).abs() < 1e-3);
+        assert!((lnv[1] - 1.0).abs() < 1e-3);
+        assert!((lnv[2] + 1.0).abs() < 1e-3);
+        assert!((lnv[3] - 1.0).abs() < 1e-3);
+
+        // Join
+        let join = DmlOperatorDesc {
+            op_type: DML_OPERATOR_JOIN,
+            input_count: 2,
+            output_desc: DmlBufferTensorDesc {
+                dimension_count: 1,
+                sizes: [4, 1, 1, 1],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        run_op(
+            dev,
+            &join,
+            &[to_bytes(&[1.0, 2.0]), to_bytes(&[3.0, 4.0])],
+            &mut out,
+        );
+        assert_eq!(from_bytes(&out), vec![1.0, 2.0, 3.0, 4.0]);
+
+        // Slice (start element = 1, length = 2)
+        let slice = DmlOperatorDesc {
+            op_type: DML_OPERATOR_SLICE,
+            reduce_function: 1,
+            input_count: 1,
+            output_desc: DmlBufferTensorDesc {
+                dimension_count: 1,
+                sizes: [2, 1, 1, 1],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut sout = vec![0u8; 8];
+        run_op(
+            dev,
+            &slice,
+            &[to_bytes(&[10.0, 20.0, 30.0, 40.0])],
+            &mut sout,
+        );
+        assert_eq!(from_bytes(&sout), vec![20.0, 30.0]);
+
+        // Transpose 2x3 -> 3x2
+        let mut tr = DmlOperatorDesc {
+            op_type: DML_OPERATOR_TRANSPOSE,
+            input_count: 1,
+            ..Default::default()
+        };
+        tr.input_descs[0].dimension_count = 2;
+        tr.input_descs[0].sizes = [2, 3, 1, 1];
+        tr.output_desc.dimension_count = 2;
+        tr.output_desc.sizes = [3, 2, 1, 1];
+        let mut tout = vec![0u8; 24];
+        run_op(
+            dev,
+            &tr,
+            &[to_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])],
+            &mut tout,
+        );
+        assert_eq!(from_bytes(&tout), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+
+        // Vulkan compute dispatch parity across ReLU, LeakyReLU, Add, Mul, Clip on 128 elements
+        let n = 128usize;
+        let a_vals: Vec<f32> = (0..n).map(|i| (i as f32) - 64.0).collect();
+        let b_vals: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5).collect();
+        let a_bytes = to_bytes(&a_vals);
+        let b_bytes = to_bytes(&b_vals);
+        let mut vout = vec![0u8; n * 4];
+        let mut cpu_out = vec![0u8; n * 4];
+
+        let cases = [
+            (DML_OPERATOR_ACTIVATION_RELU, 1, 0.0f32, 0.0f32, 1.0f32),
+            (
+                DML_OPERATOR_ACTIVATION_LEAKY_RELU,
+                1,
+                0.2f32,
+                0.0f32,
+                1.0f32,
+            ),
+            (DML_OPERATOR_ELEMENT_WISE_ADD, 2, 0.0f32, 0.0f32, 1.0f32),
+            (
+                DML_OPERATOR_ELEMENT_WISE_MULTIPLY,
+                2,
+                0.0f32,
+                0.0f32,
+                1.0f32,
+            ),
+            (DML_OPERATOR_ELEMENT_WISE_CLIP, 1, 0.0f32, -10.0f32, 15.0f32),
+        ];
+
+        let mut saw_vulkan = false;
+        for (op_type, in_count, alpha, cmin, cmax) in cases {
+            let mut op_desc = DmlOperatorDesc {
+                op_type,
+                alpha,
+                clip_min: cmin,
+                clip_max: cmax,
+                input_count: in_count,
+                output_desc: DmlBufferTensorDesc {
+                    dimension_count: 1,
+                    sizes: [n as u32, 1, 1, 1],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            op_desc.input_descs[0].sizes = [n as u32, 1, 1, 1];
+            op_desc.input_descs[1].sizes = [n as u32, 1, 1, 1];
+
+            let inputs = if in_count == 2 {
+                vec![a_bytes.clone(), b_bytes.clone()]
+            } else {
+                vec![a_bytes.clone()]
+            };
+            run_op(dev, &op_desc, &inputs, &mut vout);
+            let backend = DMLGetLastDispatchBackend();
+            if backend == DML_DISPATCH_BACKEND_VULKAN_COMPUTE {
+                saw_vulkan = true;
+            }
+            let refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+            assert!(execute_operator_cpu(&op_desc, &refs, &mut cpu_out));
+            for (g, c) in from_bytes(&vout).iter().zip(from_bytes(&cpu_out).iter()) {
+                assert!((g - c).abs() < 1e-4, "mismatch op={op_type}: {g} vs {c}");
+            }
+        }
+        assert!(
+            saw_vulkan,
+            "expected Vulkan compute backend dispatch on host/lavapipe ICD"
+        );
+
+        let vt = &*((*dev).vtbl as *const IDmlDeviceVtbl);
+        assert_eq!((vt.base.Release)(dev), 0);
+    }
+}

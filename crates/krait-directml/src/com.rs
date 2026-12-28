@@ -3,6 +3,10 @@
 
 use crate::ops::{compute_tensor_byte_size, execute_operator_cpu};
 use crate::types::*;
+use crate::vulkan_compute::{
+    set_last_dispatch_backend, try_dispatch_elementwise_vulkan, DML_DISPATCH_BACKEND_CPU,
+    DML_DISPATCH_BACKEND_VULKAN_COMPUTE,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -638,7 +642,11 @@ unsafe extern "win64" fn dml_record_dispatch(
     let out_b = st.outputs[0];
     let out_ptr = out_b.buffer.cast::<u8>().add(out_b.offset as usize);
     let out_slice = std::slice::from_raw_parts_mut(out_ptr, out_b.size_in_bytes as usize);
-    if execute_operator_cpu(&desc, &input_slices, out_slice) {
+    if try_dispatch_elementwise_vulkan(&desc, &input_slices, out_slice) {
+        set_last_dispatch_backend(DML_DISPATCH_BACKEND_VULKAN_COMPUTE);
+        S_OK
+    } else if execute_operator_cpu(&desc, &input_slices, out_slice) {
+        set_last_dispatch_backend(DML_DISPATCH_BACKEND_CPU);
         S_OK
     } else {
         E_FAIL

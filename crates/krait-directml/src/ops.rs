@@ -133,6 +133,28 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
         DML_OPERATOR_REDUCE => execute_reduce(desc, inputs, output),
         DML_OPERATOR_CAST => execute_cast(desc, inputs, output),
         DML_OPERATOR_RESAMPLE => execute_resample(desc, inputs, output),
+        DML_OPERATOR_ACTIVATION_GELU => {
+            if inputs.is_empty() {
+                return false;
+            }
+            const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+            let a = read_f32_slice(inputs[0], n_out);
+            let res: Vec<f32> = a
+                .into_iter()
+                .map(|x| {
+                    let inner = SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x);
+                    0.5 * x * (1.0 + inner.tanh())
+                })
+                .collect();
+            write_f32_slice(&res, output)
+        }
+        DML_OPERATOR_MAX_POOLING => execute_pool2d(desc, inputs, output, false),
+        DML_OPERATOR_AVERAGE_POOLING => execute_pool2d(desc, inputs, output, true),
+        DML_OPERATOR_BATCH_NORMALIZATION => execute_batch_norm(desc, inputs, output),
+        DML_OPERATOR_LAYER_NORMALIZATION => execute_layer_norm(desc, inputs, output),
+        DML_OPERATOR_JOIN => execute_join(inputs, output, n_out),
+        DML_OPERATOR_SLICE => execute_slice(desc, inputs, output, n_out),
+        DML_OPERATOR_TRANSPOSE => execute_transpose(desc, inputs, output),
         _ => false,
     }
 }
@@ -314,4 +336,252 @@ fn execute_resample(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8])
         }
     }
     write_f32_slice(&dst, output)
+}
+
+fn execute_pool2d(
+    desc: &DmlOperatorDesc,
+    inputs: &[&[u8]],
+    output: &mut [u8],
+    is_avg: bool,
+) -> bool {
+    if inputs.is_empty() {
+        return false;
+    }
+    let n = desc.input_descs[0].sizes[0].max(1) as usize;
+    let c = desc.input_descs[0].sizes[1].max(1) as usize;
+    let in_h = desc.input_descs[0].sizes[2].max(1) as usize;
+    let in_w = desc.input_descs[0].sizes[3].max(1) as usize;
+    let out_h = desc.output_desc.sizes[2].max(1) as usize;
+    let out_w = desc.output_desc.sizes[3].max(1) as usize;
+    let kh = (in_h / out_h).max(1);
+    let kw = (in_w / out_w).max(1);
+    let x = read_f32_slice(inputs[0], n * c * in_h * in_w);
+    let mut out = vec![0.0f32; n * c * out_h * out_w];
+    for bi in 0..n {
+        for ci in 0..c {
+            let in_base = (bi * c + ci) * in_h * in_w;
+            let out_base = (bi * c + ci) * out_h * out_w;
+            for oh in 0..out_h {
+                for ow in 0..out_w {
+                    let h0 = oh * kh;
+                    let w0 = ow * kw;
+                    let h1 = (h0 + kh).min(in_h);
+                    let w1 = (w0 + kw).min(in_w);
+                    let mut acc = if is_avg { 0.0f32 } else { f32::NEG_INFINITY };
+                    let mut cnt = 0usize;
+                    for ih in h0..h1 {
+                        for iw in w0..w1 {
+                            let v = x[in_base + ih * in_w + iw];
+                            if is_avg {
+                                acc += v;
+                            } else if v > acc {
+                                acc = v;
+                            }
+                            cnt += 1;
+                        }
+                    }
+                    out[out_base + oh * out_w + ow] = if is_avg && cnt > 0 {
+                        acc / (cnt as f32)
+                    } else if cnt > 0 {
+                        acc
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+    }
+    write_f32_slice(&out, output)
+}
+
+fn execute_batch_norm(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> bool {
+    if inputs.is_empty() {
+        return false;
+    }
+    let n = desc.input_descs[0].sizes[0].max(1) as usize;
+    let c = desc.input_descs[0].sizes[1].max(1) as usize;
+    let h = desc.input_descs[0].sizes[2].max(1) as usize;
+    let w = desc.input_descs[0].sizes[3].max(1) as usize;
+    let spatial = h * w;
+    let total = n * c * spatial;
+    let eps = if desc.alpha > 0.0 { desc.alpha } else { 1e-5 };
+    let x = read_f32_slice(inputs[0], total);
+    let (mean, var) = if inputs.len() >= 3 {
+        (read_f32_slice(inputs[1], c), read_f32_slice(inputs[2], c))
+    } else {
+        let mut m = vec![0.0f32; c];
+        let mut v = vec![0.0f32; c];
+        let denom = (n * spatial).max(1) as f32;
+        for bi in 0..n {
+            for (ci, m_slot) in m.iter_mut().enumerate().take(c) {
+                let base = (bi * c + ci) * spatial;
+                for s in 0..spatial {
+                    *m_slot += x[base + s];
+                }
+            }
+        }
+        for mv in &mut m {
+            *mv /= denom;
+        }
+        for bi in 0..n {
+            for (ci, v_slot) in v.iter_mut().enumerate().take(c) {
+                let base = (bi * c + ci) * spatial;
+                for s in 0..spatial {
+                    let d = x[base + s] - m[ci];
+                    *v_slot += d * d;
+                }
+            }
+        }
+        for vv in &mut v {
+            *vv /= denom;
+        }
+        (m, v)
+    };
+    let scale = if inputs.len() >= 4 {
+        read_f32_slice(inputs[3], c)
+    } else {
+        vec![1.0f32; c]
+    };
+    let bias = if inputs.len() >= 5 {
+        read_f32_slice(inputs[4], c)
+    } else {
+        vec![0.0f32; c]
+    };
+    let mut out = vec![0.0f32; total];
+    for bi in 0..n {
+        for ci in 0..c {
+            let inv_std = 1.0 / (var[ci] + eps).sqrt();
+            let base = (bi * c + ci) * spatial;
+            for s in 0..spatial {
+                out[base + s] = scale[ci] * (x[base + s] - mean[ci]) * inv_std + bias[ci];
+            }
+        }
+    }
+    write_f32_slice(&out, output)
+}
+
+fn execute_layer_norm(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> bool {
+    if inputs.is_empty() {
+        return false;
+    }
+    let total = tensor_element_count(&desc.input_descs[0]);
+    if total == 0 {
+        return false;
+    }
+    let dims = (desc.input_descs[0].dimension_count as usize).clamp(1, 4);
+    let inner = desc.input_descs[0].sizes[dims - 1].max(1) as usize;
+    let outer = total / inner;
+    let eps = if desc.alpha > 0.0 { desc.alpha } else { 1e-5 };
+    let x = read_f32_slice(inputs[0], total);
+    let scale = if inputs.len() >= 2 {
+        read_f32_slice(inputs[1], inner)
+    } else {
+        vec![1.0f32; inner]
+    };
+    let bias = if inputs.len() >= 3 {
+        read_f32_slice(inputs[2], inner)
+    } else {
+        vec![0.0f32; inner]
+    };
+    let mut out = vec![0.0f32; total];
+    for row in 0..outer {
+        let base = row * inner;
+        let mean: f32 = x[base..base + inner].iter().sum::<f32>() / (inner as f32);
+        let var: f32 = x[base..base + inner]
+            .iter()
+            .map(|&v| {
+                let d = v - mean;
+                d * d
+            })
+            .sum::<f32>()
+            / (inner as f32);
+        let inv_std = 1.0 / (var + eps).sqrt();
+        for i in 0..inner {
+            out[base + i] = scale[i] * (x[base + i] - mean) * inv_std + bias[i];
+        }
+    }
+    write_f32_slice(&out, output)
+}
+
+fn execute_join(inputs: &[&[u8]], output: &mut [u8], n_out: usize) -> bool {
+    if inputs.is_empty() {
+        return false;
+    }
+    let needed_bytes = n_out.saturating_mul(4);
+    if output.len() < needed_bytes {
+        return false;
+    }
+    let mut cursor = 0usize;
+    for &inp in inputs {
+        let avail = inp.len().min(needed_bytes.saturating_sub(cursor));
+        if avail == 0 {
+            break;
+        }
+        output[cursor..cursor + avail].copy_from_slice(&inp[..avail]);
+        cursor += avail;
+    }
+    if cursor < needed_bytes {
+        output[cursor..needed_bytes].fill(0);
+    }
+    true
+}
+
+fn execute_slice(
+    desc: &DmlOperatorDesc,
+    inputs: &[&[u8]],
+    output: &mut [u8],
+    n_out: usize,
+) -> bool {
+    if inputs.is_empty() {
+        return false;
+    }
+    let start_elems = desc.reduce_function as usize;
+    let start_bytes = start_elems.saturating_mul(4);
+    let len_bytes = n_out.saturating_mul(4);
+    if output.len() < len_bytes || start_bytes >= inputs[0].len() {
+        return false;
+    }
+    let avail = (inputs[0].len() - start_bytes).min(len_bytes);
+    output[..avail].copy_from_slice(&inputs[0][start_bytes..start_bytes + avail]);
+    if avail < len_bytes {
+        output[avail..len_bytes].fill(0);
+    }
+    true
+}
+
+fn execute_transpose(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> bool {
+    if inputs.is_empty() {
+        return false;
+    }
+    let dims = desc.input_descs[0].dimension_count.clamp(1, 4);
+    if dims >= 3 {
+        let n = desc.input_descs[0].sizes[0].max(1) as usize;
+        let c = desc.input_descs[0].sizes[1].max(1) as usize;
+        let h = desc.input_descs[0].sizes[2].max(1) as usize;
+        let w = desc.input_descs[0].sizes[3].max(1) as usize;
+        let x = read_f32_slice(inputs[0], n * c * h * w);
+        let mut out = vec![0.0f32; n * c * h * w];
+        for bi in 0..n {
+            for ci in 0..c {
+                let base = (bi * c + ci) * h * w;
+                for y in 0..h {
+                    for xi in 0..w {
+                        out[base + xi * h + y] = x[base + y * w + xi];
+                    }
+                }
+            }
+        }
+        write_f32_slice(&out, output)
+    } else {
+        let rows = desc.input_descs[0].sizes[0].max(1) as usize;
+        let cols = desc.input_descs[0].sizes[1].max(1) as usize;
+        let x = read_f32_slice(inputs[0], rows * cols);
+        let mut out = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                out[c * rows + r] = x[r * cols + c];
+            }
+        }
+        write_f32_slice(&out, output)
+    }
 }

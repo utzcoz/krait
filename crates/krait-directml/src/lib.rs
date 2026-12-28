@@ -4,9 +4,11 @@
 pub mod com;
 pub mod ops;
 pub mod types;
+pub mod vulkan_compute;
 pub mod winml;
 
 pub use com::*;
 pub use ops::*;
 pub use types::*;
+pub use vulkan_compute::*;
 pub use winml::*;
