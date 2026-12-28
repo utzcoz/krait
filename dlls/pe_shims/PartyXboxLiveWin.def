@@ -1,0 +1,17 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY PartyXboxLiveWin.dll
+EXPORTS
+    PartyXblCleanup
+    PartyXblCompleteGetTokenAndSignatureRequest
+    PartyXblCreateLocalChatUser
+    PartyXblCreateRemoteChatUser
+    PartyXblDestroyChatUser
+    PartyXblFinishProcessingStateChanges
+    PartyXblGetChatUsers
+    PartyXblGetEntityIdsFromXboxLiveUserIds
+    PartyXblGetErrorMessage
+    PartyXblInitialize
+    PartyXblLoginToPlayFab
+    PartyXblSetMemoryCallbacks
+    PartyXblSetThreadAffinityMask
+    PartyXblStartProcessingStateChanges

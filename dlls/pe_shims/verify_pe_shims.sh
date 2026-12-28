@@ -33,7 +33,20 @@ for spec in \
     "dbghelpx.dll:SymInitialize:SymFromAddr:SymLoadModuleEx:MiniDumpWriteDump:ImageNtHeader" \
     "dxcompiler_xs.dll:DxcCreateInstance:DxcCreateInstance2:DxcCreateInstanceX" \
     "dxc_xs.dll:DxcCreateInstance:DxcCreateInstance2:DxcCreateInstanceX" \
-    "d3d11_x.dll:D3D11XCreateDeviceX:D3D11XCreateDeviceXAndSwapChain:D3D11XCreateDmaEngineContext"; do
+    "d3d11_x.dll:D3D11XCreateDeviceX:D3D11XCreateDeviceXAndSwapChain:D3D11XCreateDmaEngineContext" \
+    "XCurl.dll:curl_global_init:curl_easy_init:curl_easy_perform:curl_multi_init:curl_version" \
+    "libHttpClient.GDK.dll:HCInitialize:HCCleanup:HCHttpCallCreate:HCHttpCallPerformAsync:HCWebSocketCreate" \
+    "Microsoft.Xbox.Services.GDK.C.Thunks.dll:XblInitialize:XblCleanupAsync:XblContextCreateHandle:XblGetErrorCondition" \
+    "Xal.dll:XalInitialize:XalCleanupAsync:XalGetVersion:XalUserGetGamertag" \
+    "PlayFabCore.dll:PFInitialize:PFUninitializeAsync:PFServiceConfigCreateHandle:PFEntityCloseHandle" \
+    "PlayFabServices.dll:PFServicesInitialize:PFProfilesGetProfileAsync:PFLeaderboardsGetLeaderboardAsync" \
+    "PlayFabGameSave.dll:PFGameSaveFilesInitialize:PFGameSaveFilesGetFolder:PFGameSaveFilesGetRemainingQuota" \
+    "PlayFabMultiplayerGDK.dll:PFMultiplayerInitialize:PFMultiplayerCreateAndJoinLobby:PFMultiplayerGetErrorMessage" \
+    "PartyWin.dll:PartyInitialize:PartyCleanup:PartyCreateLocalUser:PartyCreateNewNetwork" \
+    "PartyXboxLiveWin.dll:PartyXblInitialize:PartyXblCleanup:PartyXblLoginToPlayFab" \
+    "GameChat2.dll:GameChat2Initialize:GameChat2Cleanup:GameChat2AddLocalUser:GameChat2AddRemoteUser" \
+    "dstorage.dll:DStorageGetFactory:DStorageSetConfiguration:DStorageSetConfiguration1:DStorageCreateCompressionCodec" \
+    "dstoragecore.dll:DStorageGetFactory:DStorageSetConfiguration:DStorageSetConfiguration1:DStorageCreateCompressionCodec"; do
     IFS=':' read -r dll_name syms <<< "$spec"
     dll_path="${PE_DIR}/${dll_name}"
     if [[ ! -f "$dll_path" ]]; then
@@ -55,8 +68,23 @@ imports = {d["dll"].lower() for d in data["imports"]}
 assert imports <= {"kernel32.dll"}, f"{dll_name}: unexpected imports {imports}"
 
 exports = {e["name"] for e in data["exports"] if e["name"]}
-if dll_name == "xgameruntime.dll":
-    assert len(exports) >= 365, f"{dll_name}: expected >= 365 exports, got {len(exports)}"
+min_counts = {
+    "xgameruntime.dll": 365,
+    "XCurl.dll": 61,
+    "libHttpClient.GDK.dll": 112,
+    "Microsoft.Xbox.Services.GDK.C.Thunks.dll": 397,
+    "Xal.dll": 42,
+    "PlayFabCore.dll": 46,
+    "PlayFabServices.dll": 37,
+    "PlayFabGameSave.dll": 20,
+    "PlayFabMultiplayerGDK.dll": 49,
+    "PartyWin.dll": 43,
+    "PartyXboxLiveWin.dll": 14,
+    "GameChat2.dll": 22,
+}
+if dll_name in min_counts:
+    req_n = min_counts[dll_name]
+    assert len(exports) >= req_n, f"{dll_name}: expected >= {req_n} exports, got {len(exports)}"
 for sym in required:
     assert sym in exports, f"{dll_name}: missing export {sym} (got {sorted(exports)[:10]}...)"
 

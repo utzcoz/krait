@@ -161,6 +161,58 @@ krait_add_pe_shim(d3d11_x
     "${CMAKE_CURRENT_SOURCE_DIR}/d3d11_x.def"
     "${CMAKE_CURRENT_SOURCE_DIR}/console_os_pe.c"
 )
+krait_add_pe_shim(XCurl
+    "${CMAKE_CURRENT_SOURCE_DIR}/XCurl.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xcurl_http_pe.c"
+)
+krait_add_pe_shim(libHttpClient.GDK
+    "${CMAKE_CURRENT_SOURCE_DIR}/libHttpClient.GDK.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xcurl_http_pe.c"
+)
+krait_add_pe_shim(Microsoft.Xbox.Services.GDK.C.Thunks
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Xbox.Services.GDK.C.Thunks.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(Xal
+    "${CMAKE_CURRENT_SOURCE_DIR}/Xal.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(PlayFabCore
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabCore.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PlayFabServices
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabServices.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PlayFabGameSave
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabGameSave.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PlayFabMultiplayerGDK
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabMultiplayerGDK.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PartyWin
+    "${CMAKE_CURRENT_SOURCE_DIR}/PartyWin.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PartyXboxLiveWin
+    "${CMAKE_CURRENT_SOURCE_DIR}/PartyXboxLiveWin.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(GameChat2
+    "${CMAKE_CURRENT_SOURCE_DIR}/GameChat2.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(dstorage
+    "${CMAKE_CURRENT_SOURCE_DIR}/dstorage.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/dstorage_pe.c"
+)
+krait_add_pe_shim(dstoragecore
+    "${CMAKE_CURRENT_SOURCE_DIR}/dstoragecore.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/dstorage_pe.c"
+)
 
 add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/xgameruntime.dll"
@@ -191,6 +243,19 @@ add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/dxcompiler_xs.dll"
     "${PE_OUT_DIR}/dxc_xs.dll"
     "${PE_OUT_DIR}/d3d11_x.dll"
+    "${PE_OUT_DIR}/XCurl.dll"
+    "${PE_OUT_DIR}/libHttpClient.GDK.dll"
+    "${PE_OUT_DIR}/Microsoft.Xbox.Services.GDK.C.Thunks.dll"
+    "${PE_OUT_DIR}/Xal.dll"
+    "${PE_OUT_DIR}/PlayFabCore.dll"
+    "${PE_OUT_DIR}/PlayFabServices.dll"
+    "${PE_OUT_DIR}/PlayFabGameSave.dll"
+    "${PE_OUT_DIR}/PlayFabMultiplayerGDK.dll"
+    "${PE_OUT_DIR}/PartyWin.dll"
+    "${PE_OUT_DIR}/PartyXboxLiveWin.dll"
+    "${PE_OUT_DIR}/GameChat2.dll"
+    "${PE_OUT_DIR}/dstorage.dll"
+    "${PE_OUT_DIR}/dstoragecore.dll"
 )
 
 add_test(

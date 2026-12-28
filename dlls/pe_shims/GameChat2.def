@@ -1,0 +1,25 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY GameChat2.dll
+EXPORTS
+    GameChat2AddLocalUser
+    GameChat2AddRemoteUser
+    GameChat2Cleanup
+    GameChat2FinishProcessingDataFrames
+    GameChat2FinishProcessingStateChanges
+    GameChat2GetCommunicationRelationship
+    GameChat2GetMicrophoneMuted
+    GameChat2GetRemoteUserMuted
+    GameChat2GetUsers
+    GameChat2Initialize
+    GameChat2ProcessIncomingData
+    GameChat2RemoveUser
+    GameChat2SendChatText
+    GameChat2SetAudioEncodingBitrate
+    GameChat2SetCommunicationRelationship
+    GameChat2SetMemoryCallbacks
+    GameChat2SetMicrophoneMuted
+    GameChat2SetRemoteUserMuted
+    GameChat2SetSpeechToTextConversionPreference
+    GameChat2SetThreadProcessor
+    GameChat2StartProcessingDataFrames
+    GameChat2StartProcessingStateChanges

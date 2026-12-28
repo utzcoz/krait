@@ -1303,6 +1303,9 @@ pub const D3D12X_EXPORTS: &[&str] = &[
 pub const DSTORAGE_EXPORTS: &[&str] = &[
     "DStorageGetFactory",
     "DStorageReleaseFactory",
+    "DStorageSetConfiguration",
+    "DStorageSetConfiguration1",
+    "DStorageCreateCompressionCodec",
     "DStorageSetStagingBufferSize",
     "DStorageOpenFile",
     "DStorageCloseFile",
@@ -3668,8 +3671,8 @@ mod tests {
         assert_eq!(map["etwplus.dll"].len(), 14);
         assert_eq!(map["pixevt.dll"].len(), 20);
         assert_eq!(map["winpixeventruntime.dll"].len(), 20);
-        assert_eq!(map["dstorage.dll"].len(), 17);
-        assert_eq!(map["dstoragecore.dll"].len(), 17);
+        assert_eq!(map["dstorage.dll"].len(), 20);
+        assert_eq!(map["dstoragecore.dll"].len(), 20);
         assert_eq!(map["xaudio2_x.dll"].len(), 19);
         assert_eq!(map["xaudio2_9redist.dll"].len(), 19);
         assert_eq!(classify_dll("dstorage.dll", &empty), DllCategory::XboxGdk);

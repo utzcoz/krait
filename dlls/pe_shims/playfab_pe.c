@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include <stdint.h>
+
+extern void OutputDebugStringA(const char* msg);
+static uint64_t g_next_handle = 1u;
+
+int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
+    (void)hinst;
+    (void)reserved;
+    if (reason == 1u) {
+        OutputDebugStringA("[krait:playfab] loaded freestanding PE32+ shim\n");
+    }
+    return 1;
+}
+
+int32_t GameChat2AddLocalUser(void) {
+    return 0;
+}
+int32_t GameChat2AddRemoteUser(void) {
+    return 0;
+}
+int32_t GameChat2Cleanup(void) {
+    return 0;
+}
+int32_t GameChat2FinishProcessingDataFrames(void) {
+    return 0;
+}
+int32_t GameChat2FinishProcessingStateChanges(void) {
+    return 0;
+}
+int32_t GameChat2GetCommunicationRelationship(void) {
+    return 0;
+}
+int32_t GameChat2GetMicrophoneMuted(void) {
+    return 0;
+}
+int32_t GameChat2GetRemoteUserMuted(void) {
+    return 0;
+}
+int32_t GameChat2GetUsers(void) {
+    return 0;
+}
+int32_t GameChat2Initialize(const char* id, void** out) {
+    (void)id;
+    if (out) {
+        *out = (void*)(uintptr_t)(g_next_handle++);
+    }
+    return 0;
+}
+int32_t GameChat2ProcessIncomingData(void) {
+    return 0;
+}
+int32_t GameChat2RemoveUser(void) {
+    return 0;
+}
+int32_t GameChat2SendChatText(void) {
+    return 0;
+}
+int32_t GameChat2SetAudioEncodingBitrate(void) {
+    return 0;
+}
+int32_t GameChat2SetCommunicationRelationship(void) {
+    return 0;
+}
+int32_t GameChat2SetMemoryCallbacks(void) {
+    return 0;
+}
+int32_t GameChat2SetMicrophoneMuted(void) {
+    return 0;
+}
+int32_t GameChat2SetRemoteUserMuted(void) {
+    return 0;
+}
+int32_t GameChat2SetSpeechToTextConversionPreference(void) {
+    return 0;
+}
+int32_t GameChat2SetThreadProcessor(void) {
+    return 0;
+}
+int32_t GameChat2StartProcessingDataFrames(void) {
+    return 0;
+}
+int32_t GameChat2StartProcessingStateChanges(void) {
+    return 0;
+}
+int32_t PFAuthenticationLoginWithCustomIDAsync(void) {
+    return 0;
+}
+int32_t PFAuthenticationLoginWithCustomIDResult(void) {
+    return 0;
+}
+int32_t PFAuthenticationLoginWithXUserAsync(void) {
+    return 0;
+}
+int32_t PFAuthenticationLoginWithXUserResult(void) {
+    return 0;
+}
+int32_t PFAuthenticationReLoginWithXUserAsync(void) {
+    return 0;
+}
+int32_t PFAuthenticationReLoginWithXUserResult(void) {
+    return 0;
+}
+int32_t PFAuthenticationValidateEntityTokenAsync(void) {
+    return 0;
+}
+int32_t PFAuthenticationValidateEntityTokenResult(void) {
+    return 0;
+}
+int32_t PFCatalogSearchItemsAsync(void) {
+    return 0;
+}
+int32_t PFCatalogSearchItemsResult(void) {
+    return 0;
+}
+int32_t PFCatalogSearchItemsResultSize(void) {
+    return 0;
+}
+int32_t PFCloudScriptExecuteEntityCloudScriptAsync(void) {
+    return 0;
+}
+int32_t PFCloudScriptExecuteEntityCloudScriptResult(void) {
+    return 0;
+}
+int32_t PFCloudScriptExecuteEntityCloudScriptResultSize(void) {
+    return 0;
+}
+int32_t PFDataGetObjectsAsync(void) {
+    return 0;
+}
+int32_t PFDataGetObjectsResult(void) {
+    return 0;
+}
+int32_t PFDataGetObjectsResultSize(void) {
+    return 0;
+}
+int32_t PFDataSetObjectsAsync(void) {
+    return 0;
+}
+int32_t PFDataSetObjectsResult(void) {
+    return 0;
+}
+void PFEntityCloseHandle(void* h) {
+    (void)h;
+}
+int32_t PFEntityDuplicateHandle(void* h, void** out) {
+    if (out) {
+        *out = h;
+    }
+    return 0;
+}
+int32_t PFEntityGetAPIEndpoint(void) {
+    return 0;
+}
+int32_t PFEntityGetAPIEndpointSize(void) {
+    return 0;
+}
+int32_t PFEntityGetEntityKey(void) {
+    return 0;
+}
+int32_t PFEntityGetEntityKeySize(void) {
+    return 0;
+}
+int32_t PFEntityGetEntityTokenAsync(void) {
+    return 0;
+}
+int32_t PFEntityGetEntityTokenResult(void) {
+    return 0;
+}
+int32_t PFEntityGetEntityTokenResultSize(void) {
+    return 0;
+}
+int32_t PFEntityRegisterTokenExpiredEventHandler(void) {
+    return 0;
+}
+int32_t PFEntityRegisterTokenRefreshedEventHandler(void) {
+    return 0;
+}
+int32_t PFEntityUnregisterTokenExpiredEventHandler(void) {
+    return 0;
+}
+int32_t PFEntityUnregisterTokenRefreshedEventHandler(void) {
+    return 0;
+}
+void PFEventPipelineCloseHandle(void* h) {
+    (void)h;
+}
+int32_t PFEventPipelineCreateTelemetryPipelineHandleWithEntity(void) {
+    return 0;
+}
+int32_t PFEventPipelineEmitEvent(void) {
+    return 0;
+}
+int32_t PFFriendsClientGetFriendsListAsync(void) {
+    return 0;
+}
+int32_t PFFriendsClientGetFriendsListResult(void) {
+    return 0;
+}
+int32_t PFFriendsClientGetFriendsListResultSize(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesAddUserWithUiAsync(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesAddUserWithUiResult(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesGetFolder(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesGetFolderSize(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesGetRemainingQuota(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesInitialize(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesIsConnectedToCloud(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesResetCloudAsync(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesResetCloudResult(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesSetActiveDeviceChangedCallback(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesSetUiActiveDeviceContentionResponse(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesSetUiCallbacks(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesSetUiConflictResponse(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesSetUiOutOfStorageResponse(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesSetUiProgressResponse(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesSetUiSyncFailedResponse(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesUninitializeAsync(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesUninitializeResult(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesUploadWithUiAsync(void) {
+    return 0;
+}
+int32_t PFGameSaveFilesUploadWithUiResult(void) {
+    return 0;
+}
+int32_t PFInitialize(void) {
+    return 0;
+}
+int32_t PFInventoryGetInventoryItemsAsync(void) {
+    return 0;
+}
+int32_t PFInventoryGetInventoryItemsResult(void) {
+    return 0;
+}
+int32_t PFInventoryGetInventoryItemsResultSize(void) {
+    return 0;
+}
+int32_t PFLeaderboardsGetLeaderboardAsync(void) {
+    return 0;
+}
+int32_t PFLeaderboardsGetLeaderboardResult(void) {
+    return 0;
+}
+int32_t PFLeaderboardsGetLeaderboardResultSize(void) {
+    return 0;
+}
+int32_t PFLobbyAddMember(void) {
+    return 0;
+}
+int32_t PFLobbyArrangeJoinById(void) {
+    return 0;
+}
+int32_t PFLobbyForceRemoveMember(void) {
+    return 0;
+}
+int32_t PFLobbyGetAccessPolicy(void) {
+    return 0;
+}
+int32_t PFLobbyGetConnectionString(void) {
+    return 0;
+}
+int32_t PFLobbyGetLobbyId(void) {
+    return 0;
+}
+int32_t PFLobbyGetLobbyProperty(void) {
+    return 0;
+}
+int32_t PFLobbyGetLobbyPropertyKeys(void) {
+    return 0;
+}
+int32_t PFLobbyGetMaxMemberCount(void) {
+    return 0;
+}
+int32_t PFLobbyGetMemberConnectionStatus(void) {
+    return 0;
+}
+int32_t PFLobbyGetMemberProperty(void) {
+    return 0;
+}
+int32_t PFLobbyGetMemberPropertyKeys(void) {
+    return 0;
+}
+int32_t PFLobbyGetMembers(void) {
+    return 0;
+}
+int32_t PFLobbyGetMembershipLock(void) {
+    return 0;
+}
+int32_t PFLobbyGetOwner(void) {
+    return 0;
+}
+int32_t PFLobbyGetSearchProperty(void) {
+    return 0;
+}
+int32_t PFLobbyGetSearchPropertyKeys(void) {
+    return 0;
+}
+int32_t PFLobbyGetServer(void) {
+    return 0;
+}
+int32_t PFLobbyLeave(void) {
+    return 0;
+}
+int32_t PFLobbyLeaveAsServer(void) {
+    return 0;
+}
+int32_t PFLobbyPostUpdate(void) {
+    return 0;
+}
+int32_t PFLobbyPostUpdateAsServer(void) {
+    return 0;
+}
+int32_t PFLobbySendInvite(void) {
+    return 0;
+}
+int32_t PFLobbyServerDeleteLobby(void) {
+    return 0;
+}
+void PFLocalUserCloseHandle(void* h) {
+    (void)h;
+}
+int32_t PFLocalUserCreateHandleWithXboxUser(void) {
+    return 0;
+}
+int32_t PFLocalUserDuplicateHandle(void* h, void** out) {
+    if (out) {
+        *out = h;
+    }
+    return 0;
+}
+int32_t PFLocalUserGetEntityHandle(void) {
+    return 0;
+}
+int32_t PFLocalUserTryLoginAsync(void) {
+    return 0;
+}
+int32_t PFLocalUserTryLoginResult(void) {
+    return 0;
+}
+int32_t PFMatchmakingTicketCancel(void) {
+    return 0;
+}
+void PFMatchmakingTicketCloseHandle(void* h) {
+    (void)h;
+}
+int32_t PFMatchmakingTicketGetCustomContext(void) {
+    return 0;
+}
+int32_t PFMatchmakingTicketGetMatch(void) {
+    return 0;
+}
+int32_t PFMatchmakingTicketGetStatus(void) {
+    return 0;
+}
+int32_t PFMatchmakingTicketGetTicketId(void) {
+    return 0;
+}
+int32_t PFMatchmakingTicketSetCustomContext(void) {
+    return 0;
+}
+int32_t PFMemGetFunctions(void) {
+    return 0;
+}
+uint8_t PFMemIsUsingCustomMemoryFunctions(void) {
+    return 0u;
+}
+int32_t PFMemSetFunctions(void) {
+    return 0;
+}
+int32_t PFMultiplayerCreateAndClaimServerLobby(void) {
+    return 0;
+}
+int32_t PFMultiplayerCreateAndJoinLobby(void) {
+    return 0;
+}
+int32_t PFMultiplayerCreateMatchmakingTicket(void) {
+    return 0;
+}
+int32_t PFMultiplayerCreateServerBackfillTicket(void) {
+    return 0;
+}
+int32_t PFMultiplayerFindLobbies(void) {
+    return 0;
+}
+int32_t PFMultiplayerFinishProcessingLobbyStateChanges(void) {
+    return 0;
+}
+int32_t PFMultiplayerFinishProcessingMatchmakingStateChanges(void) {
+    return 0;
+}
+const char* PFMultiplayerGetErrorMessage(uint32_t err) {
+    (void)err;
+    return "ok";
+}
+int32_t PFMultiplayerInitialize(const char* id, void** out) {
+    (void)id;
+    if (out) {
+        *out = (void*)(uintptr_t)(g_next_handle++);
+    }
+    return 0;
+}
+int32_t PFMultiplayerJoinLobby(void) {
+    return 0;
+}
+int32_t PFMultiplayerJoinLobbyAsServer(void) {
+    return 0;
+}
+int32_t PFMultiplayerJoinMatchmakingTicketFromId(void) {
+    return 0;
+}
+int32_t PFMultiplayerSetEntityToken(void) {
+    return 0;
+}
+int32_t PFMultiplayerSetMemoryCallbacks(void) {
+    return 0;
+}
+int32_t PFMultiplayerSetThreadAffinityMask(void) {
+    return 0;
+}
+int32_t PFMultiplayerStartProcessingLobbyStateChanges(void) {
+    return 0;
+}
+int32_t PFMultiplayerStartProcessingMatchmakingStateChanges(void) {
+    return 0;
+}
+int32_t PFMultiplayerUninitialize(void) {
+    return 0;
+}
+int32_t PFPlayerDataManagementClientGetUserDataAsync(void) {
+    return 0;
+}
+int32_t PFPlayerDataManagementClientGetUserDataResult(void) {
+    return 0;
+}
+int32_t PFPlayerDataManagementClientGetUserDataResultSize(void) {
+    return 0;
+}
+int32_t PFPlayerDataManagementClientUpdateUserDataAsync(void) {
+    return 0;
+}
+int32_t PFPlayerDataManagementClientUpdateUserDataResult(void) {
+    return 0;
+}
+int32_t PFProfilesGetProfileAsync(void) {
+    return 0;
+}
+int32_t PFProfilesGetProfileResult(void) {
+    return 0;
+}
+int32_t PFProfilesGetProfileResultSize(void) {
+    return 0;
+}
+void PFServiceConfigCloseHandle(void* h) {
+    (void)h;
+}
+int32_t PFServiceConfigCreateHandle(void) {
+    return 0;
+}
+int32_t PFServiceConfigDuplicateHandle(void* h, void** out) {
+    if (out) {
+        *out = h;
+    }
+    return 0;
+}
+int32_t PFServiceConfigGetAPIEndpoint(void) {
+    return 0;
+}
+int32_t PFServiceConfigGetAPIEndpointSize(void) {
+    return 0;
+}
+int32_t PFServiceConfigGetTitleId(void) {
+    return 0;
+}
+int32_t PFServiceConfigGetTitleIdSize(void) {
+    return 0;
+}
+int32_t PFServicesInitialize(void) {
+    return 0;
+}
+int32_t PFServicesUninitializeAsync(void) {
+    return 0;
+}
+int32_t PFServicesUninitializeResult(void) {
+    return 0;
+}
+int32_t PFStatisticsGetStatisticsAsync(void) {
+    return 0;
+}
+int32_t PFStatisticsGetStatisticsResult(void) {
+    return 0;
+}
+int32_t PFStatisticsGetStatisticsResultSize(void) {
+    return 0;
+}
+int32_t PFTitleDataManagementClientGetTitleDataAsync(void) {
+    return 0;
+}
+int32_t PFTitleDataManagementClientGetTitleDataResult(void) {
+    return 0;
+}
+int32_t PFTitleDataManagementClientGetTitleDataResultSize(void) {
+    return 0;
+}
+int32_t PFTraceEnableTraceToFile(void) {
+    return 0;
+}
+int32_t PFTraceGetTraceLevel(void) {
+    return 0;
+}
+int32_t PFTraceSetTraceLevel(void) {
+    return 0;
+}
+int32_t PFUninitializeAsync(void) {
+    return 0;
+}
+int32_t PFUninitializeResult(void) {
+    return 0;
+}
+int32_t PartyCleanup(void) {
+    return 0;
+}
+int32_t PartyConnectToNetwork(void) {
+    return 0;
+}
+int32_t PartyCreateLocalUser(void) {
+    return 0;
+}
+int32_t PartyCreateLocalUserWithEntityType(void) {
+    return 0;
+}
+int32_t PartyCreateNewNetwork(void) {
+    return 0;
+}
+int32_t PartyDeserializeNetworkDescriptor(void) {
+    return 0;
+}
+int32_t PartyDestroyLocalUser(void) {
+    return 0;
+}
+int32_t PartyDeviceCreateChatControl(void) {
+    return 0;
+}
+int32_t PartyDeviceDestroyChatControl(void) {
+    return 0;
+}
+int32_t PartyEndpointCancelMessages(void) {
+    return 0;
+}
+int32_t PartyEndpointFlushLocalData(void) {
+    return 0;
+}
+int32_t PartyEndpointGetEntityId(void) {
+    return 0;
+}
+int32_t PartyEndpointGetLocalUser(void) {
+    return 0;
+}
+int32_t PartyEndpointGetUniqueIdentifier(void) {
+    return 0;
+}
+int32_t PartyEndpointSendMessage(void) {
+    return 0;
+}
+int32_t PartyFinishProcessingStateChanges(void) {
+    return 0;
+}
+int32_t PartyGetChatControls(void) {
+    return 0;
+}
+int32_t PartyGetErrorMessage(void) {
+    return 0;
+}
+int32_t PartyGetLocalDevice(void) {
+    return 0;
+}
+int32_t PartyGetLocalUsers(void) {
+    return 0;
+}
+int32_t PartyGetNetworks(void) {
+    return 0;
+}
+int32_t PartyGetOption(void) {
+    return 0;
+}
+int32_t PartyInitialize(const char* id, void** out) {
+    (void)id;
+    if (out) {
+        *out = (void*)(uintptr_t)(g_next_handle++);
+    }
+    return 0;
+}
+int32_t PartyLocalChatControlGetChatIndicator(void) {
+    return 0;
+}
+int32_t PartyLocalChatControlSendText(void) {
+    return 0;
+}
+int32_t PartyLocalChatControlSetAudioInputMuted(void) {
+    return 0;
+}
+int32_t PartyLocalChatControlSetAudioRenderVolume(void) {
+    return 0;
+}
+int32_t PartyLocalChatControlSetPermissions(void) {
+    return 0;
+}
+int32_t PartyLocalChatControlSetTextChatOptions(void) {
+    return 0;
+}
+int32_t PartyLocalChatControlSynthesizeTextToSpeech(void) {
+    return 0;
+}
+int32_t PartyNetworkAuthenticateLocalUser(void) {
+    return 0;
+}
+int32_t PartyNetworkConnectChatControl(void) {
+    return 0;
+}
+int32_t PartyNetworkCreateEndpoint(void) {
+    return 0;
+}
+int32_t PartyNetworkDestroyEndpoint(void) {
+    return 0;
+}
+int32_t PartyNetworkDisconnectChatControl(void) {
+    return 0;
+}
+int32_t PartyNetworkGetNetworkDescriptor(void) {
+    return 0;
+}
+int32_t PartyNetworkLeaveNetwork(void) {
+    return 0;
+}
+int32_t PartyNetworkRemoveLocalUser(void) {
+    return 0;
+}
+int32_t PartySerializeNetworkDescriptor(void) {
+    return 0;
+}
+int32_t PartySetMemoryCallbacks(void) {
+    return 0;
+}
+int32_t PartySetOption(void) {
+    return 0;
+}
+int32_t PartySetThreadAffinityMask(void) {
+    return 0;
+}
+int32_t PartyStartProcessingStateChanges(void) {
+    return 0;
+}
+int32_t PartyXblCleanup(void) {
+    return 0;
+}
+int32_t PartyXblCompleteGetTokenAndSignatureRequest(void) {
+    return 0;
+}
+int32_t PartyXblCreateLocalChatUser(void) {
+    return 0;
+}
+int32_t PartyXblCreateRemoteChatUser(void) {
+    return 0;
+}
+int32_t PartyXblDestroyChatUser(void) {
+    return 0;
+}
+int32_t PartyXblFinishProcessingStateChanges(void) {
+    return 0;
+}
+int32_t PartyXblGetChatUsers(void) {
+    return 0;
+}
+int32_t PartyXblGetEntityIdsFromXboxLiveUserIds(void) {
+    return 0;
+}
+int32_t PartyXblGetErrorMessage(void) {
+    return 0;
+}
+int32_t PartyXblInitialize(const char* id, void** out) {
+    (void)id;
+    if (out) {
+        *out = (void*)(uintptr_t)(g_next_handle++);
+    }
+    return 0;
+}
+int32_t PartyXblLoginToPlayFab(void) {
+    return 0;
+}
+int32_t PartyXblSetMemoryCallbacks(void) {
+    return 0;
+}
+int32_t PartyXblSetThreadAffinityMask(void) {
+    return 0;
+}
+int32_t PartyXblStartProcessingStateChanges(void) {
+    return 0;
+}
