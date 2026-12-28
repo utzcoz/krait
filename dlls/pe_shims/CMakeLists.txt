@@ -73,6 +73,46 @@ krait_add_pe_shim(GameInputRedist
     "${CMAKE_CURRENT_SOURCE_DIR}/GameInputRedist.def"
     "${CMAKE_CURRENT_SOURCE_DIR}/gameinput_pe.c"
 )
+krait_add_pe_shim(GamingServicesProxy
+    "${CMAKE_CURRENT_SOURCE_DIR}/GamingServicesProxy.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+)
+krait_add_pe_shim(GamingServices
+    "${CMAKE_CURRENT_SOURCE_DIR}/GamingServices.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+)
+krait_add_pe_shim(GamingServicesNet
+    "${CMAKE_CURRENT_SOURCE_DIR}/GamingServicesNet.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+)
+krait_add_pe_shim(GamingTcuiHelpers
+    "${CMAKE_CURRENT_SOURCE_DIR}/GamingTcuiHelpers.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+)
+krait_add_pe_shim(XStore
+    "${CMAKE_CURRENT_SOURCE_DIR}/XStore.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+)
+krait_add_pe_shim(XGamePlatform
+    "${CMAKE_CURRENT_SOURCE_DIR}/XGamePlatform.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+)
+krait_add_pe_shim(Windows.Gaming.XboxLive.Storage
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.Gaming.XboxLive.Storage.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+)
+krait_add_pe_shim(XboxLiveInProc
+    "${CMAKE_CURRENT_SOURCE_DIR}/XboxLiveInProc.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+)
+krait_add_pe_shim(EraAdapter
+    "${CMAKE_CURRENT_SOURCE_DIR}/EraAdapter.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+)
+krait_add_pe_shim(Microsoft.Gaming.XboxGameBar
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Gaming.XboxGameBar.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+)
 
 add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/xgameruntime.dll"
@@ -81,6 +121,16 @@ add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/WinPixEventRuntime.dll"
     "${PE_OUT_DIR}/GameInput.dll"
     "${PE_OUT_DIR}/GameInputRedist.dll"
+    "${PE_OUT_DIR}/GamingServicesProxy.dll"
+    "${PE_OUT_DIR}/GamingServices.dll"
+    "${PE_OUT_DIR}/GamingServicesNet.dll"
+    "${PE_OUT_DIR}/GamingTcuiHelpers.dll"
+    "${PE_OUT_DIR}/XStore.dll"
+    "${PE_OUT_DIR}/XGamePlatform.dll"
+    "${PE_OUT_DIR}/Windows.Gaming.XboxLive.Storage.dll"
+    "${PE_OUT_DIR}/XboxLiveInProc.dll"
+    "${PE_OUT_DIR}/EraAdapter.dll"
+    "${PE_OUT_DIR}/Microsoft.Gaming.XboxGameBar.dll"
 )
 
 add_test(

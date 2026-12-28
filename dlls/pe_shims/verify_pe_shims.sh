@@ -11,7 +11,17 @@ for spec in \
     "pixevt.dll:PIXBeginEvent:PIXEndEvent:PIXSetMarker:PIXBeginEventOnCommandList:PIXEndEventOnCommandList:PIXSetMarkerOnCommandList:PIXBeginEventOnCommandQueue:PIXEndEventOnCommandQueue:PIXSetMarkerOnCommandQueue:PIXReportCounter:PIXNotifyWakeFromFenceSignal:PIXGetThreadInfo:PIXEventsReplaceBlock:PIXGetCaptureState:PIXBeginCapture:PIXEndCapture:PIXLoadLatestWinPixGpuCapturerLibrary:PIXLoadLatestWinPixTimingCapturerLibrary:PIXSetTargetWindow:PIXGpuCaptureNextFrames" \
     "WinPixEventRuntime.dll:PIXBeginEvent:PIXEndEvent:PIXSetMarker:PIXBeginEventOnCommandList:PIXEndEventOnCommandList:PIXSetMarkerOnCommandList:PIXBeginEventOnCommandQueue:PIXEndEventOnCommandQueue:PIXSetMarkerOnCommandQueue:PIXReportCounter:PIXNotifyWakeFromFenceSignal:PIXGetThreadInfo:PIXEventsReplaceBlock:PIXGetCaptureState:PIXBeginCapture:PIXEndCapture:PIXLoadLatestWinPixGpuCapturerLibrary:PIXLoadLatestWinPixTimingCapturerLibrary:PIXSetTargetWindow:PIXGpuCaptureNextFrames" \
     "GameInput.dll:GameInputCreate:GameInputInitialize:GameInputCloseWaitHandle:GameInputDeviceCreateMapper" \
-    "GameInputRedist.dll:GameInputCreate:GameInputInitialize:GameInputCloseWaitHandle:GameInputDeviceCreateMapper"; do
+    "GameInputRedist.dll:GameInputCreate:GameInputInitialize:GameInputCloseWaitHandle:GameInputDeviceCreateMapper" \
+    "GamingServicesProxy.dll:GetGamingServicesProxy:GSProxyInitialize:GSProxyCheckLicense:GSProxyQueryEntitlement" \
+    "GamingServices.dll:GamingServicesInitialize:GamingServicesGetVersion:GamingServicesIsRunning" \
+    "GamingServicesNet.dll:GamingServicesNetInitialize:GamingServicesNetCreateSocket:GamingServicesNetCloseSocket" \
+    "GamingTcuiHelpers.dll:ShowGameInviteUI:ShowProfileCardUI:CheckGamingPrivilegeWithUI:CheckGamingPrivilegeSilently:ShowVirtualKeyboardUI" \
+    "XStore.dll:XStoreCreateContext:XStoreCloseContext:XStoreQueryGameLicenseAsync:XStoreIsLicenseValid" \
+    "XGamePlatform.dll:XGamePlatformInitialize:XGamePlatformGetDeviceType:XGamePlatformIsGamingServicesAvailable" \
+    "Windows.Gaming.XboxLive.Storage.dll:DllGetActivationFactory:XblStorageCreateProvider:XblStorageWriteBlob:XblStorageReadBlob" \
+    "XboxLiveInProc.dll:XblInProcInitialize:XblInProcGetDefaultUser:XblInProcGetGamertag:XblInProcUnlockAchievement" \
+    "EraAdapter.dll:EraAdapterInitialize:EraAdapterGetDeviceType:EraAdapterQueryLicense:EraAdapterGetMemoryBudget" \
+    "Microsoft.Gaming.XboxGameBar.dll:DllGetActivationFactory:XboxGameBarIsEnabled:XboxGameBarCreateWidget"; do
     IFS=':' read -r dll_name syms <<< "$spec"
     dll_path="${PE_DIR}/${dll_name}"
     if [[ ! -f "$dll_path" ]]; then

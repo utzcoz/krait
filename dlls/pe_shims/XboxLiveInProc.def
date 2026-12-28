@@ -1,0 +1,15 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY XboxLiveInProc.dll
+EXPORTS
+    XblInProcInitialize
+    XblInProcCleanup
+    XblInProcGetDefaultUser
+    XblInProcSignInSilently
+    XblInProcSignInWithUi
+    XblInProcGetGamertag
+    XblInProcGetXboxUserId
+    XblInProcGetTokenAndSignature
+    XblInProcUnlockAchievement
+    XblInProcGetAchievementProgress
+    XblInProcWriteStat
+    XblInProcGetStat

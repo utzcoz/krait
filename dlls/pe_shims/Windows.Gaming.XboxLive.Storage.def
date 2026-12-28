@@ -1,0 +1,12 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY Windows.Gaming.XboxLive.Storage.dll
+EXPORTS
+    DllGetActivationFactory
+    DllCanUnloadNow
+    XblStorageCreateProvider
+    XblStorageCloseProvider
+    XblStorageGetContainer
+    XblStorageWriteBlob
+    XblStorageReadBlob
+    XblStorageDeleteBlob
+    XblStorageGetRemainingQuota

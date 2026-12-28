@@ -119,6 +119,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "krait-gamingservices"
+version = "0.1.0"
+dependencies = [
+ "krait-abi",
+ "krait-xgameruntime",
+]
+
+[[package]]
 name = "krait-inspect"
 version = "0.1.0"
 

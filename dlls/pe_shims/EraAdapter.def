@@ -1,0 +1,16 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY EraAdapter.dll
+EXPORTS
+    EraAdapterInitialize
+    EraAdapterUninitialize
+    EraAdapterGetDeviceType
+    EraAdapterGetTitleId
+    EraAdapterGetSandboxId
+    EraAdapterGetLocalUser
+    EraAdapterGetUserGamertag
+    EraAdapterGetUserXuid
+    EraAdapterQueryLicense
+    EraAdapterMountSaveStorage
+    EraAdapterGetSavePath
+    EraAdapterGetConsoleRegion
+    EraAdapterGetMemoryBudget

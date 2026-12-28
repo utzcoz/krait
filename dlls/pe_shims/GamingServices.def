@@ -1,0 +1,13 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY GamingServices.dll
+EXPORTS
+    DllGetClassObject
+    DllGetActivationFactory
+    DllCanUnloadNow
+    GamingServicesInitialize
+    GamingServicesUninitialize
+    GamingServicesGetVersion
+    GamingServicesGetServiceStatus
+    GamingServicesIsRunning
+    GamingServicesGetSandboxId
+    GamingServicesGetDeviceId

@@ -1,0 +1,16 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY XGamePlatform.dll
+EXPORTS
+    XGamePlatformInitialize
+    XGamePlatformUninitialize
+    XGamePlatformGetDeviceType
+    XGamePlatformGetDeviceId
+    XGamePlatformGetSandboxId
+    XGamePlatformGetTitleId
+    XGamePlatformGetSystemVersion
+    XGamePlatformIsGamingServicesAvailable
+    XGamePlatformGetPowerState
+    XGamePlatformRegisterSuspendHandler
+    XGamePlatformUnregisterSuspendHandler
+    XGamePlatformRegisterConstrainedHandler
+    XGamePlatformUnregisterConstrainedHandler

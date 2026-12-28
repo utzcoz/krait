@@ -1,0 +1,13 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY XStore.dll
+EXPORTS
+    XStoreCreateContext
+    XStoreCloseContext
+    XStoreCloseContextHandle
+    XStoreQueryGameLicenseAsync
+    XStoreQueryGameLicenseResult
+    XStoreIsLicenseValid
+    XStoreCloseLicenseHandle
+    XStoreQueryAddOnLicensesAsync
+    XStoreQueryAddOnLicensesResultCount
+    XStoreQueryAddOnLicensesResult

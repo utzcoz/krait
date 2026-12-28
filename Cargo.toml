@@ -12,6 +12,7 @@ members = [
     "crates/krait-xsapi",
     "crates/krait-xal",
     "crates/krait-playfab",
+    "crates/krait-gamingservices",
     "crates/krait-xg",
     "crates/krait-d3d12",
     "tools/krait-inspect",

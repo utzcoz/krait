@@ -1,0 +1,16 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY Microsoft.Gaming.XboxGameBar.dll
+EXPORTS
+    DllGetActivationFactory
+    DllCanUnloadNow
+    XboxGameBarIsEnabled
+    XboxGameBarGetVersion
+    XboxGameBarIsVisible
+    XboxGameBarSetVisible
+    XboxGameBarRequestForeground
+    XboxGameBarCenterWindow
+    XboxGameBarPinWidget
+    XboxGameBarUnpinWidget
+    XboxGameBarGetDisplayMode
+    XboxGameBarCreateWidget
+    XboxGameBarDestroyWidget
