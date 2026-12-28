@@ -49,6 +49,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Rust workspace
 cargo build --workspace
 cargo test --workspace
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  cargo test --workspace
 
 # CMake + CTest (host Vulkan and headless Mesa lavapipe)
 cmake -B build -G Ninja \
@@ -56,7 +59,9 @@ cmake -B build -G Ninja \
   -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
 cmake --build build
 ctest --test-dir build --output-on-failure
-VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ctest --test-dir build --output-on-failure
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  ctest --test-dir build --output-on-failure
 
 # Clean-room & comment hygiene check
 bash scripts/check_hygiene.sh
@@ -66,9 +71,9 @@ bash scripts/check_hygiene.sh
 
 - `assets/` — Project icon assets (`krait-icon.png`, `krait-icon.svg`).
 - `include/` — Shared versioned C/C++ ABI headers (`krait_unix_abi.h`, `krait_pe_abi.h`).
-- `tools/krait-inspect/` — Pure-Rust PE32/PE32+ analyzer, `MicrosoftGame.config` parser, import matrix diffing, and C++20 tracing stub generator.
-- `tests/pe_subsystem/` — Synthetic `IMAGE_SUBSYSTEM_XBOX` (`14`) PE32+ verification harness.
-- `launcher/`, `wine-patches/`, `vkd3d-patches/`, `dlls/`, `shaders/`, `runtime/` — Compatibility runtime components (see [docs/README.md](./docs/README.md)).
+- `crates/` — Pure-Rust compatibility crates (`krait-abi`, `krait-xmem`, `krait-telemetry`, `krait-kernelx`, `krait-xgameruntime`, `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi`, `krait-xal`, `krait-playfab`, `krait-gamingservices`, `krait-directml`, `krait-console-os`, `krait-cloud`, `krait-xg`, `krait-d3d12`).
+- `tools/krait-inspect/` — Pure-Rust PE32/PE32+ analyzer, `MicrosoftGame.config` parser, recursive export auditor, import matrix diffing, and C++20 tracing stub generator.
+- `launcher/`, `wine-patches/`, `vkd3d-patches/`, `xodus-patches/`, `third_party/xodus/`, `dlls/`, `shaders/`, `runtime/` — Compatibility runtime components (see [docs/README.md](./docs/README.md)).
 
 ## CI Parity Policy (Mandatory)
 
@@ -97,7 +102,7 @@ bash scripts/check_hygiene.sh
 
 ## Commit Discipline
 
-- Commit one clean, self-contained unit of work per completed phase.
+- Commit one clean, self-contained unit of work per logical change.
 - Write clear Conventional Commits (`type(scope): concise imperative summary`, no trailing period), followed by a blank line and a concise, informative body summarizing what changed, key technical decisions, and verification.
 - Enforce a **110-character maximum line length** on every line of every commit message (subject and body), validated automatically by `.githooks/commit-msg` via `bash scripts/check_hygiene.sh --commit-msg <file>`.
 - Enable repository hooks (`git config core.hooksPath .githooks`) so `pre-commit` and `commit-msg` automatically run hygiene, formatting, Clippy, Rust tests, CMake/CTest, and commit-message checks on every commit.

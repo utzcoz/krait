@@ -22,7 +22,9 @@ Krait is licensed under **GPL-3.0-only** ([LICENSE](./LICENSE)), with upstreamab
 | [FAudio](https://github.com/FNA-XNA/FAudio) | zlib | `XAudio2` / `X3DAudio` / `XAPO` implementation |
 | [FFmpeg (`libavcodec`)](https://ffmpeg.org/) | LGPL-2.1-or-later | `XMA2` (`AV_CODEC_ID_XMA2`) audio decoding |
 | [Opus (`libopus`)](https://opus-codec.org/) | BSD-3-Clause | Opus audio stream decoding |
-| [zlib](https://zlib.net/) / [zlib-ng](https://github.com/zlib-ng/zlib-ng) | zlib | RFC 1950 Zlib decompression |
+| [zlib](https://zlib.net/) | zlib | RFC 1950 Zlib and raw RFC 1951 GDeflate tile decompression |
+| [ash](https://github.com/ash-rs/ash) | MIT OR Apache-2.0 | Rust Vulkan 1.3 bindings (`krait-d3d12`, `krait-xg`, `krait-directml`) |
+| [rustls](https://github.com/rustls/rustls) / [ring](https://github.com/briansmith/ring) | Apache-2.0 OR ISC OR MIT | TLS/HTTPS client transport for cloud save sync and Xbox Live REST APIs (`krait-cloud`) |
 | [SDL3](https://github.com/libsdl-org/SDL) | zlib | Gamepad, impulse-trigger, keyboard, and mouse input abstraction |
 
 ## Explicitly Excluded Projects (Do Not Copy Code)

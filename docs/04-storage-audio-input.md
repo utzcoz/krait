@@ -1,12 +1,11 @@
-# 04 — Velocity I/O (`dstorage_xs`), Audio (`XMA2`/`Opus`) & Input (`GameInput`)
+# 04 — Velocity I/O (`dstorage_xs`), Audio (`xaudio2_x` / Spatial / `acp`) & Input (`GameInput`)
 
 > **Back to:** [Design Index](./README.md)
-> **Modules:** `dlls/dstorage_xs/`, `dlls/xaudio2_x/`, `dlls/gameinput_x/`
-> **Target Phases:** Phase 2 (`GameInput` baseline), Phase 5 (`dstorage_xs` + BCPack + `XMA2`/`Opus`)
+> **Modules:** `dlls/dstorage_xs/`, `dlls/xaudio2_x/`, `dlls/gameinput_x/`, `crates/krait-gameinput/`, `crates/krait-console-os/`
 
 ---
 
-## 1. Velocity I/O (`dstorage_xs.dll`)
+## 1. Velocity I/O (`dlls/dstorage_xs/`, `dlls/pe_shims/dstorage_pe.c`)
 
 ### 1.1 Pipeline Overview
 
@@ -17,9 +16,10 @@ flowchart LR
     IoUring["Linux io_uring Worker Ring (O_DIRECT or Buffered Fallback)"]
     Router{"Compression Format"}
     Raw["NONE: Direct Staging Copy"]
-    Zlib["ZLIB (RFC 1950): zlib-ng Thread Pool"]
-    BCPack["BCPACK: Vulkan 1.3 Async Compute (bcpack-gpu-sdk)"]
-    Detile["addrlib GFX10.3 Detile Compute Pass"]
+    Zlib["ZLIB (RFC 1950): zlib"]
+    GDeflate["GDEFLATE (0x04, 0xFB): Parallel 64 KiB Tiles"]
+    BCPack["BCPACK: Vulkan 1.3 Async Compute"]
+    Detile["GFX10.3 Detile Compute Pass"]
     Dest["Destination VkBuffer / VkImage + Fence Signal"]
 
     Game --> Sched
@@ -27,79 +27,56 @@ flowchart LR
     IoUring --> Router
     Router --> Raw
     Router --> Zlib
+    Router --> GDeflate
     Router --> BCPack
     Raw --> Dest
     Zlib --> Dest
+    GDeflate --> Dest
     BCPack --> Detile
     Detile --> Dest
 ```
 
-### 1.2 COM Interface Surface
-- **`IDStorageFactoryX`:** Opens files (`IDStorageFileX`), constructs queues (`IDStorageQueueX`), configures staging buffer size, and reports error records.
-- **`IDStorageQueueX`:** Supports `EnqueueRequest`, `EnqueueSignal` (D3D12 fence completion), `EnqueueStatus` (`IDStorageStatusArrayX`), `Submit`, and `CancelRequestsWithTag`.
-- **Priority Scheduler:** Services queues in strict weighted priority order (`REALTIME` > `HIGH` > `NORMAL` > `LOW` > `SCRATCH`) with an aging quantum to prevent low-priority asset starvation and a configurable in-flight memory backpressure cap (`KRAIT_DSTORAGE_MAX_INFLIGHT_MB`, default 256 MiB).
+### 1.2 Queue, Configuration & Codec API
+- **Factory & Queues:** `DStorageGetFactory`, `DStorageOpenFile`, `DStorageCreateQueue`, `DStorageCreateStatusArray`, `DStorageEnqueueRequest`, `DStorageEnqueueStatus`, `DStorageEnqueueSignal`, `DStorageCancelRequestsWithTag`, `DStorageSubmit`, and `DStorageRetrieveErrorRecord`.
+- **Configuration & Compression Codec API:** `DStorageSetConfiguration`, `DStorageSetConfiguration1`, `DStorageCreateCompressionCodec`, `DStorageReleaseCodec`, `DStorageCodecCompressBufferBound`, `DStorageCodecCompressBuffer`, and `DStorageCodecDecompressBuffer`.
+- **Priority Scheduler:** Services queues in weighted priority order with anti-starvation aging and a configurable in-flight cap (`KRAIT_DSTORAGE_MAX_INFLIGHT_MB`, default `256` MiB).
 
-### 1.3 Linux `io_uring` Backend (via `__wine_unix_call`)
-- Opens guest paths mapped from `G:\` onto the underlying Linux file descriptor inside `dstorage_xs.so`.
-- Submits asynchronous `IORING_OP_READ` requests using registered fixed staging buffers (zero-copy ring submission).
-- **`O_DIRECT` negotiation:** Attempts `O_DIRECT` only when offset, length, and destination pointer satisfy filesystem alignment (typically 4 KiB) **and** the underlying filesystem supports it; **seamlessly falls back to buffered reads** when running over `fuse-overlayfs` or filesystems returning `EINVAL`.
+### 1.3 Linux `io_uring` Backend & UMA Safety
+- Negotiates `O_DIRECT` when alignment and filesystem support allow, falling back cleanly to buffered reads/`pread` over `fuse-overlayfs` or unsupported filesystems.
+- Calls `MarkCpuRangeWritableBeforeKernelIo(dest_va, dest_size)` prior to kernel writes targeting CPU-visible `MEM_GRAPHICS` regions, preventing `SIGBUS` under `UFFD_USER_MODE_ONLY`.
 
-### 1.4 Compression & GPU Decompression Router
+### 1.4 Compression Router
 
-| Compression Format | Execution Path | Library / Source |
+| Format | Execution Path | Implementation |
 | :--- | :--- | :--- |
-| **`NONE`** | Direct DMA copy into target `VkBuffer`/`VkImage` or host UMA buffer | Builtin |
-| **`ZLIB` (RFC 1950)** | Multi-threaded CPU worker pool feeding output buffer / Vulkan staging upload | **`zlib-ng`** (zlib license) |
-| **`BCPACK`** | Async **Vulkan 1.3 compute queue** decoding multi-mode rANS entropy streams into **BC1, BC3, BC4, BC5, BC6H, BC7** blocks, chained with **`addrlib` GFX10.3 detiling** directly into destination texture memory | Adapted from **`POMXARK/bcpack-gpu-sdk`** (MIT OR Apache-2.0) |
-
-### 1.5 Interaction with UMA Fallback Tracker
-Whenever a `dstorage_xs` request targets a CPU-visible `MEM_GRAPHICS` destination buffer, `dstorage_xs.so` **must** invoke:
-```c
-UmaRegionRegistry_MarkCpuRangeWritableBeforeKernelIo(dest_va, dest_size);
-```
-before submitting the `io_uring` read. This guarantees `UFFD_USER_MODE_ONLY` never triggers `SIGBUS` on kernel writes and keeps Tier 2 dirty-page bitmaps coherent.
+| **`NONE`** | Direct copy into CPU or GPU destination buffer | Builtin |
+| **`ZLIB` (RFC 1950)** | Multi-threaded inflation | System `zlib` |
+| **`GDEFLATE`** (`KRAIT_DSTORAGE_COMPRESSION_GDEFLATE = 3`) | Clean-room multi-tile container (`{0x04, 0xFB}` magic, 64 KiB tiles, raw RFC 1951 inflate/deflate via `zlib -MAX_WBITS`, parallel tile decode capped at 4 threads) wired into both CPU and GPU queue execution | `dlls/dstorage_xs/src/dstorage_xs.cpp` |
+| **`BCPACK`** | Vulkan 1.3 compute shader decoding multi-stream 12-bit rANS entropy streams into **BC1, BC3, BC4, BC5, BC6H, BC7**, chained with GFX10.3 detiling | `dlls/dstorage_xs/` |
 
 ---
 
-## 2. Audio Pipeline (`dlls/xaudio2_x/`)
+## 2. Audio Pipeline (`dlls/xaudio2_x/`, `crates/krait-console-os/src/acp.rs`)
 
-### 2.1 Base Engine (`FAudio`)
-- Routes `XAudio2` (`xaudio2_8.dll`, `xaudio2_9.dll`), `X3DAudio`, and `XAPO` effects directly to Proton's mature **`FAudio`** (zlib license) backed by Linux **PipeWire** / PulseAudio.
-- Provides spatial downmixing, submix routing, mastering limiter, and low-latency callback timing out of the box.
+### 2.1 `XAudio2`, `XMA2` & `Opus`
+- Mastering, submix, and source voice mixing with `X3DAudio` spatial calculation and volume metering (`XAudio2GetLastVolumeMeterRms`).
+- **`XMA2` (`0x0166`):** Decoded via FFmpeg `libavcodec` (`AV_CODEC_ID_XMA2`) into float32 PCM.
+- **Xbox `Opus` (`0x704F`):** Decoded via `libopus` into float32 PCM.
+- Preserves sample-accurate **`PlayBegin`, `PlayLength`, `LoopBegin`, `LoopLength`, and `LoopCount`** windowing.
 
-### 2.2 `XMA2` Interception (`FFmpeg` / `libavcodec`)
-Xbox titles use proprietary **`XMA2`** compressed audio blocks (`WAVE_FORMAT_XMA2 = 0x0166`) that standard `FAudio` does not decode natively.
-- Intercept `IXAudio2::CreateSourceVoice` and inspect `pSourceFormat->wFormatTag`.
-- If `wFormatTag == 0x0166`:
-  1. Instantiate a per-voice **`libavcodec`** decoder (`AV_CODEC_ID_XMA2`) initialized from the extended `XMA2WAVEFORMATEX` header (sample rate, channel count, block size, stream count).
-  2. Create the underlying `FAudio` source voice configured for **32-bit IEEE float PCM** at matching sample rate and channel count.
-  3. On `SubmitSourceBuffer`, decode compressed XMA2 packets lazily on an audio worker ring and feed decoded float32 PCM chunks into `FAudio`.
-  4. Preserve exact sample-accurate **`PlayBegin`, `PlayLength`, `LoopBegin`, `LoopLength`, and `LoopCount`** boundaries by trimming decoded PCM frame offsets at stream start and loop points.
+### 2.2 `7.1.4` Bed Downmix & 3D Spatial Audio Engine
+- **`DownmixFrameToStereo`:** Supports stereo, `5.1`, `7.1`, and 12-channel **`7.1.4`** (`KRAIT_AUDIO_OBJECT_TYPE_MASK_7_1_4 = 0x00001FFEu`) beds downmixed cleanly to stereo.
+- **Spatial Audio Client / Stream / Object Engine (18 `KraitSpatialAudio*` C exports; 37 total `xaudio2_x` exports):**
+  - Up to **128** concurrent dynamic 3D objects (`KraitSpatialAudioGetMaxDynamicObjectCount`).
+  - Distance attenuation, equal-power ILD panning, fractional ITD delay line (up to 32 samples), elevation shelving, and end-of-stream (`EOS`) auto-release.
 
-### 2.3 Hardware `Opus` (XAPU / SHAPE) Interception (`libopus`)
-Series X\|S offloads **Opus** decoding to the dedicated audio co-processor (XAPU).
-- Intercept Xbox Opus voice creation / XAPU decode APIs.
-- Decode frames using **`libopus`** (BSD-3-Clause) on a dedicated real-time-priority worker thread pool feeding float32 PCM directly into `FAudio`.
-- Track CPU usage via `KRAIT_LOG=audio=debug` to catch malformed packet framing early.
-
-### 2.4 Spatial Audio
-- Microsoft Spatial Sound / Dolby Atmos object-bed requests map gracefully to multichannel (`5.1`/`7.1`) or stereo HRTF downmix via `FAudio` + PipeWire so titles never fail initialization when proprietary Atmos licenses are absent.
+### 2.3 Console Audio Co-Processor (`acp.dll`)
+`crates/krait-console-os/src/acp.rs` implements the `AcpHal*` API surface covering SHAPE context allocation, XMA/Opus packet submission, sample-rate conversion (`AcpHalProcessSrc`), EQ/mixer graph routing (`AcpHalConnectNodes`, `AcpHalMixBuffers`), queue/interrupt waits, and memory usage queries.
 
 ---
 
-## 3. Input Pipeline (`dlls/gameinput_x/`)
+## 3. Input Pipeline (`crates/krait-gameinput/`, `dlls/gameinput_x/`)
 
-Xbox Series X\|S titles use Microsoft's unified **`GameInput`** API rather than legacy XInput.
-
-- **Implementation Strategy:** Build `dlls/gameinput_x/` over Proton's evolving `gameinput.dll` base paired directly with **SDL3** (`SDL_Gamepad`, `hidraw` backend).
-- **COM Interfaces Implemented:**
-  - `IGameInput` (`GameInputCreate`, `GetCurrentReading`, `RegisterDeviceCallback`, `RegisterReadingCallback`)
-  - `IGameInputDevice` (device info, vendor/product IDs, battery status, haptic/rumble caps)
-  - `IGameInputReading` (gamepad, keyboard, and mouse snapshots with monotonic timestamps matching QPC)
-  - `IGameInputDispatcher` (event-loop dispatch for async callbacks)
-- **Xbox Series Controller Feature Parity:**
-  - Full analog sticks with configurable deadzones, D-pad, ABXY, bumpers, View, Menu, **Share button**.
-  - Dual main rumble motors (`SDL_RumbleGamepad`).
-  - **Independent left & right impulse triggers** (`SDL_RumbleGamepadTriggers`).
-  - Dynamic hot-plug connect/disconnect callbacks.
-  - Seamless compatibility with **Steam Input** and **Gamescope** virtual Xbox controllers on Steam Deck.
+- **Full GameInput v0–v3 COM ABI:** Implements `IGameInput`, `IGameInputDevice`, `IGameInputReading`, `IGameInputDispatcher`, and `IGameInputMapper`, plus **16 legacy C exports**.
+- **PE32+ Overrides:** Cross-compiled freestanding `GameInput.dll` and `GameInputRedist.dll` shims in `dlls/pe_shims/`.
+- **Controller Feature Parity:** Analog sticks with deadzones, D-pad, ABXY, bumpers, View/Menu/Share, dual rumble motors, impulse triggers, keyboard/mouse snapshots, and hot-plug device callbacks compatible with Steam Input and Gamescope.

@@ -1,94 +1,91 @@
-# 05 — Synthetic Test Suite, Headless CI, Diagnostics & Title Bring-Up
+# 05 — Testing, Headless CI, Diagnostics & Title Bring-Up
 
 > **Back to:** [Design Index](./README.md)
-> **Modules:** `tests/`, CI workflows, diagnostics hooks in `launcher/` and `dlls/`
-> **Target Phases:** Phases 0–6 (continuous verification)
+> **Modules:** `tests/`, `.github/workflows/ci.yml`, `.githooks/`, `scripts/`
 
 ---
 
-## 1. Clean-Room Synthetic Test Suite (`tests/`)
+## 1. Automated Test Suites
 
-Because retail `.xvc` console titles cannot be redistributed or tested in public CI, **every subsystem must have a self-contained, clean-room test executable or unit suite** compiled directly from source in this repository.
+### 1.1 Rust Workspace (`194` Tests Across 19 Workspace Crates)
+Executed on both host Vulkan and headless Mesa `lavapipe` (`VK_ICD_FILENAMES` + `VK_DRIVER_FILES`):
+- Core ABI, memory & topology: `krait-abi`, `krait-xmem`, `krait-kernelx`, `krait-telemetry`
+- GDK, input, networking & live: `krait-xgameruntime` (incl. PLM state machine & deferrals), `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi` (incl. RealTimeActivity callbacks, event injection, and loopback WebSocket handshake), `krait-xal`
+- PlayFab, platform & cloud: `krait-playfab` (incl. Party & GameChat2 loopback message/frame delivery), `krait-gamingservices`, `krait-cloud` (Xbox Connected Storage, local dir, WebDAV, Achievements v2, spool, notifications)
+- Graphics, ML & console OS: `krait-xg`, `krait-d3d12`, `krait-directml` (26 ops + Vulkan 1.3 compute parity on host & `lavapipe`), `krait-console-os` (incl. expanded `d3d11_x`, `acp`, `combase_x`, `ws2_32_x`, `toolhelpx`, `dbghelpx`, `dxcompiler_xs`)
+- Tooling & launcher: `krait-inspect` (incl. `<ExtendedAttribute Name="Scid" ... />`), `krait-run` (incl. `checkpoint` CLI and recursive bundled-DLL preservation)
 
-| Test Suite | Toolchain | What It Validates | Exit Gate |
-| :--- | :--- | :--- | :--- |
-| **`tests/pe_subsystem/`** | `x86_64-w64-mingw32-g++` / `clang` with `-Wl,--subsystem,14` | Wine `ntdll` loads `IMAGE_SUBSYSTEM_XBOX (14)`, resolves GameCore API-sets, `kernelx` `XMemVirtualAlloc`/`Protect`, Zen 2 affinity mapping, `XSystemGetDeviceType`, and CoW OverlayFS write isolation | Process exits `0`; source dir hash unchanged |
-| **`tests/d3d12x_smoke/`** | `mingw-w64` + DXIL shaders (`libdxcompiler.so`) | `D3D12XboxCreateDevice`, `xg_xs` swizzled texture layout & detiling (`SW_64KB_S/R_X`), `CreatePlacedResourceX` aliasing, `WriteBufferImmediate`, `PresentX` frame pacing | Readback framebuffer matches golden SHA-256; **0 Vulkan validation errors** |
-| **`tests/shader_corpus/`** | Native Linux C++20 + `spirv-val` + headless Vulkan | Synthetic GFX10.3 microcode blobs (SOP/VOP/VOP3P, EXEC-mask branching/loops, SMEM/VMEM, MIMG, DS/LDS, Wave32 & Wave64) compiled via HLSL and Direct SPIR-V | 100% pass `spirv-val --target-env vulkan1.3`; golden SSBO/image hashes match |
-| **`tests/dstorage_bench/`** | Native Linux + `mingw-w64` PE driver | `io_uring` async reads (`O_DIRECT` + buffered OverlayFS fallback), priority queue ordering, `zlib-ng` decompression, Vulkan BCPack compute output (BC1/BC3/BC4/BC5/BC6H/BC7) | Bit-exact match vs reference textures; UMA `PreKernelIo` hook verified under `UFFD_USER_MODE_ONLY` |
-| **`tests/audio_xma2_opus/`** | Native Linux C++20 + `FAudio` null driver | `WAVE_FORMAT_XMA2` (`0x0166`) and `Opus` packet decoding, sample-accurate `PlayBegin`/`LoopBegin`/`LoopLength` transitions | RMS/SNR delta within tolerance; exact loop sample counts |
+### 1.2 CMake / CTest Suite (`13` Tests)
+
+Cross-compiled with system LLVM (`clang`, `llvm-dlltool`, `lld-link`) and executed on both host Vulkan and Mesa `lavapipe`:
+
+| CTest Target | Coverage |
+| :--- | :--- |
+| `pe_shims_verify` | Verifies all **63** freestanding PE32+ AMD64 shims import only `kernel32.dll` and expose required exports & minimum counts |
+| `pe_subsystem_verify` | Validates synthetic `IMAGE_SUBSYSTEM_XBOX (14)` PE32+ header & metadata |
+| `pe_subsystem_execute` | Executes synthetic `SUBSYSTEM_XBOX` PE32+ binary via `krait-host` |
+| `pe_loader_unit_test` | Host PE32+ loader unit tests (imports, ordinals, API-sets, crash diagnostics) |
+| `kernelx_unit_test` | `kernelx`, `xmem`, `etwplus`, and `pixevt` breadcrumb tests |
+| `gdk_unit_test` / `gdk_pe_execute` | `xgameruntime` unit tests and PE32+ execution check |
+| `d3d12x_unit_test` / `d3d12x_pe_execute` | `d3d12_xs`, `xg_xs`, UMA registry, and PE32+ execution checks |
+| `shader_corpus_test` | GFX10.3 microcode decoding, direct SPIR-V 1.6 / HLSL translation, `spirv-val`, and cache tests |
+| `dstorage_unit_test` / `dstorage_pe_execute` | `io_uring`, `zlib`, multi-tile **GDeflate** roundtrip/error/queue tests, BCPack Vulkan compute, and PE32+ execution |
+| `audio_unit_test` | `XAudio2`, `XMA2`, `Opus`, `7.1.4` downmix, and 3D Spatial Audio binaural panning/ITD/EOS tests |
 
 ---
 
-## 2. Headless CI Matrix
+## 2. CI Parity & Git Hooks
 
-| CI Lane | Environment | Checks Executed |
-| :--- | :--- | :--- |
-| **Linux Host Build & Tools** | Ubuntu runner (CPU-only) | `cargo test` (`krait-run`, `krait-inspect`), CMake/Ninja build, license header check, clean-room path lint |
-| **Headless Runtime (Software Vulkan)** | Ubuntu + patched Wine + Mesa **`lavapipe`** + **`VK_LAYER_KHRONOS_validation`** + **`spirv-val`** | `pe_subsystem`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus` |
-| **GPU Matrix *(self-hosted / nightly)*** | **AMD RADV**, **NVIDIA**, **Intel ANV** | Full shader corpus + `d3d12x_smoke` + Tier 1 (`VK_EXT_external_memory_host`/ReBAR) & Tier 2 (`mprotect`/`UFFD_USER_MODE_ONLY`) UMA modes |
+`.github/workflows/ci.yml` and `.githooks/` (`git config core.hooksPath .githooks`) enforce the same gates on every commit and push, using the pinned toolchain in `rust-toolchain.toml`:
+
+| Gate | Command / Check |
+| :--- | :--- |
+| **Clean-room, privacy & comment hygiene** | `bash scripts/check_hygiene.sh` (and `--commit-msg <file>` enforcing Conventional Commits and 110-char line max) |
+| **Formatting parity** | `bash scripts/check_format.sh` (`rustfmt` + `clang-format 18` compatible C/C++ formatting) |
+| **Linting** | `cargo clippy --workspace --all-targets -- -D warnings` |
+| **Rust workspace (`lavapipe`)** | `VK_ICD_FILENAMES="$LVP_ICD" VK_DRIVER_FILES="$LVP_ICD" cargo test --workspace` |
+| **CMake + CTest (`lavapipe`)** | `cmake --build build` + `VK_ICD_FILENAMES="$LVP_ICD" VK_DRIVER_FILES="$LVP_ICD" ctest --test-dir build --output-on-failure` |
+
+When local compiler or formatter versions differ from Ubuntu CI (`ubuntu-latest`), verify inside a clean `ubuntu:24.04` Docker container mirroring `.github/workflows/ci.yml` before pushing.
 
 ---
 
 ## 3. Diagnostics & Profiling Toolkit
 
-### 3.1 Structured Logging (`KRAIT_LOG`)
-```bash
-KRAIT_LOG=loader=info,kernelx=debug,d3d12xs=trace,uma=warn,shader=debug krait-run /path/to/game
-```
-Available channels: `loader`, `kernelx`, `uma`, `d3d12xs`, `xg`, `shader`, `dstorage`, `gdk`, `audio`, `input`.
-Set `KRAIT_LOG_FORMAT=json` for machine-parseable output written to `~/.local/share/krait/logs/<TitleId>/<timestamp>.log`.
-
-### 3.2 Automatic Missing-Import & Stub-Call Summary
-On process exit (or crash), the runtime emits `unimplemented_imports.json` alongside the session log:
-- Every missing DLL/export/ordinal encountered at load time.
-- Every invoked stub function, call count, and first caller RIP offset.
-
-### 3.3 Crash Handler
-- Intercepts unhandled Linux `SIGSEGV`/`SIGBUS` (outside valid Tier 2 UMA write-fault pages) and Wine VEH exceptions.
-- Emits register state, resolved PE/Unix mixed backtrace, offending virtual address (with `UmaRegionRegistry` lookup annotation), and the **last executed `d3d12_xs` command list breadcrumb / PIX event stack**.
-
-### 3.4 Graphics & Performance Profiling
-- **`KRAIT_PIX_LABELS=1`:** Forwards `pixevt.dll` markers into `VK_EXT_debug_utils` labels for **RenderDoc** and **AMD Radeon GPU Profiler (RGP)**.
-- **Per-frame Counters** (printed periodically with `KRAIT_STATS=1` and exportable to **MangoHud**):
-  - FPS & frame time (p50 / p99)
-  - Shader cache hit rate & HLSL / Direct SPIR-V compile stall count/ms
-  - UMA Tier 2 dirty-page upload & GPU→CPU readback MB/s
-  - `dstorage_xs` queue depth, `io_uring` & BCPack compute throughput MB/s
+- **Structured Logging (`KRAIT_LOG`):** Channels `loader`, `kernelx`, `uma`, `d3d12xs`, `xg`, `shader`, `dstorage`, `gdk`, `audio`, `input`. Set `KRAIT_LOG_FORMAT=json` or `KRAIT_LOG_FILE=/path/to/session.log`.
+- **Missing-Import Report:** Emits `unimplemented_imports.json` on exit/crash with missing DLLs/exports/ordinals and stub call counts.
+- **Crash Handler:** Chained `SIGSEGV`/`SIGBUS` handler reporting faulting RIP/VA, `UmaRegionRegistry` annotations, and active PIX event breadcrumbs.
+- **Graphics Markers & Counters:** `KRAIT_PIX_LABELS=1` forwards `pixevt` markers to `VK_EXT_debug_utils`; `KRAIT_STATS=1` / `KRAIT_STATS_FILE=...` reports frame time, shader cache hit rate, UMA bandwidth, and storage throughput.
 
 ---
 
-## 4. Title Bring-Up Runbook
+## 4. Title Bring-Up & Live Rendering Verification Runbook
 
-Standard triage workflow when testing a user-supplied unpacked GameCore title:
-
-1. **Static Inspection**
+1. **Recursive Audit**
    ```bash
-   krait-inspect /path/to/unpacked-title --emit-stubs /tmp/stubs
+   ./target/debug/krait-run audit /path/to/unpacked-title --market US
    ```
-   Review `MicrosoftGame.config` target family, subsystem value (`14`), and list of missing imports/ordinals.
+   Inspect `MicrosoftGame.config`, subsystem, imported DLLs, bundled plugin DLLs, and override readiness.
 
-2. **First Offline Boot**
+2. **Proton Launch with Logging & Cloud Sync**
    ```bash
-   KRAIT_LOG=loader=info,kernelx=debug,d3d12xs=info krait-run --offline /path/to/unpacked-title
+   ./target/debug/krait-run /path/to/unpacked-title \
+     --runtime=proton --proton-log --cloud-sync --cloud-remote /path/to/remote --offline
    ```
-   Confirm `ntdll` accepts the binary, `kernelx` completes CRT initialization, and CoW OverlayFS isolates writes.
+   Nested bundled plugin DLLs (e.g., `*_Data/Plugins/x86_64/*.dll`) are preserved automatically by default; pass `--override-bundled` only when testing explicit replacement. Use `krait-run checkpoint` to snapshot/restore saves, achievements, and profiles between runs.
 
-3. **Triage First Fatal Error (One Layer at a Time)**
-   - **Crash before `main()`:** Check `loader` log for missing DLLs/API-sets or TLS/PEB assumptions.
-   - **Hang during init:** Check `gdk` log for unimplemented `XUser`/`XStore`/`XTaskQueue` async callbacks.
-   - **Graphics device/PSO failure:** Enable `VK_LAYER_KHRONOS_validation`, check `d3d12xs` for missing `QueryInterface` GUIDs or `CreatePlacedResourceX` alignment issues.
-   - **Corrupted/missing rendering:** Run `krait-run bake /path/to/unpacked-title`, inspect failed shader hashes in `shader` log, and capture a single frame in **RenderDoc** with `KRAIT_PIX_LABELS=1`.
-   - **Loading stall / silent audio:** Check `dstorage` (BCPack / `O_DIRECT` fallback) and `audio` (`XMA2` `0x0166` / `Opus` decode logs).
+3. **Live Visual Verification**
+   - Confirm the process stays alive past graphics, swapchain, and audio init with zero unhandled exceptions or missing GDK/Win32 exports.
+   - Capture the live game window to a temporary path outside the repository (e.g., `import -window <wid> /tmp/shot.png` on X11/XWayland or `spectacle` on Wayland) and visually inspect it to confirm real, non-blank, uncorrupted UI and frames.
+   - Remove temporary screenshots, test data directories, and verify zero leftover `$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*` RAM overlays after exit.
 
-4. **Record Compatibility Status**
-   Log every tested title using the standardized compatibility rubric:
+4. **Compatibility Rubric**
 
 | Status | Definition |
 | :--- | :--- |
 | **`Nothing`** | Crashes or hangs before creating a graphics device or presenting a frame |
-| **`Boots`** | Creates D3D12.X device and calls `PresentX` (blank/corrupted frames allowed) |
+| **`Boots`** | Creates graphics device and presents frames (blank/corrupted allowed) |
 | **`Intro`** | Renders publisher/engine logos or opening cutscene |
 | **`Menu`** | Reaches interactive main menu with working input |
 | **`In-Game`** | Loads playable level/world with significant graphical, audio, or stability issues |
-| **`Playable`** | Completable / stable gameplay with acceptable frame pacing and working saves/audio/input |
+| **`Playable`** | Stable gameplay with acceptable frame pacing and working saves/audio/input |

@@ -1,8 +1,7 @@
-# 02 — Graphics Subsystem (`d3d12_xs`), UMA Memory Manager & Texture Tiling (`xg_xs`)
+# 02 — Graphics (`d3d12_xs`), UMA Manager, Texture Tiling (`xg_xs`), DirectML & D3D11.X
 
 > **Back to:** [Design Index](./README.md)
-> **Modules:** `dlls/d3d12_xs/`, `dlls/xg_xs/`
-> **Target Phase:** Phase 3 (with Direct SPIR-V shader injection hook added in Phase 6)
+> **Modules:** `crates/krait-d3d12/`, `crates/krait-xg/`, `crates/krait-directml/`, `crates/krait-console-os/`, `dlls/d3d12_xs/`, `dlls/xg_xs/`
 
 ---
 
@@ -10,66 +9,57 @@
 
 ```mermaid
 flowchart TD
-    Game["Game Engine (D3D12.X / XG_XS Calls)"]
-    D3D12XS["d3d12_xs.dll (Pure COM Proxy Layer)"]
-    XGXS["xg_xs.dll (Mesa addrlib GFX10.3)"]
-    UMA["UMA Memory Manager (backed by UmaRegionRegistry)"]
+    Game["Game Engine (D3D12.X / D3D11.X / XG / DirectML)"]
+    D3D12XS["d3d12_xs (Pure COM Proxy Layer)"]
+    D3D11X["d3d11_x (krait-console-os)"]
+    XGXS["xg_xs (GFX10.3 Tiling & Detiler)"]
+    DML["krait-directml (Vulkan 1.3 Compute + CPU Fallback)"]
+    UMA["Two-Tier UMA Memory Manager (UmaRegionRegistry)"]
 
     Game --> D3D12XS
+    Game --> D3D11X
     Game --> XGXS
+    Game --> DML
 
     D3D12XS -->|"CreatePlacedResourceX(GPU VA)"| UMA
-    D3D12XS -->|"DXIL / Translated PSOs"| VKD3D["vkd3d-proton-xs (D3D12 to Vulkan 1.3)"]
+    D3D12XS -->|"DXIL / Direct SPIR-V PSOs"| VKD3D["vkd3d-proton-xs (D3D12 to Vulkan 1.3)"]
     D3D12XS -->|"PresentX / FrameEvents"| Swap["Managed DXGI / Vulkan Swapchain"]
 
     UMA -->|"Tier 1: APU / ReBAR"| Fast["VK_EXT_external_memory_host / Coherent Pool"]
     UMA -->|"Tier 2: Non-ReBAR dGPU"| Fallback["Shadow VkBuffer + mprotect/SIGSEGV or UFFD_WP"]
 
-    XGXS -->|"Small (<256 KiB)"| CpuDetile["CPU LUT Detile (ox ^ oy)"]
-    XGXS -->|"Large / Streamed"| GpuDetile["Async Vulkan Compute Detile"]
+    XGXS -->|"Small (<256 KiB)"| CpuDetile["CPU LUT Detile"]
+    XGXS -->|"Large / Streamed"| GpuDetile["Vulkan 1.3 Compute Detiler"]
 
     Fast --> Vulkan["Vulkan 1.3 Driver (RADV / NVIDIA / ANV / lavapipe)"]
     Fallback --> Vulkan
     VKD3D --> Vulkan
     Swap --> Vulkan
     GpuDetile --> Vulkan
+    DML --> Vulkan
 ```
 
 ---
 
-## 2. Pure COM Proxy Architecture (`d3d12_xs.dll`)
+## 2. Pure COM Proxy Architecture (`crates/krait-d3d12/`, `dlls/d3d12_xs/`)
 
-Rather than patching vtable entries inside upstream `vkd3d-proton` (which is fragile across releases and complicates debugging), `d3d12_xs.dll` implements **pure COM wrapper classes** that aggregate/wrap real `vkd3d-proton` objects:
+`d3d12_xs` wraps underlying D3D12/Vulkan objects behind pure COM proxy classes rather than patching upstream `vkd3d-proton` vtables:
 
 | Proxy Class | Wraps | Xbox-Specific Responsibilities |
 | :--- | :--- | :--- |
-| `D3D12DeviceXProxy` | `ID3D12Device*` (`vkd3d-proton`) | `CreatePlacedResourceX`, `D3D12ConfigureVirtualMemoryX`, Series X\|S caps, `QueryInterface` GUID routing |
+| `D3D12DeviceXProxy` | `ID3D12Device*` | `CreatePlacedResourceX`, `D3D12XConfigureVirtualMemory`, Series X\|S caps, `QueryInterface` GUID routing |
 | `D3D12CommandQueueXProxy` | `ID3D12CommandQueue` | `PresentX`, `RegisterFrameEventsX`, `WaitFrameEventX`, `ExecuteCommandLists` UMA flush barrier |
-| `D3D12GraphicsCommandListXProxy` | `ID3D12GraphicsCommandList*` | `WriteBufferImmediate`, inline root/resource bindings, `KickOff`, `InsertWaitUntilIdle`, `FlushCpuCache`, `Suspend`/`Resume` |
-| `D3D12ResourceXProxy` | `ID3D12Resource*` | Stores guest UMA VA, `XG` swizzle metadata, aliasing range reference, shadow-buffer link |
-| `D3D12FenceXProxy` | `ID3D12Fence1` | Triggers GPU→CPU readback sync notifications upon fence signal completion |
+| `D3D12GraphicsCommandListXProxy` | `ID3D12GraphicsCommandList*` | `WriteBufferImmediate`, root constants/buffer views, `KickOff`, `InsertWaitUntilIdle`, `FlushCpuCache`, `Suspend`/`Resume` |
+| `D3D12ResourceXProxy` | `ID3D12Resource*` | Guest UMA VA, `XG` swizzle metadata, aliasing range tracking, shadow-buffer link |
+| `D3D12FenceXProxy` | `ID3D12Fence1` | GPU→CPU readback sync notifications on fence completion |
 
-**`QueryInterface` discipline:** Unknown `IID_ID3D12*X` GUIDs are logged with their exact GUID string via `KRAIT_LOG=d3d12xs=warn` and return `E_NOINTERFACE` cleanly rather than crashing or returning an unaligned interface pointer.
-
-### 2.1 `D3D12XboxCreateDevice`
-1. Selects target physical device (default primary Vulkan 1.3 discrete/APU GPU, overridable via `KRAIT_GPU_INDEX=<N>`).
-2. Creates underlying `vkd3d-proton` `ID3D12Device` requesting **`D3D_FEATURE_LEVEL_12_2`** (gracefully downgrading capabilities when running on `lavapipe` in CI).
-3. Advertises Series X\|S D3D12 Ultimate capabilities matched to actual Vulkan driver features:
-   - Resource Binding Tier 3 + **SM 6.6 dynamic resources** (`VK_EXT_descriptor_buffer` / descriptor indexing).
-   - **Mesh Shaders** (`VK_EXT_mesh_shader`), **VRS Tier 2** (`VK_KHR_fragment_shading_rate`), **Sampler Feedback**, and **DXR 1.1** (`VK_KHR_ray_tracing_pipeline` / `VK_KHR_ray_query`).
-4. Queries host GPU capabilities to pick **Tier 1 (Zero-Copy Fast Path)** vs **Tier 2 (Shadow Dirty-Page Fallback)** in the UMA Memory Manager.
+Unknown `QueryInterface` GUIDs are logged via `KRAIT_LOG=d3d12xs=warn` and return `E_NOINTERFACE` cleanly. `D3D12XGetRuntimeStats` exposes runtime counters (frame presents, UMA uploads, shader hits).
 
 ---
 
-## 3. `CreatePlacedResourceX` & UMA Memory Manager
+## 3. `CreatePlacedResourceX` & Two-Tier UMA Memory Manager
 
-On Xbox Series X\|S, CPU and GPU share a single physical GDDR6 pool. Console titles routinely:
-- Allocate raw virtual memory via `XMemVirtualAlloc` (flags `MEM_GRAPHICS`, `PAGE_GPU_COHERENT`, etc.).
-- Pass the raw **`D3D12_GPU_VIRTUAL_ADDRESS`** directly into `CreatePlacedResourceX` **without** creating an `ID3D12Heap`.
-- Create **multiple aliased resources** overlapping the exact same virtual address range.
-- Write vertices, constants, or texture data from the CPU straight into that address and expect the GPU to observe it immediately.
-
-### 3.1 UMA Page Coherency State Machine
+Xbox Series X|S titles allocate raw virtual memory via `XMemVirtualAlloc` and pass the GPU virtual address directly into `CreatePlacedResourceX`, often aliasing multiple resources over the same range.
 
 ```mermaid
 stateDiagram-v2
@@ -86,75 +76,44 @@ stateDiagram-v2
     GpuDirty --> CpuDirty: "Wait idle then CPU write"
 ```
 
-### 3.2 Tier 1 — Fast Path (AMD APUs & ReBAR-Enabled GPUs)
-Used when **either**:
-- Unified APU memory (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` covers required budget, e.g., Steam Deck, Ryzen AI), **or**
-- Discrete GPU with **Resizable BAR** + **`VK_EXT_external_memory_host`** (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`).
-
-Implementation:
-- Backing memory is imported/mapped 1:1 with the `XMemVirtualAlloc` address range (aligned to `minImportedHostPointerAlignment`, typically 4 KiB).
-- Stable `VkDeviceAddress` (`VK_KHR_buffer_device_address`) allows aliased buffers to reuse the exact same underlying `VkBuffer` + byte offset.
-- Zero staging copies are required for buffers; only lightweight Vulkan memory barriers are emitted at command-list boundaries for non-coherent pools.
-
-### 3.3 Tier 2 — Fallback Path (Non-ReBAR Discrete GPUs)
-When the full `MEM_GRAPHICS` working set cannot be exposed directly in `HOST_VISIBLE | DEVICE_LOCAL` VRAM:
-- Each registered `UmaRegion` gets a **shadow `VkBuffer`** in device-local VRAM paired with a **per-page dirty bitmap** (4 KiB or 64 KiB granularity).
-- **Default Tracker (`mprotect` + Chained `SIGSEGV`):**
-  1. Write-protect clean pages with `mprotect(PROT_READ)`.
-  2. Install a chained `SIGSEGV` signal handler cooperating cleanly with Wine `ntdll`'s VEH/SEH dispatch.
-  3. On fault inside a registered `UmaRegion`: set the page bit in `dirty_bitmap`, unprotect the page (or coalesced cluster) to `PROT_READ | PROT_WRITE`, and resume.
-  4. Require **zero elevated privileges** and survive arbitrary syscalls safely when combined with our I/O hooks.
-- **Optional Fast Tracker (`UFFD_USER_MODE_ONLY`):**
-
-> [!WARNING]
-> **Critical Linux Kernel Caveat (`vm.unprivileged_userfaultfd = 0`):**
-> On Ubuntu and most modern Linux distributions, unprivileged `userfaultfd()` requires **`UFFD_USER_MODE_ONLY`** (Linux 5.11+) paired with `UFFDIO_REGISTER_MODE_WP` / `UFFDIO_WRITEPROTECT`.
-> **Trap:** If a **kernel-mode write** (e.g., `read()`, `io_uring`, or Wine `ReadFile`) touches a page write-protected under `UFFD_USER_MODE_ONLY`, the kernel **does NOT emit a UFFD notification** — it immediately delivers **`SIGBUS`** to the process.
-> **Required Safeguard:** Enable `KRAIT_UMA_TRACKER=uffd` only when all file/I/O paths (`dstorage_xs`, hooked `NtReadFile`) call `UmaRegionRegistry::MarkCpuRangeWritableBeforeKernelIo(va, size)` **before** issuing the kernel write.
-
-- **Synchronization Boundaries (Both Trackers):**
-  - **Upload (CPU → GPU):** On `ExecuteCommandLists`, `FlushCpuCache`, or `KickOff`, coalesce contiguous dirty pages into intervals and submit batched staging-buffer `vkCmdCopyBuffer` commands prior to game draw/dispatch commands; re-protect pages only after copy capture.
-  - **Readback (GPU → CPU):** Track resources bound as UAV / `COPY_DEST` / render target with CPU-read hints; copy back into host VA on `ID3D12Fence` completion or `InsertWaitUntilIdle`.
+- **Tier 1 (Zero-Copy Fast Path):** Used when unified APU memory or discrete ReBAR + `VK_EXT_external_memory_host` is available. Forced via `KRAIT_UMA_MODE=tier1`.
+- **Tier 2 (Shadow Dirty-Page Fallback):** Pairs each `UmaRegion` with a device-local shadow `VkBuffer` and a page-granularity dirty bitmap.
+  - **Default tracker (`KRAIT_UMA_TRACKER=mprotect`):** Write-protects clean pages with `mprotect(PROT_READ)` and chains a `SIGSEGV` handler with Wine's VEH/SEH dispatch.
+  - **Optional tracker (`KRAIT_UMA_TRACKER=uffd`):** Uses `UFFD_USER_MODE_ONLY` (Linux 5.11+). Because kernel writes to write-protected pages under `UFFD_USER_MODE_ONLY` emit `SIGBUS` instead of a UFFD fault, every kernel I/O path (`dstorage_xs`, hooked `NtReadFile`) calls `MarkCpuRangeWritableBeforeKernelIo(va, size)` before issuing the read.
 
 ---
 
 ## 4. `PresentX` Presentation Pipeline
 
-Console titles do not create a Win32 `HWND` or `IDXGISwapChain`; they submit backbuffers directly to the display compositor using `PresentX`.
-
-- **Hidden Managed Window:** `d3d12_xs.dll` creates (or binds to the launcher-provided) borderless Win32 window backed by Wine Wayland/X11 + `vkd3d-proton` DXGI/Vulkan swapchain.
-- **API Mapping:**
-  - `PresentX(UINT planeCount, const D3D12XBOX_PRESENT_PLANE_PARAMETERS* planes, ...)`: blits/presents the game's primary color plane (and optional overlay plane composited via lightweight shader pass) to the swapchain.
-  - `RegisterFrameEventsX` / `WaitFrameEventX`: implements frame-origin, VSync, and presentation-complete timing using high-resolution host monotonic timers + Vulkan `VK_KHR_present_wait` (when available).
-- **Display Features:**
-  - **VRR / Tear Control:** Maps swap interval `0` → `IMMEDIATE`/`MAILBOX`, interval `1` → `FIFO`/`FIFO_RELAXED`.
-  - **HDR10:** Propagates PQ / ST.2084 / BT.2020 mastering metadata via `VK_EXT_hdr_metadata` (Gamescope & HDR Wayland compositors).
-  - **Latency:** Integrates seamlessly with Gamescope frame pacing and `MangoHud`.
+`PresentX` drives a managed swapchain without requiring console titles to construct a desktop `IDXGISwapChain`:
+- Supports swap intervals mapping to `IMMEDIATE`/`MAILBOX` (VRR/tear) and `FIFO`/`FIFO_RELAXED` (VSync).
+- Propagates HDR10 mastering metadata (`PQ` / `ST.2084` / `BT.2020`) via `VK_EXT_hdr_metadata`.
+- Paces `D3D12XWaitFrameEvent` waits when `KRAIT_FRAME_PACING=1`.
 
 ---
 
-## 5. Console Command List Extensions (`ID3D12GraphicsCommandListX`)
+## 5. GFX10.3 Texture Tiling (`crates/krait-xg/`, `dlls/xg_xs/`)
 
-Key methods translated in `D3D12GraphicsCommandListXProxy`:
-- **`WriteBufferImmediate`:** Emits `vkCmdFillBuffer` / small inline update (or `VK_EXT_buffer_device_address` GPU write via tiny helper compute/copy) preserving pipeline-stage ordering.
-- **Inline Root / Descriptor Bindings:** Shadow-tracks root constants and CBV/SRV/UAV addresses so HLSL / Direct SPIR-V shaders can inspect exact root-signature ABI state.
-- **`KickOff` / `InsertWaitUntilIdle`:** Flush pending command list segments and insert conservative full-pipeline barriers while maintaining correctness during early bring-up; tighten barrier scope in Phase 6 using resource-usage profiling.
-- **`FlushCpuCache`:** Triggers immediate UMA dirty-range upload batching in Tier 2 fallback mode.
-- **`Suspend` / `Resume`:** Safe no-op logging stubs (GameOS Quick Resume is out of scope on desktop Linux).
+Implements clean-room `LINEAR`, `4KB`/`64KB` `S`/`D`/`R`, and `_T`/`_X` pipe-XOR swizzle layout calculation for Series X and Series S across **18 formats** (`R8`–`R32G32B32A32`, `D32`/`D24S8`, `R10G10B10A2`, `R11G11B10`, and `BC1`–`BC7`):
+- 1D/2D/3D layout computers (`XGCreateTexture{1,2,3}DComputer`, `XGComputeTexture{1,2,3}DLayout`, `XGSuggestSwizzleMode`).
+- Metadata sizing (`XGComputeCmaskSize`, `XGComputeHtileSize`, `XGComputeFmaskSize`).
+- Linear ↔ tiled conversion via CPU lookup tables for small textures and a `spirv-val`-verified **Vulkan 1.3 compute detiler** for large or streamed textures (also chained after `dstorage_xs` BCPack decompression).
 
 ---
 
-## 6. `xg_xs.dll` over Mesa `amd/addrlib` (MIT)
+## 6. DirectML Vulkan 1.3 Compute & WinML (`crates/krait-directml/`)
 
-Console textures reside in GPU-tiled **GFX10.3 (RDNA2)** layouts that cannot be sampled linearly on desktop GPUs without swizzle translation.
+- Implements `IDMLDevice`, `IDMLDevice1`, `IDMLOperator`, `IDMLCompiledOperator`, `IDMLOperatorInitializer`, `IDMLBindingTable`, `IDMLCommandRecorder`, and the WinML runtime (`MLCreateOperatorRegistry`, `LearningModel*`, `TensorFloat*`).
+- **Vulkan 1.3 Compute Backend (`src/vulkan_compute.rs`):** Uses `ash` 0.38 with an embedded, `spirv-val`-verified SPIR-V 1.3 compute shader (`local_size_x = 64`, push constants, `std430` storage buffers) respecting `KRAIT_GPU_INDEX`. Executes `FLOAT32` `ReLU`, `LeakyReLU`, `Add`, `Mul`, and `Clip` on the GPU (host Vulkan or Mesa `lavapipe`), falling back seamlessly to CPU when unavailable or ineligible.
+- Exports `DMLGetLastDispatchBackend()` (`0` = none, `1` = CPU, `2` = Vulkan compute) for telemetry and parity testing.
+- Supports **26 operators** including elementwise ops, activations (`ReLU`, `LeakyReLU`, `Sigmoid`, `Tanh`, `Clip`, `Softmax`, `GELU`), `GEMM`, `Convolution`, `MaxPooling`, `AveragePooling`, `BatchNormalization`, `LayerNormalization`, `Reduce`, `Cast`, `Resample`, `Join`, `Slice`, and `Transpose`.
 
-- **Vendored Library:** Pin MIT-licensed **Mesa `src/amd/addrlib`** (specifically GFX10/GFX10.3 swizzle pattern tables matching Series X **Anaconda** and Series S **Lockhart** RB+ configurations).
-- **Swizzle Mode Mapping (`XG_SWIZZLE_MODE` → `AddrSwizzleMode`):**
-  - `SW_LINEAR` (pass-through)
-  - `SW_4KB_S`, `SW_4KB_S_X`
-  - `SW_64KB_S`, `SW_64KB_D`, `SW_64KB_R_X`, `SW_64KB_S_X`, `SW_64KB_D_X` (and `_T` / pipe-XOR variants)
-- **Layout Computation APIs:** `XGCreateTextureComputer`, `XGSuggestSwizzleMode`, and mip/slice pitch/alignment queries computed directly via `AddrLib::ComputeSurfaceInfo` using the GF(2) XOR coordinate equations (`ox[x] ^ oy[y]`).
-- **Linear ↔ Tiled Conversion Policy:**
-  - **Small textures (< 256 KiB):** CPU conversion using precomputed `addrlib` lookup tables.
-  - **Large / streamed textures (≥ 256 KiB & BC1–BC7 mip chains):** Async **Vulkan 1.3 compute shader** performing parallel detiling directly on the GPU (shared with `dstorage_xs` BCPack output).
-- **Console Metadata Surfaces (DCC / HTILE / CMASK):** Xbox hardware compression metadata blocks are **not** portable across GPU vendors. For CPU-uploaded textures with DCC/CMASK hints, allocate standard Vulkan images (`OPTIMAL` tiling) and let the host GPU driver manage its own lossless compression transparently.
+---
+
+## 7. Xbox One D3D11.X (`crates/krait-console-os/src/d3d11_x.rs`)
+
+Provides COM vtables for `ID3D11DeviceX`, `ID3D11DeviceContextX`, `IDXGISwapChainX`, resources, shaders, and command lists:
+- Device creation (`D3D11XCreateDeviceX`, `D3D11XCreateDeviceXAndSwapChain`, `D3D11XCreateFastSemanticsDevice`), compute/DMA/graphics/performance context factories, and 32 MiB eSRAM budget reporting (`GetEsramBudget`).
+- Resource and pipeline methods: `CreateBuffer`, `CreatePlacementBuffer`, `CreateTexture2D`, `CreateShaderObject`, `CreateDeferredContext`.
+- Context methods: `MapResource`, `UnmapResource`, `CopyResource`, `DmaFill`, `DmaCopy`, `FinishCommandList`, `ExecuteCommandList`, `InsertWaitUntilIdle`, `FlushCpuCacheRange`, `SetFastSemantics`.
+- Telemetry via `D3D11XGetDeviceStats` reporting created textures, shaders, deferred contexts, executed command lists, DMA copies, waits, and cache flushes.

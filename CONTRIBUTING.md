@@ -6,7 +6,7 @@ Thank you for contributing to Krait. Before submitting a patch, review the clean
 
 1. **No proprietary files:** Never commit Microsoft SDK headers, copyrighted DLLs, firmware images, encryption keys, `.xvc`/`.xvd`/`.msixvc`/`.msixvc2` packages, or extracted game assets.
 2. **License separation:**
-   - Core repository code (`include/`, `tools/`, `launcher/`, `dlls/`, `shaders/`, `runtime/`, `tests/`): **`GPL-3.0-only`**.
+   - Core repository code (`include/`, `crates/`, `tools/`, `launcher/`, `dlls/`, `shaders/`, `runtime/`, `tests/`, `xodus-patches/`): **`GPL-3.0-only`**.
    - Upstreamable patches (`wine-patches/`, `vkd3d-patches/`): **`LGPL-2.1-or-later`**.
    - Every new source file must begin with the appropriate `SPDX-License-Identifier` header.
 3. **Incompatible projects:** Do not copy, translate, or port source code from **GPL-2.0-only `shadPS4`** or closed-source **`XWine1`**. Record any adapted code from GPL-3.0/LGPL-3.0/permissive projects in [THIRD-PARTY.md](./THIRD-PARTY.md).
@@ -19,6 +19,8 @@ Thank you for contributing to Krait. Before submitting a patch, review the clean
 
 ## Verification Checklist
 
+Enable repository hooks once per clone (`git config core.hooksPath .githooks`) so formatting, Clippy, tests, hygiene, and Conventional Commit checks (110-character max line length) run automatically on every commit.
+
 Run the full local suite before opening a PR or committing, and keep [README.md](./README.md) release-ready and synchronized with any CLI, build, dependency, or subsystem changes:
 
 ```bash
@@ -26,12 +28,17 @@ bash scripts/check_format.sh
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --workspace
 cargo test --workspace
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  cargo test --workspace
 cmake -B build -G Ninja \
   -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
   -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
 cmake --build build
 ctest --test-dir build --output-on-failure
-VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ctest --test-dir build --output-on-failure
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  ctest --test-dir build --output-on-failure
 bash scripts/check_hygiene.sh
 ```
 

@@ -57,18 +57,22 @@ Krait operates strictly within clean-room boundaries: it contains **zero** Micro
 
 ```mermaid
 flowchart TD
-    User["User / Steam / Heroic / Lutris"] --> Launcher["krait-run (MicrosoftGame.config, CoW Overlay, AOT Bake)"]
-    Launcher --> Loader["PE32+ Loader / Patched Wine (SUBSYSTEM_XBOX 14)"]
-    Loader --> KernelX["kernelx / xmem / etwplus / pixevt (UMA Registry & Zen 2 Topology)"]
-    Loader --> GDK["xgameruntime / XCurl / gameinput_x"]
-    Loader --> D3D12XS["d3d12_xs (COM Proxies, Two-Tier UMA Manager, PresentX)"]
+    User["User / Steam / Heroic / Lutris"] --> Launcher["krait-run (Config, Overlays, Checkpoints, Cloud Sync, Bake)"]
+    Launcher --> Loader["PE32+ Loader / Proton (SUBSYSTEM_XBOX 14 & 63 PE Shims)"]
+    Loader --> KernelX["kernelx / xmem / etwplus / pixevt (UMA Registry & Zen 2)"]
+    Loader --> GDK["xgameruntime (PLM) / GameInput / GamingServices"]
+    Loader --> Live["krait-xsapi (RTA) / krait-xal / PlayFab / XCurl / libHttpClient"]
+    Live --> Cloud["krait-cloud (Connected Storage, WebDAV, Achievements v2)"]
+    Loader --> D3D12XS["d3d12_xs / d3d11_x (COM Proxies, UMA Manager, PresentX)"]
     Loader --> XGXS["xg_xs (GFX10.3 Tiling & Vulkan Compute Detiler)"]
-    Loader --> DSXS["dstorage_xs (io_uring, zlib, Vulkan BCPack Compute)"]
-    Loader --> Audio["xaudio2_x (XAudio2, FFmpeg XMA2, libopus)"]
-    D3D12XS --> Shaders["shaders/rdna2-spirv (DXIL Strip, Direct SPIR-V 1.6, HLSL Lifter, Cache)"]
+    Loader --> DML["krait-directml (Vulkan 1.3 Compute & 26 Ops / WinML)"]
+    Loader --> DSXS["dstorage_xs (io_uring, zlib, GDeflate, BCPack Compute)"]
+    Loader --> Audio["xaudio2_x / acp (XMA2, Opus, 7.1.4 & 3D Spatial Audio)"]
+    D3D12XS --> Shaders["shaders/rdna2-spirv (DXIL Strip, SPIR-V 1.6, HLSL, Cache)"]
     Shaders --> Vulkan["Vulkan 1.3 (RADV / NVIDIA / Intel ANV / lavapipe)"]
     D3D12XS --> Vulkan
     XGXS --> Vulkan
+    DML --> Vulkan
     DSXS --> Vulkan
     KernelX --> Linux["Linux Kernel (io_uring, userfaultfd, SIGSEGV/SIGBUS)"]
     Audio --> Linux
