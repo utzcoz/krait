@@ -1405,3 +1405,111 @@ fn test_com_reading_retains_device_reference() {
     }
     VirtualGamepad::detach(dev_id);
 }
+
+#[test]
+fn test_gameinput_v3_and_mapper() {
+    let _g = lock_global();
+    let dev_id = VirtualGamepad::attach();
+    unsafe {
+        let mut gi_v3: *mut c_void = ptr::null_mut();
+        assert_eq!(GameInputInitialize(&IID_IGAMEINPUT_V3, &mut gi_v3), S_OK);
+        assert!(!gi_v3.is_null());
+        let gi = gi_v3 as *mut IGameInputObj;
+
+        let mut qi_v3: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            (gi_vtbl(gi).QueryInterface)(gi, &IID_IGAMEINPUT_V3, &mut qi_v3),
+            S_OK
+        );
+        assert_eq!(qi_v3, gi_v3);
+        assert_eq!((gi_vtbl(gi).Release)(gi), 1);
+
+        let mut dev: *mut IGameInputDeviceObj = ptr::null_mut();
+        assert_eq!(
+            (gi_vtbl(gi).FindDeviceFromPlatformHandle)(
+                gi,
+                dev_id as usize as *mut c_void,
+                &mut dev
+            ),
+            S_OK
+        );
+
+        let mut mapper: *mut IGameInputMapperObj = ptr::null_mut();
+        assert_eq!(
+            GameInputDeviceCreateMapper(ptr::null_mut(), &mut mapper),
+            E_INVALIDARG
+        );
+        assert_eq!(GameInputDeviceCreateMapper(dev, ptr::null_mut()), E_POINTER);
+        assert_eq!(GameInputDeviceCreateMapper(dev, &mut mapper), S_OK);
+        assert!(!mapper.is_null());
+
+        let mvtbl = &*(*mapper).vtbl;
+        let mut mqi: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            (mvtbl.QueryInterface)(mapper, &IID_IGAMEINPUT_MAPPER, &mut mqi),
+            S_OK
+        );
+        assert_eq!((mvtbl.AddRef)(mapper), 3);
+        assert_eq!((mvtbl.Release)(mapper), 2);
+        assert_eq!((mvtbl.Release)(mapper), 1);
+
+        let mut axis = GameInputAxisMapping::default();
+        let mut btn = GameInputButtonMapping::default();
+        let mut sw = GameInputSwitchMapping::default();
+
+        assert_eq!((mvtbl.GetGamepadAxisMappingInfo)(mapper, 0, &mut axis), 1);
+        assert_eq!(axis.controller_element_kind, GAMEINPUT_ELEMENT_AXIS);
+        assert_eq!((mvtbl.GetGamepadAxisMappingInfo)(mapper, 99, &mut axis), 0);
+        assert_eq!((mvtbl.GetGamepadButtonMappingInfo)(mapper, 1, &mut btn), 1);
+        assert_eq!(btn.controller_element_kind, GAMEINPUT_ELEMENT_BUTTON);
+        assert_eq!(
+            (mvtbl.GetArcadeStickButtonMappingInfo)(mapper, 0, &mut btn),
+            1
+        );
+        assert_eq!(
+            (mvtbl.GetArcadeStickAxisMappingInfo)(mapper, 0, &mut axis),
+            1
+        );
+        assert_eq!(
+            (mvtbl.GetFlightStickAxisMappingInfo)(mapper, 0, &mut axis),
+            1
+        );
+        assert_eq!(
+            (mvtbl.GetFlightStickButtonMappingInfo)(mapper, 0, &mut btn),
+            1
+        );
+        assert_eq!(
+            (mvtbl.GetFlightStickSwitchMappingInfo)(mapper, 0, &mut sw),
+            1
+        );
+        assert_eq!(sw.controller_element_kind, GAMEINPUT_ELEMENT_SWITCH);
+        assert_eq!(
+            (mvtbl.GetRacingWheelAxisMappingInfo)(mapper, 0, &mut axis),
+            1
+        );
+        assert_eq!(
+            (mvtbl.GetRacingWheelButtonMappingInfo)(mapper, 0, &mut btn),
+            1
+        );
+        assert_eq!(
+            (mvtbl.GetUiNavigationAxisMappingInfo)(mapper, 0, &mut axis),
+            1
+        );
+        assert_eq!(
+            (mvtbl.GetUiNavigationButtonMappingInfo)(mapper, 0, &mut btn),
+            1
+        );
+        assert_eq!((mvtbl.GetRawAxisMappingInfo)(mapper, 0, &mut axis), 1);
+        assert_eq!((mvtbl.GetRawButtonMappingInfo)(mapper, 0, &mut btn), 1);
+        assert_eq!((mvtbl.GetRawSwitchMappingInfo)(mapper, 0, &mut sw), 1);
+
+        assert_eq!(core::mem::size_of::<GameInputAxisMapping>(), 20);
+        assert_eq!(core::mem::size_of::<GameInputButtonMapping>(), 16);
+        assert_eq!(core::mem::size_of::<GameInputSwitchMapping>(), 8);
+
+        assert_eq!((mvtbl.Release)(mapper), 0);
+        assert_eq!((dev_vtbl(dev).Release)(dev), 0);
+        assert_eq!((gi_vtbl(gi).Release)(gi), 0);
+    }
+    VirtualGamepad::detach(dev_id);
+}

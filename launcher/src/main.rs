@@ -14,7 +14,7 @@ use krait_run::overlay::{
 };
 use krait_run::proton::{
     find_pe_shims_dir, find_proton_dir, find_steam_client_dir, find_xodus_service_binary,
-    merge_winedlloverrides, stage_pe_shims,
+    merge_winedlloverrides, stage_pe_shims, stage_pe_shims_with_options,
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--no-pe-shims] [--start-xodus-service] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--start-xodus-service] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
 }
 
 fn find_inspect_bin() -> Option<PathBuf> {
@@ -556,6 +556,9 @@ fn run() -> Result<i32, String> {
     let mut pe_shims_dir: Option<PathBuf> = None;
     let mut proton_log = false;
     let mut no_pe_shims = false;
+    let mut override_bundled = env::var("KRAIT_OVERRIDE_BUNDLED")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut start_xodus_service = false;
     let mut data_dir = default_data_dir();
     let mut overlay_mode = OverlayMode::Auto;
@@ -613,6 +616,8 @@ fn run() -> Result<i32, String> {
             proton_log = true;
         } else if arg == "--no-pe-shims" {
             no_pe_shims = true;
+        } else if arg == "--override-bundled" {
+            override_bundled = true;
         } else if arg == "--start-xodus-service" {
             start_xodus_service = true;
         } else if arg == "--data-dir" {
@@ -748,7 +753,12 @@ fn run() -> Result<i32, String> {
             eprintln!("note: skipping game-dir PE shim staging because overlay=none");
         } else {
             let shim_dst = exe_path.parent().unwrap_or(effective_game_dir);
-            match stage_pe_shims(sdir, shim_dst) {
+            match stage_pe_shims_with_options(
+                sdir,
+                shim_dst,
+                override_bundled,
+                &["xgameruntime.dll"],
+            ) {
                 Ok(stems) => staged_stems = stems,
                 Err(e) => eprintln!("warning: failed to stage PE shims: {e}"),
             }

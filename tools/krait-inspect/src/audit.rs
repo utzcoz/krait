@@ -2444,6 +2444,7 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "GameInputInitialize",
                 "GameInputRelease",
                 "GameInputCloseWaitHandle",
+                "GameInputDeviceCreateMapper",
                 "GameInputGetDeviceInfo",
                 "GameInputGetCurrentGamepadReading",
                 "GameInputGetCurrentKeyboardReading",
@@ -2467,6 +2468,7 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "GameInputInitialize",
                 "GameInputRelease",
                 "GameInputCloseWaitHandle",
+                "GameInputDeviceCreateMapper",
                 "GameInputGetDeviceInfo",
                 "GameInputGetCurrentGamepadReading",
                 "GameInputGetCurrentKeyboardReading",
@@ -2709,6 +2711,7 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
                 | "windows.ui.dll"
                 | "windows.storage.dll"
                 | "windows.media.speech.dll"
+                | "mscoree.dll"
         )
     {
         return DllCategory::WineWin32;
@@ -2866,7 +2869,9 @@ pub fn audit_game_dir(root: &Path) -> Result<GameAuditReport, String> {
         let category = classify_dll(&key, &bundled_dlls);
         let mut implemented = Vec::new();
         let mut missing = Vec::new();
-        if matches!(category, DllCategory::XboxGdk | DllCategory::XboxConsole) {
+        if matches!(category, DllCategory::XboxGdk | DllCategory::XboxConsole)
+            || (category == DllCategory::Bundled && registry.contains_key(key.as_str()))
+        {
             let known = registry.get(key.as_str());
             for sym in &syms {
                 if known.is_some_and(|set| set.contains(sym.as_str())) {
@@ -2960,7 +2965,10 @@ pub fn format_audit_text(report: &GameAuditReport) -> String {
     out.push('\n');
 
     for d in &report.dlls {
-        if matches!(d.category, DllCategory::XboxGdk | DllCategory::XboxConsole) {
+        if matches!(d.category, DllCategory::XboxGdk | DllCategory::XboxConsole)
+            || (d.category == DllCategory::Bundled
+                && (!d.implemented_symbols.is_empty() || !d.missing_symbols.is_empty()))
+        {
             out.push_str(&format!(
                 "  [{}] {} ({} ok, {} missing)\n",
                 d.category.as_str(),
@@ -3235,7 +3243,10 @@ mod tests {
             classify_dll("api-ms-win-gaming-tcui-l1-1-0.dll", &empty),
             DllCategory::WineWin32
         );
+        assert_eq!(classify_dll("mscoree.dll", &empty), DllCategory::WineWin32);
         let map = krait_implemented_exports();
+        assert!(map["gameinput.dll"].contains("GameInputDeviceCreateMapper"));
+        assert!(map["gameinputredist.dll"].contains("GameInputDeviceCreateMapper"));
         assert!(map["xal.dll"].len() >= 35);
         assert!(map["playfabcore.dll"].len() >= 35);
         assert!(map["playfabservices.dll"].len() >= 25);

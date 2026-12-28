@@ -141,7 +141,29 @@ pub fn find_pe_shims_dir(explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 pub fn stage_pe_shims(shims_dir: &Path, dst_dir: &Path) -> io::Result<Vec<String>> {
+    stage_pe_shims_with_options(shims_dir, dst_dir, true, &[])
+}
+
+pub fn stage_pe_shims_with_options(
+    shims_dir: &Path,
+    dst_dir: &Path,
+    overwrite_existing: bool,
+    always_overwrite: &[&str],
+) -> io::Result<Vec<String>> {
     fs::create_dir_all(dst_dir)?;
+    let existing_lower: std::collections::HashSet<String> = fs::read_dir(dst_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let forced: std::collections::HashSet<String> = always_overwrite
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
     let mut stems = Vec::new();
     for entry in fs::read_dir(shims_dir)? {
         let entry = entry?;
@@ -157,6 +179,11 @@ pub fn stage_pe_shims(shims_dir: &Path, dst_dir: &Path) -> io::Result<Vec<String
             continue;
         }
         let fname = entry.file_name();
+        let fname_lower = fname.to_string_lossy().to_ascii_lowercase();
+        let exists = existing_lower.contains(&fname_lower);
+        if exists && !overwrite_existing && !forced.contains(&fname_lower) {
+            continue;
+        }
         let dst = dst_dir.join(&fname);
         if dst.symlink_metadata().is_ok() {
             let _ = fs::remove_file(&dst);
@@ -281,6 +308,35 @@ mod tests {
         assert!(dst.join("xgameruntime.dll").is_file());
         assert!(dst.join("pixevt.dll").is_file());
         assert!(!dst.join("ignore.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stages_pe_shims_without_clobbering_bundled_dlls() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_stage_noclobb_{stamp}"));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("XCurl.dll"), b"SHIM").unwrap();
+        fs::write(src.join("xgameruntime.dll"), b"NEW_XGR").unwrap();
+        fs::write(src.join("GameInput.dll"), b"GI_SHIM").unwrap();
+        fs::write(dst.join("xcurl.dll"), b"BUNDLED").unwrap();
+        fs::write(dst.join("xgameruntime.dll"), b"OLD_XGR").unwrap();
+
+        let stems = stage_pe_shims_with_options(&src, &dst, false, &["xgameruntime.dll"]).unwrap();
+        assert_eq!(stems, vec!["gameinput", "xgameruntime"]);
+        assert_eq!(fs::read(dst.join("xcurl.dll")).unwrap(), b"BUNDLED");
+        assert_eq!(fs::read(dst.join("xgameruntime.dll")).unwrap(), b"NEW_XGR");
+        assert_eq!(fs::read(dst.join("GameInput.dll")).unwrap(), b"GI_SHIM");
+
+        let stems_all = stage_pe_shims_with_options(&src, &dst, true, &[]).unwrap();
+        assert_eq!(stems_all, vec!["gameinput", "xcurl", "xgameruntime"]);
+        assert_eq!(fs::read(dst.join("XCurl.dll")).unwrap(), b"SHIM");
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,0 +1,7 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY GameInput.dll
+EXPORTS
+    GameInputCreate
+    GameInputInitialize
+    GameInputCloseWaitHandle
+    GameInputDeviceCreateMapper

@@ -47,6 +47,18 @@ pub const IID_IGAMEINPUT_V2: Guid = Guid::new(
     0x4608,
     [0x97, 0x13, 0x30, 0x99, 0x2B, 0x5D, 0x90, 0x35],
 );
+pub const IID_IGAMEINPUT_V3: Guid = Guid::new(
+    0xC447_72B4,
+    0x5248,
+    0x4719,
+    [0xA8, 0x24, 0x41, 0xAA, 0x3C, 0x6E, 0xA1, 0x46],
+);
+pub const IID_IGAMEINPUT_MAPPER: Guid = Guid::new(
+    0x72A1_9DF2,
+    0x20DD,
+    0x41DB,
+    [0xB3, 0x99, 0xF2, 0xBC, 0xA9, 0x6C, 0xE2, 0x57],
+);
 pub const IID_IGAMEINPUT_READING: Guid = Guid::new(
     0x2156_947A,
     0xE1FA,
@@ -689,3 +701,37 @@ pub type GameInputKeyboardLayoutCallback = unsafe extern "win64" fn(
     current_layout: u32,
     previous_layout: u32,
 );
+
+pub const GAMEINPUT_ELEMENT_NONE: u32 = 0;
+pub const GAMEINPUT_ELEMENT_AXIS: u32 = 1;
+pub const GAMEINPUT_ELEMENT_BUTTON: u32 = 2;
+pub const GAMEINPUT_ELEMENT_SWITCH: u32 = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameInputAxisMapping {
+    pub controller_element_kind: u32,
+    pub controller_index: u32,
+    pub is_inverted: u8,
+    pub from_positive_only: u8,
+    pub pad: [u8; 2],
+    pub reference_element_kind: u32,
+    pub reference_element_index: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameInputButtonMapping {
+    pub controller_element_kind: u32,
+    pub controller_index: u32,
+    pub is_inverted: u8,
+    pub pad: [u8; 3],
+    pub switch_position_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameInputSwitchMapping {
+    pub controller_element_kind: u32,
+    pub controller_index: u32,
+}

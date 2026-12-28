@@ -834,6 +834,7 @@ unsafe extern "win64" fn gi_query_interface(
         || id == IID_IGAMEINPUT_V0
         || id == IID_IGAMEINPUT_V1
         || id == IID_IGAMEINPUT_V2
+        || id == IID_IGAMEINPUT_V3
     {
         gi_add_ref(this);
         *out_ppv = this.cast();
@@ -2618,11 +2619,318 @@ pub unsafe extern "win64" fn GameInputInitialize(
         || id == IID_IGAMEINPUT_V0
         || id == IID_IGAMEINPUT_V1
         || id == IID_IGAMEINPUT_V2
+        || id == IID_IGAMEINPUT_V3
     {
         *out_ppv = create_game_input_ptr().cast();
         return S_OK;
     }
     E_NOINTERFACE
+}
+
+// ============================================================================
+// IGameInputMapper COM interface (GameInput v3)
+// ============================================================================
+
+#[repr(C)]
+pub struct IGameInputMapperVtbl {
+    pub QueryInterface:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, *const Guid, *mut *mut c_void) -> i32,
+    pub AddRef: unsafe extern "win64" fn(*mut IGameInputMapperObj) -> u32,
+    pub Release: unsafe extern "win64" fn(*mut IGameInputMapperObj) -> u32,
+    pub GetArcadeStickButtonMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputButtonMapping) -> u8,
+    pub GetArcadeStickAxisMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputAxisMapping) -> u8,
+    pub GetFlightStickAxisMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputAxisMapping) -> u8,
+    pub GetFlightStickButtonMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputButtonMapping) -> u8,
+    pub GetFlightStickSwitchMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputSwitchMapping) -> u8,
+    pub GetGamepadAxisMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputAxisMapping) -> u8,
+    pub GetGamepadButtonMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputButtonMapping) -> u8,
+    pub GetRacingWheelAxisMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputAxisMapping) -> u8,
+    pub GetRacingWheelButtonMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputButtonMapping) -> u8,
+    pub GetUiNavigationAxisMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputAxisMapping) -> u8,
+    pub GetUiNavigationButtonMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputButtonMapping) -> u8,
+    pub GetRawAxisMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputAxisMapping) -> u8,
+    pub GetRawButtonMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputButtonMapping) -> u8,
+    pub GetRawSwitchMappingInfo:
+        unsafe extern "win64" fn(*mut IGameInputMapperObj, u32, *mut GameInputSwitchMapping) -> u8,
+}
+
+#[repr(C)]
+pub struct IGameInputMapperObj {
+    pub vtbl: *const IGameInputMapperVtbl,
+    ref_count: AtomicU32,
+    device_id: u32,
+}
+
+unsafe extern "win64" fn mapper_qi(
+    this: *mut IGameInputMapperObj,
+    riid: *const Guid,
+    out_ppv: *mut *mut c_void,
+) -> i32 {
+    if out_ppv.is_null() {
+        return E_POINTER;
+    }
+    *out_ppv = std::ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let id = *riid;
+    if id == IID_IUNKNOWN || id == IID_IGAMEINPUT_MAPPER {
+        mapper_add_ref(this);
+        *out_ppv = this.cast();
+        return S_OK;
+    }
+    E_NOINTERFACE
+}
+
+unsafe extern "win64" fn mapper_add_ref(this: *mut IGameInputMapperObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = &*this;
+    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "win64" fn mapper_release(this: *mut IGameInputMapperObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = &*this;
+    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        let _ = Box::from_raw(this);
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe fn write_axis_mapping(
+    this: *mut IGameInputMapperObj,
+    index: u32,
+    max_axes: u32,
+    out_mapping: *mut GameInputAxisMapping,
+) -> u8 {
+    if this.is_null() || out_mapping.is_null() || index >= max_axes {
+        return 0;
+    }
+    let obj = &*this;
+    let _ = obj.device_id;
+    *out_mapping = GameInputAxisMapping {
+        controller_element_kind: GAMEINPUT_ELEMENT_AXIS,
+        controller_index: index,
+        is_inverted: 0,
+        from_positive_only: 0,
+        pad: [0; 2],
+        reference_element_kind: GAMEINPUT_ELEMENT_NONE,
+        reference_element_index: 0,
+    };
+    1
+}
+
+unsafe fn write_button_mapping(
+    this: *mut IGameInputMapperObj,
+    index: u32,
+    max_buttons: u32,
+    out_mapping: *mut GameInputButtonMapping,
+) -> u8 {
+    if this.is_null() || out_mapping.is_null() || index >= max_buttons {
+        return 0;
+    }
+    let obj = &*this;
+    let _ = obj.device_id;
+    *out_mapping = GameInputButtonMapping {
+        controller_element_kind: GAMEINPUT_ELEMENT_BUTTON,
+        controller_index: index,
+        is_inverted: 0,
+        pad: [0; 3],
+        switch_position_mask: 0,
+    };
+    1
+}
+
+unsafe fn write_switch_mapping(
+    this: *mut IGameInputMapperObj,
+    index: u32,
+    max_switches: u32,
+    out_mapping: *mut GameInputSwitchMapping,
+) -> u8 {
+    if this.is_null() || out_mapping.is_null() || index >= max_switches {
+        return 0;
+    }
+    let obj = &*this;
+    let _ = obj.device_id;
+    *out_mapping = GameInputSwitchMapping {
+        controller_element_kind: GAMEINPUT_ELEMENT_SWITCH,
+        controller_index: index,
+    };
+    1
+}
+
+unsafe extern "win64" fn mapper_arcade_btn(
+    this: *mut IGameInputMapperObj,
+    btn: u32,
+    out: *mut GameInputButtonMapping,
+) -> u8 {
+    write_button_mapping(this, btn, 12, out)
+}
+
+unsafe extern "win64" fn mapper_arcade_axis(
+    this: *mut IGameInputMapperObj,
+    axis: u32,
+    out: *mut GameInputAxisMapping,
+) -> u8 {
+    write_axis_mapping(this, axis, 2, out)
+}
+
+unsafe extern "win64" fn mapper_flight_axis(
+    this: *mut IGameInputMapperObj,
+    axis: u32,
+    out: *mut GameInputAxisMapping,
+) -> u8 {
+    write_axis_mapping(this, axis, 4, out)
+}
+
+unsafe extern "win64" fn mapper_flight_btn(
+    this: *mut IGameInputMapperObj,
+    btn: u32,
+    out: *mut GameInputButtonMapping,
+) -> u8 {
+    write_button_mapping(this, btn, 16, out)
+}
+
+unsafe extern "win64" fn mapper_flight_switch(
+    this: *mut IGameInputMapperObj,
+    sw: u32,
+    out: *mut GameInputSwitchMapping,
+) -> u8 {
+    write_switch_mapping(this, sw, 2, out)
+}
+
+unsafe extern "win64" fn mapper_gamepad_axis(
+    this: *mut IGameInputMapperObj,
+    axis: u32,
+    out: *mut GameInputAxisMapping,
+) -> u8 {
+    write_axis_mapping(this, axis, 6, out)
+}
+
+unsafe extern "win64" fn mapper_gamepad_btn(
+    this: *mut IGameInputMapperObj,
+    btn: u32,
+    out: *mut GameInputButtonMapping,
+) -> u8 {
+    write_button_mapping(this, btn, 16, out)
+}
+
+unsafe extern "win64" fn mapper_racing_axis(
+    this: *mut IGameInputMapperObj,
+    axis: u32,
+    out: *mut GameInputAxisMapping,
+) -> u8 {
+    write_axis_mapping(this, axis, 5, out)
+}
+
+unsafe extern "win64" fn mapper_racing_btn(
+    this: *mut IGameInputMapperObj,
+    btn: u32,
+    out: *mut GameInputButtonMapping,
+) -> u8 {
+    write_button_mapping(this, btn, 16, out)
+}
+
+unsafe extern "win64" fn mapper_ui_axis(
+    this: *mut IGameInputMapperObj,
+    axis: u32,
+    out: *mut GameInputAxisMapping,
+) -> u8 {
+    write_axis_mapping(this, axis, 4, out)
+}
+
+unsafe extern "win64" fn mapper_ui_btn(
+    this: *mut IGameInputMapperObj,
+    btn: u32,
+    out: *mut GameInputButtonMapping,
+) -> u8 {
+    write_button_mapping(this, btn, 16, out)
+}
+
+unsafe extern "win64" fn mapper_raw_axis(
+    this: *mut IGameInputMapperObj,
+    axis: u32,
+    out: *mut GameInputAxisMapping,
+) -> u8 {
+    write_axis_mapping(this, axis, 8, out)
+}
+
+unsafe extern "win64" fn mapper_raw_btn(
+    this: *mut IGameInputMapperObj,
+    btn: u32,
+    out: *mut GameInputButtonMapping,
+) -> u8 {
+    write_button_mapping(this, btn, 32, out)
+}
+
+unsafe extern "win64" fn mapper_raw_switch(
+    this: *mut IGameInputMapperObj,
+    sw: u32,
+    out: *mut GameInputSwitchMapping,
+) -> u8 {
+    write_switch_mapping(this, sw, 4, out)
+}
+
+static GAME_INPUT_MAPPER_VTBL: IGameInputMapperVtbl = IGameInputMapperVtbl {
+    QueryInterface: mapper_qi,
+    AddRef: mapper_add_ref,
+    Release: mapper_release,
+    GetArcadeStickButtonMappingInfo: mapper_arcade_btn,
+    GetArcadeStickAxisMappingInfo: mapper_arcade_axis,
+    GetFlightStickAxisMappingInfo: mapper_flight_axis,
+    GetFlightStickButtonMappingInfo: mapper_flight_btn,
+    GetFlightStickSwitchMappingInfo: mapper_flight_switch,
+    GetGamepadAxisMappingInfo: mapper_gamepad_axis,
+    GetGamepadButtonMappingInfo: mapper_gamepad_btn,
+    GetRacingWheelAxisMappingInfo: mapper_racing_axis,
+    GetRacingWheelButtonMappingInfo: mapper_racing_btn,
+    GetUiNavigationAxisMappingInfo: mapper_ui_axis,
+    GetUiNavigationButtonMappingInfo: mapper_ui_btn,
+    GetRawAxisMappingInfo: mapper_raw_axis,
+    GetRawButtonMappingInfo: mapper_raw_btn,
+    GetRawSwitchMappingInfo: mapper_raw_switch,
+};
+
+#[no_mangle]
+pub unsafe extern "win64" fn GameInputDeviceCreateMapper(
+    device: *mut IGameInputDeviceObj,
+    out_mapper: *mut *mut IGameInputMapperObj,
+) -> i32 {
+    if out_mapper.is_null() {
+        return E_POINTER;
+    }
+    *out_mapper = std::ptr::null_mut();
+    if device.is_null() {
+        return E_INVALIDARG;
+    }
+    let dev = &*device;
+    let mapper = Box::new(IGameInputMapperObj {
+        vtbl: &GAME_INPUT_MAPPER_VTBL,
+        ref_count: AtomicU32::new(1),
+        device_id: dev.device_id,
+    });
+    *out_mapper = Box::into_raw(mapper);
+    S_OK
 }
 
 #[no_mangle]
