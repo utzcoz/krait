@@ -1,0 +1,16 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY user32.dll
+EXPORTS
+    EnumWindows
+    IsWindowVisible
+    GetWindowRect
+    GetClientRect
+    ClientToScreen
+    GetWindowTextA
+    SetForegroundWindow
+    ShowWindow
+    SetCursorPos
+    SendInput
+    PostMessageA
+    MapVirtualKeyA
+    GetSystemMetrics

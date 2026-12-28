@@ -1,0 +1,7 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY xinput9_1_0.dll
+EXPORTS
+    XInputGetCapabilities @1
+    XInputGetDSoundAudioDeviceGuids @2
+    XInputSetState @3
+    XInputGetState @4

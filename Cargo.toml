@@ -19,6 +19,7 @@ members = [
     "crates/krait-xg",
     "crates/krait-d3d12",
     "tools/krait-inspect",
+    "tools/krait-play",
     "launcher",
 ]
 resolver = "2"

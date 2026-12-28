@@ -148,10 +148,22 @@ fi
 check_forbidden_name() {
     local name="$1"
     local base="${name##*/}"
+    case "$name" in
+        .krait-play/*|playtest/*|playbooks/*|captures/*|screenshots/*|recordings/*)
+            echo "error: forbidden local playtest artifact: $name" >&2
+            FAIL=1
+            ;;
+    esac
     case "$base" in
         *.xvc|*.xvd|*.msixvc|*.msixvc2|*.xblk|*.key|*.cik|*.pem|*.p12|*.pfx|id_rsa|id_ed25519|*.kdbx|.xodus-keyring.ron|xodus_session.json)
             echo "error: forbidden proprietary or secret file: $name" >&2
             FAIL=1
+            ;;
+        *.png|*.jpg|*.jpeg|*.webp|*.mp4|*.mkv)
+            if [[ "$name" != assets/* ]]; then
+                echo "error: forbidden media capture outside assets/: $name" >&2
+                FAIL=1
+            fi
             ;;
         .env|.env.*)
             if [[ "$base" != ".env.example" ]]; then
@@ -170,6 +182,8 @@ if [[ "$MODE" == "staged" ]]; then
 fi
 
 FORBIDDEN=$(find . -path ./.git -prune -o -path ./target -prune -o -path ./build -prune -o \
+    -path ./.krait-play -prune -o -path ./playtest -prune -o -path ./playbooks -prune -o \
+    -path ./captures -prune -o -path ./screenshots -prune -o -path ./recordings -prune -o \
     -path './third_party/*/target' -prune -o \
     \( -name '*.xvc' -o -name '*.xvd' -o -name '*.msixvc' -o -name '*.msixvc2' -o -name '*.xblk' -o -name '*.key' \
        -o -name '.env' -o \( -name '.env.*' ! -name '.env.example' \) \

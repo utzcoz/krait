@@ -12,6 +12,26 @@ extern int32_t QueryPerformanceFrequency(int64_t* out);
 extern void* CreateEventA(void* sa, int32_t manual_reset, int32_t initial_state, const char* name);
 extern int32_t SetEvent(void* h);
 extern int32_t CloseHandle(void* h);
+extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
+extern void* CreateFileA(const char* path, uint32_t access, uint32_t share, void* sa, uint32_t disposition,
+                         uint32_t flags, void* tmpl);
+extern int32_t ReadFile(void* file, void* buf, uint32_t to_read, uint32_t* read_out, void* ov);
+extern int32_t SetFilePointerEx(void* file, int64_t dist, int64_t* new_pos, uint32_t method);
+
+typedef struct GiKpgPacket {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t packet_number;
+    uint32_t connected_mask;
+    uint16_t buttons;
+    uint8_t left_trigger;
+    uint8_t right_trigger;
+    int16_t thumb_lx;
+    int16_t thumb_ly;
+    int16_t thumb_rx;
+    int16_t thumb_ry;
+    uint8_t reserved[36];
+} GiKpgPacket;
 
 typedef struct GiGuid {
     uint32_t data1;
@@ -395,12 +415,111 @@ static uint64_t rd_get_seq(GiObj* self) {
     return self ? self->timestamp : 0u;
 }
 
+static void* g_gi_kpg_handle = (void*)(intptr_t)-1;
+static int32_t g_gi_kpg_env_checked = 0;
+static char g_gi_kpg_path[512];
+
+static float gi_norm_i16(int16_t v) {
+    float f = (float)v / 32767.0f;
+    if (f < -1.0f) {
+        return -1.0f;
+    }
+    if (f > 1.0f) {
+        return 1.0f;
+    }
+    return f;
+}
+
+static uint32_t gi_map_xinput_buttons(uint16_t xb) {
+    uint32_t out = 0u;
+    if (xb & 0x0010u) {
+        out |= 0x0001u; /* Menu */
+    }
+    if (xb & 0x0020u) {
+        out |= 0x0002u; /* View */
+    }
+    if (xb & 0x1000u) {
+        out |= 0x0004u; /* A */
+    }
+    if (xb & 0x2000u) {
+        out |= 0x0008u; /* B */
+    }
+    if (xb & 0x4000u) {
+        out |= 0x0010u; /* X */
+    }
+    if (xb & 0x8000u) {
+        out |= 0x0020u; /* Y */
+    }
+    if (xb & 0x0001u) {
+        out |= 0x0040u; /* DPadUp */
+    }
+    if (xb & 0x0002u) {
+        out |= 0x0080u; /* DPadDown */
+    }
+    if (xb & 0x0004u) {
+        out |= 0x0100u; /* DPadLeft */
+    }
+    if (xb & 0x0008u) {
+        out |= 0x0200u; /* DPadRight */
+    }
+    if (xb & 0x0100u) {
+        out |= 0x0400u; /* LeftShoulder */
+    }
+    if (xb & 0x0200u) {
+        out |= 0x0800u; /* RightShoulder */
+    }
+    if (xb & 0x0040u) {
+        out |= 0x1000u; /* LeftThumbstick */
+    }
+    if (xb & 0x0080u) {
+        out |= 0x2000u; /* RightThumbstick */
+    }
+    return out;
+}
+
 static uint8_t rd_get_gamepad(GiObj* self, GiGamepadState* state) {
+    GiKpgPacket pkt;
+    uint32_t got = 0u;
+    int64_t new_pos = 0;
     (void)self;
     if (!state) {
         return 0u;
     }
     gi_zero(state, (uint64_t)sizeof(*state));
+
+    if (!g_gi_kpg_env_checked) {
+        uint32_t len =
+            GetEnvironmentVariableA("KRAIT_GAMEPAD_STATE_FILE", g_gi_kpg_path, (uint32_t)sizeof(g_gi_kpg_path));
+        g_gi_kpg_env_checked = 1;
+        if (len == 0u || len >= (uint32_t)sizeof(g_gi_kpg_path)) {
+            g_gi_kpg_path[0] = '\0';
+        }
+    }
+    if (g_gi_kpg_path[0] == '\0') {
+        return 1u;
+    }
+    if (g_gi_kpg_handle == (void*)(intptr_t)-1) {
+        g_gi_kpg_handle = CreateFileA(g_gi_kpg_path, 0x80000000u, 0x00000007u, (void*)0, 3u, 0x00000080u, (void*)0);
+        if (g_gi_kpg_handle == (void*)(intptr_t)-1) {
+            return 1u;
+        }
+    }
+    gi_zero(&pkt, (uint64_t)sizeof(pkt));
+    if (!SetFilePointerEx(g_gi_kpg_handle, 0, &new_pos, 0u)) {
+        CloseHandle(g_gi_kpg_handle);
+        g_gi_kpg_handle = (void*)(intptr_t)-1;
+        return 1u;
+    }
+    if (ReadFile(g_gi_kpg_handle, &pkt, 64u, &got, (void*)0) && got >= 64u && pkt.magic == 0x4B504731u &&
+        pkt.version == 1u && ((pkt.connected_mask & 1u) != 0u)) {
+        state->buttons = gi_map_xinput_buttons(pkt.buttons);
+        state->left_trigger = (float)pkt.left_trigger / 255.0f;
+        state->right_trigger = (float)pkt.right_trigger / 255.0f;
+        state->left_thumbstick_x = gi_norm_i16(pkt.thumb_lx);
+        state->left_thumbstick_y = gi_norm_i16(pkt.thumb_ly);
+        state->right_thumbstick_x = gi_norm_i16(pkt.thumb_rx);
+        state->right_thumbstick_y = gi_norm_i16(pkt.thumb_ry);
+    }
     return 1u;
 }
 

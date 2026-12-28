@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::Path;
+use std::process::Command;
+
+pub const THUMB_W: usize = 32;
+pub const THUMB_H: usize = 18;
+pub const THUMB_LEN: usize = THUMB_W * THUMB_H * 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode {
+    #[default]
+    Active,
+    Fullscreen,
+}
+
+impl CaptureMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active" | "window" => Ok(Self::Active),
+            "fullscreen" | "full" => Ok(Self::Fullscreen),
+            _ => Err(format!(
+                "invalid capture mode '{s}' (expected active or fullscreen)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameStats {
+    pub path: String,
+    pub grid_path: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub mean_luma: f32,
+    pub color_variance: f32,
+    pub is_near_black: bool,
+    pub motion_delta: Option<f32>,
+    pub thumb_hash: String,
+}
+
+fn find_in_path(name: &str) -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var).any(|d| d.join(name).is_file())
+}
+
+pub fn capture_screen(out_path: &Path, mode: CaptureMode) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create capture dir {}: {e}", parent.display()))?;
+    }
+    let _ = fs::remove_file(out_path);
+
+    let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".to_owned());
+    let wayland = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_owned());
+
+    if find_in_path("spectacle") {
+        let mut cmd = Command::new("spectacle");
+        cmd.arg("-b").arg("-n");
+        match mode {
+            CaptureMode::Active => {
+                cmd.arg("-a").arg("-e").arg("-S");
+            }
+            CaptureMode::Fullscreen => {
+                cmd.arg("-f");
+            }
+        }
+        cmd.arg("-o")
+            .arg(out_path)
+            .env("DISPLAY", &display)
+            .env("WAYLAND_DISPLAY", &wayland);
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to invoke spectacle: {e}"))?;
+        if status.success() && out_path.is_file() {
+            return Ok(());
+        }
+        if mode == CaptureMode::Active {
+            let status_fb = Command::new("spectacle")
+                .args(["-b", "-n", "-f", "-o"])
+                .arg(out_path)
+                .env("DISPLAY", &display)
+                .env("WAYLAND_DISPLAY", &wayland)
+                .status()
+                .map_err(|e| format!("failed to invoke spectacle fallback: {e}"))?;
+            if status_fb.success() && out_path.is_file() {
+                return Ok(());
+            }
+        }
+    }
+
+    if find_in_path("import") {
+        let target = "root";
+        let status = Command::new("import")
+            .args(["-window", target])
+            .arg(out_path)
+            .env("DISPLAY", &display)
+            .status()
+            .map_err(|e| format!("failed to invoke import: {e}"))?;
+        if status.success() && out_path.is_file() {
+            return Ok(());
+        }
+    }
+
+    if find_in_path("scrot") {
+        let mut cmd = Command::new("scrot");
+        if mode == CaptureMode::Active {
+            cmd.arg("-u");
+        }
+        cmd.arg("-o").arg(out_path).env("DISPLAY", &display);
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to invoke scrot: {e}"))?;
+        if status.success() && out_path.is_file() {
+            return Ok(());
+        }
+    }
+
+    Err("no working screenshot capture tool found (spectacle, import, or scrot)".to_owned())
+}
+
+pub fn decode_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut decoder = png::Decoder::new(file);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("failed to read PNG header {}: {e}", path.display()))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("failed to decode PNG frame {}: {e}", path.display()))?;
+    let data = &buf[..info.buffer_size()];
+    let w = info.width;
+    let h = info.height;
+    let pixels = (w as usize) * (h as usize);
+    let mut rgba = vec![0u8; pixels * 4];
+    match info.color_type {
+        png::ColorType::Rgba => {
+            rgba.copy_from_slice(&data[..pixels * 4]);
+        }
+        png::ColorType::Rgb => {
+            for i in 0..pixels {
+                rgba[i * 4] = data[i * 3];
+                rgba[i * 4 + 1] = data[i * 3 + 1];
+                rgba[i * 4 + 2] = data[i * 3 + 2];
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for i in 0..pixels {
+                let g = data[i * 2];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = data[i * 2 + 1];
+            }
+        }
+        png::ColorType::Grayscale => {
+            for i in 0..pixels {
+                let g = data[i];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        png::ColorType::Indexed => {
+            return Err("unexpected indexed PNG after EXPAND transformation".to_owned());
+        }
+    }
+    Ok((w, h, rgba))
+}
+
+pub fn encode_png_rgba(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    let file =
+        File::create(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+    let bw = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(bw, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("failed to write PNG header: {e}"))?;
+    writer
+        .write_image_data(rgba)
+        .map_err(|e| format!("failed to write PNG data: {e}"))
+}
+
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+pub fn analyze_png(
+    path: &Path,
+    prev_thumb: Option<&[u8]>,
+) -> Result<(FrameStats, Vec<u8>), String> {
+    let (w, h, rgba) = decode_png_rgba(path)?;
+    if w == 0 || h == 0 {
+        return Err("decoded PNG has zero dimension".to_owned());
+    }
+
+    let mut thumb = vec![0u8; THUMB_LEN];
+    let mut luma_sum = 0.0f64;
+    let mut luma_sq_sum = 0.0f64;
+    let mut samples = 0.0f64;
+
+    for ty in 0..THUMB_H {
+        let sy = ((ty as u64 * u64::from(h)) / THUMB_H as u64).min(u64::from(h - 1)) as usize;
+        for tx in 0..THUMB_W {
+            let sx = ((tx as u64 * u64::from(w)) / THUMB_W as u64).min(u64::from(w - 1)) as usize;
+            let src_idx = (sy * w as usize + sx) * 4;
+            let r = rgba[src_idx];
+            let g = rgba[src_idx + 1];
+            let b = rgba[src_idx + 2];
+            let dst_idx = (ty * THUMB_W + tx) * 3;
+            thumb[dst_idx] = r;
+            thumb[dst_idx + 1] = g;
+            thumb[dst_idx + 2] = b;
+            let luma = 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+            luma_sum += luma;
+            luma_sq_sum += luma * luma;
+            samples += 1.0;
+        }
+    }
+
+    let mean_luma = (luma_sum / samples) as f32;
+    let variance = ((luma_sq_sum / samples) - f64::from(mean_luma) * f64::from(mean_luma)).max(0.0);
+    let color_variance = variance.sqrt() as f32;
+    let is_near_black = mean_luma < 4.0 && color_variance < 4.0;
+
+    let motion_delta = prev_thumb.and_then(|prev| {
+        if prev.len() != thumb.len() {
+            return None;
+        }
+        let sum_abs: u64 = prev
+            .iter()
+            .zip(thumb.iter())
+            .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+            .sum();
+        Some((sum_abs as f64 / (thumb.len() as f64 * 255.0)) as f32)
+    });
+
+    let hash = fnv1a_hex(&thumb);
+    let stats = FrameStats {
+        path: path.to_string_lossy().into_owned(),
+        grid_path: None,
+        width: w,
+        height: h,
+        mean_luma,
+        color_variance,
+        is_near_black,
+        motion_delta,
+        thumb_hash: hash,
+    };
+    Ok((stats, thumb))
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        _ => [0; 7],
+    }
+}
+
+fn draw_blend_px(
+    rgba: &mut [u8],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    rgb: [u8; 3],
+    alpha: f32,
+) {
+    if x >= w || y >= h {
+        return;
+    }
+    let idx = (y * w + x) * 4;
+    for c in 0..3 {
+        let base = f32::from(rgba[idx + c]);
+        let over = f32::from(rgb[c]);
+        rgba[idx + c] = (base * (1.0 - alpha) + over * alpha).round() as u8;
+    }
+    rgba[idx + 3] = 255;
+}
+
+fn draw_label(rgba: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, text: &str, scale: usize) {
+    let label_w = text.len() * 6 * scale + 4;
+    let label_h = 7 * scale + 4;
+    for dy in 0..label_h {
+        for dx in 0..label_w {
+            draw_blend_px(rgba, w, h, x0 + dx, y0 + dy, [0, 0, 0], 0.65);
+        }
+    }
+    for (ci, ch) in text.chars().enumerate() {
+        let rows = glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            draw_blend_px(
+                                rgba,
+                                w,
+                                h,
+                                x0 + 2 + ci * 6 * scale + rx * scale + sx,
+                                y0 + 2 + ry * scale + sy,
+                                [0, 255, 220],
+                                0.95,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn render_grid_overlay(src_png: &Path, dst_png: &Path) -> Result<(), String> {
+    let (w_u32, h_u32, mut rgba) = decode_png_rgba(src_png)?;
+    let w = w_u32 as usize;
+    let h = h_u32 as usize;
+    let scale = if w >= 1600 { 2 } else { 1 };
+
+    for step in 1..10 {
+        let x = (w * step) / 10;
+        let y = (h * step) / 10;
+        let color = if step == 5 {
+            [255, 220, 0]
+        } else {
+            [0, 255, 220]
+        };
+        let alpha = if step == 5 { 0.65 } else { 0.42 };
+        for py in 0..h {
+            draw_blend_px(&mut rgba, w, h, x, py, color, alpha);
+        }
+        for px in 0..w {
+            draw_blend_px(&mut rgba, w, h, px, y, color, alpha);
+        }
+        let label = format!("0.{step}");
+        draw_label(&mut rgba, w, h, x + 2, 4, &label, scale);
+        draw_label(&mut rgba, w, h, 4, y + 2, &label, scale);
+    }
+
+    encode_png_rgba(dst_png, w_u32, h_u32, &rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn analyzes_luma_motion_and_renders_grid_overlay() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("krait_cap_test_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let black = dir.join("black.png");
+        let color = dir.join("color.png");
+        let grid = dir.join("color_grid.png");
+
+        let w = 160u32;
+        let h = 90u32;
+        let black_rgba = vec![0u8; (w * h * 4) as usize];
+        encode_png_rgba(&black, w, h, &black_rgba).unwrap();
+        let (st_black, th_black) = analyze_png(&black, None).unwrap();
+        assert!(st_black.is_near_black);
+        assert!(st_black.motion_delta.is_none());
+
+        let mut color_rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                color_rgba[i] = (x * 255 / w as usize) as u8;
+                color_rgba[i + 1] = (y * 255 / h as usize) as u8;
+                color_rgba[i + 2] = 128;
+                color_rgba[i + 3] = 255;
+            }
+        }
+        encode_png_rgba(&color, w, h, &color_rgba).unwrap();
+        let (st_color, _) = analyze_png(&color, Some(&th_black)).unwrap();
+        assert!(!st_color.is_near_black);
+        assert!(st_color.motion_delta.unwrap() > 0.2);
+
+        render_grid_overlay(&color, &grid).unwrap();
+        let (gw, gh, g_rgba) = decode_png_rgba(&grid).unwrap();
+        assert_eq!((gw, gh), (w, h));
+        assert_ne!(g_rgba, color_rgba);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

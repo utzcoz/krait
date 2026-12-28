@@ -42,6 +42,14 @@ unimplemented_imports.json
 *.rdc
 *.rgp
 
+# Local gameplay automation sessions, playbooks & captures
+.krait-play/
+playtest/
+playbooks/
+captures/
+screenshots/
+recordings/
+
 # Clean-room safety guard — never commit game packages, dumps, keys, or firmware
 *.xvc
 *.xvd

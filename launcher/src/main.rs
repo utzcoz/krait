@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--gst-plugins-dir <path>] [--no-media-codec] [--start-xodus-service] [--cloud-sync] [--cloud-remote <spec>] [--sync-conflict=newest|local|remote|both] [--scid <uuid>] [--no-notifications] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run sync <game-dir-or-title-id> [--pull|--push|--status] [--remote <spec>] [--scid <uuid>] [--conflict=newest|local|remote|both] [--data-dir <path>] [--json]\n  krait-run achievements <game-dir-or-title-id> [--list] [--unlocked] [--sync] [--remote <spec>] [--unlock <id> [--name <n>] [--description <d>] [--gamerscore <g>]] [--progress <id> <pct>] [--reset] [--scid <uuid>] [--data-dir <path>] [--no-notifications] [--json]\n  krait-run checkpoint <game-dir-or-title-id> [--save|--restore|--list] [--name <label>] [--data-dir <path>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-token [--relying-party <url>] [--data-dir <path>]\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--extra-pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--gst-plugins-dir <path>] [--no-media-codec] [--start-xodus-service] [--cloud-sync] [--cloud-remote <spec>] [--sync-conflict=newest|local|remote|both] [--scid <uuid>] [--no-notifications] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run sync <game-dir-or-title-id> [--pull|--push|--status] [--remote <spec>] [--scid <uuid>] [--conflict=newest|local|remote|both] [--data-dir <path>] [--json]\n  krait-run achievements <game-dir-or-title-id> [--list] [--unlocked] [--sync] [--remote <spec>] [--unlock <id> [--name <n>] [--description <d>] [--gamerscore <g>]] [--progress <id> <pct>] [--reset] [--scid <uuid>] [--data-dir <path>] [--no-notifications] [--json]\n  krait-run checkpoint <game-dir-or-title-id> [--save|--restore|--list] [--name <label>] [--data-dir <path>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-token [--relying-party <url>] [--data-dir <path>]\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
 }
 
 fn find_inspect_bin() -> Option<PathBuf> {
@@ -156,6 +156,15 @@ fn handle_audit(args: &[String], full_args: &[String]) -> Result<i32, String> {
         .status()
         .map_err(|e| format!("failed to run krait-inspect: {e}"))?;
     Ok(status.code().unwrap_or(1))
+}
+
+fn signal_launch_ready() {
+    if let Ok(raw) = env::var("KRAIT_LAUNCH_READY_FILE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let _ = fs::write(trimmed, b"ready\n");
+        }
+    }
 }
 
 fn is_steam_verb(arg: &str) -> bool {
@@ -614,6 +623,9 @@ fn run() -> Result<i32, String> {
     let mut market: Option<String> = None;
     let mut proton_dir: Option<PathBuf> = None;
     let mut pe_shims_dir: Option<PathBuf> = None;
+    let mut extra_pe_shims_dir: Option<PathBuf> = env::var_os("KRAIT_EXTRA_PE_SHIMS_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
     let mut gst_plugins_dir: Option<PathBuf> = None;
     let mut proton_log = false;
     let mut no_pe_shims = false;
@@ -688,6 +700,13 @@ fn run() -> Result<i32, String> {
             ));
         } else if let Some(val) = arg.strip_prefix("--pe-shims-dir=") {
             pe_shims_dir = Some(PathBuf::from(val));
+        } else if arg == "--extra-pe-shims-dir" {
+            i += 1;
+            extra_pe_shims_dir = Some(PathBuf::from(
+                args.get(i).ok_or("--extra-pe-shims-dir requires a path")?,
+            ));
+        } else if let Some(val) = arg.strip_prefix("--extra-pe-shims-dir=") {
+            extra_pe_shims_dir = Some(PathBuf::from(val));
         } else if arg == "--gst-plugins-dir" {
             i += 1;
             gst_plugins_dir = Some(PathBuf::from(
@@ -753,6 +772,11 @@ fn run() -> Result<i32, String> {
     }
 
     let input_path = input.ok_or_else(|| usage().to_owned())?;
+    if !data_dir.is_absolute() {
+        data_dir = env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory: {e}"))?
+            .join(data_dir);
+    }
     let (source_dir, exe_name, title_id, store_id, msa_app_id) = if input_path.is_dir() {
         let manifest_path = find_game_config(&input_path)
             .ok_or_else(|| format!("MicrosoftGame.config not found in {}", input_path.display()))?;
@@ -937,6 +961,17 @@ fn run() -> Result<i32, String> {
         } else {
             None
         };
+    let resolved_extra_shims_dir =
+        if matches!(runtime, RuntimeBackend::Wine | RuntimeBackend::Proton) {
+            extra_pe_shims_dir
+                .as_deref()
+                .and_then(|p| find_pe_shims_dir(Some(p)))
+        } else {
+            None
+        };
+    let gamepad_state_env = env::var("KRAIT_GAMEPAD_STATE_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
 
     let bundled_skip = if !override_bundled {
         collect_bundled_dll_names_recursive(&source_dir)
@@ -954,6 +989,7 @@ fn run() -> Result<i32, String> {
     };
     let import_report = layout.log_dir.join("unimplemented_imports.json");
     let mut staged_stems = Vec::new();
+    let empty_skip = std::collections::HashSet::new();
     if let Some(ref sdir) = resolved_shims_dir {
         if _ram_overlay.is_none() && overlay_mode == OverlayMode::None {
             eprintln!("note: skipping game-dir PE shim staging because overlay=none");
@@ -968,6 +1004,19 @@ fn run() -> Result<i32, String> {
             ) {
                 Ok(stems) => staged_stems = stems,
                 Err(e) => eprintln!("warning: failed to stage PE shims: {e}"),
+            }
+        }
+    }
+    if let Some(ref edir) = resolved_extra_shims_dir {
+        if _ram_overlay.is_some() || overlay_mode != OverlayMode::None {
+            let shim_dst = exe_path.parent().unwrap_or(effective_game_dir);
+            match stage_pe_shims_with_skip(edir, shim_dst, true, &[], &empty_skip) {
+                Ok(stems) => {
+                    staged_stems.extend(stems);
+                    staged_stems.sort();
+                    staged_stems.dedup();
+                }
+                Err(e) => eprintln!("warning: failed to stage extra PE shims: {e}"),
             }
         }
     }
@@ -1002,7 +1051,8 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_SHADER_CACHE_DIR", &layout.shader_dir)
                 .env("KRAIT_IMPORT_REPORT", &import_report)
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
-                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" });
+                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
+                .env_remove("KRAIT_LAUNCH_READY_FILE");
             if let Some(ref gt) = gamertag_env {
                 cmd.env("KRAIT_GAMERTAG", gt);
             }
@@ -1018,6 +1068,10 @@ fn run() -> Result<i32, String> {
             if let Some(ref tok) = xodus_token {
                 cmd.env("KRAIT_XODUS_TOKEN", tok);
             }
+            if let Some(ref gpf) = gamepad_state_env {
+                cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
+            }
+            signal_launch_ready();
             cmd.status().map_err(|e| {
                 cleanup_fuse_mount(&layout);
                 format!("failed to spawn krait-host: {e}")
@@ -1032,6 +1086,14 @@ fn run() -> Result<i32, String> {
                 if let Ok(stems) =
                     stage_pe_shims_with_skip(sdir, &sys32, true, always_stage, &bundled_skip)
                 {
+                    staged_stems.extend(stems);
+                    staged_stems.sort();
+                    staged_stems.dedup();
+                }
+            }
+            if let Some(ref edir) = resolved_extra_shims_dir {
+                let sys32 = layout.prefix_dir.join("drive_c/windows/system32");
+                if let Ok(stems) = stage_pe_shims_with_skip(edir, &sys32, true, &[], &empty_skip) {
                     staged_stems.extend(stems);
                     staged_stems.sort();
                     staged_stems.dedup();
@@ -1061,6 +1123,7 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
                 .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
                 .env_remove("WINE_DLL_FILE_MAP")
+                .env_remove("KRAIT_LAUNCH_READY_FILE")
                 .env_remove(BRIDGE_ACTIVE_ENV)
                 .env_remove(BRIDGE_ARGV_ENV);
             if let Some(ref gt) = gamertag_env {
@@ -1081,6 +1144,10 @@ fn run() -> Result<i32, String> {
             if let Some(ref tok) = xodus_token {
                 cmd.env("KRAIT_XODUS_TOKEN", tok);
             }
+            if let Some(ref gpf) = gamepad_state_env {
+                cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
+            }
+            signal_launch_ready();
             cmd.status().map_err(|e| {
                 cleanup_fuse_mount(&layout);
                 format!("failed to spawn wine: {e}")
@@ -1101,7 +1168,9 @@ fn run() -> Result<i32, String> {
                 None
             };
 
-            if (resolved_shims_dir.is_some() || resolved_gst_dir.is_some())
+            if (resolved_shims_dir.is_some()
+                || resolved_extra_shims_dir.is_some()
+                || resolved_gst_dir.is_some())
                 && (!sys32.is_dir() || !system_reg.is_file())
             {
                 let _ = Command::new(&proton_bin)
@@ -1110,6 +1179,7 @@ fn run() -> Result<i32, String> {
                     .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_dir)
                     .env("STEAM_COMPAT_APP_ID", "0")
                     .env_remove("WINE_DLL_FILE_MAP")
+                    .env_remove("KRAIT_LAUNCH_READY_FILE")
                     .env_remove(BRIDGE_ACTIVE_ENV)
                     .env_remove(BRIDGE_ARGV_ENV)
                     .status();
@@ -1129,6 +1199,21 @@ fn run() -> Result<i32, String> {
                     Err(e) => {
                         eprintln!(
                             "warning: failed to stage PE shims into {}: {e}",
+                            sys32.display()
+                        );
+                    }
+                }
+            }
+            if let Some(ref edir) = resolved_extra_shims_dir {
+                match stage_pe_shims_with_skip(edir, &sys32, true, &[], &empty_skip) {
+                    Ok(stems) => {
+                        staged_stems.extend(stems);
+                        staged_stems.sort();
+                        staged_stems.dedup();
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: failed to stage extra PE shims into {}: {e}",
                             sys32.display()
                         );
                     }
@@ -1206,6 +1291,7 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
                 .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
                 .env_remove("WINE_DLL_FILE_MAP")
+                .env_remove("KRAIT_LAUNCH_READY_FILE")
                 .env_remove(BRIDGE_ACTIVE_ENV)
                 .env_remove(BRIDGE_ARGV_ENV);
             if let Some(ref gt) = gamertag_env {
@@ -1233,6 +1319,10 @@ fn run() -> Result<i32, String> {
             if let Some(ref tok) = xodus_token {
                 cmd.env("KRAIT_XODUS_TOKEN", tok);
             }
+            if let Some(ref gpf) = gamepad_state_env {
+                cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
+            }
+            signal_launch_ready();
             let res = cmd.status();
             if let Some(ref mut child) = xodus_svc {
                 let _ = child.kill();

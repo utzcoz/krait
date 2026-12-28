@@ -385,3 +385,80 @@ add_test(
         "${KRAIT_INSPECT_BIN}"
         "${PE_OUT_DIR}"
 )
+
+# Opt-in playtesting PE shims & Win32 input bridge (separate output dir).
+set(PE_PLAY_OUT_DIR "${CMAKE_BINARY_DIR}/pe_play_dlls")
+file(MAKE_DIRECTORY "${PE_PLAY_OUT_DIR}")
+
+set(U32_DEF "${CMAKE_CURRENT_SOURCE_DIR}/user32_import.def")
+set(U32_LIB "${CMAKE_CURRENT_BINARY_DIR}/user32.lib")
+
+add_custom_command(
+    OUTPUT "${U32_LIB}"
+    COMMAND "${KRAIT_DLLTOOL}" -m i386:x86-64 -d "${U32_DEF}" -l "${U32_LIB}"
+    DEPENDS "${U32_DEF}"
+    COMMENT "Generating user32.lib import library for input bridge"
+    VERBATIM
+)
+
+set(XINPUT_VIRT_OBJ "${CMAKE_CURRENT_BINARY_DIR}/xinput_virtual_pe.obj")
+add_custom_command(
+    OUTPUT "${XINPUT_VIRT_OBJ}"
+    COMMAND "${KRAIT_CLANG_PE}" --target=x86_64-pc-windows-msvc
+        -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
+        -O2 -Wall -Wextra -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/xinput_virtual_pe.c" -o "${XINPUT_VIRT_OBJ}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/xinput_virtual_pe.c"
+    COMMENT "Compiling freestanding PE32+ object xinput_virtual_pe.obj"
+    VERBATIM
+)
+
+foreach(XI_NAME xinput1_4 xinput1_3 xinput9_1_0)
+    set(XI_DEF "${CMAKE_CURRENT_SOURCE_DIR}/${XI_NAME}.def")
+    set(XI_DLL "${PE_PLAY_OUT_DIR}/${XI_NAME}.dll")
+    set(XI_LIB "${CMAKE_CURRENT_BINARY_DIR}/${XI_NAME}.lib")
+    add_custom_command(
+        OUTPUT "${XI_DLL}" "${XI_LIB}"
+        COMMAND "${KRAIT_LLD_LINK}" /dll /entry:DllMain /nodefaultlib /machine:x64
+            "/def:${XI_DEF}" "/implib:${XI_LIB}" "/out:${XI_DLL}"
+            "${XINPUT_VIRT_OBJ}" "${K32_LIB}"
+        DEPENDS "${XINPUT_VIRT_OBJ}" "${XI_DEF}" "${K32_LIB}"
+        COMMENT "Linking playtest PE32+ shim ${XI_NAME}.dll"
+        VERBATIM
+    )
+endforeach()
+
+set(BRIDGE_OBJ "${CMAKE_CURRENT_BINARY_DIR}/krait_input_bridge_pe.obj")
+set(BRIDGE_EXE "${PE_PLAY_OUT_DIR}/krait-input-bridge.exe")
+add_custom_command(
+    OUTPUT "${BRIDGE_OBJ}"
+    COMMAND "${KRAIT_CLANG_PE}" --target=x86_64-pc-windows-msvc
+        -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
+        -O2 -Wall -Wextra -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/krait_input_bridge_pe.c" -o "${BRIDGE_OBJ}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/krait_input_bridge_pe.c"
+    COMMENT "Compiling freestanding PE32+ input bridge object"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${BRIDGE_EXE}"
+    COMMAND "${KRAIT_LLD_LINK}" /subsystem:windows /entry:KraitBridgeEntry /nodefaultlib /machine:x64
+        "/out:${BRIDGE_EXE}" "${BRIDGE_OBJ}" "${K32_LIB}" "${U32_LIB}"
+    DEPENDS "${BRIDGE_OBJ}" "${K32_LIB}" "${U32_LIB}"
+    COMMENT "Linking playtest PE32+ helper krait-input-bridge.exe"
+    VERBATIM
+)
+
+add_custom_target(krait_pe_play_shims ALL DEPENDS
+    "${PE_PLAY_OUT_DIR}/xinput1_4.dll"
+    "${PE_PLAY_OUT_DIR}/xinput1_3.dll"
+    "${PE_PLAY_OUT_DIR}/xinput9_1_0.dll"
+    "${BRIDGE_EXE}"
+)
+
+add_test(
+    NAME pe_play_shims_verify
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/verify_pe_play_shims.sh"
+        "${KRAIT_INSPECT_BIN}"
+        "${PE_PLAY_OUT_DIR}"
+)
