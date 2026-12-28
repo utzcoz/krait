@@ -59,7 +59,9 @@ Krait operates strictly within clean-room boundaries: it contains **zero** Micro
 ```mermaid
 flowchart TD
     User["User / Steam / Heroic / Lutris"] --> Launcher["krait-run (Config, Overlays, Checkpoints, Cloud Sync, Bake)"]
+    Play["krait-play (Zero-Permission Automation, WGI/XInput, PNG/PPM)"] --> Launcher
     Launcher --> Loader["PE32+ Loader / Proton (SUBSYSTEM_XBOX 14 & 63 PE Shims)"]
+    Loader --> Media["runtime/gst_codec (10-Codec FFmpeg GStreamer Plugin)"]
     Loader --> KernelX["kernelx / xmem / etwplus / pixevt (UMA Registry & Zen 2)"]
     Loader --> GDK["xgameruntime (PLM) / GameInput / GamingServices"]
     Loader --> Live["krait-xsapi (RTA) / krait-xal / PlayFab / XCurl / libHttpClient"]
@@ -101,7 +103,7 @@ bash scripts/check_format.sh
 cargo clippy --workspace --all-targets -- -D warnings
 bash scripts/check_hygiene.sh
 
-# 2. Build and test Rust workspace (crates/*, krait-inspect, krait-run)
+# 2. Build and test Rust workspace (crates/*, krait-inspect, krait-play, krait-run)
 cargo build --workspace
 cargo test --workspace
 
@@ -190,6 +192,24 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 
 > **Privacy & Isolation Notes:** `krait-run` scrubs `XODUS_LOG` before invoking `xodus-cli` (unless `KRAIT_ALLOW_XODUS_LOG=1`), refuses to extract packages inside the repository root (`~/.local/share/krait-games/` is recommended), and prefers `xodus-streaming` so `.cik` keys are not written to disk. On initial device provisioning, `xodus-cli` may show a `pkexec` prompt to read SMBIOS data for Microsoft's device registration; cancelling it falls back to zeroed SMBIOS fields.
 
+### Automated Playtesting & Capture (`krait-play`)
+
+```bash
+# Start a session with zero-permission virtual XInput/WGI/GameInput shims and Win32 input bridge
+./target/debug/krait-play start /path/to/unpacked-title --runtime=proton --state-dir .krait-play --wait-ready 15
+
+# Capture active-window PNG with normalized grid overlay or fast downscaled P6 PPM
+./target/debug/krait-play capture --name menu --grid --state-dir .krait-play
+./target/debug/krait-play capture --name frame --format=ppm --max-width 320 --state-dir .krait-play
+
+# Send virtual gamepad or mouse input, run a closed-loop policy or JSON playbook, then stop
+./target/debug/krait-play pad-tap a --state-dir .krait-play
+./target/debug/krait-play mouse-click 0.50 0.82 --state-dir .krait-play
+./target/debug/krait-play auto-play --policy=arena-kite --duration 5 --state-dir .krait-play
+./target/debug/krait-play run-playbook .krait-play/sample.json --state-dir .krait-play
+./target/debug/krait-play stop --all --state-dir .krait-play
+```
+
 ### Inspecting PE Binaries (`krait-inspect`)
 
 ```bash
@@ -239,7 +259,8 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `KRAIT_EXTRA_PE_SHIMS_DIR` | *(optional)* | Directory containing opt-in PE32+ override DLLs staged into the prefix and game overlay (same as `--extra-pe-shims-dir`) |
 | `KRAIT_GAMEPAD_STATE_FILE` | *(optional)* | Path to a 64-byte `KPG1` virtual gamepad state file read by opt-in XInput/GameInput shims |
 | `KRAIT_PLAY_DIR` | `$XDG_STATE_HOME/krait-play` | Default state directory for `krait-play` sessions and captures (override with `--state-dir`) |
-| `KRAIT_PLAY_SHIMS_DIR` | *(optional)* | Directory containing `xinput1_4.dll` and `krait-input-bridge.exe` (defaults to `build/pe_play_dlls`) |
+| `KRAIT_PLAY_SHIMS_DIR` | *(optional)* | Directory containing `xinput{1_4,1_3,9_1_0}.dll`, `windows.gaming.input.dll`, and `krait-input-bridge.exe` (defaults to `build/pe_play_dlls`) |
+| `KRAIT_LAUNCH_READY_FILE` | *(optional)* | Optional handshake file written by `krait-run` after prefix setup so automation tooling can launch `krait-input-bridge.exe` without racing `wineserver -w` |
 | `KRAIT_OVERRIDE_BUNDLED` | `0` (default) / `1` | Overwrite game-bundled DLLs when staging PE32+ shims into the game overlay directory (same as `--override-bundled`) |
 | `KRAIT_GST_PLUGINS_DIR` | *(optional)* | Directory containing `libgstkraitavdec.so` (defaults to `build/gst_plugins`; same as `--gst-plugins-dir`) |
 | `KRAIT_NO_MEDIA_CODEC` | `0` (default) / `1` | Disable automatic GStreamer FFmpeg video decoder plugin injection for Proton (same as `--no-media-codec`) |
@@ -267,7 +288,7 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `include/` | Shared versioned C/C++ ABI headers (`krait_unix_abi.h`, `krait_pe_abi.h`) |
 | `crates/` | Pure-Rust compatibility crates: `krait-abi`, `krait-xmem`, `krait-telemetry`, `krait-kernelx`, `krait-xgameruntime`, `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi`, `krait-xal`, `krait-playfab`, `krait-gamingservices`, `krait-directml`, `krait-console-os`, `krait-cloud`, `krait-xg`, and `krait-d3d12` |
 | `tools/krait-inspect/` | Pure-Rust PE32/PE32+ analyzer, manifest parser, export diffing, and stub generator |
-| `tools/krait-play/` | Zero-device-permission gameplay automation CLI, daemon, PNG analyzer, and playbook runner |
+| `tools/krait-play/` | Zero-device-permission gameplay automation CLI, daemon, PNG/`P6` PPM capture and downscaling, and playbook runner |
 | `launcher/` | `krait-run` CLI, overlay prefix manager, `MSIXVC` inspector, and Steam/Heroic/Lutris installers |
 | `runtime/pe_loader/` | Native PE32+ host loader (`krait-host`) and chained `SIGSEGV`/`SIGBUS` crash handler |
 | `runtime/gst_codec/` | GStreamer 1.x video decoder plugin (`libgstkraitavdec.so`) backed by host FFmpeg libraries (`H.264`, `HEVC`, `MPEG-1/2/4`, `WMV/VC-1`, `VP8`, `VP9`, `Theora`, `AV1`, `MJPEG`) |
@@ -277,7 +298,7 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `vkd3d-patches/` | Upstreamable `LGPL-2.1-or-later` `vkd3d-proton` header (`vkd3d_proton_xs.h`) and patches |
 | `xodus-patches/` | `GPL-3.0-only` patches applied when building `third_party/xodus` via `scripts/build_xodus.sh` (non-interactive downloads and `xsts` token subcommand) |
 | `third_party/xodus/` | Optional `GPL-3.0` git submodule (`xodus-gaming/xodus`, initialize with `git submodule update --init --recursive`) |
-| `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`pe_subsystem`, `pe_loader_unit`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`) |
+| `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`gst_codec_unit`, `pe_subsystem`, `pe_loader_unit`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`) |
 | `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, `build_xodus.sh`, `download_game.sh`, `check_format.sh`, and `check_hygiene.sh` |
 | `docs/` | Subsystem design specifications ([docs/README.md](./docs/README.md)) |
 

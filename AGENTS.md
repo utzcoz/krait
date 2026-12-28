@@ -74,7 +74,9 @@ bash scripts/check_hygiene.sh
 - `include/` — Shared versioned C/C++ ABI headers (`krait_unix_abi.h`, `krait_pe_abi.h`).
 - `crates/` — Pure-Rust compatibility crates (`krait-abi`, `krait-xmem`, `krait-telemetry`, `krait-kernelx`, `krait-xgameruntime`, `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi`, `krait-xal`, `krait-playfab`, `krait-gamingservices`, `krait-directml`, `krait-console-os`, `krait-cloud`, `krait-xg`, `krait-d3d12`).
 - `tools/krait-inspect/` — Pure-Rust PE32/PE32+ analyzer, `MicrosoftGame.config` parser, recursive export auditor, import matrix diffing, and C++20 tracing stub generator.
-- `launcher/`, `wine-patches/`, `vkd3d-patches/`, `xodus-patches/`, `third_party/xodus/`, `dlls/`, `shaders/`, `runtime/` — Compatibility runtime components (see [docs/README.md](./docs/README.md)).
+- `tools/krait-play/` — Zero-device-permission gameplay automation CLI/daemon, virtual gamepad/bridge controller, PNG/`P6` PPM capture and downscaling, and playbook runner.
+- `runtime/pe_loader/`, `runtime/gst_codec/` — Native PE32+ host loader (`krait-host`) and 10-codec host-FFmpeg GStreamer video decoder plugin (`libgstkraitavdec.so`).
+- `launcher/`, `wine-patches/`, `vkd3d-patches/`, `xodus-patches/`, `third_party/xodus/`, `dlls/`, `shaders/` — Compatibility runtime components (see [docs/README.md](./docs/README.md)).
 
 ## CI Parity Policy (Mandatory)
 

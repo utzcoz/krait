@@ -20,7 +20,8 @@ Krait is licensed under **GPL-3.0-only** ([LICENSE](./LICENSE)), with upstreamab
 | [WinDurango/WinDurango](https://github.com/WinDurango/WinDurango) | LGPL-3.0 | Xbox One ERA `KernelX` / `D3D12.X` ABI reference |
 | [emoose/xvdtool](https://github.com/emoose/xvdtool) | MIT | Unencrypted `.xvd`/`.xvc` inspection tooling reference |
 | [FAudio](https://github.com/FNA-XNA/FAudio) | zlib | `XAudio2` / `X3DAudio` / `XAPO` implementation |
-| [FFmpeg (`libavcodec`)](https://ffmpeg.org/) | LGPL-2.1-or-later | `XMA2` (`AV_CODEC_ID_XMA2`) audio decoding |
+| [FFmpeg (`libavcodec`)](https://ffmpeg.org/) | LGPL-2.1-or-later | `XMA2` (`AV_CODEC_ID_XMA2`) audio decoding and host-FFmpeg Proton GStreamer video decoding (`runtime/gst_codec/`) |
+| [GStreamer 1.x](https://gstreamer.freedesktop.org/) | LGPL-2.1-or-later | Dynamic `RTLD_NOLOAD` plugin ABI interoperability with Proton's `winegstreamer` (`runtime/gst_codec/`) |
 | [Opus (`libopus`)](https://opus-codec.org/) | BSD-3-Clause | Opus audio stream decoding |
 | [zlib](https://zlib.net/) | zlib | RFC 1950 Zlib and raw RFC 1951 GDeflate tile decompression |
 | [ash](https://github.com/ash-rs/ash) | MIT OR Apache-2.0 | Rust Vulkan 1.3 bindings (`krait-d3d12`, `krait-xg`, `krait-directml`) |

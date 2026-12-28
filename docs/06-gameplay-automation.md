@@ -21,7 +21,7 @@ krait-play CLI
               │     └── dlls/pe_shims/gameinput_pe.c
               ├── bridge_cmd.txt / bridge_ack.txt (0600)
               │     └── build/pe_play_dlls/krait-input-bridge.exe (user32.dll)
-              └── capture (spectacle -b -n -a -e -S, pure-Rust PNG stats + grid overlay)
+              └── capture (spectacle -b -n -a -e -S, pure-Rust PNG & P6 PPM stats, downscaling, grid overlay)
 ```
 
 Opt-in playtest PE binaries build into a dedicated `${CMAKE_BINARY_DIR}/pe_play_dlls` directory so normal `krait-run` launches continue using Wine/Proton's native physical-controller `xinput*.dll` and `windows.gaming.input.dll`. `wgi_virtual_pe.c` implements WinRT activation factories, `IGamepad`/`IGamepad2`, `IGameController`, `IGameControllerBatteryInfo`, `IRawGameController`/`IRawGameController2`, and parameterized `IVectorView`/`IIterable`/`IIterator` collections over `KPG1` so titles using `Windows.Gaming.Input` receive virtual controller events and readings identically to XInput titles.
@@ -77,18 +77,28 @@ Opt-in playtest PE binaries build into a dedicated `${CMAKE_BINARY_DIR}/pe_play_
 ```bash
 # Start a session (kills any prior session in the same state dir first)
 krait-play start /path/to/unpacked-title --runtime=proton --state-dir .krait-play --wait-ready 15
+krait-play status --state-dir .krait-play --json
 
-# Capture frame with normalized coordinate grid
+# Capture frame with normalized coordinate grid or fast downscaled P6 PPM
 krait-play capture --name menu --grid --state-dir .krait-play
+krait-play capture --name frame --format=ppm --max-width 320 --state-dir .krait-play
 
 # Send virtual gamepad, keyboard, or mouse inputs
 krait-play pad-tap a --state-dir .krait-play
+krait-play pad-hold b --state-dir .krait-play
+krait-play pad-release b --state-dir .krait-play
 krait-play pad-stick left 0.8 0.0 --state-dir .krait-play
+krait-play pad-trigger right 255 --state-dir .krait-play
 krait-play key-tap enter --state-dir .krait-play
+krait-play key-hold shift --state-dir .krait-play
+krait-play key-release shift --state-dir .krait-play
+krait-play mouse-move 0.50 0.50 --state-dir .krait-play
 krait-play mouse-click 0.50 0.82 --state-dir .krait-play
 
 # Run a closed-loop policy or JSON playbook
 krait-play auto-play --policy=arena-kite --duration 5 --state-dir .krait-play
+krait-play auto-play --policy=story-advance --duration 10 --state-dir .krait-play
+krait-play auto-play --policy=policy-exec --exec /path/to/agent-policy --duration 10 --state-dir .krait-play
 krait-play run-playbook .krait-play/sample.json --state-dir .krait-play
 
 # Stop and clean up (terminates process groups, wineserver, and stale overlays)

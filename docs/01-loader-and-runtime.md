@@ -1,7 +1,7 @@
 # 01 — Launcher, Patched Wine Loader & Core Runtime
 
 > **Back to:** [Design Index](./README.md)
-> **Modules:** `launcher/`, `tools/krait-inspect/`, `runtime/pe_loader/`, `wine-patches/` (**LGPL-2.1-or-later**), `xodus-patches/` (**GPL-3.0-only**), `crates/krait-*`, `dlls/kernelx/`, `dlls/xmem/`, `dlls/etwplus/`, `dlls/pixevt/`, `dlls/pe_shims/`
+> **Modules:** `launcher/`, `tools/krait-inspect/`, `runtime/pe_loader/`, `runtime/gst_codec/`, `wine-patches/` (**LGPL-2.1-or-later**), `xodus-patches/` (**GPL-3.0-only**), `crates/krait-*`, `dlls/kernelx/`, `dlls/xmem/`, `dlls/etwplus/`, `dlls/pixevt/`, `dlls/pe_shims/`
 
 ---
 
@@ -21,6 +21,7 @@ sequenceDiagram
     Run->>Run: "Parse MicrosoftGame.config (case-insensitive XML)"
     Run->>FS: "Mount CoW overlay (or Xodus RAM overlay for encrypted MSIXVC)"
     Run->>Run: "Recursively scan nested bundled DLLs; stage PE32+ shims"
+    Run->>Run: "Inject libgstkraitavdec.so (GST_PLUGIN_PATH_1_0) & redirect MP4 handlers"
     Run->>Cloud: "Pre-launch save pull & achievement sync (if enabled)"
     Run->>Wine: "Spawn process with WINEDLLOVERRIDES & KRAIT_* env"
     Wine->>Shims: "Load xgameruntime, kernelx, d3d12_xs, PlayFab, XSAPI, etc."
@@ -81,7 +82,7 @@ Source game directories are **never mutated**. Persistent state lives under `$XD
 - **Filesystem Overlays (`--overlay=auto|fuse|kernel|symlink|none`):** Prefers unprivileged `fuse-overlayfs`, with optional kernel userns `overlayfs`, symlink tree fallback, or explicit `--unsafe-rw-game-dir`.
 - **Ephemeral RAM Overlays:** Xodus-encrypted `MSIXVC` executables are bridged transparently through `$XDG_RUNTIME_DIR/krait-mem-*` (or `/dev/shm/krait-mem-*`) and cleaned up on normal exit.
 - **Recursive Bundled-DLL Preservation (`launcher/src/proton.rs`):** Before staging PE32+ shims, `collect_bundled_dll_names_recursive` scans the entire game directory tree (including nested engine folders such as `*_Data/Plugins/x86_64/`). By default, matching shims are skipped in both the game root and Wine/Proton `system32`, stale prefix copies are removed via `remove_skipped_shims`, and skipped DLLs are omitted from `WINEDLLOVERRIDES`. `xgameruntime.dll` is always updated (and `libHttpClient.GDK.dll`/`libHttpClient.dll` are also staged in offline mode so bundled Xbox Live thunks return HTTP `200 {}` immediately rather than stalling on unreachable endpoints); pass `--override-bundled` (or `KRAIT_OVERRIDE_BUNDLED=1`) to force replacement of bundled DLLs.
-- **Proton Video Codec Injection (`runtime/gst_codec/`, `launcher/src/proton.rs`):** Stock Proton builds can ship stripped `libavcodec` builds that substitute `blank.mkv` placeholder video for H.264 streams. When `build/gst_plugins/libgstkraitavdec.so` is present (override with `--gst-plugins-dir` / `KRAIT_GST_PLUGINS_DIR`, disable with `--no-media-codec` / `KRAIT_NO_MEDIA_CODEC=1`), `krait-run` prepends it to `GST_PLUGIN_PATH_1_0`, invalidates stale prefix GStreamer registries (while preserving up-to-date caches across repeat runs), and updates MP4-family Media Foundation `ByteStreamHandlers` in `pfx/system.reg` to use Wine's `Generic Decodebin Byte Stream Handler` (`{317df618-5e5a-468a-9f15-d827a9a08162}`). The plugin registers 10 decoders (`H.264`, `HEVC`, `MPEG-4`, `MPEG-1/2`, `WMV/VC-1`, `VP8`, `VP9`, `Theora`, `AV1` when present, and `MJPEG`), packs Theora `streamheader` arrays into FFmpeg Xiph extradata format, resolves GStreamer/GObject symbols via `RTLD_NOLOAD`, and dynamically loads host `libavutil`/`libavcodec` by absolute library directory so Steam's `LD_LIBRARY_PATH` entries cannot shadow host codecs.
+- **Proton Video Codec Injection (`runtime/gst_codec/`, `launcher/src/proton.rs`):** Stock Proton builds can ship stripped `libavcodec` builds that substitute `blank.mkv` placeholder video for H.264 streams. When `build/gst_plugins/libgstkraitavdec.so` is present (override with `--gst-plugins-dir` / `KRAIT_GST_PLUGINS_DIR`, disable with `--no-media-codec` / `KRAIT_NO_MEDIA_CODEC=1`), `krait-run` prepends it to `GST_PLUGIN_PATH_1_0`, invalidates stale prefix GStreamer registries (while preserving up-to-date caches across repeat runs), waits for bootstrap `wineserver` flushes via `wait_proton_wineserver` (`wineserver -w`), and updates MP4-family Media Foundation `ByteStreamHandlers` in `pfx/system.reg` to use Wine's `Generic Decodebin Byte Stream Handler` (`{317df618-5e5a-468a-9f15-d827a9a08162}`). The plugin registers 10 decoders (`H.264`, `HEVC`, `MPEG-4`, `MPEG-1/2`, `WMV/VC-1`, `VP8`, `VP9`, `Theora`, `AV1` when present, and `MJPEG`), packs Theora `streamheader` arrays into FFmpeg Xiph extradata format, resolves GStreamer/GObject symbols via `RTLD_NOLOAD`, and dynamically loads host `libavutil`/`libavcodec` by absolute library directory so Steam's `LD_LIBRARY_PATH` entries cannot shadow host codecs.
 
 ---
 
@@ -108,7 +109,7 @@ PE DLLs invoke native Linux subsystems (Vulkan, `io_uring`, FFmpeg, `libopus`, D
 | `krait-kernelx` | Zen 2 7C/14T topology mapping, QPC timers, events, fibers, TLS, `WaitOnAddress`, affinity |
 | `krait-xmem` | `XMemVirtualAlloc`/`Free`/`Protect`/`Query`, allocation hooks, page-level dirty-range registry |
 | `krait-telemetry` | `etwplus` (14 ETW exports) and `pixevt` / `WinPixEventRuntime` (20 PIX exports) |
-| `krait-xgameruntime` | 367 exports: `XTaskQueue`, `XAsync`, `XUser`, `XGameSave`, `XStore`, `XPackage`, `XNetworking`, `XGameUi`, capture/streaming, speech, plus **PLM state machine** (`Running`/`Constrained`/`Suspending`/`Suspended`/`Resuming`) with callback and deferral tracking |
+| `krait-xgameruntime` | 367 exports: `XTaskQueue`, `XAsync`, `XUser`, `XGameSave` (incl. safe slash-delimited nested containers with recursive create/delete/enumerate), `XStore`, `XPackage`, `XNetworking`, `XGameUi`, capture/streaming, speech, plus **PLM state machine** (`Running`/`Constrained`/`Suspending`/`Suspended`/`Resuming`) with callback and deferral tracking |
 | `krait-gameinput` | GameInput v0–v3 COM ABI (`IGameInput`, `IGameInputDevice`, `IGameInputReading`, `IGameInputDispatcher`, `IGameInputMapper`) + 16 legacy C exports |
 | `krait-xcurl` | 72 `curl_*` exports |
 | `krait-libhttpclient` | 112 exports: HTTP calls, mock engine, and RFC 6455 loopback WebSockets |
@@ -132,7 +133,9 @@ Cross-compiled with system LLVM (`clang`, `llvm-dlltool`, `lld-link`) into **63*
 - **ML & Networking:** `DirectML`, `dml_xs`, `Windows.AI.MachineLearning`, `Microsoft.AI.MachineLearning`, `XCurl`, `libHttpClient.GDK`, `libHttpClient`
 - **Xbox Live, XAL & PlayFab:** `Microsoft.Xbox.Services.GDK.C.Thunks`, `Xal`, `Xal.GDK`, `Xal.Win32`, `PlayFabCore`, `PlayFabCore.GDK`, `PlayFabServices`, `PlayFabServices.GDK`, `PlayFabGameSave`, `PlayFabGameSaveGDK`, `PlayFabMultiplayerGDK`, `PartyWin`, `Party`, `PartyGDK`, `PartyXboxLiveWin`, `PartyXboxLiveGDK`, `GameChat2`
 
-All `*Async` / `*Result` / `*ResultSize` / `*ResultCount` exports across `xsapi_xal_pe.c`, `playfab_pe.c`, and `xcurl_http_pe.c` match the exact Win64 parameter positions of the Rust crates, invoke `async->callback(async)`, and populate valid result handles or buffers (including 16-byte `isAllowed=1` privacy permission results).
+All `*Async` / `*Result` / `*ResultSize` / `*ResultCount` exports across `xsapi_xal_pe.c`, `playfab_pe.c`, and `xcurl_http_pe.c` match the exact Win64 parameter positions of the Rust crates, unify the `XAsyncBlock.internal` completion layout so `XAsyncGetStatus` observes `S_OK`, invoke `async->callback(async)`, and populate valid result handles or buffers (including refcounted offline `KraitHcCall` HTTP `200 {}` responses with write callbacks in `xcurl_http_pe.c` and 16-byte `isAllowed=1` privacy permission results). `xgameruntime_pe.c` mirrors safe slash-delimited nested `XGameSave` container paths with recursive directory creation, deletion, and enumeration.
+
+For automated playtesting, separate opt-in PE32+ binaries build under `build/pe_play_dlls/` (`xinput1_4.dll`, `xinput1_3.dll`, `xinput9_1_0.dll`, `windows.gaming.input.dll`, and `krait-input-bridge.exe`). Normal launches keep Wine/Proton's physical-controller DLLs unless `--extra-pe-shims-dir` (or `KRAIT_EXTRA_PE_SHIMS_DIR`) is passed; `krait-run` also forwards `KRAIT_GAMEPAD_STATE_FILE` (read by virtual XInput, `Windows.Gaming.Input`, and `gameinput_pe.c` shims using the 64-byte `KPG1` format) and writes `KRAIT_LAUNCH_READY_FILE` after prefix setup completes. See [06-gameplay-automation.md](./06-gameplay-automation.md).
 
 ---
 

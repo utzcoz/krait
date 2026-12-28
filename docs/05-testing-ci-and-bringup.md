@@ -7,21 +7,23 @@
 
 ## 1. Automated Test Suites
 
-### 1.1 Rust Workspace (`194` Tests Across 19 Workspace Crates)
+### 1.1 Rust Workspace (`208` Tests Across 20 Workspace Crates)
 Executed on both host Vulkan and headless Mesa `lavapipe` (`VK_ICD_FILENAMES` + `VK_DRIVER_FILES`):
 - Core ABI, memory & topology: `krait-abi`, `krait-xmem`, `krait-kernelx`, `krait-telemetry`
-- GDK, input, networking & live: `krait-xgameruntime` (incl. PLM state machine & deferrals), `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi` (incl. RealTimeActivity callbacks, event injection, and loopback WebSocket handshake), `krait-xal`
+- GDK, input, networking & live: `krait-xgameruntime` (incl. nested slash-delimited `XGameSave` containers, PLM state machine & deferrals), `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi` (incl. RealTimeActivity callbacks, event injection, and loopback WebSocket handshake), `krait-xal`
 - PlayFab, platform & cloud: `krait-playfab` (incl. Party & GameChat2 loopback message/frame delivery), `krait-gamingservices`, `krait-cloud` (Xbox Connected Storage, local dir, WebDAV, Achievements v2, spool, notifications)
 - Graphics, ML & console OS: `krait-xg`, `krait-d3d12`, `krait-directml` (26 ops + Vulkan 1.3 compute parity on host & `lavapipe`), `krait-console-os` (incl. expanded `d3d11_x`, `acp`, `combase_x`, `ws2_32_x`, `toolhelpx`, `dbghelpx`, `dxcompiler_xs`)
-- Tooling & launcher: `krait-inspect` (incl. `<ExtendedAttribute Name="Scid" ... />`), `krait-run` (incl. `checkpoint` CLI and recursive bundled-DLL preservation)
+- Tooling & launcher: `krait-inspect` (incl. `<ExtendedAttribute Name="Scid" ... />`), `krait-play` (`KPG1` virtual gamepad, Win32 bridge protocol, PNG & `P6` PPM capture/downscaling, playbook & policy tests), `krait-run` (incl. `checkpoint` CLI, recursive bundled-DLL preservation, offline `libHttpClient` staging, and Proton GStreamer/Media Foundation handler patching)
 
-### 1.2 CMake / CTest Suite (`13` Tests)
+### 1.2 CMake / CTest Suite (`15` Tests)
 
 Cross-compiled with system LLVM (`clang`, `llvm-dlltool`, `lld-link`) and executed on both host Vulkan and Mesa `lavapipe`:
 
 | CTest Target | Coverage |
 | :--- | :--- |
+| `gst_codec_unit_test` | Verifies `libgstkraitavdec.so` descriptor, host FFmpeg dynamic loading under isolated `LD_LIBRARY_PATH`, NV12 stride/plane packing, Theora Xiph extradata packing, and decoding of embedded 16x16 H.264 IDR and VP8 keyframes |
 | `pe_shims_verify` | Verifies all **63** freestanding PE32+ AMD64 shims import only `kernel32.dll` and expose required exports & minimum counts |
+| `pe_play_shims_verify` | Verifies the 4 opt-in playtest PE32+ DLLs (`xinput1_4.dll`, `xinput1_3.dll`, `xinput9_1_0.dll`, `windows.gaming.input.dll`) and `krait-input-bridge.exe` exports and minimal imports |
 | `pe_subsystem_verify` | Validates synthetic `IMAGE_SUBSYSTEM_XBOX (14)` PE32+ header & metadata |
 | `pe_subsystem_execute` | Executes synthetic `SUBSYSTEM_XBOX` PE32+ binary via `krait-host` |
 | `pe_loader_unit_test` | Host PE32+ loader unit tests (imports, ordinals, API-sets, crash diagnostics) |
@@ -40,7 +42,7 @@ Cross-compiled with system LLVM (`clang`, `llvm-dlltool`, `lld-link`) and execut
 
 | Gate | Command / Check |
 | :--- | :--- |
-| **Clean-room, privacy & comment hygiene** | `bash scripts/check_hygiene.sh` (and `--commit-msg <file>` enforcing Conventional Commits and 110-char line max) |
+| **Clean-room, privacy & comment hygiene** | `bash scripts/check_hygiene.sh` (and `--commit-msg <file>` enforcing Conventional Commits and 110-char line max; `--staged` also blocks local playtest directories `.krait-play/`, `playtest/`, `playbooks/`, `captures/`, `screenshots/`, `recordings/` and media captures outside `assets/`) |
 | **Formatting parity** | `bash scripts/check_format.sh` (`rustfmt` + `clang-format 18` compatible C/C++ formatting) |
 | **Linting** | `cargo clippy --workspace --all-targets -- -D warnings` |
 | **Rust workspace (`lavapipe`)** | `VK_ICD_FILENAMES="$LVP_ICD" VK_DRIVER_FILES="$LVP_ICD" cargo test --workspace` |
@@ -75,8 +77,9 @@ When local compiler or formatter versions differ from Ubuntu CI (`ubuntu-latest`
    Nested bundled plugin DLLs (e.g., `*_Data/Plugins/x86_64/*.dll`) are preserved automatically by default; pass `--override-bundled` only when testing explicit replacement. Use `krait-run checkpoint` to snapshot/restore saves, achievements, and profiles between runs.
 
 3. **Live Visual Verification**
+   - Terminate any previously running test game instances (and their Wine/Proton `wineserver` processes) before launching a new test instance, and terminate the test instance immediately after verification completes.
    - Confirm the process stays alive past graphics, swapchain, and audio init with zero unhandled exceptions or missing GDK/Win32 exports.
-   - Capture the live game window to a temporary path outside the repository (e.g., `import -window <wid> /tmp/shot.png` on X11/XWayland or `spectacle` on Wayland) and visually inspect it to confirm real, non-blank, uncorrupted UI and frames.
+   - Capture the live game window to a temporary path outside the repository (e.g., `import -window <wid> /tmp/shot.png` on X11/XWayland, `spectacle` on Wayland, or `krait-play` — see [06-gameplay-automation.md](./06-gameplay-automation.md) for zero-permission scripted input and active-window capture) and visually inspect it to confirm real, non-blank, uncorrupted UI and frames.
    - Remove temporary screenshots, test data directories, and verify zero leftover `$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*` RAM overlays after exit.
 
 4. **Compatibility Rubric**
