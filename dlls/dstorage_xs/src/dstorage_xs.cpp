@@ -336,6 +336,31 @@ void ExecuteSingleRequest(DStorageFactory* factory, DStorageQueue* queue, const 
         return;
     }
 
+    if (req.compression == KRAIT_DSTORAGE_COMPRESSION_GDEFLATE) {
+        if (dst_res && !req.dst_buffer) {
+            std::vector<uint8_t> decoded(req.dst_size);
+            if (!DStorageGDeflateDecompress(compressed.data(), compressed.size(), decoded.data(), decoded.size())) {
+                record_err(KRAIT_STATUS_INVALID_PARAMETER, "GDeflate decompression failed");
+                return;
+            }
+            if (!UploadBytesToResource(queue->device, dst_res, req.dst_offset, decoded.data(), decoded.size(),
+                                       req.tex_width, req.tex_height)) {
+                record_err(KRAIT_STATUS_NOT_SUPPORTED, "GPU resource upload failed");
+                return;
+            }
+        } else {
+            UmaRegionRegistry::Instance().MarkCpuRangeWritableBeforeKernelIo(reinterpret_cast<uint64_t>(req.dst_buffer),
+                                                                             req.dst_size);
+            if (!DStorageGDeflateDecompress(compressed.data(), compressed.size(), static_cast<uint8_t*>(req.dst_buffer),
+                                            req.dst_size)) {
+                record_err(KRAIT_STATUS_INVALID_PARAMETER, "GDeflate decompression failed");
+                return;
+            }
+        }
+        KraitRuntimeStats::Instance().RecordDstorageBytes(req.dst_size);
+        return;
+    }
+
     if (req.compression == KRAIT_DSTORAGE_COMPRESSION_BCPACK) {
         BcpackHeader hdr{};
         if (!BcpackParseHeader(compressed.data(), compressed.size(), hdr)) {
@@ -614,6 +639,179 @@ uint32_t DStorageLastParallelBatchSize() {
     }
 }
 
+namespace {
+
+constexpr uint8_t kGDeflateMagic0 = 0x04u;
+constexpr uint8_t kGDeflateMagic1 = 0xFBu;
+constexpr size_t kGDeflateTileSize = 64u * 1024u;
+
+struct DStorageCodec {
+    uint32_t format = KRAIT_DSTORAGE_COMPRESSION_NONE;
+    uint32_t num_threads = 1u;
+};
+
+std::mutex g_config_mu;
+KraitDStorageConfiguration g_dstorage_config{};
+
+void AppendU16Le(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+void AppendU32Le(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+uint16_t ReadU16Le(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t ReadU32Le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+bool RawDeflateTile(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out) {
+    z_stream zs{};
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        return false;
+    }
+    const uLong bound = deflateBound(&zs, static_cast<uLong>(src_len));
+    out.resize(bound);
+    zs.next_in = const_cast<Bytef*>(src);
+    zs.avail_in = static_cast<uInt>(src_len);
+    zs.next_out = out.data();
+    zs.avail_out = static_cast<uInt>(out.size());
+    const int rc = deflate(&zs, Z_FINISH);
+    out.resize(zs.total_out);
+    deflateEnd(&zs);
+    return rc == Z_STREAM_END;
+}
+
+bool RawInflateTile(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len) {
+    z_stream zs{};
+    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+        return false;
+    }
+    zs.next_in = const_cast<Bytef*>(src);
+    zs.avail_in = static_cast<uInt>(src_len);
+    zs.next_out = dst;
+    zs.avail_out = static_cast<uInt>(dst_len);
+    const int rc = inflate(&zs, Z_FINISH);
+    const uLong produced = zs.total_out;
+    inflateEnd(&zs);
+    return (rc == Z_STREAM_END || rc == Z_OK) && produced == dst_len;
+}
+
+} // namespace
+
+bool DStorageGDeflateCompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out) {
+    out.clear();
+    if (src_len > 0 && !src) {
+        return false;
+    }
+    const size_t num_tiles = src_len == 0 ? 1u : (src_len + kGDeflateTileSize - 1u) / kGDeflateTileSize;
+    if (num_tiles > 0xFFFFu) {
+        return false;
+    }
+    const size_t rem = src_len % kGDeflateTileSize;
+    const uint32_t last_tile_size = src_len == 0 ? 0u : static_cast<uint32_t>(rem == 0 ? kGDeflateTileSize : rem);
+
+    std::vector<std::vector<uint8_t>> tiles(num_tiles);
+    for (size_t i = 0; i < num_tiles; ++i) {
+        const size_t off = i * kGDeflateTileSize;
+        const size_t len = src_len == 0 ? 0u : std::min(kGDeflateTileSize, src_len - off);
+        if (!RawDeflateTile(src + off, len, tiles[i])) {
+            return false;
+        }
+    }
+
+    const size_t header_bytes = 8u + num_tiles * 4u;
+    out.reserve(header_bytes + src_len);
+    out.push_back(kGDeflateMagic0);
+    out.push_back(kGDeflateMagic1);
+    AppendU16Le(out, static_cast<uint16_t>(num_tiles));
+    AppendU32Le(out, last_tile_size & 0x3FFFFu);
+
+    uint32_t rel_off = 0u;
+    for (size_t i = 0; i < num_tiles; ++i) {
+        AppendU32Le(out, rel_off);
+        rel_off += static_cast<uint32_t>(tiles[i].size());
+    }
+    for (const auto& t : tiles) {
+        out.insert(out.end(), t.begin(), t.end());
+    }
+    return true;
+}
+
+bool DStorageGDeflateDecompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len) {
+    if (!src || src_len < 12u || (dst_len > 0 && !dst)) {
+        return false;
+    }
+    if (src[0] != kGDeflateMagic0 || src[1] != kGDeflateMagic1) {
+        return false;
+    }
+    const size_t num_tiles = ReadU16Le(src + 2);
+    if (num_tiles == 0) {
+        return false;
+    }
+    const uint32_t last_tile_size = ReadU32Le(src + 4) & 0x3FFFFu;
+    const size_t header_bytes = 8u + num_tiles * 4u;
+    if (src_len < header_bytes) {
+        return false;
+    }
+    const size_t expected_len = (num_tiles - 1u) * kGDeflateTileSize + static_cast<size_t>(last_tile_size);
+    if (expected_len > dst_len) {
+        return false;
+    }
+
+    const size_t payload_size = src_len - header_bytes;
+    const uint8_t* payload = src + header_bytes;
+    std::vector<uint32_t> offsets(num_tiles + 1u);
+    for (size_t i = 0; i < num_tiles; ++i) {
+        offsets[i] = ReadU32Le(src + 8u + i * 4u);
+        if (offsets[i] > payload_size || (i > 0 && offsets[i] < offsets[i - 1])) {
+            return false;
+        }
+    }
+    offsets[num_tiles] = static_cast<uint32_t>(payload_size);
+
+    std::atomic<bool> all_ok{true};
+    auto decode_tile = [&](size_t idx) {
+        const size_t c_off = offsets[idx];
+        const size_t c_len = offsets[idx + 1] - c_off;
+        const size_t d_off = idx * kGDeflateTileSize;
+        const size_t d_len = (idx + 1u == num_tiles) ? static_cast<size_t>(last_tile_size) : kGDeflateTileSize;
+        if (!RawInflateTile(payload + c_off, c_len, dst + d_off, d_len)) {
+            all_ok.store(false, std::memory_order_release);
+        }
+    };
+
+    if (num_tiles == 1u) {
+        decode_tile(0u);
+    } else {
+        std::vector<std::thread> threads;
+        const size_t worker_count = std::min<size_t>(num_tiles, 4u);
+        threads.reserve(worker_count);
+        for (size_t w = 0; w < worker_count; ++w) {
+            threads.emplace_back([w, worker_count, num_tiles, &decode_tile]() {
+                for (size_t t = w; t < num_tiles; t += worker_count) {
+                    decode_tile(t);
+                }
+            });
+        }
+        for (auto& th : threads) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+    }
+    return all_ok.load(std::memory_order_acquire);
+}
+
 } // namespace krait
 
 extern "C" {
@@ -631,6 +829,104 @@ KRAIT_MS_ABI void DStorageReleaseFactory(KraitDStorageFactoryHandle factory) {
         f->bcpack_gpu.Shutdown();
         delete f;
     }
+}
+
+KRAIT_MS_ABI int32_t DStorageSetConfiguration(const struct KraitDStorageConfiguration* config) {
+    if (!config)
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lock(krait::g_config_mu);
+    krait::g_dstorage_config = *config;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t DStorageSetConfiguration1(const struct KraitDStorageConfiguration* config) {
+    return DStorageSetConfiguration(config);
+}
+
+KRAIT_MS_ABI int32_t DStorageCreateCompressionCodec(uint32_t compression_format, uint32_t num_threads,
+                                                    KraitDStorageCodecHandle* out_codec) {
+    if (!out_codec)
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    if (compression_format != KRAIT_DSTORAGE_COMPRESSION_NONE &&
+        compression_format != KRAIT_DSTORAGE_COMPRESSION_ZLIB &&
+        compression_format != KRAIT_DSTORAGE_COMPRESSION_GDEFLATE) {
+        return KRAIT_STATUS_NOT_SUPPORTED;
+    }
+    auto* codec = new krait::DStorageCodec();
+    codec->format = compression_format;
+    codec->num_threads = num_threads == 0 ? 1u : num_threads;
+    *out_codec = codec;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI void DStorageReleaseCodec(KraitDStorageCodecHandle codec) {
+    delete static_cast<krait::DStorageCodec*>(codec);
+}
+
+KRAIT_MS_ABI uint64_t DStorageCodecCompressBufferBound(KraitDStorageCodecHandle codec, uint64_t uncompressed_size) {
+    auto* c = static_cast<krait::DStorageCodec*>(codec);
+    if (!c)
+        return 0;
+    if (c->format == KRAIT_DSTORAGE_COMPRESSION_GDEFLATE) {
+        const uint64_t tiles = uncompressed_size == 0
+                                   ? 1u
+                                   : (uncompressed_size + krait::kGDeflateTileSize - 1u) / krait::kGDeflateTileSize;
+        return 8u + tiles * 4u + uncompressed_size + tiles * 64u;
+    }
+    if (c->format == KRAIT_DSTORAGE_COMPRESSION_ZLIB) {
+        return static_cast<uint64_t>(compressBound(static_cast<uLong>(uncompressed_size)));
+    }
+    return uncompressed_size;
+}
+
+KRAIT_MS_ABI int32_t DStorageCodecCompressBuffer(KraitDStorageCodecHandle codec, const void* src, uint64_t src_size,
+                                                 void* dst, uint64_t dst_size, uint64_t* out_size) {
+    auto* c = static_cast<krait::DStorageCodec*>(codec);
+    if (!c || (src_size > 0 && !src) || !dst || !out_size)
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    if (c->format == KRAIT_DSTORAGE_COMPRESSION_NONE) {
+        if (dst_size < src_size)
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        if (src_size > 0)
+            std::memcpy(dst, src, static_cast<size_t>(src_size));
+        *out_size = src_size;
+        return KRAIT_STATUS_SUCCESS;
+    }
+    std::vector<uint8_t> tmp;
+    const bool ok =
+        (c->format == KRAIT_DSTORAGE_COMPRESSION_GDEFLATE)
+            ? krait::DStorageGDeflateCompress(static_cast<const uint8_t*>(src), static_cast<size_t>(src_size), tmp)
+            : krait::DStorageZlibCompress(static_cast<const uint8_t*>(src), static_cast<size_t>(src_size), tmp);
+    if (!ok || tmp.size() > dst_size)
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    std::memcpy(dst, tmp.data(), tmp.size());
+    *out_size = static_cast<uint64_t>(tmp.size());
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t DStorageCodecDecompressBuffer(KraitDStorageCodecHandle codec, const void* src, uint64_t src_size,
+                                                   void* dst, uint64_t dst_size, uint64_t* out_size) {
+    auto* c = static_cast<krait::DStorageCodec*>(codec);
+    if (!c || !src || (dst_size > 0 && !dst) || !out_size)
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    if (c->format == KRAIT_DSTORAGE_COMPRESSION_NONE) {
+        if (dst_size < src_size)
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        if (src_size > 0)
+            std::memcpy(dst, src, static_cast<size_t>(src_size));
+        *out_size = src_size;
+        return KRAIT_STATUS_SUCCESS;
+    }
+    const bool ok =
+        (c->format == KRAIT_DSTORAGE_COMPRESSION_GDEFLATE)
+            ? krait::DStorageGDeflateDecompress(static_cast<const uint8_t*>(src), static_cast<size_t>(src_size),
+                                                static_cast<uint8_t*>(dst), static_cast<size_t>(dst_size))
+            : krait::DStorageZlibDecompress(static_cast<const uint8_t*>(src), static_cast<size_t>(src_size),
+                                            static_cast<uint8_t*>(dst), static_cast<size_t>(dst_size));
+    if (!ok)
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    *out_size = dst_size;
+    return KRAIT_STATUS_SUCCESS;
 }
 
 KRAIT_MS_ABI int32_t DStorageSetStagingBufferSize(KraitDStorageFactoryHandle factory, uint32_t size_bytes) {

@@ -380,6 +380,70 @@ int main() {
         std::cout << "[OK] Direct BCPack + detile upload into GPU VkImage dst_resource read back bit-for-bit\n";
     }
 
+    /* Multi-tile GDeflate codec + DStorage queue + configuration lifecycle. */
+    {
+        std::vector<uint8_t> gd_src(150u * 1024u);
+        for (size_t i = 0; i < gd_src.size(); ++i) {
+            gd_src[i] = static_cast<uint8_t>((i * 31u + (i >> 8) * 17u) & 0xFFu);
+        }
+        std::vector<uint8_t> gd_comp;
+        KRAIT_CHECK(krait::DStorageGDeflateCompress(gd_src.data(), gd_src.size(), gd_comp));
+        KRAIT_CHECK(gd_comp.size() > 12u && gd_comp[0] == 0x04u && gd_comp[1] == 0xFBu);
+
+        std::vector<uint8_t> gd_dec(gd_src.size(), 0u);
+        KRAIT_CHECK(krait::DStorageGDeflateDecompress(gd_comp.data(), gd_comp.size(), gd_dec.data(), gd_dec.size()));
+        KRAIT_CHECK(gd_dec == gd_src);
+
+        std::vector<uint8_t> bad = gd_comp;
+        bad[0] = 0xFFu;
+        KRAIT_CHECK(!krait::DStorageGDeflateDecompress(bad.data(), bad.size(), gd_dec.data(), gd_dec.size()));
+        KRAIT_CHECK(!krait::DStorageGDeflateDecompress(gd_comp.data(), 6u, gd_dec.data(), gd_dec.size()));
+
+        const fs::path gd_path = tmp / "gdeflate.bin";
+        WriteFile(gd_path, gd_comp);
+        KraitDStorageFileHandle gd_file = nullptr;
+        KRAIT_CHECK(DStorageOpenFile(factory, gd_path.c_str(), &gd_file) == KRAIT_STATUS_SUCCESS);
+
+        std::vector<uint8_t> gd_queue_out(gd_src.size(), 0u);
+        KraitDStorageRequest gd_req{};
+        gd_req.file = gd_file;
+        gd_req.file_size = static_cast<uint32_t>(gd_comp.size());
+        gd_req.compression = KRAIT_DSTORAGE_COMPRESSION_GDEFLATE;
+        gd_req.dst_buffer = gd_queue_out.data();
+        gd_req.dst_size = static_cast<uint32_t>(gd_queue_out.size());
+        gd_req.cancellation_tag = 0x6D01u;
+        KRAIT_CHECK(DStorageEnqueueRequest(q_rt, &gd_req) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageEnqueueStatus(q_rt, status, 1) == KRAIT_STATUS_SUCCESS);
+        DStorageSubmit(q_rt);
+        KRAIT_CHECK(DStorageIsComplete(status, 1) == 1);
+        KRAIT_CHECK(DStorageGetHResult(status, 1) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(gd_queue_out == gd_src);
+        DStorageCloseFile(gd_file);
+
+        KraitDStorageConfiguration cfg{};
+        cfg.num_submit_threads = 2u;
+        cfg.num_builtin_cpu_decompression_threads = 4u;
+        KRAIT_CHECK(DStorageSetConfiguration(&cfg) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageSetConfiguration1(&cfg) == KRAIT_STATUS_SUCCESS);
+
+        KraitDStorageCodecHandle codec = nullptr;
+        KRAIT_CHECK(DStorageCreateCompressionCodec(KRAIT_DSTORAGE_COMPRESSION_GDEFLATE, 4u, &codec) ==
+                    KRAIT_STATUS_SUCCESS);
+        const uint64_t bound = DStorageCodecCompressBufferBound(codec, gd_src.size());
+        KRAIT_CHECK(bound >= gd_src.size());
+        std::vector<uint8_t> cbuf(bound);
+        uint64_t c_out = 0;
+        KRAIT_CHECK(DStorageCodecCompressBuffer(codec, gd_src.data(), gd_src.size(), cbuf.data(), cbuf.size(),
+                                                &c_out) == KRAIT_STATUS_SUCCESS);
+        std::vector<uint8_t> dbuf(gd_src.size(), 0u);
+        uint64_t d_out = 0;
+        KRAIT_CHECK(DStorageCodecDecompressBuffer(codec, cbuf.data(), c_out, dbuf.data(), dbuf.size(), &d_out) ==
+                    KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(d_out == gd_src.size() && dbuf == gd_src);
+        DStorageReleaseCodec(codec);
+        std::cout << "[OK] GDeflate multi-tile codec, DStorage queue, and codec API roundtrip\n";
+    }
+
     XMemVirtualFree(uma_dst, 0, KRAIT_MEM_RELEASE);
     DStorageCloseFile(zlib_file);
     DStorageCloseFile(raw_file);

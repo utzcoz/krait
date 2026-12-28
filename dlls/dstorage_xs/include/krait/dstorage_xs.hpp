@@ -18,6 +18,7 @@ typedef void* KraitDStorageFactoryHandle;
 typedef void* KraitDStorageFileHandle;
 typedef void* KraitDStorageQueueHandle;
 typedef void* KraitDStorageStatusArrayHandle;
+typedef void* KraitDStorageCodecHandle;
 
 enum KraitDStoragePriority : int32_t {
     KRAIT_DSTORAGE_PRIORITY_SCRATCH = -2,
@@ -31,6 +32,17 @@ enum KraitDStorageCompression : uint32_t {
     KRAIT_DSTORAGE_COMPRESSION_NONE = 0,
     KRAIT_DSTORAGE_COMPRESSION_ZLIB = 1,
     KRAIT_DSTORAGE_COMPRESSION_BCPACK = 2,
+    KRAIT_DSTORAGE_COMPRESSION_GDEFLATE = 3,
+};
+
+struct KraitDStorageConfiguration {
+    uint32_t num_submit_threads;
+    uint32_t num_builtin_cpu_decompression_threads;
+    uint32_t force_mapping_layer;
+    uint32_t disable_bypass_io;
+    uint32_t disable_telemetry;
+    uint32_t disable_gpu_decompression_metacommand;
+    uint32_t disable_gpu_decompression;
 };
 
 struct KraitDStorageRequest {
@@ -59,6 +71,19 @@ struct KraitDStorageErrorRecord {
 
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageGetFactory(KraitDStorageFactoryHandle* out_factory);
 KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageReleaseFactory(KraitDStorageFactoryHandle factory);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageSetConfiguration(const struct KraitDStorageConfiguration* config);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageSetConfiguration1(const struct KraitDStorageConfiguration* config);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageCreateCompressionCodec(uint32_t compression_format, uint32_t num_threads,
+                                                                    KraitDStorageCodecHandle* out_codec);
+KRAIT_DLLEXPORT KRAIT_MS_ABI void DStorageReleaseCodec(KraitDStorageCodecHandle codec);
+KRAIT_DLLEXPORT KRAIT_MS_ABI uint64_t DStorageCodecCompressBufferBound(KraitDStorageCodecHandle codec,
+                                                                       uint64_t uncompressed_size);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageCodecCompressBuffer(KraitDStorageCodecHandle codec, const void* src,
+                                                                 uint64_t src_size, void* dst, uint64_t dst_size,
+                                                                 uint64_t* out_size);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageCodecDecompressBuffer(KraitDStorageCodecHandle codec, const void* src,
+                                                                   uint64_t src_size, void* dst, uint64_t dst_size,
+                                                                   uint64_t* out_size);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageSetStagingBufferSize(KraitDStorageFactoryHandle factory,
                                                                   uint32_t size_bytes);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t DStorageOpenFile(KraitDStorageFactoryHandle factory, const char* path,
@@ -129,9 +154,11 @@ class IoUringBackend {
     bool fixed_buffers_registered_ = false;
 };
 
-/* Helpers for direct testing of scheduling and zlib/BCPack codecs. */
+/* Helpers for direct testing of scheduling and zlib/GDeflate/BCPack codecs. */
 bool DStorageZlibCompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out);
 bool DStorageZlibDecompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len);
+bool DStorageGDeflateCompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out);
+bool DStorageGDeflateDecompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len);
 void DStorageResetExecutionOrder();
 std::vector<uint64_t> DStorageGetExecutionOrder();
 bool DStorageLastReadUsedIoUring();

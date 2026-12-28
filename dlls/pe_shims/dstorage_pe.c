@@ -15,6 +15,8 @@ typedef struct DsObj {
     const void* const* vtbl;
     int32_t ref_count;
     void* file_handle;
+    uint32_t codec_format;
+    uint32_t num_threads;
 } DsObj;
 
 static uint32_t ds_add_ref(DsObj* self) {
@@ -72,6 +74,8 @@ static DsObj* ds_alloc(const void* const* vtbl) {
     obj->vtbl = vtbl;
     obj->ref_count = 1;
     obj->file_handle = (void*)(intptr_t)-1;
+    obj->codec_format = 0u;
+    obj->num_threads = 1u;
     return obj;
 }
 
@@ -127,9 +131,46 @@ static int32_t codec_decompress(DsObj* self, const void* src, uint64_t src_sz, v
     return 0;
 }
 
+static uint64_t codec_compress_bound(DsObj* self, uint64_t uncompressed_size) {
+    if (!self) {
+        return 0u;
+    }
+    if (self->codec_format == 1u || self->codec_format == 3u) {
+        uint64_t tiles = (uncompressed_size + 65535u) / 65536u;
+        if (tiles == 0u) {
+            tiles = 1u;
+        }
+        return 8u + tiles * 4u + uncompressed_size + tiles * 64u;
+    }
+    return uncompressed_size;
+}
+
+static int32_t codec_compress(DsObj* self, const void* src, uint64_t src_sz, uint32_t setting, void* dst,
+                              uint64_t dst_sz, uint64_t* out_sz) {
+    volatile uint8_t* d = (volatile uint8_t*)dst;
+    const volatile uint8_t* s = (const volatile uint8_t*)src;
+    uint64_t i;
+    (void)self;
+    (void)setting;
+    if (!src || !dst || dst_sz < src_sz) {
+        return (int32_t)0x80070057u;
+    }
+    for (i = 0u; i < src_sz; ++i) {
+        d[i] = s[i];
+    }
+    if (out_sz) {
+        *out_sz = src_sz;
+    }
+    return 0;
+}
+
 static const void* const g_codec_vtbl[] = {
-    (const void*)ds_qi, (const void*)ds_add_ref, (const void*)ds_release, (const void*)codec_decompress,
-    (const void*)ds_ok,
+    (const void*)ds_qi,
+    (const void*)ds_add_ref,
+    (const void*)ds_release,
+    (const void*)codec_decompress,
+    (const void*)codec_compress_bound,
+    (const void*)codec_compress,
 };
 
 static int32_t factory_create_queue(DsObj* self, const void* desc, const void* riid, void** out) {
@@ -224,12 +265,17 @@ int32_t DStorageSetConfiguration1(const void* cfg) {
 }
 
 int32_t DStorageCreateCompressionCodec(uint32_t fmt, uint32_t threads, const void* riid, void** out) {
-    (void)fmt;
-    (void)threads;
+    DsObj* cobj;
     (void)riid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = ds_alloc(g_codec_vtbl);
-    return *out ? 0 : (int32_t)0x8007000Eu;
+    cobj = ds_alloc(g_codec_vtbl);
+    if (!cobj) {
+        return (int32_t)0x8007000Eu;
+    }
+    cobj->codec_format = fmt;
+    cobj->num_threads = threads == 0u ? 1u : threads;
+    *out = cobj;
+    return 0;
 }
