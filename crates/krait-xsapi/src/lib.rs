@@ -1,0 +1,662 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#![allow(non_snake_case, clippy::missing_safety_doc)]
+
+pub mod achievements_profile;
+pub mod http_call;
+pub mod multiplayer;
+pub mod social_presence;
+pub mod stats_storage;
+
+pub use achievements_profile::*;
+pub use http_call::*;
+pub use multiplayer::*;
+pub use social_presence::*;
+pub use stats_storage::*;
+
+use krait_abi::{
+    KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NOT_FOUND, KRAIT_STATUS_NO_MEMORY,
+    KRAIT_STATUS_SUCCESS,
+};
+use krait_xgameruntime::{
+    KraitAsyncBlock, KraitTaskQueueHandle, KraitUserHandle, XAsyncComplete, XUserCloseHandle,
+    XUserDuplicateHandle, XUserGetId,
+};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::fs;
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub type XblContextHandle = *mut c_void;
+pub type XblFunctionContext = u64;
+pub type XblMemAllocFunction =
+    unsafe extern "win64" fn(size: usize, memory_type: u32) -> *mut c_void;
+pub type XblMemFreeFunction = unsafe extern "win64" fn(pointer: *mut c_void, memory_type: u32);
+
+pub const XBL_DEFAULT_XUID: u64 = 0x0009_0000_4B52_4149;
+pub const XBL_DEFAULT_SCID: &str = "00000000-0000-0000-0000-00004B524149";
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XblInitArgs {
+    pub queue: KraitTaskQueueHandle,
+    pub scid: *const c_char,
+}
+
+pub(crate) struct ContextInner {
+    pub(crate) user: KraitUserHandle,
+    pub(crate) xuid: u64,
+    pub(crate) http_timeout_window: u32,
+    pub(crate) long_http_timeout: u32,
+    pub(crate) http_retry_delay: u32,
+    pub(crate) ws_timeout_window: u32,
+    pub(crate) use_cross_platform_qos: bool,
+}
+
+unsafe impl Send for ContextInner {}
+
+pub(crate) struct XblContextObj {
+    pub(crate) inner: Arc<Mutex<ContextInner>>,
+}
+
+pub(crate) struct XblGlobalState {
+    pub(crate) initialized: bool,
+    pub(crate) scid: String,
+    pub(crate) queue: KraitTaskQueueHandle,
+    pub(crate) mem_alloc: Option<XblMemAllocFunction>,
+    pub(crate) mem_free: Option<XblMemFreeFunction>,
+    pub(crate) override_config: Option<String>,
+    pub(crate) service_call_handlers: Vec<(u64, usize, usize)>,
+    pub(crate) events: Vec<(String, String, String)>,
+    pub(crate) achievements: HashMap<String, (u32, String)>,
+    pub(crate) stats: HashMap<String, String>,
+    pub(crate) presence_state: HashMap<u64, u32>,
+    pub(crate) social_local_users: Vec<u64>,
+    pub(crate) rta_active: bool,
+}
+
+unsafe impl Send for XblGlobalState {}
+
+pub(crate) fn xsapi_state() -> &'static Mutex<XblGlobalState> {
+    static STATE: OnceLock<Mutex<XblGlobalState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(XblGlobalState {
+            initialized: false,
+            scid: XBL_DEFAULT_SCID.to_owned(),
+            queue: ptr::null_mut(),
+            mem_alloc: None,
+            mem_free: None,
+            override_config: None,
+            service_call_handlers: Vec::new(),
+            events: Vec::new(),
+            achievements: HashMap::new(),
+            stats: HashMap::new(),
+            presence_state: HashMap::new(),
+            social_local_users: Vec::new(),
+            rta_active: false,
+        })
+    })
+}
+
+pub(crate) fn alloc_fn_ctx() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0x5000);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+static THROTTLE_ASSERTS_DISABLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn xsapi_save_dir() -> PathBuf {
+    let base = std::env::var_os("KRAIT_SAVE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("krait_saves"));
+    let dir = base.join("xsapi");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub(crate) unsafe fn cstr_to_string(ptr_val: *const c_char) -> String {
+    if ptr_val.is_null() {
+        return String::new();
+    }
+    CStr::from_ptr(ptr_val).to_string_lossy().into_owned()
+}
+
+pub(crate) unsafe fn copy_cstr(dst: *mut c_char, dst_size: usize, src: &str) -> i32 {
+    if dst.is_null() || dst_size == 0 {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let bytes = src.as_bytes();
+    if bytes.len() + 1 > dst_size {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), bytes.len());
+    *dst.add(bytes.len()) = 0;
+    KRAIT_STATUS_SUCCESS
+}
+
+pub(crate) fn make_c_string(s: &str) -> CString {
+    CString::new(s.replace('\0', "")).unwrap_or_else(|_| CString::new("").unwrap())
+}
+
+pub(crate) unsafe fn complete_ok(async_blk: *mut KraitAsyncBlock, result_size: usize) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    XAsyncComplete(async_blk, KRAIT_STATUS_SUCCESS, result_size);
+    KRAIT_STATUS_SUCCESS
+}
+
+pub(crate) fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn save_kv_json(filename: &str, map: &HashMap<String, String>) {
+    let path = xsapi_save_dir().join(filename);
+    let mut buf = String::from("{\n");
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    for (idx, k) in keys.iter().enumerate() {
+        let v = &map[*k];
+        let comma = if idx + 1 < keys.len() { "," } else { "" };
+        buf.push_str(&format!(
+            "  \"{}\": \"{}\"{}\n",
+            json_escape(k),
+            json_escape(v),
+            comma
+        ));
+    }
+    buf.push_str("}\n");
+    let _ = fs::write(path, buf);
+}
+
+pub(crate) fn load_kv_json(filename: &str) -> HashMap<String, String> {
+    let path = xsapi_save_dir().join(filename);
+    let Ok(text) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let t = line.trim().trim_end_matches(',');
+        if let Some((k_raw, v_raw)) = t.split_once(':') {
+            let k = k_raw.trim().trim_matches('"');
+            let v = v_raw.trim().trim_matches('"');
+            if !k.is_empty() {
+                map.insert(k.to_owned(), v.to_owned());
+            }
+        }
+    }
+    map
+}
+
+pub(crate) fn save_achievements_json(map: &HashMap<String, (u32, String)>) {
+    let flat: HashMap<String, String> = map
+        .iter()
+        .map(|(k, (pct, state))| (k.clone(), format!("{pct}|{state}")))
+        .collect();
+    save_kv_json("achievements.json", &flat);
+}
+
+pub(crate) fn load_achievements_json() -> HashMap<String, (u32, String)> {
+    let flat = load_kv_json("achievements.json");
+    flat.into_iter()
+        .map(|(k, v)| {
+            if let Some((p, s)) = v.split_once('|') {
+                (k, (p.parse::<u32>().unwrap_or(0), s.to_owned()))
+            } else {
+                (k, (0, "NotStarted".to_owned()))
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn save_stats_json(map: &HashMap<String, String>) {
+    save_kv_json("stats.json", map);
+}
+
+pub(crate) fn load_stats_json() -> HashMap<String, String> {
+    load_kv_json("stats.json")
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblInitialize(args: *const XblInitArgs) -> i32 {
+    if args.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let a = &*args;
+    let scid = if a.scid.is_null() {
+        XBL_DEFAULT_SCID.to_owned()
+    } else {
+        let s = cstr_to_string(a.scid);
+        if s.is_empty() {
+            XBL_DEFAULT_SCID.to_owned()
+        } else {
+            s
+        }
+    };
+    let mut st = xsapi_state().lock().unwrap();
+    st.initialized = true;
+    st.queue = a.queue;
+    st.scid = scid;
+    st.achievements = load_achievements_json();
+    st.stats = load_stats_json();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblWrapper_XblInitialize(
+    scid: *const c_char,
+    queue: KraitTaskQueueHandle,
+) -> i32 {
+    let args = XblInitArgs { queue, scid };
+    XblInitialize(&args)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblCleanupAsync(async_blk: *mut KraitAsyncBlock) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    {
+        let mut st = xsapi_state().lock().unwrap();
+        st.initialized = false;
+        st.queue = ptr::null_mut();
+        st.rta_active = false;
+        st.service_call_handlers.clear();
+    }
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblGetScid(out_scid: *mut *const c_char) -> i32 {
+    if out_scid.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    static SCID_CACHE: OnceLock<Mutex<CString>> = OnceLock::new();
+    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let cache = SCID_CACHE.get_or_init(|| Mutex::new(make_c_string(XBL_DEFAULT_SCID)));
+    let mut guard = cache.lock().unwrap();
+    *guard = make_c_string(&scid);
+    *out_scid = guard.as_ptr();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblGetAsyncQueue() -> KraitTaskQueueHandle {
+    xsapi_state().lock().unwrap().queue
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblGetErrorCondition(hr: i32) -> u32 {
+    if hr >= 0 {
+        0
+    } else if hr == KRAIT_STATUS_INVALID_PARAMETER {
+        2
+    } else if hr == KRAIT_STATUS_NO_MEMORY {
+        3
+    } else if hr == KRAIT_STATUS_NOT_FOUND {
+        4
+    } else {
+        match hr as u32 {
+            0x8007_0057 => 2, // GenericInvalidArgument
+            0x8007_000E => 3, // GenericOutOfMemory
+            0x8007_0002 => 4, // Http404NotFound
+            _ => 1,           // GenericError
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblMemSetFunctions(
+    alloc_fn: Option<XblMemAllocFunction>,
+    free_fn: Option<XblMemFreeFunction>,
+) -> i32 {
+    let mut st = xsapi_state().lock().unwrap();
+    st.mem_alloc = alloc_fn;
+    st.mem_free = free_fn;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblMemGetFunctions(
+    out_alloc: *mut Option<XblMemAllocFunction>,
+    out_free: *mut Option<XblMemFreeFunction>,
+) -> i32 {
+    if out_alloc.is_null() || out_free.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let st = xsapi_state().lock().unwrap();
+    *out_alloc = st.mem_alloc;
+    *out_free = st.mem_free;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblFormatSecureDeviceAddress(
+    device_id: *const c_char,
+    out_addr: *mut c_char,
+    out_addr_size: usize,
+) -> i32 {
+    let id = cstr_to_string(device_id);
+    let formatted = if id.is_empty() {
+        "krait://sda/local".to_owned()
+    } else {
+        format!("krait://sda/{id}")
+    };
+    copy_cstr(out_addr, out_addr_size, &formatted)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSetOverrideConfiguration(config: *const c_char) -> i32 {
+    let cfg = cstr_to_string(config);
+    xsapi_state().lock().unwrap().override_config = if cfg.is_empty() { None } else { Some(cfg) };
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblDisableAssertsForXboxLiveThrottlingInDevSandboxes(_setting: u32) {
+    THROTTLE_ASSERTS_DISABLED.store(true, Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAddServiceCallRoutedHandler(
+    handler: *mut c_void,
+    context: *mut c_void,
+) -> XblFunctionContext {
+    if handler.is_null() {
+        return 0;
+    }
+    let tok = alloc_fn_ctx();
+    xsapi_state().lock().unwrap().service_call_handlers.push((
+        tok,
+        handler as usize,
+        context as usize,
+    ));
+    tok
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRemoveServiceCallRoutedHandler(token: XblFunctionContext) {
+    xsapi_state()
+        .lock()
+        .unwrap()
+        .service_call_handlers
+        .retain(|&(t, _, _)| t != token);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblEventsWriteInGameEvent(
+    xbox_live_context: XblContextHandle,
+    event_name: *const c_char,
+    dimensions_json: *const c_char,
+    measurements_json: *const c_char,
+) -> i32 {
+    if xbox_live_context.is_null() || event_name.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    xsapi_state().lock().unwrap().events.push((
+        cstr_to_string(event_name),
+        cstr_to_string(dimensions_json),
+        cstr_to_string(measurements_json),
+    ));
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextCreateHandle(
+    user: KraitUserHandle,
+    out_context: *mut XblContextHandle,
+) -> i32 {
+    if user.is_null() || out_context.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let mut dup_user: KraitUserHandle = ptr::null_mut();
+    let mut xuid = XBL_DEFAULT_XUID;
+    let _ = XUserDuplicateHandle(user, &mut dup_user);
+    let _ = XUserGetId(user, &mut xuid);
+    let obj = Box::new(XblContextObj {
+        inner: Arc::new(Mutex::new(ContextInner {
+            user: dup_user,
+            xuid,
+            http_timeout_window: 20,
+            long_http_timeout: 300,
+            http_retry_delay: 2,
+            ws_timeout_window: 300,
+            use_cross_platform_qos: false,
+        })),
+    });
+    *out_context = Box::into_raw(obj).cast();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextDuplicateHandle(
+    context: XblContextHandle,
+    out_dup: *mut XblContextHandle,
+) -> i32 {
+    if context.is_null() || out_dup.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let src = &*context.cast::<XblContextObj>();
+    *out_dup = Box::into_raw(Box::new(XblContextObj {
+        inner: Arc::clone(&src.inner),
+    }))
+    .cast();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextCloseHandle(context: XblContextHandle) {
+    if context.is_null() {
+        return;
+    }
+    let obj = Box::from_raw(context.cast::<XblContextObj>());
+    if Arc::strong_count(&obj.inner) == 1 {
+        let u = obj.inner.lock().unwrap().user;
+        if !u.is_null() {
+            XUserCloseHandle(u);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextGetUser(
+    context: XblContextHandle,
+    out_user: *mut KraitUserHandle,
+) -> i32 {
+    if context.is_null() || out_user.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let ctx = &*context.cast::<XblContextObj>();
+    let u = ctx.inner.lock().unwrap().user;
+    if u.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    XUserDuplicateHandle(u, out_user)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextGetXboxUserId(
+    context: XblContextHandle,
+    out_xuid: *mut u64,
+) -> i32 {
+    if context.is_null() || out_xuid.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let ctx = &*context.cast::<XblContextObj>();
+    *out_xuid = ctx.inner.lock().unwrap().xuid;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextSettingsGetHttpRetryDelay(
+    context: XblContextHandle,
+    out_delay: *mut u32,
+) -> i32 {
+    if context.is_null() || out_delay.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_delay = (&*context.cast::<XblContextObj>())
+        .inner
+        .lock()
+        .unwrap()
+        .http_retry_delay;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextSettingsSetHttpRetryDelay(
+    context: XblContextHandle,
+    delay: u32,
+) -> i32 {
+    if context.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    (&*context.cast::<XblContextObj>())
+        .inner
+        .lock()
+        .unwrap()
+        .http_retry_delay = delay;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextSettingsGetHttpTimeoutWindow(
+    context: XblContextHandle,
+    out_window: *mut u32,
+) -> i32 {
+    if context.is_null() || out_window.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_window = (&*context.cast::<XblContextObj>())
+        .inner
+        .lock()
+        .unwrap()
+        .http_timeout_window;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextSettingsSetHttpTimeoutWindow(
+    context: XblContextHandle,
+    window: u32,
+) -> i32 {
+    if context.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    (&*context.cast::<XblContextObj>())
+        .inner
+        .lock()
+        .unwrap()
+        .http_timeout_window = window;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextSettingsGetLongHttpTimeout(
+    context: XblContextHandle,
+    out_timeout: *mut u32,
+) -> i32 {
+    if context.is_null() || out_timeout.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_timeout = (&*context.cast::<XblContextObj>())
+        .inner
+        .lock()
+        .unwrap()
+        .long_http_timeout;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextSettingsSetLongHttpTimeout(
+    context: XblContextHandle,
+    timeout: u32,
+) -> i32 {
+    if context.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    (&*context.cast::<XblContextObj>())
+        .inner
+        .lock()
+        .unwrap()
+        .long_http_timeout = timeout;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextSettingsGetUseCrossPlatformQosServers(
+    context: XblContextHandle,
+    out_val: *mut u8,
+) -> i32 {
+    if context.is_null() || out_val.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_val = u8::from(
+        (&*context.cast::<XblContextObj>())
+            .inner
+            .lock()
+            .unwrap()
+            .use_cross_platform_qos,
+    );
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextSettingsSetUseCrossPlatformQosServers(
+    context: XblContextHandle,
+    val: u8,
+) -> i32 {
+    if context.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    (&*context.cast::<XblContextObj>())
+        .inner
+        .lock()
+        .unwrap()
+        .use_cross_platform_qos = val != 0;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextSettingsGetWebsocketTimeoutWindow(
+    context: XblContextHandle,
+    out_window: *mut u32,
+) -> i32 {
+    if context.is_null() || out_window.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_window = (&*context.cast::<XblContextObj>())
+        .inner
+        .lock()
+        .unwrap()
+        .ws_timeout_window;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblContextSettingsSetWebsocketTimeoutWindow(
+    context: XblContextHandle,
+    window: u32,
+) -> i32 {
+    if context.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    (&*context.cast::<XblContextObj>())
+        .inner
+        .lock()
+        .unwrap()
+        .ws_timeout_window = window;
+    KRAIT_STATUS_SUCCESS
+}

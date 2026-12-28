@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "krait-xsapi"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+krait-abi = { path = "../krait-abi" }
+krait-libhttpclient = { path = "../krait-libhttpclient" }
+krait-xgameruntime = { path = "../krait-xgameruntime" }

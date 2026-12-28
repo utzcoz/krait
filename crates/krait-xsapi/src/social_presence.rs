@@ -1,0 +1,1047 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#![allow(non_snake_case, clippy::missing_safety_doc)]
+
+use crate::{
+    alloc_fn_ctx, complete_ok, xsapi_state, XblContextHandle, XblFunctionContext, XBL_DEFAULT_XUID,
+};
+use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
+use krait_xgameruntime::{KraitAsyncBlock, KraitUserHandle, XUserGetId};
+use std::ffi::{c_char, c_void};
+use std::ptr;
+use std::sync::Arc;
+
+struct PresenceRecordInner {
+    xuid: u64,
+    user_state: u32,
+}
+
+struct PresenceRecordObj {
+    inner: Arc<PresenceRecordInner>,
+}
+
+struct SocialGroupObj {
+    user: KraitUserHandle,
+    group_type: u32,
+    filters: u32,
+    xuids: Vec<u64>,
+}
+
+struct SocialRelResultObj {
+    _unused: Arc<()>,
+}
+
+// ============================================================================
+// XblPresence (22)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceAddDevicePresenceChangedHandler(
+    _context: XblContextHandle,
+    _handler: *mut c_void,
+    _handler_ctx: *mut c_void,
+) -> XblFunctionContext {
+    alloc_fn_ctx()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceRemoveDevicePresenceChangedHandler(
+    _context: XblContextHandle,
+    _token: XblFunctionContext,
+) {
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceAddTitlePresenceChangedHandler(
+    _context: XblContextHandle,
+    _handler: *mut c_void,
+    _handler_ctx: *mut c_void,
+) -> XblFunctionContext {
+    alloc_fn_ctx()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceRemoveTitlePresenceChangedHandler(
+    _context: XblContextHandle,
+    _token: XblFunctionContext,
+) {
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceSetPresenceAsync(
+    context: XblContextHandle,
+    is_user_active_in_title: u8,
+    _rich_presence_data: *const c_void,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if context.is_null() || async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let state = if is_user_active_in_title != 0 { 1 } else { 2 };
+    xsapi_state()
+        .lock()
+        .unwrap()
+        .presence_state
+        .insert(XBL_DEFAULT_XUID, state);
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceGetPresenceAsync(
+    context: XblContextHandle,
+    xuid: u64,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if context.is_null() || async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let state = xsapi_state()
+        .lock()
+        .unwrap()
+        .presence_state
+        .get(&xuid)
+        .copied()
+        .unwrap_or(1);
+    (*async_blk).result_ptr = Box::into_raw(Box::new(PresenceRecordObj {
+        inner: Arc::new(PresenceRecordInner {
+            xuid,
+            user_state: state,
+        }),
+    }))
+    .cast();
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceGetPresenceResult(
+    async_blk: *mut KraitAsyncBlock,
+    out_record: *mut *mut c_void,
+) -> i32 {
+    if async_blk.is_null() || out_record.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_record = if (*async_blk).result_ptr.is_null() {
+        Box::into_raw(Box::new(PresenceRecordObj {
+            inner: Arc::new(PresenceRecordInner {
+                xuid: XBL_DEFAULT_XUID,
+                user_state: 1,
+            }),
+        }))
+        .cast()
+    } else {
+        let p = (*async_blk).result_ptr;
+        (*async_blk).result_ptr = ptr::null_mut();
+        p
+    };
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceGetPresenceForMultipleUsersAsync(
+    context: XblContextHandle,
+    _xuids: *const u64,
+    _xuids_count: usize,
+    _filters: *const c_void,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if context.is_null() || async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceGetPresenceForMultipleUsersResultCount(
+    _async_blk: *mut KraitAsyncBlock,
+    out_count: *mut usize,
+) -> i32 {
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceGetPresenceForMultipleUsersResult(
+    _async_blk: *mut KraitAsyncBlock,
+    _records: *mut *mut c_void,
+    _count: usize,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceGetPresenceForSocialGroupAsync(
+    context: XblContextHandle,
+    _social_group: *const c_char,
+    _owner_xuid: *const u64,
+    _filters: *const c_void,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if context.is_null() || async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceGetPresenceForSocialGroupResultCount(
+    _async_blk: *mut KraitAsyncBlock,
+    out_count: *mut usize,
+) -> i32 {
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceGetPresenceForSocialGroupResult(
+    _async_blk: *mut KraitAsyncBlock,
+    _records: *mut *mut c_void,
+    _count: usize,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceRecordCloseHandle(record: *mut c_void) {
+    if !record.is_null() {
+        drop(Box::from_raw(record.cast::<PresenceRecordObj>()));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceRecordDuplicateHandle(
+    record: *mut c_void,
+    out_dup: *mut *mut c_void,
+) -> i32 {
+    if record.is_null() || out_dup.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let src = &*record.cast::<PresenceRecordObj>();
+    *out_dup = Box::into_raw(Box::new(PresenceRecordObj {
+        inner: Arc::clone(&src.inner),
+    }))
+    .cast();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceRecordGetDeviceRecords(
+    _record: *mut c_void,
+    out_recs: *mut *const c_void,
+    out_count: *mut usize,
+) -> i32 {
+    if !out_recs.is_null() {
+        *out_recs = ptr::null();
+    }
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceRecordGetUserState(
+    record: *mut c_void,
+    out_state: *mut u32,
+) -> i32 {
+    if record.is_null() || out_state.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_state = (&*record.cast::<PresenceRecordObj>()).inner.user_state;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceRecordGetXuid(
+    record: *mut c_void,
+    out_xuid: *mut u64,
+) -> i32 {
+    if record.is_null() || out_xuid.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_xuid = (&*record.cast::<PresenceRecordObj>()).inner.xuid;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceSubscribeToDevicePresenceChange(
+    _context: XblContextHandle,
+    _xuid: u64,
+    out_sub: *mut *mut c_void,
+) -> i32 {
+    if !out_sub.is_null() {
+        *out_sub = alloc_fn_ctx() as usize as *mut c_void;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceUnsubscribeFromDevicePresenceChange(
+    _context: XblContextHandle,
+    _sub: *mut c_void,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceSubscribeToTitlePresenceChange(
+    _context: XblContextHandle,
+    _xuid: u64,
+    _title_id: u32,
+    out_sub: *mut *mut c_void,
+) -> i32 {
+    if !out_sub.is_null() {
+        *out_sub = alloc_fn_ctx() as usize as *mut c_void;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPresenceUnsubscribeFromTitlePresenceChange(
+    _context: XblContextHandle,
+    _sub: *mut c_void,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+// ============================================================================
+// XblPrivacy (15)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyCheckPermissionAsync(
+    _context: XblContextHandle,
+    _permission: u32,
+    _target_xuid: u64,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    complete_ok(async_blk, 16)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyCheckPermissionResultSize(
+    _async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    if !out_size.is_null() {
+        *out_size = 16;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyCheckPermissionResult(
+    _async_blk: *mut KraitAsyncBlock,
+    buf_size: usize,
+    buf: *mut u8,
+    out_res: *mut *mut c_void,
+    out_used: *mut usize,
+) -> i32 {
+    if !out_used.is_null() {
+        *out_used = 16;
+    }
+    if !buf.is_null() && buf_size >= 16 {
+        ptr::write_bytes(buf, 0, 16);
+        *buf = 1; // isAllowed = true
+    }
+    if !out_res.is_null() {
+        *out_res = buf.cast();
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyCheckPermissionForAnonymousUserAsync(
+    context: XblContextHandle,
+    permission: u32,
+    _target_user_type: u32,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    XblPrivacyCheckPermissionAsync(context, permission, 0, async_blk)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyCheckPermissionForAnonymousUserResultSize(
+    async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    XblPrivacyCheckPermissionResultSize(async_blk, out_size)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyCheckPermissionForAnonymousUserResult(
+    async_blk: *mut KraitAsyncBlock,
+    buf_size: usize,
+    buf: *mut u8,
+    out_res: *mut *mut c_void,
+    out_used: *mut usize,
+) -> i32 {
+    XblPrivacyCheckPermissionResult(async_blk, buf_size, buf, out_res, out_used)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyBatchCheckPermissionAsync(
+    context: XblContextHandle,
+    _perms: *const u32,
+    _perms_count: usize,
+    _xuids: *const u64,
+    _xuids_count: usize,
+    _anon_types: *const u32,
+    _anon_count: usize,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    XblPrivacyCheckPermissionAsync(context, 0, 0, async_blk)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyBatchCheckPermissionResultSize(
+    async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    XblPrivacyCheckPermissionResultSize(async_blk, out_size)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyBatchCheckPermissionResult(
+    async_blk: *mut KraitAsyncBlock,
+    buf_size: usize,
+    buf: *mut u8,
+    out_res: *mut *mut c_void,
+    out_count: *mut usize,
+    out_used: *mut usize,
+) -> i32 {
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    XblPrivacyCheckPermissionResult(async_blk, buf_size, buf, out_res, out_used)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyGetAvoidListAsync(
+    _context: XblContextHandle,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyGetAvoidListResultCount(
+    _async_blk: *mut KraitAsyncBlock,
+    out_count: *mut usize,
+) -> i32 {
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyGetAvoidListResult(
+    _async_blk: *mut KraitAsyncBlock,
+    _count: usize,
+    _xuids: *mut u64,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyGetMuteListAsync(
+    _context: XblContextHandle,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyGetMuteListResultCount(
+    _async_blk: *mut KraitAsyncBlock,
+    out_count: *mut usize,
+) -> i32 {
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblPrivacyGetMuteListResult(
+    _async_blk: *mut KraitAsyncBlock,
+    _count: usize,
+    _xuids: *mut u64,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+// ============================================================================
+// XblRealTimeActivity (10)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivityActivate(_context: XblContextHandle) -> i32 {
+    xsapi_state().lock().unwrap().rta_active = true;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivityDeactivate(_context: XblContextHandle) -> i32 {
+    xsapi_state().lock().unwrap().rta_active = false;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivityAddConnectionStateChangeHandler(
+    _context: XblContextHandle,
+    _handler: *mut c_void,
+    _ctx: *mut c_void,
+) -> XblFunctionContext {
+    alloc_fn_ctx()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivityRemoveConnectionStateChangeHandler(
+    _context: XblContextHandle,
+    _token: XblFunctionContext,
+) {
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivityAddResyncHandler(
+    _context: XblContextHandle,
+    _handler: *mut c_void,
+    _ctx: *mut c_void,
+) -> XblFunctionContext {
+    alloc_fn_ctx()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivityRemoveResyncHandler(
+    _context: XblContextHandle,
+    _token: XblFunctionContext,
+) {
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivityAddSubscriptionErrorHandler(
+    _context: XblContextHandle,
+    _handler: *mut c_void,
+    _ctx: *mut c_void,
+) -> XblFunctionContext {
+    alloc_fn_ctx()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivityRemoveSubscriptionErrorHandler(
+    _context: XblContextHandle,
+    _token: XblFunctionContext,
+) {
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivitySubscriptionGetId(
+    sub: *mut c_void,
+    out_id: *mut u32,
+) -> i32 {
+    if out_id.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_id = sub as usize as u32;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivitySubscriptionGetState(
+    _sub: *mut c_void,
+    out_state: *mut u32,
+) -> i32 {
+    if out_state.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_state = 1; // Pending/Active
+    KRAIT_STATUS_SUCCESS
+}
+
+// ============================================================================
+// XblSocial & XblSocialManager (31)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialAddSocialRelationshipChangedHandler(
+    _context: XblContextHandle,
+    _handler: *mut c_void,
+    _ctx: *mut c_void,
+) -> XblFunctionContext {
+    alloc_fn_ctx()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialRemoveSocialRelationshipChangedHandler(
+    _context: XblContextHandle,
+    _token: XblFunctionContext,
+) {
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialGetSocialRelationshipsAsync(
+    _context: XblContextHandle,
+    _xuid: u64,
+    _filter: u32,
+    _start_index: usize,
+    _max_items: usize,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    (*async_blk).result_ptr = Box::into_raw(Box::new(SocialRelResultObj {
+        _unused: Arc::new(()),
+    }))
+    .cast();
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialGetSocialRelationshipsResult(
+    async_blk: *mut KraitAsyncBlock,
+    out_res: *mut *mut c_void,
+) -> i32 {
+    if async_blk.is_null() || out_res.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_res = if (*async_blk).result_ptr.is_null() {
+        Box::into_raw(Box::new(SocialRelResultObj {
+            _unused: Arc::new(()),
+        }))
+        .cast()
+    } else {
+        let p = (*async_blk).result_ptr;
+        (*async_blk).result_ptr = ptr::null_mut();
+        p
+    };
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialRelationshipResultCloseHandle(res: *mut c_void) {
+    if !res.is_null() {
+        drop(Box::from_raw(res.cast::<SocialRelResultObj>()));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialRelationshipResultDuplicateHandle(
+    res: *mut c_void,
+    out_dup: *mut *mut c_void,
+) -> i32 {
+    if res.is_null() || out_dup.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let src = &*res.cast::<SocialRelResultObj>();
+    *out_dup = Box::into_raw(Box::new(SocialRelResultObj {
+        _unused: Arc::clone(&src._unused),
+    }))
+    .cast();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialRelationshipResultGetRelationships(
+    _res: *mut c_void,
+    out_rels: *mut *const c_void,
+    out_count: *mut usize,
+) -> i32 {
+    if !out_rels.is_null() {
+        *out_rels = ptr::null();
+    }
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialRelationshipResultGetTotalCount(
+    _res: *mut c_void,
+    out_count: *mut usize,
+) -> i32 {
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialRelationshipResultHasNext(
+    _res: *mut c_void,
+    out_has_next: *mut u8,
+) -> i32 {
+    if !out_has_next.is_null() {
+        *out_has_next = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialRelationshipResultGetNextAsync(
+    _res: *mut c_void,
+    _max_items: usize,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialRelationshipResultGetNextResult(
+    async_blk: *mut KraitAsyncBlock,
+    out_res: *mut *mut c_void,
+) -> i32 {
+    XblSocialGetSocialRelationshipsResult(async_blk, out_res)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialSubmitBatchReputationFeedbackAsync(
+    _context: XblContextHandle,
+    _items: *const c_void,
+    _count: usize,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialSubmitReputationFeedbackAsync(
+    _context: XblContextHandle,
+    _xuid: u64,
+    _feedback_type: u32,
+    _session_ref: *const c_void,
+    _reason: *const c_char,
+    _evidence_id: *const c_char,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialSubscribeToSocialRelationshipChange(
+    _context: XblContextHandle,
+    _xuid: u64,
+    out_sub: *mut *mut c_void,
+) -> i32 {
+    if !out_sub.is_null() {
+        *out_sub = alloc_fn_ctx() as usize as *mut c_void;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialUnsubscribeFromSocialRelationshipChange(
+    _context: XblContextHandle,
+    _sub: *mut c_void,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerAddLocalUser(
+    user: KraitUserHandle,
+    _extra_level_detail: u32,
+    _queue: *mut c_void,
+) -> i32 {
+    if user.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let mut xuid = XBL_DEFAULT_XUID;
+    let _ = XUserGetId(user, &mut xuid);
+    let mut st = xsapi_state().lock().unwrap();
+    if !st.social_local_users.contains(&xuid) {
+        st.social_local_users.push(xuid);
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerRemoveLocalUser(
+    user: KraitUserHandle,
+    _extra_level_detail: u32,
+) -> i32 {
+    if user.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let mut xuid = XBL_DEFAULT_XUID;
+    let _ = XUserGetId(user, &mut xuid);
+    xsapi_state()
+        .lock()
+        .unwrap()
+        .social_local_users
+        .retain(|&id| id != xuid);
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerGetLocalUserCount() -> usize {
+    xsapi_state().lock().unwrap().social_local_users.len()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerGetLocalUsers(
+    _size: usize,
+    _out_users: *mut KraitUserHandle,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerCreateSocialUserGroupFromFilters(
+    user: KraitUserHandle,
+    _presence_detail: u32,
+    relationship_filter: u32,
+    out_group: *mut *mut c_void,
+) -> i32 {
+    if user.is_null() || out_group.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_group = Box::into_raw(Box::new(SocialGroupObj {
+        user,
+        group_type: 0,
+        filters: relationship_filter,
+        xuids: Vec::new(),
+    }))
+    .cast();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerCreateSocialUserGroupFromList(
+    user: KraitUserHandle,
+    xuids: *const u64,
+    xuids_count: usize,
+    out_group: *mut *mut c_void,
+) -> i32 {
+    if user.is_null() || out_group.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let list = if !xuids.is_null() && xuids_count > 0 {
+        std::slice::from_raw_parts(xuids, xuids_count).to_vec()
+    } else {
+        Vec::new()
+    };
+    *out_group = Box::into_raw(Box::new(SocialGroupObj {
+        user,
+        group_type: 1,
+        filters: 0,
+        xuids: list,
+    }))
+    .cast();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerDestroySocialUserGroup(group: *mut c_void) -> i32 {
+    if !group.is_null() {
+        drop(Box::from_raw(group.cast::<SocialGroupObj>()));
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerDoWork(
+    out_events: *mut *const c_void,
+    out_count: *mut usize,
+) -> i32 {
+    if !out_events.is_null() {
+        *out_events = ptr::null();
+    }
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerPresenceRecordIsUserPlayingTitle(
+    _record: *const c_void,
+    _title_id: u32,
+) -> u8 {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerSetRichPresencePollingStatus(
+    _user: KraitUserHandle,
+    _should_enable: u8,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerUpdateSocialUserGroup(
+    group: *mut c_void,
+    xuids: *const u64,
+    xuids_count: usize,
+) -> i32 {
+    if group.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let g = &mut *group.cast::<SocialGroupObj>();
+    g.xuids = if !xuids.is_null() && xuids_count > 0 {
+        std::slice::from_raw_parts(xuids, xuids_count).to_vec()
+    } else {
+        Vec::new()
+    };
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerUserGroupGetFilters(
+    group: *mut c_void,
+    _out_presence: *mut u32,
+    out_relationship: *mut u32,
+) -> i32 {
+    if group.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let g = &*group.cast::<SocialGroupObj>();
+    if !out_relationship.is_null() {
+        *out_relationship = g.filters;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerUserGroupGetLocalUser(
+    group: *mut c_void,
+    out_user: *mut KraitUserHandle,
+) -> i32 {
+    if group.is_null() || out_user.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_user = (&*group.cast::<SocialGroupObj>()).user;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerUserGroupGetType(
+    group: *mut c_void,
+    out_type: *mut u32,
+) -> i32 {
+    if group.is_null() || out_type.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_type = (&*group.cast::<SocialGroupObj>()).group_type;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerUserGroupGetUsers(
+    group: *mut c_void,
+    out_users: *mut *const c_void,
+    out_count: *mut usize,
+) -> i32 {
+    if group.is_null() || out_count.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if !out_users.is_null() {
+        *out_users = ptr::null();
+    }
+    *out_count = 0;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblSocialManagerUserGroupGetUsersTrackedByGroup(
+    group: *mut c_void,
+    out_xuids: *mut *const u64,
+    out_count: *mut usize,
+) -> i32 {
+    if group.is_null() || out_count.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let g = &*group.cast::<SocialGroupObj>();
+    *out_count = g.xuids.len();
+    if !out_xuids.is_null() {
+        *out_xuids = if g.xuids.is_empty() {
+            ptr::null()
+        } else {
+            g.xuids.as_ptr()
+        };
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+// ============================================================================
+// XblStringVerify (6)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblStringVerifyStringAsync(
+    _context: XblContextHandle,
+    _string_to_verify: *const c_char,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    complete_ok(async_blk, 16)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblStringVerifyStringResultSize(
+    _async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    if !out_size.is_null() {
+        *out_size = 16;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblStringVerifyStringResult(
+    _async_blk: *mut KraitAsyncBlock,
+    buf_size: usize,
+    buf: *mut u8,
+    out_res: *mut *mut c_void,
+    out_used: *mut usize,
+) -> i32 {
+    if !out_used.is_null() {
+        *out_used = 16;
+    }
+    if !buf.is_null() && buf_size >= 16 {
+        ptr::write_bytes(buf, 0, 16); // resultCode = Success (0)
+    }
+    if !out_res.is_null() {
+        *out_res = buf.cast();
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblStringVerifyStringsAsync(
+    _context: XblContextHandle,
+    _strings: *const *const c_char,
+    _count: usize,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    complete_ok(async_blk, 16)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblStringVerifyStringsResultSize(
+    async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    XblStringVerifyStringResultSize(async_blk, out_size)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblStringVerifyStringsResult(
+    async_blk: *mut KraitAsyncBlock,
+    buf_size: usize,
+    buf: *mut u8,
+    out_res: *mut *mut c_void,
+    out_count: *mut usize,
+    out_used: *mut usize,
+) -> i32 {
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    XblStringVerifyStringResult(async_blk, buf_size, buf, out_res, out_used)
+}
