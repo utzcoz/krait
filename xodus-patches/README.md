@@ -7,6 +7,7 @@ Patches in this directory target the `third_party/xodus` submodule (`xodus-gamin
 | Patch | Target Modules | Purpose |
 | :--- | :--- | :--- |
 | `0001-xodus-cli-add-non-interactive-download-flags.patch` | `crates/xodus-cli/src/main.rs`, `crates/xodus-cli/src/commands/download.rs` | Add `--all` and `--msixvc-only` flags to `xodus-cli download` for non-interactive batch selection |
+| `0002-xodus-cli-add-xsts-token-subcommand.patch` | `crates/xodus/src/models/xbox.rs`, `crates/xodus-cli/src/main.rs`, `crates/xodus-cli/src/commands.rs`, `crates/xodus-cli/src/commands/xsts.rs` | Add `gamertag`/`xuid` accessors on `XstsResponse` and `xodus-cli xsts [--relying-party] [--json]` |
 
 ## Building Patched `xodus-cli`
 

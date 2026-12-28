@@ -27,6 +27,14 @@ pub struct XodusSession {
     pub xuid: u64,
     pub token: String,
     pub store_id: String,
+    pub not_after_epoch: Option<u64>,
+}
+
+impl XodusSession {
+    pub fn is_expired(&self, now_epoch: u64) -> bool {
+        self.not_after_epoch
+            .is_some_and(|exp| now_epoch.saturating_add(60) >= exp)
+    }
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
@@ -197,8 +205,12 @@ fn json_field_u64(text: &str, key: &str) -> Option<u64> {
 pub fn save_xodus_session(data_dir: &Path, session: &XodusSession) -> io::Result<PathBuf> {
     let profile_dir = ensure_default_profile(data_dir)?;
     let path = profile_dir.join("xodus_session.json");
+    let exp_field = match session.not_after_epoch {
+        Some(exp) => format!(",\n  \"not_after_epoch\": {exp}"),
+        None => String::new(),
+    };
     let json = format!(
-        "{{\n  \"gamertag\": \"{}\",\n  \"xuid\": {},\n  \"token\": \"{}\",\n  \"store_id\": \"{}\"\n}}\n",
+        "{{\n  \"gamertag\": \"{}\",\n  \"xuid\": {},\n  \"token\": \"{}\",\n  \"store_id\": \"{}\"{exp_field}\n}}\n",
         session.gamertag, session.xuid, session.token, session.store_id
     );
     fs::write(&path, json)?;
@@ -221,7 +233,78 @@ pub fn load_xodus_session(data_dir: &Path) -> Option<XodusSession> {
         xuid: json_field_u64(&text, "xuid").unwrap_or(0),
         token: json_field_str(&text, "token")?,
         store_id: json_field_str(&text, "store_id").unwrap_or_default(),
+        not_after_epoch: json_field_u64(&text, "not_after_epoch"),
     })
+}
+
+pub fn parse_xodus_xsts_json(raw: &str) -> Result<XodusSession, String> {
+    let authorization = json_field_str(raw, "authorization")
+        .filter(|s| !s.is_empty())
+        .ok_or("xodus-cli xsts output missing authorization field")?;
+    let gamertag = json_field_str(raw, "gamertag").unwrap_or_else(|| "KraitPlayer".to_owned());
+    let xuid = json_field_str(raw, "xuid")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| json_field_u64(raw, "xuid"))
+        .unwrap_or(0);
+    let not_after_epoch = json_field_u64(raw, "not_after_epoch");
+    Ok(XodusSession {
+        gamertag,
+        xuid,
+        token: authorization,
+        store_id: String::new(),
+        not_after_epoch,
+    })
+}
+
+pub fn refresh_xodus_xsts_session(
+    data_dir: &Path,
+    relying_party: &str,
+) -> Result<XodusSession, String> {
+    let bin = find_xodus_binary().ok_or(
+        "xodus-cli binary not found; set KRAIT_XODUS_BIN, place xodus-cli in ~/.local/bin, or build third_party/xodus",
+    )?;
+    let mut cmd = build_xodus_command(&bin, "xsts", allow_xodus_log_from_env());
+    cmd.args(["--relying-party", relying_party, "--json"]);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to execute {} xsts: {e}", bin.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("xodus-cli xsts failed: {}", stderr.trim()));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut session = parse_xodus_xsts_json(&stdout)?;
+    if let Some(prev) = load_xodus_session(data_dir) {
+        if session.store_id.is_empty() {
+            session.store_id = prev.store_id;
+        }
+        if session.xuid == 0 {
+            session.xuid = prev.xuid;
+        }
+    }
+    save_xodus_session(data_dir, &session)
+        .map_err(|e| format!("failed to save xodus session: {e}"))?;
+    let profile_dir = ensure_default_profile(data_dir)
+        .map_err(|e| format!("failed to update profile directory: {e}"))?;
+    let profile_json = format!(
+        "{{\n  \"gamertag\": \"{}\",\n  \"xuid\": {},\n  \"locale\": \"en-US\"\n}}\n",
+        session.gamertag, session.xuid
+    );
+    let _ = fs::write(profile_dir.join("profile.json"), profile_json);
+    Ok(session)
+}
+
+pub fn resolve_online_session(data_dir: &Path) -> Option<XodusSession> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(sess) = load_xodus_session(data_dir) {
+        if !sess.is_expired(now) && !sess.token.is_empty() {
+            return Some(sess);
+        }
+    }
+    refresh_xodus_xsts_session(data_dir, "http://xboxlive.com").ok()
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -431,10 +514,23 @@ mod tests {
             xuid: 42,
             token: "tok123".into(),
             store_id: "9NTEST".into(),
+            not_after_epoch: Some(1_900_000_000),
         };
         save_xodus_session(&data_dir, &session).unwrap();
         assert_eq!(load_xodus_session(&data_dir), Some(session));
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn parses_xodus_xsts_json_and_checks_expiry() {
+        let raw = r#"{"authorization":"XBL3.0 x=abc;def","uhs":"abc","token":"def","xuid":"2533276054864201","gamertag":"ExampleTag","not_after_epoch":2000}"#;
+        let sess = parse_xodus_xsts_json(raw).unwrap();
+        assert_eq!(sess.token, "XBL3.0 x=abc;def");
+        assert_eq!(sess.xuid, 2533276054864201);
+        assert_eq!(sess.gamertag, "ExampleTag");
+        assert!(!sess.is_expired(1900));
+        assert!(sess.is_expired(1940));
+        assert!(parse_xodus_xsts_json(r#"{"uhs":"abc"}"#).is_err());
     }
 
     #[test]
