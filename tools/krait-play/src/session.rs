@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::bridge::{parse_mouse_button, parse_vk, BridgeClient};
-use crate::capture::{analyze_png, capture_screen, render_grid_overlay};
+use crate::capture::{
+    analyze_png_with_resize, analyze_ppm, capture_screen_with_format, render_grid_overlay,
+    CaptureFormat,
+};
 use crate::gamepad::{
     parse_button, parse_stick, parse_trigger, to_wine_z_path, GamepadStateFile, KpgState,
 };
@@ -563,7 +566,13 @@ impl DaemonState {
                 },
                 Err(e) => (PlayResponse::err(e), false),
             },
-            PlayRequest::Capture { name, grid, mode } => {
+            PlayRequest::Capture {
+                name,
+                grid,
+                mode,
+                format,
+                max_width,
+            } => {
                 self.frame_counter += 1;
                 let base_name = name.unwrap_or_else(|| format!("frame_{:04}", self.frame_counter));
                 let safe: String = base_name
@@ -575,16 +584,34 @@ impl DaemonState {
                 } else {
                     safe
                 };
-                let png_path = self.frames_dir.join(format!("{stem}.png"));
-                if let Err(e) = capture_screen(&png_path, mode) {
-                    return (PlayResponse::err(e), false);
-                }
-                match analyze_png(&png_path, self.prev_thumb.as_deref()) {
+                let effective_format = if grid { CaptureFormat::Png } else { format };
+                let out_path = self
+                    .frames_dir
+                    .join(format!("{stem}.{}", effective_format.extension()));
+                let actual_format =
+                    match capture_screen_with_format(&out_path, mode, effective_format) {
+                        Ok(f) => f,
+                        Err(e) => return (PlayResponse::err(e), false),
+                    };
+                let actual_path = if actual_format != effective_format {
+                    out_path.with_extension(actual_format.extension())
+                } else {
+                    out_path
+                };
+                let analyzed = match actual_format {
+                    CaptureFormat::Ppm => {
+                        analyze_ppm(&actual_path, self.prev_thumb.as_deref(), max_width)
+                    }
+                    CaptureFormat::Png => {
+                        analyze_png_with_resize(&actual_path, self.prev_thumb.as_deref(), max_width)
+                    }
+                };
+                match analyzed {
                     Ok((mut stats, thumb)) => {
                         self.prev_thumb = Some(thumb);
-                        if grid {
+                        if grid && actual_format == CaptureFormat::Png {
                             let grid_path = self.frames_dir.join(format!("{stem}_grid.png"));
-                            if render_grid_overlay(&png_path, &grid_path).is_ok() {
+                            if render_grid_overlay(&actual_path, &grid_path).is_ok() {
                                 stats.grid_path = Some(grid_path.to_string_lossy().into_owned());
                             }
                         }

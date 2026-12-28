@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::capture::{CaptureMode, FrameStats};
+use crate::capture::{CaptureFormat, CaptureMode, FrameStats};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -65,6 +65,10 @@ pub enum PlayRequest {
         grid: bool,
         #[serde(default)]
         mode: CaptureMode,
+        #[serde(default)]
+        format: CaptureFormat,
+        #[serde(default)]
+        max_width: Option<u32>,
     },
     Stop,
 }

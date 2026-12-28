@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use krait_play::capture::CaptureMode;
+use krait_play::capture::{CaptureFormat, CaptureMode};
 use krait_play::playbook::{load_playbook, run_auto_play, run_playbook};
 use krait_play::protocol::{send_request, PlayRequest};
 use krait_play::session::{
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-play start <game-dir-or-exe> [--runtime=proton|wine|native] [--state-dir <path>] [--proton-dir <path>] [--play-shims-dir <path>] [--wait-ready <secs>] [--online] [--no-bridge] [-- <krait-run-args>...]\n  krait-play status [--state-dir <path>] [--json]\n  krait-play focus [--state-dir <path>]\n  krait-play capture [--name <label>] [--grid] [--mode=active|fullscreen] [--state-dir <path>] [--json]\n  krait-play pad-tap <button> [--hold-ms <ms>] [--state-dir <path>]\n  krait-play pad-hold <button> [--state-dir <path>]\n  krait-play pad-release <button> [--state-dir <path>]\n  krait-play pad-stick <left|right> <x> <y> [--state-dir <path>]\n  krait-play pad-trigger <left|right|lt|rt> <value> [--state-dir <path>]\n  krait-play pad-reset [--state-dir <path>]\n  krait-play key-tap <key> [--hold-ms <ms>] [--state-dir <path>]\n  krait-play key-hold <key> [--state-dir <path>]\n  krait-play key-release <key> [--state-dir <path>]\n  krait-play mouse-move <x> <y> [--state-dir <path>]\n  krait-play mouse-click <x> <y> [--button=left|right|middle] [--hold-ms <ms>] [--state-dir <path>]\n  krait-play run-playbook <file.json> [--state-dir <path>]\n  krait-play auto-play --policy=<arena-kite|story-advance|policy-exec> [--duration <secs>] [--mode=active|fullscreen] [--exec <cmd>] [--state-dir <path>]\n  krait-play stop [--all] [--state-dir <path>] [--proton-dir <path>]\n  krait-play clean [--state-dir <path>] [--proton-dir <path>]"
+    "Usage:\n  krait-play start <game-dir-or-exe> [--runtime=proton|wine|native] [--state-dir <path>] [--proton-dir <path>] [--play-shims-dir <path>] [--wait-ready <secs>] [--online] [--no-bridge] [-- <krait-run-args>...]\n  krait-play status [--state-dir <path>] [--json]\n  krait-play focus [--state-dir <path>]\n  krait-play capture [--name <label>] [--grid] [--mode=active|fullscreen] [--format=png|ppm] [--max-width <px>] [--state-dir <path>] [--json]\n  krait-play pad-tap <button> [--hold-ms <ms>] [--state-dir <path>]\n  krait-play pad-hold <button> [--state-dir <path>]\n  krait-play pad-release <button> [--state-dir <path>]\n  krait-play pad-stick <left|right> <x> <y> [--state-dir <path>]\n  krait-play pad-trigger <left|right|lt|rt> <value> [--state-dir <path>]\n  krait-play pad-reset [--state-dir <path>]\n  krait-play key-tap <key> [--hold-ms <ms>] [--state-dir <path>]\n  krait-play key-hold <key> [--state-dir <path>]\n  krait-play key-release <key> [--state-dir <path>]\n  krait-play mouse-move <x> <y> [--state-dir <path>]\n  krait-play mouse-click <x> <y> [--button=left|right|middle] [--hold-ms <ms>] [--state-dir <path>]\n  krait-play run-playbook <file.json> [--state-dir <path>]\n  krait-play auto-play --policy=<arena-kite|story-advance|policy-exec> [--duration <secs>] [--mode=active|fullscreen] [--exec <cmd>] [--state-dir <path>]\n  krait-play stop [--all] [--state-dir <path>] [--proton-dir <path>]\n  krait-play clean [--state-dir <path>] [--proton-dir <path>]"
 }
 
 fn parse_start_config(args: &[String]) -> Result<StartConfig, String> {
@@ -223,6 +223,8 @@ fn run() -> Result<i32, String> {
             let mut name = None;
             let mut grid = false;
             let mut mode = CaptureMode::Active;
+            let mut format = CaptureFormat::Png;
+            let mut max_width = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -241,13 +243,43 @@ fn run() -> Result<i32, String> {
                         i += 1;
                         mode = CaptureMode::parse(rest.get(i).ok_or("--mode requires a value")?)?;
                     }
+                    s if s.starts_with("--format=") => {
+                        format = CaptureFormat::parse(&s["--format=".len()..])?;
+                    }
+                    "--format" => {
+                        i += 1;
+                        format =
+                            CaptureFormat::parse(rest.get(i).ok_or("--format requires a value")?)?;
+                    }
+                    s if s.starts_with("--max-width=") => {
+                        max_width = Some(
+                            s["--max-width=".len()..]
+                                .parse()
+                                .map_err(|_| "invalid --max-width")?,
+                        );
+                    }
+                    "--max-width" => {
+                        i += 1;
+                        max_width = Some(
+                            rest.get(i)
+                                .ok_or("--max-width requires pixels")?
+                                .parse()
+                                .map_err(|_| "invalid --max-width")?,
+                        );
+                    }
                     other => return Err(format!("unknown flag for capture: {other}")),
                 }
                 i += 1;
             }
             let resp = send_request(
                 &socket_path(&state_dir),
-                &PlayRequest::Capture { name, grid, mode },
+                &PlayRequest::Capture {
+                    name,
+                    grid,
+                    mode,
+                    format,
+                    max_width,
+                },
             )?;
             if json {
                 println!(

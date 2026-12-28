@@ -31,6 +31,33 @@ impl CaptureMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureFormat {
+    #[default]
+    Png,
+    Ppm,
+}
+
+impl CaptureFormat {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "png" => Ok(Self::Png),
+            "ppm" | "p6" => Ok(Self::Ppm),
+            _ => Err(format!(
+                "invalid capture format '{s}' (expected png or ppm)"
+            )),
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Ppm => "ppm",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrameStats {
     pub path: String,
@@ -52,6 +79,14 @@ fn find_in_path(name: &str) -> bool {
 }
 
 pub fn capture_screen(out_path: &Path, mode: CaptureMode) -> Result<(), String> {
+    capture_screen_with_format(out_path, mode, CaptureFormat::Png).map(|_| ())
+}
+
+pub fn capture_screen_with_format(
+    out_path: &Path,
+    mode: CaptureMode,
+    format: CaptureFormat,
+) -> Result<CaptureFormat, String> {
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create capture dir {}: {e}", parent.display()))?;
@@ -80,7 +115,7 @@ pub fn capture_screen(out_path: &Path, mode: CaptureMode) -> Result<(), String> 
             .status()
             .map_err(|e| format!("failed to invoke spectacle: {e}"))?;
         if status.success() && out_path.is_file() {
-            return Ok(());
+            return Ok(format);
         }
         if mode == CaptureMode::Active {
             let status_fb = Command::new("spectacle")
@@ -91,21 +126,27 @@ pub fn capture_screen(out_path: &Path, mode: CaptureMode) -> Result<(), String> 
                 .status()
                 .map_err(|e| format!("failed to invoke spectacle fallback: {e}"))?;
             if status_fb.success() && out_path.is_file() {
-                return Ok(());
+                return Ok(format);
             }
         }
     }
+
+    let png_fallback = if format == CaptureFormat::Ppm {
+        out_path.with_extension("png")
+    } else {
+        out_path.to_path_buf()
+    };
 
     if find_in_path("import") {
         let target = "root";
         let status = Command::new("import")
             .args(["-window", target])
-            .arg(out_path)
+            .arg(&png_fallback)
             .env("DISPLAY", &display)
             .status()
             .map_err(|e| format!("failed to invoke import: {e}"))?;
-        if status.success() && out_path.is_file() {
-            return Ok(());
+        if status.success() && png_fallback.is_file() {
+            return Ok(CaptureFormat::Png);
         }
     }
 
@@ -114,16 +155,232 @@ pub fn capture_screen(out_path: &Path, mode: CaptureMode) -> Result<(), String> 
         if mode == CaptureMode::Active {
             cmd.arg("-u");
         }
-        cmd.arg("-o").arg(out_path).env("DISPLAY", &display);
+        cmd.arg("-o").arg(&png_fallback).env("DISPLAY", &display);
         let status = cmd
             .status()
             .map_err(|e| format!("failed to invoke scrot: {e}"))?;
-        if status.success() && out_path.is_file() {
-            return Ok(());
+        if status.success() && png_fallback.is_file() {
+            return Ok(CaptureFormat::Png);
         }
     }
 
     Err("no working screenshot capture tool found (spectacle, import, or scrot)".to_owned())
+}
+
+pub fn decode_ppm_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read PPM {}: {e}", path.display()))?;
+    let mut pos = 0usize;
+    let mut next_token = || -> Result<String, String> {
+        loop {
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < bytes.len() && bytes[pos] == b'#' {
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'#' {
+            pos += 1;
+        }
+        if pos == start {
+            return Err("unexpected EOF in PPM header".to_owned());
+        }
+        std::str::from_utf8(&bytes[start..pos])
+            .map(str::to_owned)
+            .map_err(|_| "invalid UTF-8 in PPM header".to_owned())
+    };
+
+    let magic = next_token()?;
+    if magic != "P6" {
+        return Err(format!("unsupported PPM magic '{magic}' (expected P6)"));
+    }
+    let w: u32 = next_token()?
+        .parse()
+        .map_err(|_| "invalid PPM width".to_owned())?;
+    let h: u32 = next_token()?
+        .parse()
+        .map_err(|_| "invalid PPM height".to_owned())?;
+    let maxval: u32 = next_token()?
+        .parse()
+        .map_err(|_| "invalid PPM maxval".to_owned())?;
+    if w == 0 || h == 0 || maxval != 255 {
+        return Err(format!(
+            "unsupported PPM dimensions/maxval: {w}x{h} maxval={maxval}"
+        ));
+    }
+    if pos >= bytes.len() || !bytes[pos].is_ascii_whitespace() {
+        return Err("missing whitespace after PPM maxval".to_owned());
+    }
+    pos += 1;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or("PPM dimensions overflow")?;
+    if bytes.len() < pos + expected {
+        return Err("truncated PPM pixel payload".to_owned());
+    }
+    Ok((w, h, bytes[pos..pos + expected].to_vec()))
+}
+
+pub fn encode_ppm_rgb(path: &Path, w: u32, h: u32, rgb: &[u8]) -> Result<(), String> {
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or("PPM dimensions overflow")?;
+    if rgb.len() != expected {
+        return Err("PPM pixel buffer length mismatch".to_owned());
+    }
+    let header = format!("P6\n{w} {h}\n255\n");
+    let mut out = Vec::with_capacity(header.len() + expected);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(rgb);
+    fs::write(path, out).map_err(|e| format!("failed to write PPM {}: {e}", path.display()))
+}
+
+pub fn downscale_rgb_nearest(w: u32, h: u32, rgb: &[u8], max_width: u32) -> (u32, u32, Vec<u8>) {
+    if max_width == 0 || w <= max_width || w == 0 || h == 0 {
+        return (w, h, rgb.to_vec());
+    }
+    let dst_w = max_width;
+    let dst_h = ((u64::from(h) * u64::from(dst_w) + u64::from(w) / 2) / u64::from(w)).max(1) as u32;
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 3];
+    for dy in 0..dst_h {
+        let sy = ((u64::from(dy) * u64::from(h)) / u64::from(dst_h)).min(u64::from(h - 1)) as usize;
+        for dx in 0..dst_w {
+            let sx =
+                ((u64::from(dx) * u64::from(w)) / u64::from(dst_w)).min(u64::from(w - 1)) as usize;
+            let s_idx = (sy * w as usize + sx) * 3;
+            let d_idx = (dy as usize * dst_w as usize + dx as usize) * 3;
+            out[d_idx..d_idx + 3].copy_from_slice(&rgb[s_idx..s_idx + 3]);
+        }
+    }
+    (dst_w, dst_h, out)
+}
+
+fn downscale_rgba_nearest(w: u32, h: u32, rgba: &[u8], max_width: u32) -> (u32, u32, Vec<u8>) {
+    if max_width == 0 || w <= max_width || w == 0 || h == 0 {
+        return (w, h, rgba.to_vec());
+    }
+    let dst_w = max_width;
+    let dst_h = ((u64::from(h) * u64::from(dst_w) + u64::from(w) / 2) / u64::from(w)).max(1) as u32;
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for dy in 0..dst_h {
+        let sy = ((u64::from(dy) * u64::from(h)) / u64::from(dst_h)).min(u64::from(h - 1)) as usize;
+        for dx in 0..dst_w {
+            let sx =
+                ((u64::from(dx) * u64::from(w)) / u64::from(dst_w)).min(u64::from(w - 1)) as usize;
+            let s_idx = (sy * w as usize + sx) * 4;
+            let d_idx = (dy as usize * dst_w as usize + dx as usize) * 4;
+            out[d_idx..d_idx + 4].copy_from_slice(&rgba[s_idx..s_idx + 4]);
+        }
+    }
+    (dst_w, dst_h, out)
+}
+
+fn analyze_pixels(
+    path: &Path,
+    w: u32,
+    h: u32,
+    pixels: &[u8],
+    stride: usize,
+    prev_thumb: Option<&[u8]>,
+) -> Result<(FrameStats, Vec<u8>), String> {
+    if w == 0 || h == 0 {
+        return Err("decoded image has zero dimension".to_owned());
+    }
+
+    let mut thumb = vec![0u8; THUMB_LEN];
+    let mut luma_sum = 0.0f64;
+    let mut luma_sq_sum = 0.0f64;
+    let mut samples = 0.0f64;
+
+    for ty in 0..THUMB_H {
+        let sy = ((ty as u64 * u64::from(h)) / THUMB_H as u64).min(u64::from(h - 1)) as usize;
+        for tx in 0..THUMB_W {
+            let sx = ((tx as u64 * u64::from(w)) / THUMB_W as u64).min(u64::from(w - 1)) as usize;
+            let src_idx = (sy * w as usize + sx) * stride;
+            let r = pixels[src_idx];
+            let g = pixels[src_idx + 1];
+            let b = pixels[src_idx + 2];
+            let dst_idx = (ty * THUMB_W + tx) * 3;
+            thumb[dst_idx] = r;
+            thumb[dst_idx + 1] = g;
+            thumb[dst_idx + 2] = b;
+            let luma = 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+            luma_sum += luma;
+            luma_sq_sum += luma * luma;
+            samples += 1.0;
+        }
+    }
+
+    let mean_luma = (luma_sum / samples) as f32;
+    let variance = ((luma_sq_sum / samples) - f64::from(mean_luma) * f64::from(mean_luma)).max(0.0);
+    let color_variance = variance.sqrt() as f32;
+    let is_near_black = mean_luma < 4.0 && color_variance < 4.0;
+
+    let motion_delta = prev_thumb.and_then(|prev| {
+        if prev.len() != thumb.len() {
+            return None;
+        }
+        let sum_abs: u64 = prev
+            .iter()
+            .zip(thumb.iter())
+            .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+            .sum();
+        Some((sum_abs as f64 / (thumb.len() as f64 * 255.0)) as f32)
+    });
+
+    let hash = fnv1a_hex(&thumb);
+    let stats = FrameStats {
+        path: path.to_string_lossy().into_owned(),
+        grid_path: None,
+        width: w,
+        height: h,
+        mean_luma,
+        color_variance,
+        is_near_black,
+        motion_delta,
+        thumb_hash: hash,
+    };
+    Ok((stats, thumb))
+}
+
+pub fn analyze_ppm(
+    path: &Path,
+    prev_thumb: Option<&[u8]>,
+    max_width: Option<u32>,
+) -> Result<(FrameStats, Vec<u8>), String> {
+    let (w, h, rgb) = decode_ppm_rgb(path)?;
+    if let Some(mw) = max_width {
+        if mw > 0 && w > mw {
+            let (dw, dh, small) = downscale_rgb_nearest(w, h, &rgb, mw);
+            encode_ppm_rgb(path, dw, dh, &small)?;
+            return analyze_pixels(path, dw, dh, &small, 3, prev_thumb);
+        }
+    }
+    analyze_pixels(path, w, h, &rgb, 3, prev_thumb)
+}
+
+pub fn analyze_png_with_resize(
+    path: &Path,
+    prev_thumb: Option<&[u8]>,
+    max_width: Option<u32>,
+) -> Result<(FrameStats, Vec<u8>), String> {
+    let (w, h, rgba) = decode_png_rgba(path)?;
+    if let Some(mw) = max_width {
+        if mw > 0 && w > mw {
+            let (dw, dh, small) = downscale_rgba_nearest(w, h, &rgba, mw);
+            encode_png_rgba(path, dw, dh, &small)?;
+            return analyze_pixels(path, dw, dh, &small, 4, prev_thumb);
+        }
+    }
+    analyze_pixels(path, w, h, &rgba, 4, prev_thumb)
 }
 
 pub fn decode_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
@@ -207,65 +464,7 @@ pub fn analyze_png(
     path: &Path,
     prev_thumb: Option<&[u8]>,
 ) -> Result<(FrameStats, Vec<u8>), String> {
-    let (w, h, rgba) = decode_png_rgba(path)?;
-    if w == 0 || h == 0 {
-        return Err("decoded PNG has zero dimension".to_owned());
-    }
-
-    let mut thumb = vec![0u8; THUMB_LEN];
-    let mut luma_sum = 0.0f64;
-    let mut luma_sq_sum = 0.0f64;
-    let mut samples = 0.0f64;
-
-    for ty in 0..THUMB_H {
-        let sy = ((ty as u64 * u64::from(h)) / THUMB_H as u64).min(u64::from(h - 1)) as usize;
-        for tx in 0..THUMB_W {
-            let sx = ((tx as u64 * u64::from(w)) / THUMB_W as u64).min(u64::from(w - 1)) as usize;
-            let src_idx = (sy * w as usize + sx) * 4;
-            let r = rgba[src_idx];
-            let g = rgba[src_idx + 1];
-            let b = rgba[src_idx + 2];
-            let dst_idx = (ty * THUMB_W + tx) * 3;
-            thumb[dst_idx] = r;
-            thumb[dst_idx + 1] = g;
-            thumb[dst_idx + 2] = b;
-            let luma = 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
-            luma_sum += luma;
-            luma_sq_sum += luma * luma;
-            samples += 1.0;
-        }
-    }
-
-    let mean_luma = (luma_sum / samples) as f32;
-    let variance = ((luma_sq_sum / samples) - f64::from(mean_luma) * f64::from(mean_luma)).max(0.0);
-    let color_variance = variance.sqrt() as f32;
-    let is_near_black = mean_luma < 4.0 && color_variance < 4.0;
-
-    let motion_delta = prev_thumb.and_then(|prev| {
-        if prev.len() != thumb.len() {
-            return None;
-        }
-        let sum_abs: u64 = prev
-            .iter()
-            .zip(thumb.iter())
-            .map(|(&a, &b)| u64::from(a.abs_diff(b)))
-            .sum();
-        Some((sum_abs as f64 / (thumb.len() as f64 * 255.0)) as f32)
-    });
-
-    let hash = fnv1a_hex(&thumb);
-    let stats = FrameStats {
-        path: path.to_string_lossy().into_owned(),
-        grid_path: None,
-        width: w,
-        height: h,
-        mean_luma,
-        color_variance,
-        is_near_black,
-        motion_delta,
-        thumb_hash: hash,
-    };
-    Ok((stats, thumb))
+    analyze_png_with_resize(path, prev_thumb, None)
 }
 
 fn glyph_5x7(ch: char) -> [u8; 7] {
@@ -411,6 +610,54 @@ mod tests {
         let (gw, gh, g_rgba) = decode_png_rgba(&grid).unwrap();
         assert_eq!((gw, gh), (w, h));
         assert_ne!(g_rgba, color_rgba);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ppm_roundtrip_downscale_and_error_handling() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("krait_ppm_test_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let ppm_path = dir.join("frame.ppm");
+
+        let w = 640u32;
+        let h = 360u32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 3;
+                rgb[i] = (x * 255 / w as usize) as u8;
+                rgb[i + 1] = (y * 255 / h as usize) as u8;
+                rgb[i + 2] = 64;
+            }
+        }
+        encode_ppm_rgb(&ppm_path, w, h, &rgb).unwrap();
+        let (rw, rh, decoded) = decode_ppm_rgb(&ppm_path).unwrap();
+        assert_eq!((rw, rh), (w, h));
+        assert_eq!(decoded, rgb);
+
+        let (st_full, th_full) = analyze_ppm(&ppm_path, None, None).unwrap();
+        assert_eq!((st_full.width, st_full.height), (w, h));
+        assert!(!st_full.is_near_black);
+
+        let (st_small, _) = analyze_ppm(&ppm_path, Some(&th_full), Some(320)).unwrap();
+        assert_eq!((st_small.width, st_small.height), (320, 180));
+        assert!(st_small.motion_delta.unwrap() < 0.02);
+
+        let bad_path = dir.join("bad.ppm");
+        fs::write(&bad_path, b"P3\n2 2\n255\n").unwrap();
+        assert!(decode_ppm_rgb(&bad_path).is_err());
+
+        fs::write(&bad_path, b"P6\n2 2\n255\n123").unwrap();
+        assert!(decode_ppm_rgb(&bad_path).is_err());
+
+        let (sw, sh, small_rgb) = downscale_rgb_nearest(100, 50, &vec![7u8; 100 * 50 * 3], 250);
+        assert_eq!((sw, sh), (100, 50));
+        assert_eq!(small_rgb.len(), 100 * 50 * 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

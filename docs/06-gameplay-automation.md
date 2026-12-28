@@ -66,7 +66,7 @@ Opt-in playtest PE binaries build into a dedicated `${CMAKE_BINARY_DIR}/pe_play_
 ## 4. Capture, Grid Overlay & Privacy
 
 - Captures default to **active-window mode** (`spectacle -b -n -a -e -S`) so unrelated desktop windows are excluded; pass `--mode=fullscreen` to capture the full display.
-- Pure-Rust PNG analysis reports dimensions, mean luma, luma standard deviation, `is_near_black`, thumbnail hash, and `motion_delta` relative to the previous frame.
+- Pure-Rust image analysis supports both PNG (default, with `--grid` companion overlay) and fast uncompressed `P6` PPM (`--format=ppm --max-width 320`, used automatically by closed-loop policies and polling steps to avoid PNG encode/decode overhead), reporting dimensions, mean luma, luma standard deviation, `is_near_black`, thumbnail hash, and `motion_delta` relative to the previous frame.
 - `--grid` writes a companion `*_grid.png` with normalized `0.1..0.9` guide lines and coordinate labels for targeting UI buttons.
 - Local session state defaults to `$XDG_STATE_HOME/krait-play` (or `~/.local/state/krait-play`, override with `KRAIT_PLAY_DIR` or `--state-dir`). Repository-local `.krait-play/`, `playtest/`, `playbooks/`, `captures/`, `screenshots/`, and `recordings/` are gitignored and blocked from staging by `scripts/check_hygiene.sh --staged`.
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::capture::{CaptureMode, FrameStats};
+use crate::capture::{CaptureFormat, CaptureMode, FrameStats};
 use crate::protocol::{send_request, PlayRequest};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
@@ -152,6 +152,8 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                         name: name.clone(),
                         grid: *grid,
                         mode: *mode,
+                        format: CaptureFormat::Png,
+                        max_width: None,
                     },
                 )?;
                 if !r.ok {
@@ -172,6 +174,8 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                             name: Some("poll_non_black".to_owned()),
                             grid: false,
                             mode: *mode,
+                            format: CaptureFormat::Ppm,
+                            max_width: Some(320),
                         },
                     )?;
                     if let Some(frame) = r.frame {
@@ -203,6 +207,8 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                             name: Some("poll_change".to_owned()),
                             grid: false,
                             mode: *mode,
+                            format: CaptureFormat::Ppm,
+                            max_width: Some(320),
                         },
                     )?;
                     if let Some(frame) = r.frame {
@@ -356,6 +362,8 @@ pub fn run_auto_play(
                             name: Some("autoplay_latest".to_owned()),
                             grid: false,
                             mode,
+                            format: CaptureFormat::Ppm,
+                            max_width: Some(320),
                         },
                     );
                     next_check = Instant::now() + Duration::from_secs(2);
@@ -373,6 +381,8 @@ pub fn run_auto_play(
                         name: Some("story_latest".to_owned()),
                         grid: false,
                         mode,
+                        format: CaptureFormat::Ppm,
+                        max_width: Some(320),
                     },
                 )?;
                 if r.frame.is_some_and(|f| !f.is_near_black) {
@@ -398,6 +408,8 @@ pub fn run_auto_play(
                         name: Some("policy_latest".to_owned()),
                         grid: false,
                         mode,
+                        format: CaptureFormat::Ppm,
+                        max_width: Some(320),
                     },
                 )?;
                 let stats: FrameStats = match r.frame {
