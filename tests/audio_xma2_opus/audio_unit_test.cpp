@@ -193,5 +193,76 @@ int main() {
     XAudio2DestroyVoice(submix);
     XAudio2DestroyVoice(master);
     XAudio2Release(engine);
+
+    /* 7. 7.1.4 bed downmix and 3D dynamic Spatial Audio binaural object rendering. */
+    const float f714[12] = {0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f};
+    krait::audio::DownmixFrameToStereo(f714, 12, dl, dr);
+    KRAIT_CHECK(dl > 1.6f && dr < 0.01f);
+
+    KraitSpatialAudioClientHandle sa_client = nullptr;
+    KRAIT_CHECK(KraitSpatialAudioClientCreate(&sa_client) == KRAIT_STATUS_SUCCESS);
+    uint32_t max_dyn = 0u, native_mask = 0u;
+    KRAIT_CHECK(KraitSpatialAudioGetMaxDynamicObjectCount(sa_client, &max_dyn) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(max_dyn == 128u);
+    KRAIT_CHECK(KraitSpatialAudioGetNativeStaticMask(sa_client, &native_mask) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(native_mask == KRAIT_AUDIO_OBJECT_TYPE_MASK_7_1_4);
+    KraitWaveFormatEx sa_fmt{KRAIT_WAVE_FORMAT_IEEE_FLOAT, 1u, 48000u, 192000u, 4u, 32u, 0u};
+    KRAIT_CHECK(KraitSpatialAudioIsFormatSupported(sa_client, &sa_fmt) == KRAIT_STATUS_SUCCESS);
+
+    KraitSpatialAudioStreamHandle sa_stream = nullptr;
+    KRAIT_CHECK(KraitSpatialAudioActivateStream(sa_client, 48000u, 16u, native_mask, &sa_stream) ==
+                KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(KraitSpatialAudioStreamStart(sa_stream) == KRAIT_STATUS_SUCCESS);
+
+    uint32_t avail_dyn = 0u, block_frames = 0u;
+    KRAIT_CHECK(KraitSpatialAudioStreamBeginUpdatingObjects(sa_stream, &avail_dyn, &block_frames) ==
+                KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(avail_dyn == 16u && block_frames == 480u);
+
+    KraitSpatialAudioObjectHandle obj_left = nullptr, obj_right = nullptr;
+    KRAIT_CHECK(KraitSpatialAudioActivateObject(sa_stream, KRAIT_AUDIO_OBJECT_TYPE_DYNAMIC, &obj_left) ==
+                KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(KraitSpatialAudioObjectSetPosition(obj_left, -4.0f, 0.5f, 0.0f) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(KraitSpatialAudioObjectSetVolume(obj_left, 1.0f) == KRAIT_STATUS_SUCCESS);
+
+    float* buf_l = nullptr;
+    uint32_t len_l = 0u;
+    KRAIT_CHECK(KraitSpatialAudioObjectGetBuffer(obj_left, &buf_l, &len_l) == KRAIT_STATUS_SUCCESS);
+    buf_l[0] = 1.0f;
+    KRAIT_CHECK(KraitSpatialAudioStreamEndUpdatingObjects(sa_stream) == KRAIT_STATUS_SUCCESS);
+
+    std::vector<float> sa_pcm(480u * 2u, 0.0f);
+    KRAIT_CHECK(KraitSpatialAudioStreamRenderStereo(sa_stream, sa_pcm.data(), 480u) == 480u);
+    float energy_l = 0.0f, energy_r = 0.0f;
+    size_t peak_l = 0u, peak_r = 0u;
+    for (size_t i = 0; i < 480u; ++i) {
+        energy_l += std::abs(sa_pcm[i * 2u]);
+        energy_r += std::abs(sa_pcm[i * 2u + 1u]);
+        if (std::abs(sa_pcm[i * 2u]) > std::abs(sa_pcm[peak_l * 2u]))
+            peak_l = i;
+        if (std::abs(sa_pcm[i * 2u + 1u]) > std::abs(sa_pcm[peak_r * 2u + 1u]))
+            peak_r = i;
+    }
+    KRAIT_CHECK(energy_l > energy_r * 5.0f && peak_l <= peak_r);
+
+    /* Right-side dynamic object + EndOfStream auto-release. */
+    KRAIT_CHECK(KraitSpatialAudioActivateObject(sa_stream, KRAIT_AUDIO_OBJECT_TYPE_DYNAMIC, &obj_right) ==
+                KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(KraitSpatialAudioObjectSetPosition(obj_right, 8.0f, 0.0f, 0.0f) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(KraitSpatialAudioObjectSetEndOfStream(obj_right, 16u) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(KraitSpatialAudioObjectSetEndOfStream(obj_left, 16u) == KRAIT_STATUS_SUCCESS);
+    float* buf_r = nullptr;
+    uint32_t len_r = 0u;
+    KRAIT_CHECK(KraitSpatialAudioObjectGetBuffer(obj_right, &buf_r, &len_r) == KRAIT_STATUS_SUCCESS);
+    std::fill_n(buf_r, 16u, 0.5f);
+    KRAIT_CHECK(KraitSpatialAudioStreamRenderStereo(sa_stream, sa_pcm.data(), 480u) == 480u);
+    KRAIT_CHECK(KraitSpatialAudioStreamBeginUpdatingObjects(sa_stream, &avail_dyn, &block_frames) ==
+                KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(avail_dyn == 16u);
+    KRAIT_CHECK(KraitSpatialAudioStreamEndUpdatingObjects(sa_stream) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(KraitSpatialAudioStreamStop(sa_stream) == KRAIT_STATUS_SUCCESS);
+    KraitSpatialAudioStreamRelease(sa_stream);
+    KraitSpatialAudioClientRelease(sa_client);
+    std::cout << "[OK] Spatial Audio 7.1.4 bed downmix and 3D binaural dynamic objects verified\n";
     return 0;
 }

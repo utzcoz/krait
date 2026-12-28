@@ -1343,6 +1343,24 @@ pub const XAUDIO2_EXPORTS: &[&str] = &[
     "X3DAudioInitialize",
     "X3DAudioRelease",
     "X3DAudioCalculate",
+    "KraitSpatialAudioClientCreate",
+    "KraitSpatialAudioClientRelease",
+    "KraitSpatialAudioGetMaxDynamicObjectCount",
+    "KraitSpatialAudioIsFormatSupported",
+    "KraitSpatialAudioGetNativeStaticMask",
+    "KraitSpatialAudioActivateStream",
+    "KraitSpatialAudioStreamRelease",
+    "KraitSpatialAudioStreamStart",
+    "KraitSpatialAudioStreamStop",
+    "KraitSpatialAudioStreamBeginUpdatingObjects",
+    "KraitSpatialAudioStreamEndUpdatingObjects",
+    "KraitSpatialAudioActivateObject",
+    "KraitSpatialAudioObjectRelease",
+    "KraitSpatialAudioObjectSetPosition",
+    "KraitSpatialAudioObjectSetVolume",
+    "KraitSpatialAudioObjectSetEndOfStream",
+    "KraitSpatialAudioObjectGetBuffer",
+    "KraitSpatialAudioStreamRenderStereo",
 ];
 
 pub const WINML_EXPORTS: &[&str] = &[
@@ -3673,8 +3691,8 @@ mod tests {
         assert_eq!(map["winpixeventruntime.dll"].len(), 20);
         assert_eq!(map["dstorage.dll"].len(), 20);
         assert_eq!(map["dstoragecore.dll"].len(), 20);
-        assert_eq!(map["xaudio2_x.dll"].len(), 19);
-        assert_eq!(map["xaudio2_9redist.dll"].len(), 19);
+        assert_eq!(map["xaudio2_x.dll"].len(), 37);
+        assert_eq!(map["xaudio2_9redist.dll"].len(), 37);
         assert_eq!(classify_dll("dstorage.dll", &empty), DllCategory::XboxGdk);
         assert_eq!(
             classify_dll("dstoragecore.dll", &empty),

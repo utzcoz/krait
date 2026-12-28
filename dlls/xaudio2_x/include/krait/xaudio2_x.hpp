@@ -14,11 +14,30 @@ extern "C" {
 typedef void* KraitXAudio2Handle;
 typedef void* KraitXAudio2VoiceHandle;
 typedef void* KraitX3DHandle;
+typedef void* KraitSpatialAudioClientHandle;
+typedef void* KraitSpatialAudioStreamHandle;
+typedef void* KraitSpatialAudioObjectHandle;
 
 #define KRAIT_WAVE_FORMAT_PCM 0x0001u
 #define KRAIT_WAVE_FORMAT_IEEE_FLOAT 0x0003u
 #define KRAIT_WAVE_FORMAT_XMA2 0x0166u
 #define KRAIT_WAVE_FORMAT_XBOX_OPUS 0x704Fu
+
+#define KRAIT_AUDIO_OBJECT_TYPE_NONE 0x00000000u
+#define KRAIT_AUDIO_OBJECT_TYPE_DYNAMIC 0x00000001u
+#define KRAIT_AUDIO_OBJECT_TYPE_FRONT_LEFT 0x00000002u
+#define KRAIT_AUDIO_OBJECT_TYPE_FRONT_RIGHT 0x00000004u
+#define KRAIT_AUDIO_OBJECT_TYPE_FRONT_CENTER 0x00000008u
+#define KRAIT_AUDIO_OBJECT_TYPE_LOW_FREQUENCY 0x00000010u
+#define KRAIT_AUDIO_OBJECT_TYPE_BACK_LEFT 0x00000020u
+#define KRAIT_AUDIO_OBJECT_TYPE_BACK_RIGHT 0x00000040u
+#define KRAIT_AUDIO_OBJECT_TYPE_SIDE_LEFT 0x00000080u
+#define KRAIT_AUDIO_OBJECT_TYPE_SIDE_RIGHT 0x00000100u
+#define KRAIT_AUDIO_OBJECT_TYPE_TOP_FRONT_LEFT 0x00000200u
+#define KRAIT_AUDIO_OBJECT_TYPE_TOP_FRONT_RIGHT 0x00000400u
+#define KRAIT_AUDIO_OBJECT_TYPE_TOP_BACK_LEFT 0x00000800u
+#define KRAIT_AUDIO_OBJECT_TYPE_TOP_BACK_RIGHT 0x00001000u
+#define KRAIT_AUDIO_OBJECT_TYPE_MASK_7_1_4 0x00001FFEu
 
 enum KraitXapoKind : uint32_t {
     KRAIT_XAPO_NONE = 0u,
@@ -144,6 +163,40 @@ KRAIT_DLLEXPORT KRAIT_MS_ABI void X3DAudioRelease(KraitX3DHandle handle);
 KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t X3DAudioCalculate(KraitX3DHandle handle, const struct KraitX3DListener* listener,
                                                        const struct KraitX3DEmitter* emitter, uint32_t flags,
                                                        struct KraitX3DDspSettings* out_dsp);
+
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioClientCreate(KraitSpatialAudioClientHandle* out_client);
+KRAIT_DLLEXPORT KRAIT_MS_ABI void KraitSpatialAudioClientRelease(KraitSpatialAudioClientHandle client);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioGetMaxDynamicObjectCount(KraitSpatialAudioClientHandle client,
+                                                                               uint32_t* out_count);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioIsFormatSupported(KraitSpatialAudioClientHandle client,
+                                                                        const struct KraitWaveFormatEx* format);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioGetNativeStaticMask(KraitSpatialAudioClientHandle client,
+                                                                          uint32_t* out_mask);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioActivateStream(KraitSpatialAudioClientHandle client,
+                                                                     uint32_t sample_rate, uint32_t max_dynamic_objects,
+                                                                     uint32_t static_object_mask,
+                                                                     KraitSpatialAudioStreamHandle* out_stream);
+KRAIT_DLLEXPORT KRAIT_MS_ABI void KraitSpatialAudioStreamRelease(KraitSpatialAudioStreamHandle stream);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioStreamStart(KraitSpatialAudioStreamHandle stream);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioStreamStop(KraitSpatialAudioStreamHandle stream);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioStreamBeginUpdatingObjects(KraitSpatialAudioStreamHandle stream,
+                                                                                 uint32_t* out_available_dynamic,
+                                                                                 uint32_t* out_frame_count);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioStreamEndUpdatingObjects(KraitSpatialAudioStreamHandle stream);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioActivateObject(KraitSpatialAudioStreamHandle stream,
+                                                                     uint32_t object_type,
+                                                                     KraitSpatialAudioObjectHandle* out_object);
+KRAIT_DLLEXPORT KRAIT_MS_ABI void KraitSpatialAudioObjectRelease(KraitSpatialAudioObjectHandle object);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioObjectSetPosition(KraitSpatialAudioObjectHandle object, float x,
+                                                                        float y, float z);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioObjectSetVolume(KraitSpatialAudioObjectHandle object,
+                                                                      float volume);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioObjectSetEndOfStream(KraitSpatialAudioObjectHandle object,
+                                                                           uint32_t frame_count);
+KRAIT_DLLEXPORT KRAIT_MS_ABI int32_t KraitSpatialAudioObjectGetBuffer(KraitSpatialAudioObjectHandle object,
+                                                                      float** out_buffer, uint32_t* out_frame_count);
+KRAIT_DLLEXPORT KRAIT_MS_ABI uint64_t KraitSpatialAudioStreamRenderStereo(KraitSpatialAudioStreamHandle stream,
+                                                                          float* out_stereo_pcm, uint64_t max_frames);
 
 #ifdef __cplusplus
 }

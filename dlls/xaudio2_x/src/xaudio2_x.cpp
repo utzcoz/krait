@@ -77,6 +77,18 @@ void DownmixFrameToStereo(const float* in_frame, uint32_t in_channels, float& ou
         out_r = fr + kInvSqrt2 * (fc + br);
         return;
     }
+    if (in_channels >= 12) {
+        /* 7.1.4 layout: FL, FR, FC, LFE, BL, BR, SL, SR, TFL, TFR, TBL, TBR */
+        const float fl = in_frame[0], fr = in_frame[1], fc = in_frame[2];
+        const float bl = in_frame[4], br = in_frame[5];
+        const float sl = in_frame[6], sr = in_frame[7];
+        const float tfl = in_frame[8], tfr = in_frame[9];
+        const float tbl = in_frame[10], tbr = in_frame[11];
+        constexpr float kTopWeight = 0.58f;
+        out_l = fl + kInvSqrt2 * (fc + bl + sl) + kTopWeight * (tfl + tbl);
+        out_r = fr + kInvSqrt2 * (fc + br + sr) + kTopWeight * (tfr + tbr);
+        return;
+    }
     if (in_channels >= 8) {
         /* 7.1 layout: FL, FR, FC, LFE, BL, BR, SL, SR */
         const float fl = in_frame[0], fr = in_frame[1], fc = in_frame[2];
@@ -759,6 +771,383 @@ KRAIT_MS_ABI int32_t X3DAudioCalculate(KraitX3DHandle handle, const struct Krait
                                        struct KraitX3DDspSettings* out_dsp) {
     return krait::audio::X3DCalcImpl(static_cast<krait::audio::X3DAudioObj*>(handle), listener, emitter, flags,
                                      out_dsp);
+}
+
+} // extern "C"
+
+namespace krait::audio {
+
+namespace {
+
+constexpr uint32_t kMaxDynamicSpatialObjects = 128u;
+constexpr uint32_t kSpatialBlockFrames = 480u;
+constexpr size_t kMaxItdDelaySamples = 32u;
+
+struct SpatialAudioStream;
+
+struct SpatialAudioObject {
+    SpatialAudioStream* stream = nullptr;
+    uint32_t object_type = KRAIT_AUDIO_OBJECT_TYPE_NONE;
+    float pos_x = 0.0f;
+    float pos_y = 0.0f;
+    float pos_z = 1.0f;
+    float volume = 1.0f;
+    bool eos = false;
+    uint32_t eos_frame_count = 0u;
+    std::vector<float> buffer;
+    float delay_l[kMaxItdDelaySamples]{};
+    float delay_r[kMaxItdDelaySamples]{};
+    size_t delay_pos = 0u;
+    float elev_lp_l = 0.0f;
+    float elev_lp_r = 0.0f;
+};
+
+struct SpatialAudioStream {
+    std::mutex mutex;
+    uint32_t sample_rate = 48000u;
+    uint32_t max_dynamic_objects = kMaxDynamicSpatialObjects;
+    uint32_t static_object_mask = KRAIT_AUDIO_OBJECT_TYPE_MASK_7_1_4;
+    bool running = false;
+    bool updating = false;
+    std::vector<SpatialAudioObject*> objects;
+};
+
+struct SpatialAudioClient {
+    uint32_t max_dynamic_objects = kMaxDynamicSpatialObjects;
+};
+
+void StaticMaskGains(uint32_t obj_type, float& gain_l, float& gain_r) {
+    constexpr float kCenter = 0.70710678f;
+    constexpr float kSurround = 0.70710678f;
+    constexpr float kTop = 0.58f;
+    switch (obj_type) {
+    case KRAIT_AUDIO_OBJECT_TYPE_FRONT_LEFT:
+        gain_l = 1.0f;
+        gain_r = 0.0f;
+        break;
+    case KRAIT_AUDIO_OBJECT_TYPE_FRONT_RIGHT:
+        gain_l = 0.0f;
+        gain_r = 1.0f;
+        break;
+    case KRAIT_AUDIO_OBJECT_TYPE_FRONT_CENTER:
+        gain_l = kCenter;
+        gain_r = kCenter;
+        break;
+    case KRAIT_AUDIO_OBJECT_TYPE_LOW_FREQUENCY:
+        gain_l = 0.35f;
+        gain_r = 0.35f;
+        break;
+    case KRAIT_AUDIO_OBJECT_TYPE_BACK_LEFT:
+    case KRAIT_AUDIO_OBJECT_TYPE_SIDE_LEFT:
+        gain_l = kSurround;
+        gain_r = 0.0f;
+        break;
+    case KRAIT_AUDIO_OBJECT_TYPE_BACK_RIGHT:
+    case KRAIT_AUDIO_OBJECT_TYPE_SIDE_RIGHT:
+        gain_l = 0.0f;
+        gain_r = kSurround;
+        break;
+    case KRAIT_AUDIO_OBJECT_TYPE_TOP_FRONT_LEFT:
+    case KRAIT_AUDIO_OBJECT_TYPE_TOP_BACK_LEFT:
+        gain_l = kTop;
+        gain_r = 0.12f;
+        break;
+    case KRAIT_AUDIO_OBJECT_TYPE_TOP_FRONT_RIGHT:
+    case KRAIT_AUDIO_OBJECT_TYPE_TOP_BACK_RIGHT:
+        gain_l = 0.12f;
+        gain_r = kTop;
+        break;
+    default:
+        gain_l = kCenter;
+        gain_r = kCenter;
+        break;
+    }
+}
+
+float ReadDelayInterp(const float* ring, size_t write_pos, float delay_samples) {
+    const float clamped = std::clamp(delay_samples, 0.0f, static_cast<float>(kMaxItdDelaySamples - 2u));
+    const size_t i0 = static_cast<size_t>(clamped);
+    const float frac = clamped - static_cast<float>(i0);
+    const size_t idx0 = (write_pos + kMaxItdDelaySamples - i0) % kMaxItdDelaySamples;
+    const size_t idx1 = (idx0 + kMaxItdDelaySamples - 1u) % kMaxItdDelaySamples;
+    return ring[idx0] * (1.0f - frac) + ring[idx1] * frac;
+}
+
+} // namespace
+
+} // namespace krait::audio
+
+extern "C" {
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioClientCreate(KraitSpatialAudioClientHandle* out_client) {
+    if (!out_client) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_client = new krait::audio::SpatialAudioClient();
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI void KraitSpatialAudioClientRelease(KraitSpatialAudioClientHandle client) {
+    delete static_cast<krait::audio::SpatialAudioClient*>(client);
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioGetMaxDynamicObjectCount(KraitSpatialAudioClientHandle client,
+                                                               uint32_t* out_count) {
+    auto* c = static_cast<krait::audio::SpatialAudioClient*>(client);
+    if (!c || !out_count) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_count = c->max_dynamic_objects;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioIsFormatSupported(KraitSpatialAudioClientHandle client,
+                                                        const struct KraitWaveFormatEx* format) {
+    if (!client || !format) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    const bool ok_tag =
+        format->format_tag == KRAIT_WAVE_FORMAT_IEEE_FLOAT || format->format_tag == KRAIT_WAVE_FORMAT_PCM;
+    const bool ok_rate = format->samples_per_sec == 48000u || format->samples_per_sec == 44100u;
+    return (ok_tag && ok_rate && format->channels == 1u) ? KRAIT_STATUS_SUCCESS : KRAIT_STATUS_NOT_SUPPORTED;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioGetNativeStaticMask(KraitSpatialAudioClientHandle client, uint32_t* out_mask) {
+    if (!client || !out_mask) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_mask = KRAIT_AUDIO_OBJECT_TYPE_MASK_7_1_4;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioActivateStream(KraitSpatialAudioClientHandle client, uint32_t sample_rate,
+                                                     uint32_t max_dynamic_objects, uint32_t static_object_mask,
+                                                     KraitSpatialAudioStreamHandle* out_stream) {
+    auto* c = static_cast<krait::audio::SpatialAudioClient*>(client);
+    if (!c || !out_stream) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    auto* s = new krait::audio::SpatialAudioStream();
+    s->sample_rate = sample_rate == 0u ? 48000u : sample_rate;
+    s->max_dynamic_objects = std::min(max_dynamic_objects, c->max_dynamic_objects);
+    s->static_object_mask = static_object_mask;
+    *out_stream = s;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI void KraitSpatialAudioStreamRelease(KraitSpatialAudioStreamHandle stream) {
+    auto* s = static_cast<krait::audio::SpatialAudioStream*>(stream);
+    if (!s) {
+        return;
+    }
+    for (auto* obj : s->objects) {
+        delete obj;
+    }
+    s->objects.clear();
+    delete s;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioStreamStart(KraitSpatialAudioStreamHandle stream) {
+    auto* s = static_cast<krait::audio::SpatialAudioStream*>(stream);
+    if (!s) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(s->mutex);
+    s->running = true;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioStreamStop(KraitSpatialAudioStreamHandle stream) {
+    auto* s = static_cast<krait::audio::SpatialAudioStream*>(stream);
+    if (!s) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(s->mutex);
+    s->running = false;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioStreamBeginUpdatingObjects(KraitSpatialAudioStreamHandle stream,
+                                                                 uint32_t* out_available_dynamic,
+                                                                 uint32_t* out_frame_count) {
+    auto* s = static_cast<krait::audio::SpatialAudioStream*>(stream);
+    if (!s || !out_available_dynamic || !out_frame_count) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(s->mutex);
+    uint32_t used_dyn = 0u;
+    for (auto* obj : s->objects) {
+        if (obj->object_type == KRAIT_AUDIO_OBJECT_TYPE_DYNAMIC) {
+            ++used_dyn;
+        }
+    }
+    *out_available_dynamic = used_dyn < s->max_dynamic_objects ? (s->max_dynamic_objects - used_dyn) : 0u;
+    *out_frame_count = krait::audio::kSpatialBlockFrames;
+    s->updating = true;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioStreamEndUpdatingObjects(KraitSpatialAudioStreamHandle stream) {
+    auto* s = static_cast<krait::audio::SpatialAudioStream*>(stream);
+    if (!s) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(s->mutex);
+    s->updating = false;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioActivateObject(KraitSpatialAudioStreamHandle stream, uint32_t object_type,
+                                                     KraitSpatialAudioObjectHandle* out_object) {
+    auto* s = static_cast<krait::audio::SpatialAudioStream*>(stream);
+    if (!s || !out_object) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (object_type == KRAIT_AUDIO_OBJECT_TYPE_DYNAMIC) {
+        uint32_t used = 0u;
+        for (auto* obj : s->objects) {
+            if (obj->object_type == KRAIT_AUDIO_OBJECT_TYPE_DYNAMIC) {
+                ++used;
+            }
+        }
+        if (used >= s->max_dynamic_objects) {
+            return KRAIT_STATUS_NO_MEMORY;
+        }
+    }
+    auto* obj = new krait::audio::SpatialAudioObject();
+    obj->stream = s;
+    obj->object_type = object_type;
+    obj->buffer.assign(krait::audio::kSpatialBlockFrames, 0.0f);
+    s->objects.push_back(obj);
+    *out_object = obj;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI void KraitSpatialAudioObjectRelease(KraitSpatialAudioObjectHandle object) {
+    auto* obj = static_cast<krait::audio::SpatialAudioObject*>(object);
+    if (!obj || !obj->stream) {
+        return;
+    }
+    auto* s = obj->stream;
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        auto& vec = s->objects;
+        vec.erase(std::remove(vec.begin(), vec.end(), obj), vec.end());
+    }
+    delete obj;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioObjectSetPosition(KraitSpatialAudioObjectHandle object, float x, float y,
+                                                        float z) {
+    auto* obj = static_cast<krait::audio::SpatialAudioObject*>(object);
+    if (!obj) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    obj->pos_x = x;
+    obj->pos_y = y;
+    obj->pos_z = z;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioObjectSetVolume(KraitSpatialAudioObjectHandle object, float volume) {
+    auto* obj = static_cast<krait::audio::SpatialAudioObject*>(object);
+    if (!obj) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    obj->volume = std::max(0.0f, volume);
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioObjectSetEndOfStream(KraitSpatialAudioObjectHandle object, uint32_t frame_count) {
+    auto* obj = static_cast<krait::audio::SpatialAudioObject*>(object);
+    if (!obj) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    obj->eos = true;
+    obj->eos_frame_count = frame_count;
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI int32_t KraitSpatialAudioObjectGetBuffer(KraitSpatialAudioObjectHandle object, float** out_buffer,
+                                                      uint32_t* out_frame_count) {
+    auto* obj = static_cast<krait::audio::SpatialAudioObject*>(object);
+    if (!obj || !out_buffer || !out_frame_count) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if (obj->buffer.size() < krait::audio::kSpatialBlockFrames) {
+        obj->buffer.assign(krait::audio::kSpatialBlockFrames, 0.0f);
+    }
+    *out_buffer = obj->buffer.data();
+    *out_frame_count = static_cast<uint32_t>(obj->buffer.size());
+    return KRAIT_STATUS_SUCCESS;
+}
+
+KRAIT_MS_ABI uint64_t KraitSpatialAudioStreamRenderStereo(KraitSpatialAudioStreamHandle stream, float* out_stereo_pcm,
+                                                          uint64_t max_frames) {
+    auto* s = static_cast<krait::audio::SpatialAudioStream*>(stream);
+    if (!s || !out_stereo_pcm || max_frames == 0u) {
+        return 0u;
+    }
+    const uint64_t frames = std::min<uint64_t>(max_frames, krait::audio::kSpatialBlockFrames);
+    std::memset(out_stereo_pcm, 0, static_cast<size_t>(frames) * 2u * sizeof(float));
+
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (!s->running) {
+        return 0u;
+    }
+
+    for (auto it = s->objects.begin(); it != s->objects.end();) {
+        auto* obj = *it;
+        const uint64_t obj_frames = obj->eos ? std::min<uint64_t>(frames, obj->eos_frame_count) : frames;
+        if (obj->object_type == KRAIT_AUDIO_OBJECT_TYPE_DYNAMIC) {
+            const float dist = std::sqrt(obj->pos_x * obj->pos_x + obj->pos_y * obj->pos_y + obj->pos_z * obj->pos_z);
+            const float atten = obj->volume / std::max(1.0f, dist);
+            const float horiz = std::sqrt(obj->pos_x * obj->pos_x + obj->pos_z * obj->pos_z);
+            const float az = (horiz > 1e-4f) ? (obj->pos_x / horiz) : 0.0f;
+            const float elev = (dist > 1e-4f) ? (obj->pos_y / dist) : 0.0f;
+
+            /* Equal-power ILD gain + fractional head-width ITD delay (0..~30 samples at 48 kHz). */
+            const float angle = (az + 1.0f) * 0.25f * 3.14159265f;
+            const float ild_l = std::cos(angle) * atten;
+            const float ild_r = std::sin(angle) * atten;
+            const float max_itd = (static_cast<float>(s->sample_rate) / 48000.0f) * 28.0f;
+            const float delay_l = (az > 0.0f) ? (az * max_itd) : 0.0f;
+            const float delay_r = (az < 0.0f) ? (-az * max_itd) : 0.0f;
+            const float shelf = std::clamp(0.15f + 0.15f * std::abs(elev), 0.05f, 0.35f);
+
+            for (uint64_t f = 0; f < obj_frames; ++f) {
+                const float sample = f < obj->buffer.size() ? obj->buffer[f] : 0.0f;
+                obj->delay_l[obj->delay_pos] = sample;
+                obj->delay_r[obj->delay_pos] = sample;
+                const float dl = krait::audio::ReadDelayInterp(obj->delay_l, obj->delay_pos, delay_l);
+                const float dr = krait::audio::ReadDelayInterp(obj->delay_r, obj->delay_pos, delay_r);
+                obj->delay_pos = (obj->delay_pos + 1u) % krait::audio::kMaxItdDelaySamples;
+
+                obj->elev_lp_l += shelf * (dl - obj->elev_lp_l);
+                obj->elev_lp_r += shelf * (dr - obj->elev_lp_r);
+                const float cue_l = (elev >= 0.0f) ? (dl - 0.25f * obj->elev_lp_l) : obj->elev_lp_l;
+                const float cue_r = (elev >= 0.0f) ? (dr - 0.25f * obj->elev_lp_r) : obj->elev_lp_r;
+                out_stereo_pcm[f * 2u + 0u] += cue_l * ild_l;
+                out_stereo_pcm[f * 2u + 1u] += cue_r * ild_r;
+            }
+        } else {
+            float gl = 0.0f, gr = 0.0f;
+            krait::audio::StaticMaskGains(obj->object_type, gl, gr);
+            for (uint64_t f = 0; f < obj_frames; ++f) {
+                const float sample = (f < obj->buffer.size() ? obj->buffer[f] : 0.0f) * obj->volume;
+                out_stereo_pcm[f * 2u + 0u] += sample * gl;
+                out_stereo_pcm[f * 2u + 1u] += sample * gr;
+            }
+        }
+        if (obj->eos) {
+            delete obj;
+            it = s->objects.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return frames;
 }
 
 } // extern "C"
