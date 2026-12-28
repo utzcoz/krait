@@ -269,6 +269,44 @@ target_link_libraries(krait-host PRIVATE
     krait_xaudio2_x
 )
 
+pkg_get_variable(KRAIT_AVCODEC_LIBDIR libavcodec libdir)
+pkg_get_variable(KRAIT_AVUTIL_LIBDIR libavutil libdir)
+
+add_library(krait_gst_avdec SHARED
+    runtime/gst_codec/krait_gst_avdec.c
+)
+set_target_properties(krait_gst_avdec PROPERTIES
+    PREFIX "libgst"
+    OUTPUT_NAME "kraitavdec"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/gst_plugins"
+    C_VISIBILITY_PRESET hidden
+)
+target_include_directories(krait_gst_avdec PRIVATE
+    ${AVCODEC_INCLUDE_DIRS}
+    ${AVUTIL_INCLUDE_DIRS}
+)
+target_compile_definitions(krait_gst_avdec PRIVATE
+    KRAIT_HOST_AVCODEC_LIBDIR="${KRAIT_AVCODEC_LIBDIR}"
+    KRAIT_HOST_AVUTIL_LIBDIR="${KRAIT_AVUTIL_LIBDIR}"
+)
+target_link_libraries(krait_gst_avdec PRIVATE
+    Threads::Threads
+    ${CMAKE_DL_LIBS}
+)
+
+add_executable(gst_codec_unit_test
+    tests/gst_codec_unit/gst_codec_unit_test.cpp
+)
+target_link_libraries(gst_codec_unit_test PRIVATE ${CMAKE_DL_LIBS})
+target_compile_definitions(gst_codec_unit_test PRIVATE
+    KRAIT_GST_PLUGIN_PATH="$<TARGET_FILE:krait_gst_avdec>"
+)
+add_dependencies(gst_codec_unit_test krait_gst_avdec)
+add_test(NAME gst_codec_unit_test COMMAND gst_codec_unit_test)
+set_tests_properties(gst_codec_unit_test PROPERTIES
+    ENVIRONMENT "LD_LIBRARY_PATH=/nonexistent/krait_gst_iso"
+)
+
 add_subdirectory(dlls/pe_shims)
 add_subdirectory(tests/pe_subsystem)
 add_subdirectory(tests/pe_loader_unit)

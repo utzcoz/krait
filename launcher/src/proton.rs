@@ -291,6 +291,177 @@ pub fn merge_winedlloverrides(existing: Option<&str>, stems: &[String]) -> Strin
     parts.join(";")
 }
 
+const KRAIT_GST_PLUGIN_FILENAME: &str = "libgstkraitavdec.so";
+const MF_MP4_HANDLER_CLSID: &str = "{271c3902-6095-4c45-a22f-20091816ee9e}";
+const MF_DECODEBIN_HANDLER_CLSID: &str = "{317df618-5e5a-468a-9f15-d827a9a08162}";
+const MF_DECODEBIN_HANDLER_LINE: &str =
+    "\"{317df618-5e5a-468a-9f15-d827a9a08162}\"=\"Generic Decodebin Byte Stream Handler\"";
+
+const MF_MP4_HANDLER_KEYS: &[&str] = &[
+    ".mp4",
+    ".m4v",
+    ".mov",
+    ".mp4v",
+    ".m4a",
+    ".3gp",
+    ".3g2",
+    ".3gpp",
+    ".3gp2",
+    ".uvu",
+    "video/mp4",
+    "video/x-m4v",
+    "video/3gpp",
+    "video/3gpp2",
+    "video/vnd.dece.mp4",
+    "video/quicktime",
+    "audio/mp4",
+    "audio/3gpp",
+    "audio/3gpp2",
+];
+
+fn dir_has_gst_plugin(dir: &Path) -> bool {
+    dir.join(KRAIT_GST_PLUGIN_FILENAME).is_file()
+}
+
+pub fn find_gst_plugins_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return dir_has_gst_plugin(p).then(|| p.to_path_buf());
+    }
+    if let Some(env_val) = env::var_os("KRAIT_GST_PLUGINS_DIR") {
+        let p = PathBuf::from(env_val);
+        return dir_has_gst_plugin(&p).then_some(p);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("gst_plugins"));
+        }
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            candidates.push(ancestor.join("build/gst_plugins"));
+        }
+    }
+    candidates.push(PathBuf::from("build/gst_plugins"));
+    candidates.into_iter().find(|p| dir_has_gst_plugin(p))
+}
+
+pub fn merge_colon_path(existing: Option<&str>, prepend: &Path) -> String {
+    let head = prepend.to_string_lossy().into_owned();
+    let mut parts = vec![head.clone()];
+    for entry in existing.unwrap_or("").split(':') {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && trimmed != head && !parts.iter().any(|p| p == trimmed) {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    parts.join(":")
+}
+
+pub fn proton_uses_mediaconv(proton_dir: &Path) -> bool {
+    proton_dir.join("files/share/media/blank.mkv").is_file()
+}
+
+pub fn wait_proton_wineserver(proton_dir: &Path, prefix_dir: &Path) {
+    let ws = proton_dir.join("files/bin/wineserver");
+    if ws.is_file() {
+        let _ = std::process::Command::new(&ws)
+            .arg("-w")
+            .env("WINEPREFIX", prefix_dir.join("pfx"))
+            .status();
+    }
+}
+
+fn is_target_mf_bytestream_section(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return false;
+    }
+    let Some(end_bracket) = trimmed.find(']') else {
+        return false;
+    };
+    let lower = trimmed[1..end_bracket].to_ascii_lowercase();
+    let prefixes = [
+        "software\\\\microsoft\\\\windows media foundation\\\\bytestreamhandlers\\\\",
+        "software\\\\wow6432node\\\\microsoft\\\\windows media foundation\\\\bytestreamhandlers\\\\",
+    ];
+    for prefix in prefixes {
+        if let Some(key) = lower.strip_prefix(prefix) {
+            return MF_MP4_HANDLER_KEYS.contains(&key);
+        }
+    }
+    false
+}
+
+pub fn patch_proton_mf_bytestream_handlers(system_reg: &Path) -> io::Result<bool> {
+    let content = fs::read_to_string(system_reg)?;
+    let had_trailing_newline = content.ends_with('\n');
+    let mut out_lines = Vec::new();
+    let mut in_target_section = false;
+    let mut changed = false;
+
+    for raw_line in content.split('\n') {
+        let (line, cr) = if let Some(stripped) = raw_line.strip_suffix('\r') {
+            (stripped, "\r")
+        } else {
+            (raw_line, "")
+        };
+        if line.trim_start().starts_with('[') {
+            in_target_section = is_target_mf_bytestream_section(line);
+            out_lines.push(format!("{line}{cr}"));
+            continue;
+        }
+        if in_target_section {
+            let trimmed = line.trim_start();
+            let lower = trimmed.to_ascii_lowercase();
+            let target_prefix = format!("\"{MF_MP4_HANDLER_CLSID}\"=");
+            if lower.starts_with(&target_prefix)
+                && !lower.contains(&format!("\"{MF_DECODEBIN_HANDLER_CLSID}\""))
+            {
+                let indent_len = line.len() - trimmed.len();
+                let indent = &line[..indent_len];
+                out_lines.push(format!("{indent}{MF_DECODEBIN_HANDLER_LINE}{cr}"));
+                changed = true;
+                continue;
+            }
+        }
+        out_lines.push(format!("{line}{cr}"));
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+    let mut updated = out_lines.join("\n");
+    if had_trailing_newline && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    fs::write(system_reg, updated)?;
+    Ok(true)
+}
+
+pub fn invalidate_stale_gst_registry(prefix_dir: &Path, plugin_so: &Path) {
+    let reg_dir = prefix_dir.join("gstreamer-1.0");
+    let Ok(entries) = fs::read_dir(&reg_dir) else {
+        return;
+    };
+    let plugin_mtime = fs::metadata(plugin_so).and_then(|m| m.modified()).ok();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !path.is_file() || !name.starts_with("registry") || !name.ends_with(".bin") {
+            continue;
+        }
+        let stale = match (
+            fs::metadata(&path).and_then(|m| m.modified()).ok(),
+            plugin_mtime,
+        ) {
+            (Some(reg_t), Some(plug_t)) => reg_t < plug_t,
+            _ => true,
+        };
+        if stale {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
@@ -527,6 +698,98 @@ mod tests {
             .join("Microsoft.Xbox.Services.GDK.C.Thunks.dll")
             .exists());
         assert!(!game.join("XCurl.dll").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_gst_plugin_and_merges_colon_path() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_gst_find_{stamp}"));
+        let plugins = root.join("gst_plugins");
+        let other = root.join("other");
+        fs::create_dir_all(&plugins).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        assert_eq!(find_gst_plugins_dir(Some(&plugins)), None);
+
+        fs::write(plugins.join(KRAIT_GST_PLUGIN_FILENAME), b"ELF").unwrap();
+        assert_eq!(find_gst_plugins_dir(Some(&plugins)), Some(plugins.clone()));
+
+        let pstr = plugins.to_string_lossy();
+        let ostr = other.to_string_lossy();
+        assert_eq!(merge_colon_path(None, &plugins), pstr);
+        assert_eq!(
+            merge_colon_path(Some(&format!("{ostr}:{pstr}:{ostr}")), &plugins),
+            format!("{pstr}:{ostr}")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_proton_mediaconv_and_patches_mp4_handlers_idempotently() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_mf_patch_{stamp}"));
+        let pdir = root.join("proton");
+        let media = pdir.join("files/share/media");
+        fs::create_dir_all(&media).unwrap();
+        assert!(!proton_uses_mediaconv(&pdir));
+        fs::write(media.join("blank.mkv"), b"MKV").unwrap();
+        assert!(proton_uses_mediaconv(&pdir));
+
+        let reg = root.join("system.reg");
+        let initial = "\
+[Software\\\\Microsoft\\\\Windows Media Foundation\\\\ByteStreamHandlers\\\\.m4v] 1796831721\n\
+#time=1dd87f5b1eff764\n\
+\"{271c3902-6095-4c45-a22f-20091816ee9e}\"=\"MPEG4 Byte Stream Handler\"\n\
+\n\
+[Software\\\\Wow6432Node\\\\Microsoft\\\\Windows Media Foundation\\\\ByteStreamHandlers\\\\video/mp4] 1796831725\n\
+\"{271C3902-6095-4C45-A22F-20091816EE9E}\"=\"MPEG4 Byte Stream Handler\"\n\
+\n\
+[Software\\\\Microsoft\\\\Windows Media Foundation\\\\ByteStreamHandlers\\\\.wav] 1796831721\n\
+\"{42c9b9f5-16fc-47ef-af22-da05f7c842e3}\"=\"WAV Byte Stream Handler\"\n\
+";
+        fs::write(&reg, initial).unwrap();
+        assert!(patch_proton_mf_bytestream_handlers(&reg).unwrap());
+        let patched = fs::read_to_string(&reg).unwrap();
+        assert_eq!(patched.matches(MF_DECODEBIN_HANDLER_LINE).count(), 2);
+        assert!(!patched.contains(MF_MP4_HANDLER_CLSID));
+        assert!(patched
+            .contains("\"{42c9b9f5-16fc-47ef-af22-da05f7c842e3}\"=\"WAV Byte Stream Handler\""));
+        assert!(!patch_proton_mf_bytestream_handlers(&reg).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalidates_stale_gst_registry_only() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_gst_reg_{stamp}"));
+        let reg_dir = root.join("gstreamer-1.0");
+        fs::create_dir_all(&reg_dir).unwrap();
+        let old_reg = reg_dir.join("registry.x86_64.bin");
+        let keep_file = reg_dir.join("notes.txt");
+        fs::write(&old_reg, b"old").unwrap();
+        fs::write(&keep_file, b"keep").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let plugin = root.join(KRAIT_GST_PLUGIN_FILENAME);
+        fs::write(&plugin, b"new").unwrap();
+
+        invalidate_stale_gst_registry(&root, &plugin);
+        assert!(!old_reg.exists());
+        assert!(keep_file.exists());
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let fresh_reg = reg_dir.join("registry.x86_64.bin");
+        fs::write(&fresh_reg, b"fresh").unwrap();
+        invalidate_stale_gst_registry(&root, &plugin);
+        assert!(fresh_reg.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

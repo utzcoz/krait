@@ -22,9 +22,10 @@ use krait_run::overlay::{
     cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_options, OverlayMode,
 };
 use krait_run::proton::{
-    collect_bundled_dll_names_recursive, find_pe_shims_dir, find_proton_dir, find_steam_client_dir,
-    find_xodus_service_binary, merge_winedlloverrides, remove_skipped_shims,
-    stage_pe_shims_with_skip,
+    collect_bundled_dll_names_recursive, find_gst_plugins_dir, find_pe_shims_dir, find_proton_dir,
+    find_steam_client_dir, find_xodus_service_binary, invalidate_stale_gst_registry,
+    merge_colon_path, merge_winedlloverrides, patch_proton_mf_bytestream_handlers,
+    proton_uses_mediaconv, remove_skipped_shims, stage_pe_shims_with_skip, wait_proton_wineserver,
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
@@ -39,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--start-xodus-service] [--cloud-sync] [--cloud-remote <spec>] [--sync-conflict=newest|local|remote|both] [--scid <uuid>] [--no-notifications] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run sync <game-dir-or-title-id> [--pull|--push|--status] [--remote <spec>] [--scid <uuid>] [--conflict=newest|local|remote|both] [--data-dir <path>] [--json]\n  krait-run achievements <game-dir-or-title-id> [--list] [--unlocked] [--sync] [--remote <spec>] [--unlock <id> [--name <n>] [--description <d>] [--gamerscore <g>]] [--progress <id> <pct>] [--reset] [--scid <uuid>] [--data-dir <path>] [--no-notifications] [--json]\n  krait-run checkpoint <game-dir-or-title-id> [--save|--restore|--list] [--name <label>] [--data-dir <path>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-token [--relying-party <url>] [--data-dir <path>]\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--gst-plugins-dir <path>] [--no-media-codec] [--start-xodus-service] [--cloud-sync] [--cloud-remote <spec>] [--sync-conflict=newest|local|remote|both] [--scid <uuid>] [--no-notifications] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run sync <game-dir-or-title-id> [--pull|--push|--status] [--remote <spec>] [--scid <uuid>] [--conflict=newest|local|remote|both] [--data-dir <path>] [--json]\n  krait-run achievements <game-dir-or-title-id> [--list] [--unlocked] [--sync] [--remote <spec>] [--unlock <id> [--name <n>] [--description <d>] [--gamerscore <g>]] [--progress <id> <pct>] [--reset] [--scid <uuid>] [--data-dir <path>] [--no-notifications] [--json]\n  krait-run checkpoint <game-dir-or-title-id> [--save|--restore|--list] [--name <label>] [--data-dir <path>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-token [--relying-party <url>] [--data-dir <path>]\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
 }
 
 fn find_inspect_bin() -> Option<PathBuf> {
@@ -613,8 +614,12 @@ fn run() -> Result<i32, String> {
     let mut market: Option<String> = None;
     let mut proton_dir: Option<PathBuf> = None;
     let mut pe_shims_dir: Option<PathBuf> = None;
+    let mut gst_plugins_dir: Option<PathBuf> = None;
     let mut proton_log = false;
     let mut no_pe_shims = false;
+    let mut no_media_codec = env::var("KRAIT_NO_MEDIA_CODEC")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut override_bundled = env::var("KRAIT_OVERRIDE_BUNDLED")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -683,10 +688,19 @@ fn run() -> Result<i32, String> {
             ));
         } else if let Some(val) = arg.strip_prefix("--pe-shims-dir=") {
             pe_shims_dir = Some(PathBuf::from(val));
+        } else if arg == "--gst-plugins-dir" {
+            i += 1;
+            gst_plugins_dir = Some(PathBuf::from(
+                args.get(i).ok_or("--gst-plugins-dir requires a path")?,
+            ));
+        } else if let Some(val) = arg.strip_prefix("--gst-plugins-dir=") {
+            gst_plugins_dir = Some(PathBuf::from(val));
         } else if arg == "--proton-log" {
             proton_log = true;
         } else if arg == "--no-pe-shims" {
             no_pe_shims = true;
+        } else if arg == "--no-media-codec" {
+            no_media_codec = true;
         } else if arg == "--override-bundled" {
             override_bundled = true;
         } else if arg == "--start-xodus-service" {
@@ -1079,20 +1093,30 @@ fn run() -> Result<i32, String> {
             })?;
             let proton_bin = pdir.join("proton");
             let steam_dir = find_steam_client_dir();
+            let sys32 = layout.prefix_dir.join("pfx/drive_c/windows/system32");
+            let system_reg = layout.prefix_dir.join("pfx/system.reg");
+            let resolved_gst_dir = if !no_media_codec {
+                find_gst_plugins_dir(gst_plugins_dir.as_deref())
+            } else {
+                None
+            };
+
+            if (resolved_shims_dir.is_some() || resolved_gst_dir.is_some())
+                && (!sys32.is_dir() || !system_reg.is_file())
+            {
+                let _ = Command::new(&proton_bin)
+                    .args(["run", "cmd.exe", "/c", "exit", "0"])
+                    .env("STEAM_COMPAT_DATA_PATH", &layout.prefix_dir)
+                    .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_dir)
+                    .env("STEAM_COMPAT_APP_ID", "0")
+                    .env_remove("WINE_DLL_FILE_MAP")
+                    .env_remove(BRIDGE_ACTIVE_ENV)
+                    .env_remove(BRIDGE_ARGV_ENV)
+                    .status();
+                wait_proton_wineserver(&pdir, &layout.prefix_dir);
+            }
 
             if let Some(ref sdir) = resolved_shims_dir {
-                let sys32 = layout.prefix_dir.join("pfx/drive_c/windows/system32");
-                if !sys32.is_dir() {
-                    let _ = Command::new(&proton_bin)
-                        .args(["run", "cmd.exe", "/c", "exit", "0"])
-                        .env("STEAM_COMPAT_DATA_PATH", &layout.prefix_dir)
-                        .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_dir)
-                        .env("STEAM_COMPAT_APP_ID", "0")
-                        .env_remove("WINE_DLL_FILE_MAP")
-                        .env_remove(BRIDGE_ACTIVE_ENV)
-                        .env_remove(BRIDGE_ARGV_ENV)
-                        .status();
-                }
                 if !override_bundled {
                     remove_skipped_shims(&sys32, &bundled_skip, always_stage);
                 }
@@ -1110,6 +1134,27 @@ fn run() -> Result<i32, String> {
                     }
                 }
             }
+            let gst_plugin_path = if let Some(ref gdir) = resolved_gst_dir {
+                invalidate_stale_gst_registry(
+                    &layout.prefix_dir,
+                    &gdir.join("libgstkraitavdec.so"),
+                );
+                if proton_uses_mediaconv(&pdir) && system_reg.is_file() {
+                    wait_proton_wineserver(&pdir, &layout.prefix_dir);
+                    if let Err(e) = patch_proton_mf_bytestream_handlers(&system_reg) {
+                        eprintln!(
+                            "warning: failed to update Media Foundation handlers in {}: {e}",
+                            system_reg.display()
+                        );
+                    }
+                }
+                Some(merge_colon_path(
+                    env::var("GST_PLUGIN_PATH_1_0").ok().as_deref(),
+                    gdir,
+                ))
+            } else {
+                None
+            };
             let proton_overrides = if staged_stems.is_empty() {
                 dll_overrides.clone()
             } else {
@@ -1171,6 +1216,9 @@ fn run() -> Result<i32, String> {
             }
             if let Some(ref ov) = proton_overrides {
                 cmd.env("WINEDLLOVERRIDES", ov);
+            }
+            if let Some(ref gp) = gst_plugin_path {
+                cmd.env("GST_PLUGIN_PATH_1_0", gp);
             }
             if proton_log {
                 cmd.env("PROTON_LOG", "1")
