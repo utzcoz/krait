@@ -475,67 +475,207 @@ pub unsafe extern "win64" fn XblPrivacyGetMuteListResult(
 }
 
 // ============================================================================
-// XblRealTimeActivity (10)
+// XblRealTimeActivity (11)
 // ============================================================================
+
+pub const XBL_RTA_STATE_CONNECTED: u32 = 0;
+pub const XBL_RTA_STATE_CONNECTING: u32 = 1;
+pub const XBL_RTA_STATE_DISCONNECTED: u32 = 2;
+
+type RtaConnCallback = unsafe extern "win64" fn(ctx: *mut c_void, state: u32);
+type RtaResyncCallback = unsafe extern "win64" fn(ctx: *mut c_void);
+
+fn try_rta_ws_handshake() {
+    let Ok(url) = std::env::var("KRAIT_XBL_RTA_URL") else {
+        return;
+    };
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let rest = trimmed
+        .strip_prefix("ws://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let (host_port, path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (rest, "/".to_owned()),
+    };
+    let Ok(mut addr_iter) = std::net::ToSocketAddrs::to_socket_addrs(&host_port) else {
+        return;
+    };
+    let Some(addr) = addr_iter.next() else {
+        return;
+    };
+    let Ok(mut stream) =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
+    else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    let _ = std::io::Write::write_all(&mut stream, req.as_bytes());
+    let mut resp = [0u8; 256];
+    let _ = std::io::Read::read(&mut stream, &mut resp);
+}
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblRealTimeActivityActivate(_context: XblContextHandle) -> i32 {
-    xsapi_state().lock().unwrap().rta_active = true;
+    try_rta_ws_handshake();
+    let handlers: Vec<(usize, usize)> = {
+        let mut st = xsapi_state().lock().unwrap();
+        st.rta_active = true;
+        st.rta_conn_handlers
+            .iter()
+            .map(|&(_, f, c)| (f, c))
+            .collect()
+    };
+    for (fp, ctx) in handlers {
+        let cb: RtaConnCallback = std::mem::transmute(fp);
+        cb(ctx as *mut c_void, XBL_RTA_STATE_CONNECTED);
+    }
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblRealTimeActivityDeactivate(_context: XblContextHandle) -> i32 {
-    xsapi_state().lock().unwrap().rta_active = false;
+    let handlers: Vec<(usize, usize)> = {
+        let mut st = xsapi_state().lock().unwrap();
+        st.rta_active = false;
+        st.rta_conn_handlers
+            .iter()
+            .map(|&(_, f, c)| (f, c))
+            .collect()
+    };
+    for (fp, ctx) in handlers {
+        let cb: RtaConnCallback = std::mem::transmute(fp);
+        cb(ctx as *mut c_void, XBL_RTA_STATE_DISCONNECTED);
+    }
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblRealTimeActivityAddConnectionStateChangeHandler(
     _context: XblContextHandle,
-    _handler: *mut c_void,
-    _ctx: *mut c_void,
+    handler: *mut c_void,
+    ctx: *mut c_void,
 ) -> XblFunctionContext {
-    alloc_fn_ctx()
+    let tok = alloc_fn_ctx();
+    if !handler.is_null() {
+        xsapi_state()
+            .lock()
+            .unwrap()
+            .rta_conn_handlers
+            .push((tok, handler as usize, ctx as usize));
+    }
+    tok
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblRealTimeActivityRemoveConnectionStateChangeHandler(
     _context: XblContextHandle,
-    _token: XblFunctionContext,
+    token: XblFunctionContext,
 ) {
+    xsapi_state()
+        .lock()
+        .unwrap()
+        .rta_conn_handlers
+        .retain(|&(t, _, _)| t != token);
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblRealTimeActivityAddResyncHandler(
     _context: XblContextHandle,
-    _handler: *mut c_void,
-    _ctx: *mut c_void,
+    handler: *mut c_void,
+    ctx: *mut c_void,
 ) -> XblFunctionContext {
-    alloc_fn_ctx()
+    let tok = alloc_fn_ctx();
+    if !handler.is_null() {
+        xsapi_state().lock().unwrap().rta_resync_handlers.push((
+            tok,
+            handler as usize,
+            ctx as usize,
+        ));
+    }
+    tok
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblRealTimeActivityRemoveResyncHandler(
     _context: XblContextHandle,
-    _token: XblFunctionContext,
+    token: XblFunctionContext,
 ) {
+    xsapi_state()
+        .lock()
+        .unwrap()
+        .rta_resync_handlers
+        .retain(|&(t, _, _)| t != token);
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblRealTimeActivityAddSubscriptionErrorHandler(
     _context: XblContextHandle,
-    _handler: *mut c_void,
-    _ctx: *mut c_void,
+    handler: *mut c_void,
+    ctx: *mut c_void,
 ) -> XblFunctionContext {
-    alloc_fn_ctx()
+    let tok = alloc_fn_ctx();
+    if !handler.is_null() {
+        xsapi_state().lock().unwrap().rta_sub_err_handlers.push((
+            tok,
+            handler as usize,
+            ctx as usize,
+        ));
+    }
+    tok
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblRealTimeActivityRemoveSubscriptionErrorHandler(
     _context: XblContextHandle,
-    _token: XblFunctionContext,
+    token: XblFunctionContext,
 ) {
+    xsapi_state()
+        .lock()
+        .unwrap()
+        .rta_sub_err_handlers
+        .retain(|&(t, _, _)| t != token);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblRealTimeActivityInjectEvent(
+    _context: XblContextHandle,
+    topic: *const c_char,
+    payload: *const c_char,
+) -> i32 {
+    if topic.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let t = std::ffi::CStr::from_ptr(topic)
+        .to_string_lossy()
+        .into_owned();
+    let p = if payload.is_null() {
+        String::new()
+    } else {
+        std::ffi::CStr::from_ptr(payload)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let handlers: Vec<(usize, usize)> = {
+        let mut st = xsapi_state().lock().unwrap();
+        st.rta_events.push((t, p));
+        st.rta_resync_handlers
+            .iter()
+            .map(|&(_, f, c)| (f, c))
+            .collect()
+    };
+    for (fp, ctx) in handlers {
+        let cb: RtaResyncCallback = std::mem::transmute(fp);
+        cb(ctx as *mut c_void);
+    }
+    KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]

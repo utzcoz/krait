@@ -494,3 +494,110 @@ pub unsafe extern "win64" fn XDisplayTryEnableHdrMode(
     }
     KRAIT_STATUS_SUCCESS
 }
+
+// ============================================================================
+// Process Lifetime Management (PLM) state machine & deferrals
+// ============================================================================
+
+pub const KRAIT_PLM_STATE_RUNNING: u32 = 0;
+pub const KRAIT_PLM_STATE_CONSTRAINED: u32 = 1;
+pub const KRAIT_PLM_STATE_SUSPENDING: u32 = 2;
+pub const KRAIT_PLM_STATE_SUSPENDED: u32 = 3;
+pub const KRAIT_PLM_STATE_RESUMING: u32 = 4;
+
+pub type KraitPlmStateCallback = unsafe extern "win64" fn(state: u32, ctx: *mut c_void);
+
+struct PlmState {
+    current: u32,
+    callbacks: Vec<(u64, usize, usize)>,
+    deferrals: std::collections::HashSet<u64>,
+}
+
+fn plm_state() -> &'static std::sync::Mutex<PlmState> {
+    static ST: std::sync::OnceLock<std::sync::Mutex<PlmState>> = std::sync::OnceLock::new();
+    ST.get_or_init(|| {
+        std::sync::Mutex::new(PlmState {
+            current: KRAIT_PLM_STATE_RUNNING,
+            callbacks: Vec::new(),
+            deferrals: std::collections::HashSet::new(),
+        })
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitPlmRegisterStateCallback(
+    callback: Option<KraitPlmStateCallback>,
+    ctx: *mut c_void,
+    out_token: *mut u64,
+) -> i32 {
+    let (Some(cb), false) = (callback, out_token.is_null()) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let tok = alloc_token();
+    plm_state()
+        .lock()
+        .unwrap()
+        .callbacks
+        .push((tok, cb as usize, ctx as usize));
+    *out_token = tok;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitPlmUnregisterStateCallback(token: u64) -> i32 {
+    let mut st = plm_state().lock().unwrap();
+    let before = st.callbacks.len();
+    st.callbacks.retain(|&(t, _, _)| t != token);
+    if st.callbacks.len() < before {
+        KRAIT_STATUS_SUCCESS
+    } else {
+        KRAIT_STATUS_INVALID_PARAMETER
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitPlmTransitionState(new_state: u32) -> i32 {
+    if new_state > KRAIT_PLM_STATE_RESUMING {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let snapshot: Vec<(usize, usize)> = {
+        let mut st = plm_state().lock().unwrap();
+        st.current = new_state;
+        st.callbacks.iter().map(|&(_, f, c)| (f, c)).collect()
+    };
+    for (fp, ctx) in snapshot {
+        let cb: KraitPlmStateCallback = std::mem::transmute(fp);
+        cb(new_state, ctx as *mut c_void);
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitPlmGetState() -> u32 {
+    plm_state().lock().unwrap().current
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitPlmAcquireDeferral(out_token: *mut u64) -> i32 {
+    if out_token.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let tok = alloc_token();
+    plm_state().lock().unwrap().deferrals.insert(tok);
+    *out_token = tok;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitPlmCompleteDeferral(token: u64) -> i32 {
+    if plm_state().lock().unwrap().deferrals.remove(&token) {
+        KRAIT_STATUS_SUCCESS
+    } else {
+        KRAIT_STATUS_INVALID_PARAMETER
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitPlmActiveDeferralCount() -> u32 {
+    plm_state().lock().unwrap().deferrals.len() as u32
+}

@@ -3,9 +3,42 @@
 
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use std::collections::HashMap;
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
+
+pub const GAMECHAT2_STATE_CHANGE_TEXT_RECEIVED: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GameChat2TextMessageStateChange {
+    pub state_change_type: u32,
+    pub sender_xuid: u64,
+    pub message: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GameChat2DataFrame {
+    pub endpoint_id: u64,
+    pub data_size: u32,
+    pub data: *const u8,
+}
+
+struct ActiveChatBatch {
+    _ptrs: Box<[*const c_void]>,
+    changes: Box<[GameChat2TextMessageStateChange]>,
+    _texts: Vec<CString>,
+}
+
+struct ActiveFrameBatch {
+    _ptrs: Box<[*const c_void]>,
+    frames: Box<[GameChat2DataFrame]>,
+    _payloads: Vec<Vec<u8>>,
+}
+
+unsafe impl Send for ActiveChatBatch {}
+unsafe impl Send for ActiveFrameBatch {}
 
 struct Chat2State {
     initialized: bool,
@@ -15,6 +48,10 @@ struct Chat2State {
     remote_muted: HashMap<u64, bool>,
     relationships: HashMap<u64, u32>,
     stt_enabled: bool,
+    pending_texts: Vec<(u64, CString)>,
+    active_chat_batches: HashMap<usize, ActiveChatBatch>,
+    pending_frames: Vec<(u64, Vec<u8>)>,
+    active_frame_batches: HashMap<usize, ActiveFrameBatch>,
 }
 
 fn chat2_state() -> &'static Mutex<Chat2State> {
@@ -28,6 +65,10 @@ fn chat2_state() -> &'static Mutex<Chat2State> {
             remote_muted: HashMap::new(),
             relationships: HashMap::new(),
             stt_enabled: false,
+            pending_texts: Vec::new(),
+            active_chat_batches: HashMap::new(),
+            pending_frames: Vec::new(),
+            active_frame_batches: HashMap::new(),
         })
     })
 }
@@ -97,14 +138,58 @@ pub unsafe extern "win64" fn GameChat2StartProcessingStateChanges(
     if !out_changes.is_null() {
         *out_changes = ptr::null();
     }
+    let mut st = chat2_state().lock().unwrap();
+    if st.pending_texts.is_empty() {
+        return KRAIT_STATUS_SUCCESS;
+    }
+    let items = std::mem::take(&mut st.pending_texts);
+    let mut texts = Vec::with_capacity(items.len());
+    let mut raw_changes = Vec::with_capacity(items.len());
+    for (xuid, cstr) in items {
+        raw_changes.push(GameChat2TextMessageStateChange {
+            state_change_type: GAMECHAT2_STATE_CHANGE_TEXT_RECEIVED,
+            sender_xuid: xuid,
+            message: cstr.as_ptr(),
+        });
+        texts.push(cstr);
+    }
+    let changes = raw_changes.into_boxed_slice();
+    let ptrs: Box<[*const c_void]> = changes
+        .iter()
+        .map(|sc| (sc as *const GameChat2TextMessageStateChange).cast::<c_void>())
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let count = ptrs.len() as u32;
+    let array_ptr = ptrs.as_ptr();
+    st.active_chat_batches.insert(
+        array_ptr as usize,
+        ActiveChatBatch {
+            _ptrs: ptrs,
+            changes,
+            _texts: texts,
+        },
+    );
+    if !out_count.is_null() {
+        *out_count = count;
+    }
+    if !out_changes.is_null() {
+        *out_changes = array_ptr;
+    }
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2FinishProcessingStateChanges(
     _count: u32,
-    _changes: *const *const c_void,
+    changes: *const *const c_void,
 ) -> i32 {
+    if !changes.is_null() {
+        let mut st = chat2_state().lock().unwrap();
+        if let Some(b) = st.active_chat_batches.remove(&(changes as usize)) {
+            let _ = b.changes.len();
+            drop(b);
+        }
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -119,23 +204,79 @@ pub unsafe extern "win64" fn GameChat2StartProcessingDataFrames(
     if !out_frames.is_null() {
         *out_frames = ptr::null();
     }
+    let mut st = chat2_state().lock().unwrap();
+    if st.pending_frames.is_empty() {
+        return KRAIT_STATUS_SUCCESS;
+    }
+    let items = std::mem::take(&mut st.pending_frames);
+    let mut payloads = Vec::with_capacity(items.len());
+    let mut raw_frames = Vec::with_capacity(items.len());
+    for (ep, bytes) in items {
+        raw_frames.push(GameChat2DataFrame {
+            endpoint_id: ep,
+            data_size: bytes.len() as u32,
+            data: if bytes.is_empty() {
+                ptr::null()
+            } else {
+                bytes.as_ptr()
+            },
+        });
+        payloads.push(bytes);
+    }
+    let frames = raw_frames.into_boxed_slice();
+    let ptrs: Box<[*const c_void]> = frames
+        .iter()
+        .map(|fr| (fr as *const GameChat2DataFrame).cast::<c_void>())
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let count = ptrs.len() as u32;
+    let array_ptr = ptrs.as_ptr();
+    st.active_frame_batches.insert(
+        array_ptr as usize,
+        ActiveFrameBatch {
+            _ptrs: ptrs,
+            frames,
+            _payloads: payloads,
+        },
+    );
+    if !out_count.is_null() {
+        *out_count = count;
+    }
+    if !out_frames.is_null() {
+        *out_frames = array_ptr;
+    }
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2FinishProcessingDataFrames(
     _count: u32,
-    _frames: *const *const c_void,
+    frames: *const *const c_void,
 ) -> i32 {
+    if !frames.is_null() {
+        let mut st = chat2_state().lock().unwrap();
+        if let Some(b) = st.active_frame_batches.remove(&(frames as usize)) {
+            let _ = b.frames.len();
+            drop(b);
+        }
+    }
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2ProcessIncomingData(
-    _source_endpoint_id: u64,
-    _data_size: u32,
-    _data: *const u8,
+    source_endpoint_id: u64,
+    data_size: u32,
+    data: *const u8,
 ) -> i32 {
+    if data_size > 0 && !data.is_null() {
+        let bytes = std::slice::from_raw_parts(data, data_size as usize).to_vec();
+        chat2_state()
+            .lock()
+            .unwrap()
+            .pending_frames
+            .push((source_endpoint_id, bytes));
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -235,7 +376,13 @@ pub unsafe extern "win64" fn GameChat2GetRemoteUserMuted(
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn GameChat2SendChatText(_text: *const c_char) -> i32 {
+pub unsafe extern "win64" fn GameChat2SendChatText(text: *const c_char) -> i32 {
+    if !text.is_null() {
+        let msg = CStr::from_ptr(text).to_owned();
+        let mut st = chat2_state().lock().unwrap();
+        let sender = st.users.first().copied().unwrap_or(0);
+        st.pending_texts.push((sender, msg));
+    }
     KRAIT_STATUS_SUCCESS
 }
 

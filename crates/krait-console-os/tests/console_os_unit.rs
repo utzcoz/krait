@@ -432,6 +432,69 @@ fn test_d3d11_x_device_context_dma_and_swapchain() {
         assert_eq!((svt.PresentX)(sc, 1, 0), S_OK);
         assert_eq!((svt.GetFrameCount)(sc), 1);
 
+        // Expanded D3D11.X: Texture2D, ShaderObject, DeferredContext, CommandList, DmaCopy, Wait, Flush, FastSemantics, Stats.
+        let (mut tex, mut shd, mut dctx, mut cl) = (
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        let tex_init = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(
+            (dvt.CreateTexture2D)(dev, 2, 1, 4, tex_init.as_ptr(), &mut tex),
+            S_OK
+        );
+        let shader_bytes = [0x44u8, 0x58, 0x42, 0x43];
+        assert_eq!(
+            (dvt.CreateShaderObject)(dev, shader_bytes.as_ptr(), shader_bytes.len(), &mut shd),
+            S_OK
+        );
+        assert_eq!((dvt.CreateDeferredContext)(dev, &mut dctx), S_OK);
+        let dcvt = &*((*dctx).vtbl as *const ID3D11ContextXVtbl);
+        assert_eq!((dcvt.SetFastSemantics)(dctx, 1), S_OK);
+
+        let mut dst_tex = ptr::null_mut();
+        assert_eq!(
+            (dvt.CreateTexture2D)(dev, 2, 1, 4, ptr::null(), &mut dst_tex),
+            S_OK
+        );
+        assert_eq!((dcvt.DmaFill)(dctx, dst_tex, 0x55, 8), S_OK);
+        assert_eq!((dcvt.DmaCopy)(dctx, dst_tex, 4, tex, 0, 4), S_OK);
+        assert_eq!((dcvt.FinishCommandList)(dctx, 0, &mut cl), S_OK);
+
+        // Deferred ops must not take effect until ExecuteCommandList runs.
+        assert_eq!((cvt.MapResource)(ctx, dst_tex, &mut mapped), S_OK);
+        assert_eq!(std::slice::from_raw_parts(mapped, 8), &[0u8; 8]);
+        assert_eq!((cvt.UnmapResource)(ctx, dst_tex), S_OK);
+
+        assert_eq!((cvt.ExecuteCommandList)(ctx, cl, 0), S_OK);
+        assert_eq!((cvt.InsertWaitUntilIdle)(ctx), S_OK);
+        assert_eq!(
+            (cvt.FlushCpuCacheRange)(ctx, tex_init.as_ptr().cast(), 8),
+            S_OK
+        );
+        assert_eq!((cvt.MapResource)(ctx, dst_tex, &mut mapped), S_OK);
+        assert_eq!(
+            std::slice::from_raw_parts(mapped, 8),
+            &[0x55, 0x55, 0x55, 0x55, 1, 2, 3, 4]
+        );
+        assert_eq!((cvt.UnmapResource)(ctx, dst_tex), S_OK);
+
+        let mut stats = D3D11XDeviceStats::default();
+        assert_eq!(D3D11XGetDeviceStats(dev, &mut stats), S_OK);
+        assert_eq!(stats.textures_created, 2);
+        assert_eq!(stats.shaders_created, 1);
+        assert_eq!(stats.deferred_contexts_created, 1);
+        assert_eq!(stats.cmd_lists_executed, 1);
+        assert_eq!(stats.dma_copies, 1);
+        assert_eq!(stats.waits_inserted, 1);
+        assert_eq!(stats.cache_flushes, 1);
+
+        assert_eq!(D3D11XRelease(cl), 0);
+        assert_eq!(D3D11XRelease(dst_tex), 0);
+        assert_eq!(D3D11XRelease(dctx), 0);
+        assert_eq!(D3D11XRelease(shd), 0);
+        assert_eq!(D3D11XRelease(tex), 0);
         assert_eq!(D3D11XRelease(b2), 0);
         assert_eq!(D3D11XRelease(b1), 0);
         assert_eq!(D3D11XRelease(sc), 0);

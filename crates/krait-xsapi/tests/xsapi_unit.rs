@@ -886,22 +886,78 @@ fn test_xbl_privacy_and_string_verify() {
     }
 }
 
+unsafe extern "win64" fn rta_conn_cb(ctx: *mut c_void, state: u32) {
+    let seen = &mut *ctx.cast::<Vec<u32>>();
+    seen.push(state);
+}
+
+unsafe extern "win64" fn rta_resync_cb(ctx: *mut c_void) {
+    let count = &mut *ctx.cast::<u32>();
+    *count += 1;
+}
+
 #[test]
 fn test_xbl_real_time_activity() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
     unsafe {
         with_xbl("rta", |ctx, _user| {
-            assert_eq!(XblRealTimeActivityActivate(ctx), KRAIT_STATUS_SUCCESS);
+            let mut states: Vec<u32> = Vec::new();
+            let mut resync_hits = 0u32;
             let t1 = XblRealTimeActivityAddConnectionStateChangeHandler(
                 ctx,
-                ptr::null_mut(),
-                ptr::null_mut(),
+                rta_conn_cb as *const () as *mut c_void,
+                (&mut states as *mut Vec<u32>).cast(),
             );
-            let t2 = XblRealTimeActivityAddResyncHandler(ctx, ptr::null_mut(), ptr::null_mut());
+            let t2 = XblRealTimeActivityAddResyncHandler(
+                ctx,
+                rta_resync_cb as *const () as *mut c_void,
+                (&mut resync_hits as *mut u32).cast(),
+            );
             let t3 = XblRealTimeActivityAddSubscriptionErrorHandler(
                 ctx,
                 ptr::null_mut(),
                 ptr::null_mut(),
             );
+
+            // Mock loopback WebSocket upgrade listener.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let got_upgrade = Arc::new(Mutex::new(false));
+            let got_c = Arc::clone(&got_upgrade);
+            let srv = thread::spawn(move || {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    if let Ok(n) = sock.read(&mut buf) {
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.to_ascii_lowercase().contains("upgrade: websocket") {
+                            *got_c.lock().unwrap() = true;
+                        }
+                    }
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                    );
+                }
+            });
+            std::env::set_var("KRAIT_XBL_RTA_URL", format!("ws://{addr}/connect"));
+
+            assert_eq!(XblRealTimeActivityActivate(ctx), KRAIT_STATUS_SUCCESS);
+            let _ = srv.join();
+            std::env::remove_var("KRAIT_XBL_RTA_URL");
+            assert!(*got_upgrade.lock().unwrap());
+            assert_eq!(states, vec![XBL_RTA_STATE_CONNECTED]);
+
+            let topic = CString::new("https://social.xboxlive.com/users/me/presence").unwrap();
+            let payload = CString::new("{\"state\":\"Online\"}").unwrap();
+            assert_eq!(
+                XblRealTimeActivityInjectEvent(ctx, topic.as_ptr(), payload.as_ptr()),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(resync_hits, 1);
+
             let mut id = 0u32;
             let mut st = 0u32;
             assert_eq!(
@@ -912,10 +968,14 @@ fn test_xbl_real_time_activity() {
                 XblRealTimeActivitySubscriptionGetState(ptr::null_mut(), &mut st),
                 KRAIT_STATUS_SUCCESS
             );
+            assert_eq!(XblRealTimeActivityDeactivate(ctx), KRAIT_STATUS_SUCCESS);
+            assert_eq!(
+                states,
+                vec![XBL_RTA_STATE_CONNECTED, XBL_RTA_STATE_DISCONNECTED]
+            );
             XblRealTimeActivityRemoveConnectionStateChangeHandler(ctx, t1);
             XblRealTimeActivityRemoveResyncHandler(ctx, t2);
             XblRealTimeActivityRemoveSubscriptionErrorHandler(ctx, t3);
-            assert_eq!(XblRealTimeActivityDeactivate(ctx), KRAIT_STATUS_SUCCESS);
         });
     }
 }

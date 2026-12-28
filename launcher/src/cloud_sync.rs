@@ -644,6 +644,215 @@ pub fn handle_achievements_command(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn validate_checkpoint_label(label: &str) -> Result<(), String> {
+    if label.is_empty()
+        || label == "."
+        || label == ".."
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err(format!(
+            "invalid checkpoint name '{label}' (use ASCII alphanumeric, '-', '_', or '.')"
+        ));
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
+    if !src.is_dir() {
+        return Ok(0);
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+    let mut count = 0usize;
+    for entry in fs::read_dir(src).map_err(|e| format!("failed to read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("failed to read dir entry: {e}"))?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            count += copy_dir_recursive(&sp, &dp)?;
+        } else if sp.is_file() {
+            fs::copy(&sp, &dp)
+                .map_err(|e| format!("failed to copy {} -> {}: {e}", sp.display(), dp.display()))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+pub fn handle_checkpoint_command(args: &[String]) -> Result<i32, String> {
+    let mut target: Option<String> = None;
+    let mut mode = "list";
+    let mut name = "quick".to_owned();
+    let mut data_dir = default_data_dir();
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--save" => mode = "save",
+            "--restore" => mode = "restore",
+            "--list" => mode = "list",
+            "--json" => json_out = true,
+            "--name" => {
+                i += 1;
+                name = args.get(i).ok_or("--name requires a label")?.clone();
+            }
+            "--data-dir" => {
+                i += 1;
+                data_dir = PathBuf::from(args.get(i).ok_or("--data-dir requires a path")?);
+            }
+            other if other.starts_with("--name=") => {
+                name = other["--name=".len()..].to_owned();
+            }
+            other if other.starts_with("--data-dir=") => {
+                data_dir = PathBuf::from(&other["--data-dir=".len()..]);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag for checkpoint: {other}"));
+            }
+            other if target.is_none() => {
+                target = Some(other.to_owned());
+            }
+            other => {
+                return Err(format!("unexpected argument for checkpoint: {other}"));
+            }
+        }
+        i += 1;
+    }
+
+    let tgt = target.ok_or("checkpoint requires a game directory or TitleId")?;
+    let ctx = TitleSyncContext::from_target(&tgt, &data_dir, None)?;
+    let cp_root = data_dir.join("checkpoints").join(&ctx.title_id);
+    let profile_dir = data_dir.join("profile");
+
+    match mode {
+        "save" => {
+            validate_checkpoint_label(&name)?;
+            let cp_dir = cp_root.join(&name);
+            if cp_dir.exists() {
+                fs::remove_dir_all(&cp_dir).map_err(|e| {
+                    format!("failed to replace checkpoint {}: {e}", cp_dir.display())
+                })?;
+            }
+            fs::create_dir_all(&cp_dir)
+                .map_err(|e| format!("failed to create checkpoint dir: {e}"))?;
+            let mut file_count = 0usize;
+            file_count += copy_dir_recursive(&ctx.save_dir, &cp_dir.join("saves"))?;
+            file_count += copy_dir_recursive(&ctx.achievements_dir, &cp_dir.join("achievements"))?;
+            file_count += copy_dir_recursive(&profile_dir, &cp_dir.join("profile"))?;
+            let created_at = krait_cloud::unix_now_secs();
+            let meta = serde_json::json!({
+                "title_id": ctx.title_id,
+                "label": name,
+                "created_at_epoch": created_at,
+                "file_count": file_count,
+            });
+            fs::write(
+                cp_dir.join("checkpoint.json"),
+                serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| format!("failed to write checkpoint metadata: {e}"))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string(&meta).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Saved checkpoint '{}' for {} ({} files)",
+                    name, ctx.title_id, file_count
+                );
+            }
+            Ok(0)
+        }
+        "restore" => {
+            validate_checkpoint_label(&name)?;
+            let cp_dir = cp_root.join(&name);
+            if !cp_dir.is_dir() {
+                return Err(format!(
+                    "checkpoint '{}' not found for {}",
+                    name, ctx.title_id
+                ));
+            }
+            let mut restored = 0usize;
+            for (sub, dest) in [
+                ("saves", &ctx.save_dir),
+                ("achievements", &ctx.achievements_dir),
+                ("profile", &profile_dir),
+            ] {
+                let src = cp_dir.join(sub);
+                if src.is_dir() {
+                    if dest.exists() {
+                        fs::remove_dir_all(dest)
+                            .map_err(|e| format!("failed to clear {}: {e}", dest.display()))?;
+                    }
+                    restored += copy_dir_recursive(&src, dest)?;
+                }
+            }
+            if json_out {
+                let meta = serde_json::json!({
+                    "title_id": ctx.title_id,
+                    "label": name,
+                    "restored_files": restored,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string(&meta).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Restored checkpoint '{}' for {} ({} files)",
+                    name, ctx.title_id, restored
+                );
+            }
+            Ok(0)
+        }
+        _ => {
+            let mut labels: Vec<serde_json::Value> = Vec::new();
+            if cp_root.is_dir() {
+                let mut entries: Vec<_> = fs::read_dir(&cp_root)
+                    .map_err(|e| format!("failed to read {}: {e}", cp_root.display()))?
+                    .flatten()
+                    .filter(|e| e.path().is_dir())
+                    .collect();
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    let meta_path = entry.path().join("checkpoint.json");
+                    if let Ok(raw) = fs::read_to_string(&meta_path) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            labels.push(v);
+                            continue;
+                        }
+                    }
+                    labels.push(serde_json::json!({
+                        "title_id": ctx.title_id,
+                        "label": entry.file_name().to_string_lossy(),
+                    }));
+                }
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&labels).map_err(|e| e.to_string())?
+                );
+            } else if labels.is_empty() {
+                println!("No checkpoints saved for {}", ctx.title_id);
+            } else {
+                for item in &labels {
+                    println!(
+                        "{} (files={}, created={})",
+                        item["label"].as_str().unwrap_or("?"),
+                        item["file_count"].as_u64().unwrap_or(0),
+                        item["created_at_epoch"].as_u64().unwrap_or(0)
+                    );
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,6 +1011,85 @@ mod tests {
             AchievementStore::load_or_create(&ctx.achievements_dir, "12345678", &ctx.scid, "")
                 .unwrap();
         assert_eq!(store.summary().unlocked_count, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkpoint_save_list_and_restore() {
+        let root = temp_root("ckpt");
+        let data = root.join("data");
+        let saves = data.join("saves/12345678");
+        let ach = data.join("achievements/12345678");
+        let prof = data.join("profile");
+        fs::create_dir_all(&saves).unwrap();
+        fs::create_dir_all(&ach).unwrap();
+        fs::create_dir_all(&prof).unwrap();
+        fs::write(saves.join("slot.dat"), b"v1-save").unwrap();
+        fs::write(ach.join("state.json"), b"{\"a\":1}").unwrap();
+        fs::write(prof.join("user.json"), b"{\"name\":\"Krait\"}").unwrap();
+
+        let save_args: Vec<String> = [
+            "12345678",
+            "--save",
+            "--name",
+            "boss_gate",
+            "--data-dir",
+            &data.to_string_lossy(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(handle_checkpoint_command(&save_args).unwrap(), 0);
+
+        let list_args: Vec<String> = [
+            "12345678",
+            "--list",
+            "--data-dir",
+            &data.to_string_lossy(),
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(handle_checkpoint_command(&list_args).unwrap(), 0);
+
+        // Mutate live state then restore checkpoint.
+        fs::write(saves.join("slot.dat"), b"corrupted").unwrap();
+        fs::write(ach.join("state.json"), b"{}").unwrap();
+        fs::write(prof.join("user.json"), b"{}").unwrap();
+
+        let restore_args: Vec<String> = [
+            "12345678",
+            "--restore",
+            "--name",
+            "boss_gate",
+            "--data-dir",
+            &data.to_string_lossy(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(handle_checkpoint_command(&restore_args).unwrap(), 0);
+        assert_eq!(fs::read(saves.join("slot.dat")).unwrap(), b"v1-save");
+        assert_eq!(fs::read(ach.join("state.json")).unwrap(), b"{\"a\":1}");
+        assert_eq!(
+            fs::read(prof.join("user.json")).unwrap(),
+            b"{\"name\":\"Krait\"}"
+        );
+
+        let bad_args: Vec<String> = [
+            "12345678",
+            "--save",
+            "--name",
+            "../escape",
+            "--data-dir",
+            &data.to_string_lossy(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(handle_checkpoint_command(&bad_args).is_err());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

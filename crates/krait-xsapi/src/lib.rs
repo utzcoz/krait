@@ -75,6 +75,10 @@ pub(crate) struct XblGlobalState {
     pub(crate) presence_state: HashMap<u64, u32>,
     pub(crate) social_local_users: Vec<u64>,
     pub(crate) rta_active: bool,
+    pub(crate) rta_conn_handlers: Vec<(u64, usize, usize)>,
+    pub(crate) rta_resync_handlers: Vec<(u64, usize, usize)>,
+    pub(crate) rta_sub_err_handlers: Vec<(u64, usize, usize)>,
+    pub(crate) rta_events: Vec<(String, String)>,
 }
 
 unsafe impl Send for XblGlobalState {}
@@ -96,6 +100,10 @@ pub(crate) fn xsapi_state() -> &'static Mutex<XblGlobalState> {
             presence_state: HashMap::new(),
             social_local_users: Vec::new(),
             rta_active: false,
+            rta_conn_handlers: Vec::new(),
+            rta_resync_handlers: Vec::new(),
+            rta_sub_err_handlers: Vec::new(),
+            rta_events: Vec::new(),
         })
     })
 }

@@ -2,8 +2,8 @@
 
 use crate::{Guid, E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_IUNKNOWN, S_OK};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub const IID_ID3D11_DEVICE_X: Guid = Guid::new(
     0xB11D_1101,
@@ -29,6 +29,75 @@ pub const IID_ID3D11_RESOURCE: Guid = Guid::new(
     0x4149,
     [0x80, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04],
 );
+pub const IID_ID3D11_SHADER: Guid = Guid::new(
+    0xB11D_1105,
+    0x4B52,
+    0x4149,
+    [0x80, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05],
+);
+pub const IID_ID3D11_COMMAND_LIST: Guid = Guid::new(
+    0xB11D_1106,
+    0x4B52,
+    0x4149,
+    [0x80, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06],
+);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3D11XDeviceStats {
+    pub textures_created: u64,
+    pub shaders_created: u64,
+    pub deferred_contexts_created: u64,
+    pub cmd_lists_executed: u64,
+    pub dma_copies: u64,
+    pub waits_inserted: u64,
+    pub cache_flushes: u64,
+}
+
+#[derive(Default)]
+struct DeviceStatsAtomic {
+    textures_created: AtomicU64,
+    shaders_created: AtomicU64,
+    deferred_contexts_created: AtomicU64,
+    cmd_lists_executed: AtomicU64,
+    dma_copies: AtomicU64,
+    waits_inserted: AtomicU64,
+    cache_flushes: AtomicU64,
+}
+
+impl DeviceStatsAtomic {
+    fn snapshot(&self) -> D3D11XDeviceStats {
+        D3D11XDeviceStats {
+            textures_created: self.textures_created.load(Ordering::Relaxed),
+            shaders_created: self.shaders_created.load(Ordering::Relaxed),
+            deferred_contexts_created: self.deferred_contexts_created.load(Ordering::Relaxed),
+            cmd_lists_executed: self.cmd_lists_executed.load(Ordering::Relaxed),
+            dma_copies: self.dma_copies.load(Ordering::Relaxed),
+            waits_inserted: self.waits_inserted.load(Ordering::Relaxed),
+            cache_flushes: self.cache_flushes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum DeferredOp {
+    DmaFill {
+        dst: usize,
+        value: u8,
+        size: usize,
+    },
+    CopyResource {
+        dst: usize,
+        src: usize,
+    },
+    DmaCopy {
+        dst: usize,
+        dst_offset: usize,
+        src: usize,
+        src_offset: usize,
+        size: usize,
+    },
+}
 
 #[repr(C)]
 pub struct ID3D11BaseVtbl {
@@ -47,6 +116,17 @@ pub struct ID3D11DeviceXVtbl {
         unsafe extern "win64" fn(*mut D3D11XObj, usize, u64, *mut *mut D3D11XObj) -> i32,
     pub GetDeviceRemovedReason: unsafe extern "win64" fn(*mut D3D11XObj) -> i32,
     pub GetEsramBudget: unsafe extern "win64" fn(*mut D3D11XObj, *mut u64) -> i32,
+    pub CreateTexture2D: unsafe extern "win64" fn(
+        *mut D3D11XObj,
+        u32,
+        u32,
+        u32,
+        *const u8,
+        *mut *mut D3D11XObj,
+    ) -> i32,
+    pub CreateShaderObject:
+        unsafe extern "win64" fn(*mut D3D11XObj, *const u8, usize, *mut *mut D3D11XObj) -> i32,
+    pub CreateDeferredContext: unsafe extern "win64" fn(*mut D3D11XObj, *mut *mut D3D11XObj) -> i32,
 }
 
 #[repr(C)]
@@ -57,6 +137,20 @@ pub struct ID3D11ContextXVtbl {
     pub CopyResource:
         unsafe extern "win64" fn(*mut D3D11XObj, *mut D3D11XObj, *mut D3D11XObj) -> i32,
     pub DmaFill: unsafe extern "win64" fn(*mut D3D11XObj, *mut D3D11XObj, u8, usize) -> i32,
+    pub FinishCommandList:
+        unsafe extern "win64" fn(*mut D3D11XObj, u32, *mut *mut D3D11XObj) -> i32,
+    pub ExecuteCommandList: unsafe extern "win64" fn(*mut D3D11XObj, *mut D3D11XObj, u32) -> i32,
+    pub DmaCopy: unsafe extern "win64" fn(
+        *mut D3D11XObj,
+        *mut D3D11XObj,
+        usize,
+        *mut D3D11XObj,
+        usize,
+        usize,
+    ) -> i32,
+    pub InsertWaitUntilIdle: unsafe extern "win64" fn(*mut D3D11XObj) -> i32,
+    pub FlushCpuCacheRange: unsafe extern "win64" fn(*mut D3D11XObj, *const c_void, usize) -> i32,
+    pub SetFastSemantics: unsafe extern "win64" fn(*mut D3D11XObj, u32) -> i32,
 }
 
 #[repr(C)]
@@ -72,6 +166,8 @@ pub enum D3D11XKind {
     Context,
     SwapChain,
     Resource,
+    Shader,
+    CommandList,
 }
 
 #[repr(C)]
@@ -82,6 +178,10 @@ pub struct D3D11XObj {
     data: Mutex<Vec<u8>>,
     placement_va: u64,
     frame_count: AtomicU64,
+    stats: Arc<DeviceStatsAtomic>,
+    is_deferred: bool,
+    fast_semantics: AtomicBool,
+    recorded_ops: Mutex<Vec<DeferredOp>>,
 }
 
 fn make_obj(
@@ -89,6 +189,9 @@ fn make_obj(
     kind: D3D11XKind,
     bytes: Vec<u8>,
     placement_va: u64,
+    stats: Arc<DeviceStatsAtomic>,
+    is_deferred: bool,
+    recorded_ops: Vec<DeferredOp>,
 ) -> *mut D3D11XObj {
     Box::into_raw(Box::new(D3D11XObj {
         vtbl,
@@ -97,6 +200,10 @@ fn make_obj(
         data: Mutex::new(bytes),
         placement_va,
         frame_count: AtomicU64::new(0),
+        stats,
+        is_deferred,
+        fast_semantics: AtomicBool::new(false),
+        recorded_ops: Mutex::new(recorded_ops),
     }))
 }
 
@@ -120,6 +227,8 @@ unsafe extern "win64" fn d11_qi(
             D3D11XKind::Context => id == IID_ID3D11_DEVICE_CONTEXT_X,
             D3D11XKind::SwapChain => id == IID_IDXGI_SWAP_CHAIN_X,
             D3D11XKind::Resource => id == IID_ID3D11_RESOURCE,
+            D3D11XKind::Shader => id == IID_ID3D11_SHADER,
+            D3D11XKind::CommandList => id == IID_ID3D11_COMMAND_LIST,
         };
     if ok {
         d11_add_ref(this);
@@ -151,7 +260,7 @@ unsafe extern "win64" fn d11_release(this: *mut D3D11XObj) -> u32 {
 }
 
 unsafe extern "win64" fn dev_create_buffer(
-    _this: *mut D3D11XObj,
+    this: *mut D3D11XObj,
     size: usize,
     init_data: *const u8,
     out_res: *mut *mut D3D11XObj,
@@ -159,6 +268,11 @@ unsafe extern "win64" fn dev_create_buffer(
     if out_res.is_null() {
         return E_POINTER;
     }
+    let stats = if this.is_null() {
+        Arc::new(DeviceStatsAtomic::default())
+    } else {
+        Arc::clone(&(*this).stats)
+    };
     let mut buf = vec![0u8; size];
     if !init_data.is_null() && size > 0 {
         std::ptr::copy_nonoverlapping(init_data, buf.as_mut_ptr(), size);
@@ -168,12 +282,15 @@ unsafe extern "win64" fn dev_create_buffer(
         D3D11XKind::Resource,
         buf,
         0,
+        stats,
+        false,
+        Vec::new(),
     );
     S_OK
 }
 
 unsafe extern "win64" fn dev_create_placement_buffer(
-    _this: *mut D3D11XObj,
+    this: *mut D3D11XObj,
     size: usize,
     gpu_va: u64,
     out_res: *mut *mut D3D11XObj,
@@ -181,11 +298,19 @@ unsafe extern "win64" fn dev_create_placement_buffer(
     if out_res.is_null() {
         return E_POINTER;
     }
+    let stats = if this.is_null() {
+        Arc::new(DeviceStatsAtomic::default())
+    } else {
+        Arc::clone(&(*this).stats)
+    };
     *out_res = make_obj(
         &RES_VTBL as *const _ as *const c_void,
         D3D11XKind::Resource,
         vec![0u8; size],
         gpu_va,
+        stats,
+        false,
+        Vec::new(),
     );
     S_OK
 }
@@ -199,6 +324,89 @@ unsafe extern "win64" fn dev_esram_budget(_this: *mut D3D11XObj, out_bytes: *mut
         return E_POINTER;
     }
     *out_bytes = 32 * 1024 * 1024;
+    S_OK
+}
+
+unsafe extern "win64" fn dev_create_texture2d(
+    this: *mut D3D11XObj,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    init_data: *const u8,
+    out_res: *mut *mut D3D11XObj,
+) -> i32 {
+    if this.is_null() || out_res.is_null() || width == 0 || height == 0 || bpp == 0 {
+        return E_INVALIDARG;
+    }
+    let total = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(bpp as usize);
+    let mut buf = vec![0u8; total];
+    if !init_data.is_null() && total > 0 {
+        std::ptr::copy_nonoverlapping(init_data, buf.as_mut_ptr(), total);
+    }
+    let dev = &*this;
+    dev.stats.textures_created.fetch_add(1, Ordering::Relaxed);
+    *out_res = make_obj(
+        &RES_VTBL as *const _ as *const c_void,
+        D3D11XKind::Resource,
+        buf,
+        0,
+        Arc::clone(&dev.stats),
+        false,
+        Vec::new(),
+    );
+    S_OK
+}
+
+unsafe extern "win64" fn dev_create_shader_object(
+    this: *mut D3D11XObj,
+    bytecode: *const u8,
+    bytecode_len: usize,
+    out_shader: *mut *mut D3D11XObj,
+) -> i32 {
+    if this.is_null() || out_shader.is_null() || (bytecode_len > 0 && bytecode.is_null()) {
+        return E_INVALIDARG;
+    }
+    let bytes = if bytecode_len == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(bytecode, bytecode_len).to_vec()
+    };
+    let dev = &*this;
+    dev.stats.shaders_created.fetch_add(1, Ordering::Relaxed);
+    *out_shader = make_obj(
+        &RES_VTBL as *const _ as *const c_void,
+        D3D11XKind::Shader,
+        bytes,
+        0,
+        Arc::clone(&dev.stats),
+        false,
+        Vec::new(),
+    );
+    S_OK
+}
+
+unsafe extern "win64" fn dev_create_deferred_context(
+    this: *mut D3D11XObj,
+    out_ctx: *mut *mut D3D11XObj,
+) -> i32 {
+    if this.is_null() || out_ctx.is_null() {
+        return E_POINTER;
+    }
+    let dev = &*this;
+    dev.stats
+        .deferred_contexts_created
+        .fetch_add(1, Ordering::Relaxed);
+    *out_ctx = make_obj(
+        &CTX_VTBL as *const _ as *const c_void,
+        D3D11XKind::Context,
+        Vec::new(),
+        0,
+        Arc::clone(&dev.stats),
+        true,
+        Vec::new(),
+    );
     S_OK
 }
 
@@ -224,25 +432,89 @@ unsafe extern "win64" fn ctx_unmap(_this: *mut D3D11XObj, res: *mut D3D11XObj) -
     S_OK
 }
 
+unsafe fn apply_deferred_op(op: &DeferredOp) {
+    match *op {
+        DeferredOp::DmaFill { dst, value, size } => {
+            if dst == 0 {
+                return;
+            }
+            let d = &*(dst as *const D3D11XObj);
+            let mut buf = d.data.lock().unwrap();
+            let n = size.min(buf.len());
+            buf[..n].fill(value);
+        }
+        DeferredOp::CopyResource { dst, src } => {
+            if dst == 0 || src == 0 || dst == src {
+                return;
+            }
+            let s = &*(src as *const D3D11XObj);
+            let d = &*(dst as *const D3D11XObj);
+            let src_bytes = s.data.lock().unwrap().clone();
+            let mut dst_bytes = d.data.lock().unwrap();
+            let n = src_bytes.len().min(dst_bytes.len());
+            dst_bytes[..n].copy_from_slice(&src_bytes[..n]);
+        }
+        DeferredOp::DmaCopy {
+            dst,
+            dst_offset,
+            src,
+            src_offset,
+            size,
+        } => {
+            if dst == 0 || src == 0 || size == 0 {
+                return;
+            }
+            if dst == src {
+                let d = &*(dst as *const D3D11XObj);
+                let mut buf = d.data.lock().unwrap();
+                if src_offset < buf.len() && dst_offset < buf.len() {
+                    let n = size.min(buf.len() - src_offset).min(buf.len() - dst_offset);
+                    buf.copy_within(src_offset..src_offset + n, dst_offset);
+                }
+                return;
+            }
+            let s = &*(src as *const D3D11XObj);
+            let d = &*(dst as *const D3D11XObj);
+            let src_snapshot = {
+                let sb = s.data.lock().unwrap();
+                if src_offset >= sb.len() {
+                    return;
+                }
+                let n = size.min(sb.len() - src_offset);
+                sb[src_offset..src_offset + n].to_vec()
+            };
+            let mut db = d.data.lock().unwrap();
+            if dst_offset >= db.len() {
+                return;
+            }
+            let n = src_snapshot.len().min(db.len() - dst_offset);
+            db[dst_offset..dst_offset + n].copy_from_slice(&src_snapshot[..n]);
+        }
+    }
+}
+
 unsafe extern "win64" fn ctx_copy(
-    _this: *mut D3D11XObj,
+    this: *mut D3D11XObj,
     dst: *mut D3D11XObj,
     src: *mut D3D11XObj,
 ) -> i32 {
     if dst.is_null() || src.is_null() || dst == src {
         return E_INVALIDARG;
     }
-    let s = &*src;
-    let d = &*dst;
-    let src_bytes = s.data.lock().unwrap().clone();
-    let mut dst_bytes = d.data.lock().unwrap();
-    let n = src_bytes.len().min(dst_bytes.len());
-    dst_bytes[..n].copy_from_slice(&src_bytes[..n]);
+    let op = DeferredOp::CopyResource {
+        dst: dst as usize,
+        src: src as usize,
+    };
+    if !this.is_null() && (*this).is_deferred {
+        (*this).recorded_ops.lock().unwrap().push(op);
+        return S_OK;
+    }
+    apply_deferred_op(&op);
     S_OK
 }
 
 unsafe extern "win64" fn ctx_dma_fill(
-    _this: *mut D3D11XObj,
+    this: *mut D3D11XObj,
     dst: *mut D3D11XObj,
     value: u8,
     size: usize,
@@ -250,10 +522,124 @@ unsafe extern "win64" fn ctx_dma_fill(
     if dst.is_null() {
         return E_INVALIDARG;
     }
-    let d = &*dst;
-    let mut buf = d.data.lock().unwrap();
-    let n = size.min(buf.len());
-    buf[..n].fill(value);
+    let op = DeferredOp::DmaFill {
+        dst: dst as usize,
+        value,
+        size,
+    };
+    if !this.is_null() && (*this).is_deferred {
+        (*this).recorded_ops.lock().unwrap().push(op);
+        return S_OK;
+    }
+    apply_deferred_op(&op);
+    S_OK
+}
+
+unsafe extern "win64" fn ctx_finish_cmd_list(
+    this: *mut D3D11XObj,
+    _restore_state: u32,
+    out_cmd_list: *mut *mut D3D11XObj,
+) -> i32 {
+    if this.is_null() || out_cmd_list.is_null() {
+        return E_INVALIDARG;
+    }
+    let ctx = &*this;
+    let ops = std::mem::take(&mut *ctx.recorded_ops.lock().unwrap());
+    *out_cmd_list = make_obj(
+        &RES_VTBL as *const _ as *const c_void,
+        D3D11XKind::CommandList,
+        Vec::new(),
+        0,
+        Arc::clone(&ctx.stats),
+        false,
+        ops,
+    );
+    S_OK
+}
+
+unsafe extern "win64" fn ctx_execute_cmd_list(
+    this: *mut D3D11XObj,
+    cmd_list: *mut D3D11XObj,
+    _restore_state: u32,
+) -> i32 {
+    if this.is_null() || cmd_list.is_null() {
+        return E_INVALIDARG;
+    }
+    let cl = &*cmd_list;
+    if cl.kind != D3D11XKind::CommandList {
+        return E_INVALIDARG;
+    }
+    let ops = cl.recorded_ops.lock().unwrap().clone();
+    for op in &ops {
+        apply_deferred_op(op);
+    }
+    (&*this)
+        .stats
+        .cmd_lists_executed
+        .fetch_add(1, Ordering::Relaxed);
+    S_OK
+}
+
+unsafe extern "win64" fn ctx_dma_copy(
+    this: *mut D3D11XObj,
+    dst: *mut D3D11XObj,
+    dst_offset: usize,
+    src: *mut D3D11XObj,
+    src_offset: usize,
+    size: usize,
+) -> i32 {
+    if dst.is_null() || src.is_null() {
+        return E_INVALIDARG;
+    }
+    let op = DeferredOp::DmaCopy {
+        dst: dst as usize,
+        dst_offset,
+        src: src as usize,
+        src_offset,
+        size,
+    };
+    if !this.is_null() {
+        let ctx = &*this;
+        ctx.stats.dma_copies.fetch_add(1, Ordering::Relaxed);
+        if ctx.is_deferred {
+            ctx.recorded_ops.lock().unwrap().push(op);
+            return S_OK;
+        }
+    }
+    apply_deferred_op(&op);
+    S_OK
+}
+
+unsafe extern "win64" fn ctx_wait_until_idle(this: *mut D3D11XObj) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    (&*this)
+        .stats
+        .waits_inserted
+        .fetch_add(1, Ordering::Relaxed);
+    S_OK
+}
+
+unsafe extern "win64" fn ctx_flush_cache_range(
+    this: *mut D3D11XObj,
+    _addr: *const c_void,
+    _size: usize,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    (&*this).stats.cache_flushes.fetch_add(1, Ordering::Relaxed);
+    S_OK
+}
+
+unsafe extern "win64" fn ctx_set_fast_semantics(this: *mut D3D11XObj, enabled: u32) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    (*this)
+        .fast_semantics
+        .store(enabled != 0, Ordering::Relaxed);
     S_OK
 }
 
@@ -288,6 +674,9 @@ static DEV_VTBL: ID3D11DeviceXVtbl = ID3D11DeviceXVtbl {
     CreatePlacementBuffer: dev_create_placement_buffer,
     GetDeviceRemovedReason: dev_removed_reason,
     GetEsramBudget: dev_esram_budget,
+    CreateTexture2D: dev_create_texture2d,
+    CreateShaderObject: dev_create_shader_object,
+    CreateDeferredContext: dev_create_deferred_context,
 };
 
 static CTX_VTBL: ID3D11ContextXVtbl = ID3D11ContextXVtbl {
@@ -296,6 +685,12 @@ static CTX_VTBL: ID3D11ContextXVtbl = ID3D11ContextXVtbl {
     UnmapResource: ctx_unmap,
     CopyResource: ctx_copy,
     DmaFill: ctx_dma_fill,
+    FinishCommandList: ctx_finish_cmd_list,
+    ExecuteCommandList: ctx_execute_cmd_list,
+    DmaCopy: ctx_dma_copy,
+    InsertWaitUntilIdle: ctx_wait_until_idle,
+    FlushCpuCacheRange: ctx_flush_cache_range,
+    SetFastSemantics: ctx_set_fast_semantics,
 };
 
 static SC_VTBL: IDXGISwapChainXVtbl = IDXGISwapChainXVtbl {
@@ -312,17 +707,24 @@ pub unsafe extern "win64" fn D3D11XCreateDeviceX(
     if out_device.is_null() || out_context.is_null() {
         return E_POINTER;
     }
+    let stats = Arc::new(DeviceStatsAtomic::default());
     *out_device = make_obj(
         &DEV_VTBL as *const _ as *const c_void,
         D3D11XKind::Device,
         Vec::new(),
         0,
+        Arc::clone(&stats),
+        false,
+        Vec::new(),
     );
     *out_context = make_obj(
         &CTX_VTBL as *const _ as *const c_void,
         D3D11XKind::Context,
         Vec::new(),
         0,
+        stats,
+        false,
+        Vec::new(),
     );
     S_OK
 }
@@ -340,11 +742,15 @@ pub unsafe extern "win64" fn D3D11XCreateDeviceXAndSwapChain(
     if hr != S_OK {
         return hr;
     }
+    let stats = Arc::clone(&(**out_device).stats);
     *out_swapchain = make_obj(
         &SC_VTBL as *const _ as *const c_void,
         D3D11XKind::SwapChain,
         Vec::new(),
         0,
+        stats,
+        false,
+        Vec::new(),
     );
     S_OK
 }
@@ -359,7 +765,22 @@ pub unsafe extern "win64" fn D3D11XCreateComputeContextX(out_ctx: *mut *mut D3D1
         D3D11XKind::Context,
         Vec::new(),
         0,
+        Arc::new(DeviceStatsAtomic::default()),
+        false,
+        Vec::new(),
     );
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn D3D11XGetDeviceStats(
+    device: *mut D3D11XObj,
+    out_stats: *mut D3D11XDeviceStats,
+) -> i32 {
+    if device.is_null() || out_stats.is_null() {
+        return E_INVALIDARG;
+    }
+    *out_stats = (*device).stats.snapshot();
     S_OK
 }
 

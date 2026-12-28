@@ -723,3 +723,138 @@ fn test_playfab_error_paths() {
         );
     }
 }
+
+#[test]
+fn test_party_and_gamechat2_loopback_delivery() {
+    let _g = lock_global();
+    unsafe {
+        let mut ph: *mut c_void = ptr::null_mut();
+        assert_eq!(PartyInitialize(ptr::null(), &mut ph), KRAIT_STATUS_SUCCESS);
+        let mut lu: *mut c_void = ptr::null_mut();
+        let eid = CString::new("user1").unwrap();
+        assert_eq!(
+            PartyCreateLocalUser(ph, eid.as_ptr(), ptr::null(), &mut lu),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut net: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            PartyCreateNewNetwork(
+                ph,
+                lu,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut net
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut ep: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            PartyNetworkCreateEndpoint(
+                net,
+                lu,
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                &mut ep
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        let payload = b"hello-party-loopback";
+        let buf = PartyDataBuffer {
+            buffer: payload.as_ptr().cast(),
+            buffer_byte_count: payload.len() as u32,
+        };
+        assert_eq!(
+            PartyEndpointSendMessage(
+                ep,
+                1,
+                &ep,
+                0,
+                1,
+                (&buf as *const PartyDataBuffer).cast(),
+                ptr::null_mut()
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut sc_count = 0u32;
+        let mut sc_arr: *const *const c_void = ptr::null();
+        assert_eq!(
+            PartyStartProcessingStateChanges(ph, &mut sc_count, &mut sc_arr),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(sc_count, 1);
+        assert!(!sc_arr.is_null());
+        let sc = &*(*sc_arr).cast::<PartyEndpointMessageReceivedStateChange>();
+        assert_eq!(
+            sc.state_change_type,
+            PARTY_STATE_CHANGE_TYPE_ENDPOINT_MESSAGE_RECEIVED
+        );
+        assert_eq!(sc.message_size as usize, payload.len());
+        let got =
+            std::slice::from_raw_parts(sc.message_buffer.cast::<u8>(), sc.message_size as usize);
+        assert_eq!(got, payload);
+        assert_eq!(
+            PartyFinishProcessingStateChanges(ph, sc_count, sc_arr),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PartyNetworkDestroyEndpoint(net, ep, ptr::null_mut()),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PartyNetworkLeaveNetwork(net, ptr::null_mut()),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(PartyDestroyLocalUser(ph, lu), KRAIT_STATUS_SUCCESS);
+        assert_eq!(PartyCleanup(ph), KRAIT_STATUS_SUCCESS);
+
+        // GameChat2 text message & incoming data frame delivery.
+        assert_eq!(GameChat2Initialize(8), KRAIT_STATUS_SUCCESS);
+        assert_eq!(GameChat2AddLocalUser(4242), KRAIT_STATUS_SUCCESS);
+        let msg = CString::new("gg wp").unwrap();
+        assert_eq!(GameChat2SendChatText(msg.as_ptr()), KRAIT_STATUS_SUCCESS);
+        let mut ccount = 0u32;
+        let mut carr: *const *const c_void = ptr::null();
+        assert_eq!(
+            GameChat2StartProcessingStateChanges(&mut ccount, &mut carr),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(ccount, 1);
+        let csc = &*(*carr).cast::<GameChat2TextMessageStateChange>();
+        assert_eq!(csc.state_change_type, GAMECHAT2_STATE_CHANGE_TEXT_RECEIVED);
+        assert_eq!(csc.sender_xuid, 4242);
+        assert_eq!(CStr::from_ptr(csc.message).to_str().unwrap(), "gg wp");
+        assert_eq!(
+            GameChat2FinishProcessingStateChanges(ccount, carr),
+            KRAIT_STATUS_SUCCESS
+        );
+
+        let frame = [0xDEu8, 0xAD, 0xBE, 0xEF];
+        assert_eq!(
+            GameChat2ProcessIncomingData(77, frame.len() as u32, frame.as_ptr()),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut fcount = 0u32;
+        let mut farr: *const *const c_void = ptr::null();
+        assert_eq!(
+            GameChat2StartProcessingDataFrames(&mut fcount, &mut farr),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(fcount, 1);
+        let fr = &*(*farr).cast::<GameChat2DataFrame>();
+        assert_eq!(fr.endpoint_id, 77);
+        assert_eq!(
+            std::slice::from_raw_parts(fr.data, fr.data_size as usize),
+            &frame
+        );
+        assert_eq!(
+            GameChat2FinishProcessingDataFrames(fcount, farr),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(GameChat2Cleanup(), KRAIT_STATUS_SUCCESS);
+    }
+}

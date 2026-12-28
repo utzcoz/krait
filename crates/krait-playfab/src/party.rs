@@ -35,6 +35,43 @@ struct PartyXblChatUserObj {
     is_local: bool,
 }
 
+pub const PARTY_STATE_CHANGE_TYPE_ENDPOINT_MESSAGE_RECEIVED: u32 = 18;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PartyDataBuffer {
+    pub buffer: *const c_void,
+    pub buffer_byte_count: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PartyEndpointMessageReceivedStateChange {
+    pub state_change_type: u32,
+    pub sender_endpoint: *mut c_void,
+    pub receiver_endpoint_count: u32,
+    pub receiver_endpoints: *const *mut c_void,
+    pub options: u32,
+    pub message_size: u32,
+    pub message_buffer: *const c_void,
+}
+
+struct QueuedPartyMessage {
+    sender: usize,
+    receivers: Vec<*mut c_void>,
+    options: u32,
+    payload: Vec<u8>,
+}
+
+struct ActivePartyBatch {
+    _ptrs: Box<[*const c_void]>,
+    changes: Box<[PartyEndpointMessageReceivedStateChange]>,
+    _backing: Vec<QueuedPartyMessage>,
+}
+
+unsafe impl Send for QueuedPartyMessage {}
+unsafe impl Send for ActivePartyBatch {}
+
 struct PartyGlobalState {
     initialized: bool,
     xbl_initialized: bool,
@@ -44,6 +81,8 @@ struct PartyGlobalState {
     chat_controls: Vec<usize>,
     xbl_chat_users: Vec<usize>,
     next_endpoint_uid: u16,
+    pending_messages: Vec<QueuedPartyMessage>,
+    active_batches: HashMap<usize, ActivePartyBatch>,
 }
 
 fn party_state() -> &'static Mutex<PartyGlobalState> {
@@ -58,6 +97,8 @@ fn party_state() -> &'static Mutex<PartyGlobalState> {
             chat_controls: Vec::new(),
             xbl_chat_users: Vec::new(),
             next_endpoint_uid: 1,
+            pending_messages: Vec::new(),
+            active_batches: HashMap::new(),
         })
     })
 }
@@ -154,6 +195,53 @@ pub unsafe extern "win64" fn PartyStartProcessingStateChanges(
     if !out_changes.is_null() {
         *out_changes = ptr::null();
     }
+    let mut st = party_state().lock().unwrap();
+    if st.pending_messages.is_empty() {
+        return KRAIT_STATUS_SUCCESS;
+    }
+    let mut backing = std::mem::take(&mut st.pending_messages);
+    let changes: Box<[PartyEndpointMessageReceivedStateChange]> = backing
+        .iter_mut()
+        .map(|msg| PartyEndpointMessageReceivedStateChange {
+            state_change_type: PARTY_STATE_CHANGE_TYPE_ENDPOINT_MESSAGE_RECEIVED,
+            sender_endpoint: msg.sender as *mut c_void,
+            receiver_endpoint_count: msg.receivers.len() as u32,
+            receiver_endpoints: if msg.receivers.is_empty() {
+                ptr::null()
+            } else {
+                msg.receivers.as_ptr()
+            },
+            options: msg.options,
+            message_size: msg.payload.len() as u32,
+            message_buffer: if msg.payload.is_empty() {
+                ptr::null()
+            } else {
+                msg.payload.as_ptr().cast()
+            },
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let ptrs: Box<[*const c_void]> = changes
+        .iter()
+        .map(|sc| (sc as *const PartyEndpointMessageReceivedStateChange).cast::<c_void>())
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let count = ptrs.len() as u32;
+    let array_ptr = ptrs.as_ptr();
+    st.active_batches.insert(
+        array_ptr as usize,
+        ActivePartyBatch {
+            _ptrs: ptrs,
+            changes,
+            _backing: backing,
+        },
+    );
+    if !out_count.is_null() {
+        *out_count = count;
+    }
+    if !out_changes.is_null() {
+        *out_changes = array_ptr;
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -161,8 +249,16 @@ pub unsafe extern "win64" fn PartyStartProcessingStateChanges(
 pub unsafe extern "win64" fn PartyFinishProcessingStateChanges(
     _handle: *mut c_void,
     _count: u32,
-    _changes: *const *const c_void,
+    changes: *const *const c_void,
 ) -> i32 {
+    if !changes.is_null() {
+        let mut st = party_state().lock().unwrap();
+        let batch = st.active_batches.remove(&(changes as usize));
+        if let Some(b) = batch {
+            let _ = b.changes.len();
+            drop(b);
+        }
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -448,17 +544,53 @@ pub unsafe extern "win64" fn PartyEndpointGetEntityId(
 #[no_mangle]
 pub unsafe extern "win64" fn PartyEndpointSendMessage(
     endpoint: *mut c_void,
-    _target_count: u32,
-    _targets: *const *mut c_void,
-    _options: u32,
-    _buffer_count: u32,
-    _buffers: *const c_void,
+    target_count: u32,
+    targets: *const *mut c_void,
+    options: u32,
+    buffer_count: u32,
+    buffers: *const c_void,
     _msg_ctx: *mut c_void,
 ) -> i32 {
     if endpoint.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     (&mut *endpoint.cast::<PartyEndpointObj>()).sent_count += 1;
+    if buffer_count > 0 && !buffers.is_null() {
+        let bufs =
+            std::slice::from_raw_parts(buffers.cast::<PartyDataBuffer>(), buffer_count as usize);
+        let mut payload = Vec::new();
+        for b in bufs {
+            if !b.buffer.is_null() && b.buffer_byte_count > 0 {
+                payload.extend_from_slice(std::slice::from_raw_parts(
+                    b.buffer.cast::<u8>(),
+                    b.buffer_byte_count as usize,
+                ));
+            }
+        }
+        let receivers = if target_count > 0 && !targets.is_null() {
+            std::slice::from_raw_parts(targets, target_count as usize).to_vec()
+        } else {
+            let st = party_state().lock().unwrap();
+            let mut all = Vec::new();
+            for &net_addr in &st.networks {
+                let net = &*(net_addr as *const PartyNetworkObj);
+                for &ep_addr in &net.endpoints {
+                    all.push(ep_addr as *mut c_void);
+                }
+            }
+            all
+        };
+        party_state()
+            .lock()
+            .unwrap()
+            .pending_messages
+            .push(QueuedPartyMessage {
+                sender: endpoint as usize,
+                receivers,
+                options,
+                payload,
+            });
+    }
     KRAIT_STATUS_SUCCESS
 }
 

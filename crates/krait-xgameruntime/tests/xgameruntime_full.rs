@@ -1952,3 +1952,62 @@ fn test_app_broadcast_capture_streaming_and_accessibility() {
         });
     }
 }
+
+unsafe extern "win64" fn plm_record_cb(state: u32, ctx: *mut c_void) {
+    let vec = &mut *ctx.cast::<Vec<u32>>();
+    vec.push(state);
+}
+
+#[test]
+fn test_plm_state_machine_and_deferrals() {
+    let _g = lock_global();
+    unsafe {
+        let mut seen: Vec<u32> = Vec::new();
+        let mut tok = 0u64;
+        assert_eq!(
+            KraitPlmRegisterStateCallback(
+                Some(plm_record_cb),
+                (&mut seen as *mut Vec<u32>).cast(),
+                &mut tok
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(KraitPlmTransitionState(99), KRAIT_STATUS_INVALID_PARAMETER);
+
+        let transitions = [
+            KRAIT_PLM_STATE_RUNNING,
+            KRAIT_PLM_STATE_CONSTRAINED,
+            KRAIT_PLM_STATE_SUSPENDING,
+            KRAIT_PLM_STATE_SUSPENDED,
+            KRAIT_PLM_STATE_RESUMING,
+            KRAIT_PLM_STATE_RUNNING,
+        ];
+        for &s in &transitions {
+            assert_eq!(KraitPlmTransitionState(s), KRAIT_STATUS_SUCCESS);
+            assert_eq!(KraitPlmGetState(), s);
+        }
+        assert_eq!(seen, transitions);
+
+        let mut def_tok = 0u64;
+        assert_eq!(KraitPlmActiveDeferralCount(), 0);
+        assert_eq!(KraitPlmAcquireDeferral(&mut def_tok), KRAIT_STATUS_SUCCESS);
+        assert_eq!(KraitPlmActiveDeferralCount(), 1);
+        assert_eq!(KraitPlmCompleteDeferral(def_tok), KRAIT_STATUS_SUCCESS);
+        assert_eq!(KraitPlmActiveDeferralCount(), 0);
+        assert_eq!(
+            KraitPlmCompleteDeferral(def_tok),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        assert_eq!(KraitPlmUnregisterStateCallback(tok), KRAIT_STATUS_SUCCESS);
+        assert_eq!(
+            KraitPlmTransitionState(KRAIT_PLM_STATE_CONSTRAINED),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(seen.len(), transitions.len());
+        assert_eq!(
+            KraitPlmTransitionState(KRAIT_PLM_STATE_RUNNING),
+            KRAIT_STATUS_SUCCESS
+        );
+    }
+}
