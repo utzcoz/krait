@@ -1,13 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use krait_cloud::achievements::{
+    sync_achievements_with_backend, AchievementStore, XboxAchievementsClient,
+};
+use krait_cloud::notify::NotificationConfig;
+use krait_cloud::sync::{sync_saves, ConflictPolicy, RemoteSpec, SyncDirection};
 use krait_inspect::manifest::{find_game_config, parse_microsoft_game_config};
+use krait_run::cloud_sync::{
+    auth_from_session, build_backend, handle_achievements_command, handle_sync_command,
+    SessionMonitor, TitleSyncContext,
+};
 use krait_run::config::{
     default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily,
 };
 use krait_run::msixvc::{
     detect_xodus_binary, ensure_default_profile, ensure_outside_repo, find_xodus_binary,
-    inspect_package_file, load_xodus_session, run_xodus_auth, run_xodus_passthrough,
-    unpack_package, xodus_submodule_present,
+    inspect_package_file, load_xodus_session, refresh_xodus_xsts_session, resolve_online_session,
+    run_xodus_auth, run_xodus_passthrough, unpack_package, xodus_submodule_present,
 };
 use krait_run::overlay::{
     cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_options, OverlayMode,
@@ -29,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--start-xodus-service] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--start-xodus-service] [--cloud-sync] [--cloud-remote <spec>] [--sync-conflict=newest|local|remote|both] [--scid <uuid>] [--no-notifications] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run sync <game-dir-or-title-id> [--pull|--push|--status] [--remote <spec>] [--scid <uuid>] [--conflict=newest|local|remote|both] [--data-dir <path>] [--json]\n  krait-run achievements <game-dir-or-title-id> [--list] [--unlocked] [--sync] [--remote <spec>] [--unlock <id> [--name <n>] [--description <d>] [--gamerscore <g>]] [--progress <id> <pct>] [--reset] [--scid <uuid>] [--data-dir <path>] [--no-notifications] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-token [--relying-party <url>] [--data-dir <path>]\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
 }
 
 fn find_inspect_bin() -> Option<PathBuf> {
@@ -409,6 +418,14 @@ fn run() -> Result<i32, String> {
         return handle_audit(&args[1..], &args);
     }
 
+    if args[0] == "sync" {
+        return handle_sync_command(&args[1..]);
+    }
+
+    if args[0] == "achievements" {
+        return handle_achievements_command(&args[1..]);
+    }
+
     if args[0] == "install-steam-tool" {
         handle_install_steam(&args[1..])?;
         return Ok(0);
@@ -524,6 +541,43 @@ fn run() -> Result<i32, String> {
         return Ok(0);
     }
 
+    if args[0] == "xodus-token" {
+        let mut data_dir = default_data_dir();
+        let mut relying_party = "http://xboxlive.com".to_owned();
+        let mut j = 1;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--relying-party" => {
+                    j += 1;
+                    relying_party = args.get(j).ok_or("--relying-party requires a URL")?.clone();
+                }
+                "--data-dir" => {
+                    j += 1;
+                    data_dir = PathBuf::from(args.get(j).ok_or("--data-dir requires a path")?);
+                }
+                other if other.starts_with("--relying-party=") => {
+                    relying_party = other["--relying-party=".len()..].to_owned();
+                }
+                other if other.starts_with("--data-dir=") => {
+                    data_dir = PathBuf::from(&other["--data-dir=".len()..]);
+                }
+                other => return Err(format!("unknown argument for xodus-token: {other}")),
+            }
+            j += 1;
+        }
+        let session = refresh_xodus_xsts_session(&data_dir, &relying_party)?;
+        println!(
+            "Refreshed XSTS session (gamertag={}, xuid={}, expires={})",
+            session.gamertag,
+            session.xuid,
+            session
+                .not_after_epoch
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown".to_owned())
+        );
+        return Ok(0);
+    }
+
     if args[0] == "xodus-logout" {
         return run_xodus_passthrough("logout", &args[1..]);
     }
@@ -560,6 +614,18 @@ fn run() -> Result<i32, String> {
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut start_xodus_service = false;
+    let mut cloud_sync = env::var("KRAIT_CLOUD_SYNC")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut cloud_remote: Option<String> = env::var("KRAIT_CLOUD_REMOTE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut sync_conflict = ConflictPolicy::Newest;
+    let mut scid_override: Option<String> =
+        env::var("KRAIT_SCID").ok().filter(|s| !s.trim().is_empty());
+    let mut no_notifications = env::var("KRAIT_NOTIFICATIONS")
+        .ok()
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"));
     let mut data_dir = default_data_dir();
     let mut overlay_mode = OverlayMode::Auto;
     let mut unsafe_rw_game_dir = false;
@@ -620,6 +686,28 @@ fn run() -> Result<i32, String> {
             override_bundled = true;
         } else if arg == "--start-xodus-service" {
             start_xodus_service = true;
+        } else if arg == "--cloud-sync" {
+            cloud_sync = true;
+        } else if arg == "--cloud-remote" {
+            i += 1;
+            cloud_remote = Some(
+                args.get(i)
+                    .ok_or("--cloud-remote requires a value")?
+                    .clone(),
+            );
+        } else if let Some(val) = arg.strip_prefix("--cloud-remote=") {
+            cloud_remote = Some(val.to_owned());
+        } else if let Some(val) = arg.strip_prefix("--sync-conflict=") {
+            sync_conflict = ConflictPolicy::parse(val).ok_or_else(|| {
+                format!("invalid --sync-conflict value: {val} (expected newest, local, remote, or both)")
+            })?;
+        } else if arg == "--scid" {
+            i += 1;
+            scid_override = Some(args.get(i).ok_or("--scid requires a value")?.clone());
+        } else if let Some(val) = arg.strip_prefix("--scid=") {
+            scid_override = Some(val.to_owned());
+        } else if arg == "--no-notifications" {
+            no_notifications = true;
         } else if arg == "--data-dir" {
             i += 1;
             data_dir = PathBuf::from(args.get(i).ok_or("--data-dir requires a path")?);
@@ -725,11 +813,96 @@ fn run() -> Result<i32, String> {
         .map_or(layout.game_drive_dir.as_path(), |o| o.path());
     let profile_dir = ensure_default_profile(&data_dir)
         .map_err(|e| format!("failed to initialize profile directory: {e}"))?;
-    let xodus_token = if !offline {
-        load_xodus_session(&data_dir).map(|s| s.token)
+    let xodus_session = if !offline {
+        resolve_online_session(&data_dir)
     } else {
         None
     };
+    let xodus_token = xodus_session.as_ref().map(|s| s.token.clone());
+    let sync_ctx = TitleSyncContext::from_target(
+        &source_dir.to_string_lossy(),
+        &data_dir,
+        scid_override.as_deref(),
+    )?;
+    fs::create_dir_all(&sync_ctx.achievements_dir)
+        .map_err(|e| format!("failed to create achievements directory: {e}"))?;
+    let _ = fs::remove_file(&sync_ctx.event_spool);
+    let online_auth = xodus_session
+        .as_ref()
+        .map(|s| auth_from_session(s, &sync_ctx.title_id, &sync_ctx.scid));
+    let notify_cfg = if no_notifications {
+        NotificationConfig::disabled()
+    } else {
+        NotificationConfig::from_env()
+    };
+
+    if !offline {
+        if let Some(ref auth) = online_auth {
+            if let Ok(mut store) = AchievementStore::load_or_create(
+                &sync_ctx.achievements_dir,
+                &sync_ctx.title_id,
+                &sync_ctx.scid,
+                &sync_ctx.display_name,
+            ) {
+                let client = XboxAchievementsClient::new(auth.clone(), None);
+                if let Err(e) = client.sync_store(&mut store) {
+                    eprintln!("warning: pre-launch achievement sync failed: {e}");
+                }
+            }
+        }
+    }
+
+    let resolved_cloud_remote = if cloud_sync {
+        if let Some(ref raw) = cloud_remote {
+            Some(raw.clone())
+        } else if online_auth.is_some() {
+            Some("xbox".to_owned())
+        } else {
+            cleanup_fuse_mount(&layout);
+            return Err(
+                "--cloud-sync requires --cloud-remote <dir-or-url> (or --online with a Xodus session)"
+                    .to_owned(),
+            );
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref remote_spec) = resolved_cloud_remote {
+        let backend = build_backend(remote_spec, online_auth.as_ref()).inspect_err(|_| {
+            cleanup_fuse_mount(&layout);
+        })?;
+        match sync_saves(
+            &layout.save_dir,
+            &sync_ctx.title_id,
+            &sync_ctx.scid,
+            backend.as_ref(),
+            SyncDirection::PullOnly,
+            sync_conflict,
+        ) {
+            Ok(rep) => {
+                if !rep.downloaded.is_empty() || !rep.conflicts.is_empty() {
+                    eprintln!(
+                        "cloud-sync pull: downloaded={} conflicts={}",
+                        rep.downloaded.len(),
+                        rep.conflicts.len()
+                    );
+                }
+            }
+            Err(e) => eprintln!("warning: pre-launch cloud save pull failed: {e}"),
+        }
+    }
+
+    let gamertag_env = xodus_session
+        .as_ref()
+        .map(|s| s.gamertag.clone())
+        .or_else(|| env::var("KRAIT_GAMERTAG").ok());
+    let xuid_env = xodus_session
+        .as_ref()
+        .filter(|s| s.xuid != 0)
+        .map(|s| s.xuid.to_string())
+        .or_else(|| env::var("KRAIT_XUID").ok());
+    let notif_env = if notify_cfg.enabled { "1" } else { "0" };
     let exe_path = effective_game_dir.join(&exe_name);
     if !exe_path.exists() {
         cleanup_fuse_mount(&layout);
@@ -773,6 +946,8 @@ fn run() -> Result<i32, String> {
         ))
     };
 
+    let monitor = SessionMonitor::start(sync_ctx.clone(), notify_cfg, online_auth.clone());
+
     let status = match runtime {
         RuntimeBackend::Native => {
             let host = find_host_bin(host_bin.as_deref()).ok_or_else(|| {
@@ -784,12 +959,22 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_PROFILE", profile.as_env())
                 .env("KRAIT_GAME_DIR", &layout.game_drive_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
+                .env("KRAIT_ACHIEVEMENTS_DIR", &sync_ctx.achievements_dir)
+                .env("KRAIT_EVENT_SPOOL", &sync_ctx.event_spool)
+                .env("KRAIT_SCID", &sync_ctx.scid)
+                .env("KRAIT_NOTIFICATIONS", notif_env)
                 .env("KRAIT_PROFILE_DIR", &profile_dir)
                 .env("KRAIT_TEMP_DIR", &layout.temp_dir)
                 .env("KRAIT_SHADER_CACHE_DIR", &layout.shader_dir)
                 .env("KRAIT_IMPORT_REPORT", &import_report)
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
                 .env("KRAIT_OFFLINE", if offline { "1" } else { "0" });
+            if let Some(ref gt) = gamertag_env {
+                cmd.env("KRAIT_GAMERTAG", gt);
+            }
+            if let Some(ref xid) = xuid_env {
+                cmd.env("KRAIT_XUID", xid);
+            }
             if let Some(ref sid) = store_id {
                 cmd.env("KRAIT_STORE_ID", sid);
             }
@@ -829,12 +1014,22 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_TITLE_ID", &title_id)
                 .env("KRAIT_GAME_DIR", effective_game_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
+                .env("KRAIT_ACHIEVEMENTS_DIR", &sync_ctx.achievements_dir)
+                .env("KRAIT_EVENT_SPOOL", &sync_ctx.event_spool)
+                .env("KRAIT_SCID", &sync_ctx.scid)
+                .env("KRAIT_NOTIFICATIONS", notif_env)
                 .env("KRAIT_TEMP_DIR", &layout.temp_dir)
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
                 .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
                 .env_remove("WINE_DLL_FILE_MAP")
                 .env_remove(BRIDGE_ACTIVE_ENV)
                 .env_remove(BRIDGE_ARGV_ENV);
+            if let Some(ref gt) = gamertag_env {
+                cmd.env("KRAIT_GAMERTAG", gt);
+            }
+            if let Some(ref xid) = xuid_env {
+                cmd.env("KRAIT_XUID", xid);
+            }
             if let Some(ref ov) = wine_overrides {
                 cmd.env("WINEDLLOVERRIDES", ov);
             }
@@ -930,12 +1125,22 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_TITLE_ID", &title_id)
                 .env("KRAIT_GAME_DIR", effective_game_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
+                .env("KRAIT_ACHIEVEMENTS_DIR", &sync_ctx.achievements_dir)
+                .env("KRAIT_EVENT_SPOOL", &sync_ctx.event_spool)
+                .env("KRAIT_SCID", &sync_ctx.scid)
+                .env("KRAIT_NOTIFICATIONS", notif_env)
                 .env("KRAIT_TEMP_DIR", &layout.temp_dir)
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
                 .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
                 .env_remove("WINE_DLL_FILE_MAP")
                 .env_remove(BRIDGE_ACTIVE_ENV)
                 .env_remove(BRIDGE_ARGV_ENV);
+            if let Some(ref gt) = gamertag_env {
+                cmd.env("KRAIT_GAMERTAG", gt);
+            }
+            if let Some(ref xid) = xuid_env {
+                cmd.env("KRAIT_XUID", xid);
+            }
             if let Some(ref ov) = proton_overrides {
                 cmd.env("WINEDLLOVERRIDES", ov);
             }
@@ -963,6 +1168,54 @@ fn run() -> Result<i32, String> {
             })?
         }
     };
+
+    let _mon_stats = monitor.stop_and_join();
+
+    if let Some(ref remote_spec) = resolved_cloud_remote {
+        if let Ok(backend) = build_backend(remote_spec, online_auth.as_ref()) {
+            match sync_saves(
+                &layout.save_dir,
+                &sync_ctx.title_id,
+                &sync_ctx.scid,
+                backend.as_ref(),
+                SyncDirection::Bidirectional,
+                sync_conflict,
+            ) {
+                Ok(rep) => {
+                    eprintln!(
+                        "cloud-sync push: uploaded={} downloaded={} conflicts={}",
+                        rep.uploaded.len(),
+                        rep.downloaded.len(),
+                        rep.conflicts.len()
+                    );
+                }
+                Err(e) => eprintln!("warning: post-exit cloud save sync failed: {e}"),
+            }
+            if let Ok(mut store) = AchievementStore::load_or_create(
+                &sync_ctx.achievements_dir,
+                &sync_ctx.title_id,
+                &sync_ctx.scid,
+                &sync_ctx.display_name,
+            ) {
+                let sync_res = if matches!(RemoteSpec::parse(remote_spec), Ok(RemoteSpec::XboxLive))
+                {
+                    online_auth.as_ref().map(|a| {
+                        XboxAchievementsClient::new(a.clone(), None).sync_store(&mut store)
+                    })
+                } else {
+                    Some(sync_achievements_with_backend(
+                        &mut store,
+                        backend.as_ref(),
+                        &sync_ctx.title_id,
+                        &sync_ctx.scid,
+                    ))
+                };
+                if let Some(Err(e)) = sync_res {
+                    eprintln!("warning: post-exit achievement sync failed: {e}");
+                }
+            }
+        }
+    }
 
     cleanup_fuse_mount(&layout);
     if clean_temp && status.success() {

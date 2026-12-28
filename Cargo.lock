@@ -188,7 +188,9 @@ dependencies = [
 name = "krait-run"
 version = "0.1.0"
 dependencies = [
+ "krait-cloud",
  "krait-inspect",
+ "serde_json",
 ]
 
 [[package]]

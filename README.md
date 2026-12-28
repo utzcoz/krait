@@ -48,7 +48,8 @@ Krait operates strictly within clean-room boundaries: it contains **zero** Micro
 - **Console Audio (`dlls/xaudio2_x/`):** `XAudio2` mastering/submix/source voice mixing with FFmpeg `AV_CODEC_ID_XMA2` (`0x0166`), `libopus` Xbox Opus (`0x704F`), sample-accurate `PlayBegin`/`PlayLength`/`LoopBegin`/`LoopLength`/`LoopCount` windowing, and 5.1/7.1 spatial downmix to stereo.
 
 ### Xbox Services, Input & Linux Runner UX
-- **Shared GDK, Networking, Live, PlayFab, Store & ML Stack:** Pure-Rust compatibility crates under `crates/` provide `krait-xgameruntime` (367 exports covering `XTaskQueue`, `XAsync`, `XUser`, `XGameSave`, `XStore`, `XPackage`, `XNetworking`, `XGameUi`, capture/streaming, and speech), `krait-gameinput` (full GameInput v0–v3 COM ABI with `IGameInputMapper` and 16 legacy C exports), `krait-xcurl` (72 exports), `krait-libhttpclient` (112 exports including HTTP calls, mocks, and RFC 6455 loopback WebSockets), `krait-xsapi` (397 exports matching `Microsoft.Xbox.Services.GDK.C.Thunks.dll`), `krait-xal` (42 exports), `krait-playfab` (231 exports across PlayFab Core, Services, GameSave, Multiplayer, Party, PartyXboxLive, and GameChat2), `krait-gamingservices` (`GamingServicesProxy`, `GamingServices`, `GamingServicesNet`, `GamingTcuiHelpers`, `XStore`, `XGamePlatform`, `Windows.Gaming.XboxLive.Storage`, `XboxLiveInProc`, `EraAdapter`, and `Microsoft.Gaming.XboxGameBar`), `krait-directml` (DirectML `IDMLDevice`/`IDMLCommandRecorder` CPU reference operators + WinML runtime), and `krait-console-os` (`acp.dll`, `combase_x.dll`, `ws2_32_x.dll`, `toolhelpx.dll`, `dbghelpx.dll`, `dxcompiler_xs.dll`/`dxc_xs.dll`, and `d3d11_x.dll`). Freestanding cross-compiled Wine/Proton PE32+ overrides in `dlls/pe_shims/` build **41** `kernel32`-only `.dll` shims covering every classified Xbox GDK, PlayFab, ML, DirectStorage, telemetry, and console OS library.
+- **Cloud Save Sync & Achievement System (`crates/krait-cloud/`):** Implements three-way save synchronization with conflict backups (`.krait_conflicts/`) across **Xbox Live Connected Storage** (`titlestorage.xboxlive.com` via `xodus-cli xsts` tokens), local directories (`file://`), and **WebDAV** (`http://`/`https://`/`dav://`/`davs://`). Includes a persistent `AchievementStore` with monotonic progress tracking, event-driven unlock rules, **Xbox Live Achievements v2** pagination/push sync, an incremental PE32+ event spool bridge (`events.spool`), and non-blocking Linux desktop unlock notifications (`notify-send` / `gdbus`).
+- **Shared GDK, Networking, Live, PlayFab, Store & ML Stack:** Pure-Rust compatibility crates under `crates/` provide `krait-xgameruntime` (367 exports covering `XTaskQueue`, `XAsync`, `XUser`, `XGameSave`, `XStore`, `XPackage`, `XNetworking`, `XGameUi`, capture/streaming, and speech), `krait-gameinput` (full GameInput v0–v3 COM ABI with `IGameInputMapper` and 16 legacy C exports), `krait-xcurl` (72 exports), `krait-libhttpclient` (112 exports including HTTP calls, mocks, and RFC 6455 loopback WebSockets), `krait-xsapi` (397 exports matching `Microsoft.Xbox.Services.GDK.C.Thunks.dll`, wired to `krait-cloud` for achievements, Gamerscore profiles, and event rules), `krait-xal` (42 exports), `krait-playfab` (231 exports across PlayFab Core, Services, GameSave, Multiplayer, Party, PartyXboxLive, and GameChat2), `krait-gamingservices` (`GamingServicesProxy`, `GamingServices`, `GamingServicesNet`, `GamingTcuiHelpers`, `XStore`, `XGamePlatform`, `Windows.Gaming.XboxLive.Storage`, `XboxLiveInProc`, `EraAdapter`, and `Microsoft.Gaming.XboxGameBar`), `krait-directml` (DirectML `IDMLDevice`/`IDMLCommandRecorder` CPU reference operators + WinML runtime), and `krait-console-os` (`acp.dll`, `combase_x.dll`, `ws2_32_x.dll`, `toolhelpx.dll`, `dbghelpx.dll`, `dxcompiler_xs.dll`/`dxc_xs.dll`, and `d3d11_x.dll`). Freestanding cross-compiled Wine/Proton PE32+ overrides in `dlls/pe_shims/` build **41** `kernel32`-only `.dll` shims covering every classified Xbox GDK, PlayFab, ML, DirectStorage, telemetry, and console OS library.
 - **Launcher & Prefix Isolation (`launcher/`):** Parses `MicrosoftGame.config` (case-insensitively on Linux), isolates writes via `fuse-overlayfs` or symlink overlays (`G:\`, `T:\`, `D:\`), transparently bridges Xodus-encrypted MSIXVC executables through RAM-only ephemeral overlays (`$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*`, cleaned up on exit), stages PE32+ shims into Proton/Wine `system32` and the game directory without clobbering bundled game DLLs by default (always updating `xgameruntime.dll`; opt into replacing bundled DLLs with `--override-bundled` or `KRAIT_OVERRIDE_BUNDLED=1`), inspects `.xvd`/`.msixvc` headers, audits unpacked directories (`krait-run audit`) including override readiness on bundled GDK DLLs, and generates drop-in **Steam** (`Proton-Krait`), **Heroic**, and **Lutris** runners with `--gamescope`, `--hdr`, and `--mangohud` presets.
 - **Static Inspection (`tools/krait-inspect/`):** Pure-Rust PE32/PE32+ analyzer, case-insensitive `MicrosoftGame.config` parser, recursive directory export auditor (`--audit`), JSON export diffing, and C++20 tracing stub generator.
 
@@ -144,13 +145,26 @@ git config core.hooksPath .githooks
 ./target/debug/krait-run unpack-pkg /path/to/package.xvc --out /path/to/unpacked
 ./target/debug/krait-run unpack-pkg /path/to/package.xvc --out /path/to/unpacked --cik /path/to/title.cik
 
-# Check, authenticate, stream-extract (recommended: decrypts in memory without writing .cik files), or revoke via Xodus
+# Check, authenticate, refresh XSTS token, stream-extract (recommended: decrypts in memory without writing .cik files), or revoke via Xodus
 ./target/debug/krait-run xodus-status
 ./target/debug/krait-run xodus-auth
+./target/debug/krait-run xodus-token --relying-party http://xboxlive.com
 ./target/debug/krait-run xodus-streaming <product-id> ~/.local/share/krait-games/<game-name>
 ./target/debug/krait-run xodus-logout --device
 ./target/debug/krait-run xodus-download <product-id>
 ./target/debug/krait-run xodus-extract /path/to/package.msixvc ~/.local/share/krait-games/<game-name>
+
+# Synchronize cloud saves (Xbox Live Connected Storage, local directory, or WebDAV)
+./target/debug/krait-run sync /path/to/unpacked-title --status --remote /path/to/cloud-dir
+./target/debug/krait-run sync /path/to/unpacked-title --pull --remote https://dav.example.org/saves
+./target/debug/krait-run sync /path/to/unpacked-title --push --remote xbox --conflict=newest
+./target/debug/krait-run /path/to/unpacked-title --runtime=proton --cloud-sync --cloud-remote /path/to/cloud-dir
+
+# Manage achievements and desktop unlock notifications
+./target/debug/krait-run achievements /path/to/unpacked-title --list
+./target/debug/krait-run achievements /path/to/unpacked-title --unlock ach_first --name "First Step" --gamerscore 25
+./target/debug/krait-run achievements /path/to/unpacked-title --progress ach_veteran 50
+./target/debug/krait-run achievements /path/to/unpacked-title --sync --remote /path/to/cloud-dir
 
 # Wrapper script: auto-uses axel with host CPU threads (auto-selects .msixvc with patched xodus-cli) into ~/.local/share/krait-games
 bash scripts/build_xodus.sh --cli-only
@@ -214,6 +228,19 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `KRAIT_PE_SHIMS_DIR` | *(optional)* | Directory containing freestanding PE32+ `.dll` overrides (defaults to `build/pe_dlls`) |
 | `KRAIT_OVERRIDE_BUNDLED` | `0` (default) / `1` | Overwrite game-bundled DLLs when staging PE32+ shims into the game overlay directory (same as `--override-bundled`) |
 | `KRAIT_XODUS_SERVICE_BIN` | *(optional)* | Explicit path to `xodus-service` used with `--start-xodus-service` |
+| `KRAIT_CLOUD_SYNC` | `0` (default) / `1` | Enable pre-launch pull and post-exit bidirectional cloud save sync (same as `--cloud-sync`) |
+| `KRAIT_CLOUD_REMOTE` | *(optional)* | Default cloud remote (`xbox`, local directory/`file://`, or WebDAV URL) |
+| `KRAIT_CLOUD_USER` | *(optional)* | Username for WebDAV Basic authentication |
+| `KRAIT_CLOUD_PASS` | *(optional)* | Password for WebDAV Basic authentication |
+| `KRAIT_CLOUD_TOKEN` | *(optional)* | Bearer token for WebDAV authentication |
+| `KRAIT_SCID` | *(optional)* | Explicit Xbox Live Service Configuration ID (overrides `MicrosoftGame.config` and TitleId derivation) |
+| `KRAIT_GAMERTAG` | *(optional)* | Override gamertag exposed by `xgameruntime`, `krait-xsapi`, and PE32+ shims |
+| `KRAIT_XUID` | *(optional)* | Override decimal XUID exposed by `xgameruntime`, `krait-xsapi`, and PE32+ shims |
+| `KRAIT_ACHIEVEMENTS_DIR` | *(optional)* | Override per-title achievement store directory |
+| `KRAIT_EVENT_SPOOL` | *(optional)* | Path to incremental `events.spool` file tailed by `krait-run` during gameplay |
+| `KRAIT_NOTIFICATIONS` | `1` (default) / `0` | Enable or disable desktop achievement unlock notifications (`--no-notifications` sets `0`) |
+| `KRAIT_XBL_TITLESTORAGE_URL` | `https://titlestorage.xboxlive.com` | Override Xbox Live Connected Storage / Title Storage endpoint |
+| `KRAIT_XBL_ACHIEVEMENTS_URL` | `https://achievements.xboxlive.com` | Override Xbox Live Achievements v2 endpoint |
 
 ## Repository Layout
 
@@ -221,7 +248,7 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | :--- | :--- |
 | `assets/` | Project emblem (`krait-icon.png`, `krait-icon.svg`) |
 | `include/` | Shared versioned C/C++ ABI headers (`krait_unix_abi.h`, `krait_pe_abi.h`) |
-| `crates/` | Pure-Rust compatibility crates: `krait-abi`, `krait-xmem`, `krait-telemetry`, `krait-kernelx`, `krait-xgameruntime`, `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi`, `krait-xal`, `krait-playfab`, `krait-gamingservices`, `krait-directml`, `krait-console-os`, `krait-xg`, and `krait-d3d12` |
+| `crates/` | Pure-Rust compatibility crates: `krait-abi`, `krait-xmem`, `krait-telemetry`, `krait-kernelx`, `krait-xgameruntime`, `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi`, `krait-xal`, `krait-playfab`, `krait-gamingservices`, `krait-directml`, `krait-console-os`, `krait-cloud`, `krait-xg`, and `krait-d3d12` |
 | `tools/krait-inspect/` | Pure-Rust PE32/PE32+ analyzer, manifest parser, export diffing, and stub generator |
 | `launcher/` | `krait-run` CLI, overlay prefix manager, `MSIXVC` inspector, and Steam/Heroic/Lutris installers |
 | `runtime/pe_loader/` | Native PE32+ host loader (`krait-host`) and chained `SIGSEGV`/`SIGBUS` crash handler |
@@ -229,7 +256,7 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `shaders/rdna2-spirv/` | Container parser, GFX10.3 ISA decoder/assembler, SSA IR, direct SPIR-V 1.6 emitter, HLSL lifter, disk cache, and `krait-shader-bake` |
 | `wine-patches/` | Upstreamable `LGPL-2.1-or-later` Wine/Proton loader and API-set patches |
 | `vkd3d-patches/` | Upstreamable `LGPL-2.1-or-later` `vkd3d-proton` header (`vkd3d_proton_xs.h`) and patches |
-| `xodus-patches/` | `GPL-3.0-only` patches applied when building `third_party/xodus` via `scripts/build_xodus.sh` |
+| `xodus-patches/` | `GPL-3.0-only` patches applied when building `third_party/xodus` via `scripts/build_xodus.sh` (non-interactive downloads and `xsts` token subcommand) |
 | `third_party/xodus/` | Optional `GPL-3.0` git submodule (`xodus-gaming/xodus`, initialize with `git submodule update --init --recursive`) |
 | `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`pe_subsystem`, `pe_loader_unit`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`) |
 | `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, `build_xodus.sh`, `download_game.sh`, `check_format.sh`, and `check_hygiene.sh` |

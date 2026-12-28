@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use crate::config::default_data_dir;
+use crate::msixvc::{resolve_online_session, XodusSession};
+use krait_cloud::achievements::{
+    sync_achievements_with_backend, AchievementRecord, AchievementState, AchievementStore,
+    XboxAchievementsClient,
+};
+use krait_cloud::notify::{
+    notify_achievement_unlocked, notify_achievements_summary, NotificationConfig,
+};
+use krait_cloud::spool::{SpoolEvent, SpoolReader};
+use krait_cloud::sync::{
+    compute_sync_status, sync_saves, CloudSaveBackend, ConflictPolicy, LocalDirBackend, RemoteSpec,
+    SyncDirection, WebDavBackend, XboxConnectedStorageBackend,
+};
+use krait_cloud::{derive_scid, XboxAuthContext};
+use krait_inspect::manifest::{find_game_config, parse_microsoft_game_config};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct TitleSyncContext {
+    pub title_id: String,
+    pub scid: String,
+    pub display_name: String,
+    pub save_dir: PathBuf,
+    pub achievements_dir: PathBuf,
+    pub event_spool: PathBuf,
+}
+
+impl TitleSyncContext {
+    pub fn from_target(
+        target: &str,
+        data_dir: &Path,
+        scid_override: Option<&str>,
+    ) -> Result<Self, String> {
+        let p = Path::new(target);
+        let (title_id, manifest_scid, display_name) = if p.is_dir() {
+            if let Some(cfg_path) = find_game_config(p) {
+                let xml = fs::read_to_string(&cfg_path)
+                    .map_err(|e| format!("failed to read {}: {e}", cfg_path.display()))?;
+                let manifest = parse_microsoft_game_config(&xml);
+                let tid = manifest.title_id.unwrap_or_else(|| "00000000".to_owned());
+                let name = manifest.display_name.unwrap_or_else(|| tid.clone());
+                (tid, manifest.scid, name)
+            } else {
+                let fallback = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("00000000")
+                    .to_owned();
+                (fallback.clone(), None, fallback)
+            }
+        } else if p.is_file() {
+            let parent = p.parent().unwrap_or_else(|| Path::new("."));
+            if let Some(cfg_path) = find_game_config(parent) {
+                let xml = fs::read_to_string(&cfg_path).unwrap_or_default();
+                let manifest = parse_microsoft_game_config(&xml);
+                let tid = manifest.title_id.unwrap_or_else(|| "00000000".to_owned());
+                let name = manifest.display_name.unwrap_or_else(|| tid.clone());
+                (tid, manifest.scid, name)
+            } else {
+                ("00000000".to_owned(), None, "00000000".to_owned())
+            }
+        } else {
+            let tid = target.trim().to_owned();
+            if tid.is_empty() {
+                return Err("target game directory or TitleId must not be empty".to_owned());
+            }
+            (tid.clone(), None, tid)
+        };
+
+        let explicit_scid = scid_override
+            .map(str::to_owned)
+            .or_else(|| env::var("KRAIT_SCID").ok())
+            .filter(|s| !s.trim().is_empty())
+            .or(manifest_scid);
+        let scid = derive_scid(&title_id, explicit_scid.as_deref());
+        let save_dir = data_dir.join("saves").join(&title_id);
+        let achievements_dir = data_dir.join("achievements").join(&title_id);
+        let event_spool = achievements_dir.join("events.spool");
+
+        Ok(Self {
+            title_id,
+            scid,
+            display_name,
+            save_dir,
+            achievements_dir,
+            event_spool,
+        })
+    }
+}
+
+pub fn auth_from_session(session: &XodusSession, title_id: &str, scid: &str) -> XboxAuthContext {
+    XboxAuthContext {
+        xuid: session.xuid.to_string(),
+        gamertag: session.gamertag.clone(),
+        authorization: session.token.clone(),
+        scid: scid.to_owned(),
+        title_id: title_id.to_owned(),
+        not_after_epoch: session.not_after_epoch,
+    }
+}
+
+pub fn build_backend(
+    remote_spec: &str,
+    auth: Option<&XboxAuthContext>,
+) -> Result<Box<dyn CloudSaveBackend>, String> {
+    let spec = RemoteSpec::parse(remote_spec)?;
+    match spec {
+        RemoteSpec::XboxLive => {
+            let ctx = auth.cloned().ok_or(
+                "Xbox Live cloud sync requires an active session (run `krait-run xodus-auth` and `krait-run xodus-token`)",
+            )?;
+            Ok(Box::new(XboxConnectedStorageBackend::new(ctx, None)))
+        }
+        RemoteSpec::LocalDir(path) => Ok(Box::new(LocalDirBackend::new(path))),
+        RemoteSpec::WebDav {
+            url,
+            username,
+            password,
+            bearer_token,
+        } => {
+            let user = username.or_else(|| env::var("KRAIT_CLOUD_USER").ok());
+            let pass = password.or_else(|| env::var("KRAIT_CLOUD_PASS").ok());
+            let tok = bearer_token.or_else(|| env::var("KRAIT_CLOUD_TOKEN").ok());
+            Ok(Box::new(WebDavBackend::new(url, user, pass, tok)))
+        }
+    }
+}
+
+fn resolve_remote_spec(
+    explicit: Option<&str>,
+    online_auth: Option<&XboxAuthContext>,
+) -> Result<String, String> {
+    if let Some(raw) = explicit.filter(|s| !s.trim().is_empty()) {
+        return Ok(raw.to_owned());
+    }
+    if let Ok(env_val) = env::var("KRAIT_CLOUD_REMOTE") {
+        if !env_val.trim().is_empty() {
+            return Ok(env_val);
+        }
+    }
+    if online_auth.is_some() {
+        return Ok("xbox".to_owned());
+    }
+    Err(
+        "no cloud remote configured; pass --remote <dir-or-url> (or set KRAIT_CLOUD_REMOTE), or run `krait-run xodus-auth` and `krait-run xodus-token` for Xbox Live sync"
+            .to_owned(),
+    )
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SessionMonitorStats {
+    pub achievement_updates: usize,
+    pub unlocked_count: usize,
+    pub game_events: usize,
+    pub dirty_save_events: usize,
+    pub ui_requests: usize,
+}
+
+pub struct SessionMonitor {
+    stop_flag: Arc<AtomicBool>,
+    handle: Option<JoinHandle<SessionMonitorStats>>,
+}
+
+fn process_spool_events(
+    events: Vec<SpoolEvent>,
+    ctx: &TitleSyncContext,
+    notify_cfg: &NotificationConfig,
+    auth: Option<&XboxAuthContext>,
+    stats: &mut SessionMonitorStats,
+) {
+    if events.is_empty() {
+        return;
+    }
+    let Ok(mut store) = AchievementStore::load_or_create(
+        &ctx.achievements_dir,
+        &ctx.title_id,
+        &ctx.scid,
+        &ctx.display_name,
+    ) else {
+        return;
+    };
+    let mut store_dirty = false;
+
+    for event in events {
+        match event {
+            SpoolEvent::AchievementUpdate { id, percent } => {
+                stats.achievement_updates += 1;
+                let outcome = store.update_progress(&id, percent);
+                if outcome.progress_changed {
+                    store_dirty = true;
+                    if let Some(a) = auth {
+                        let client = XboxAchievementsClient::new(a.clone(), None);
+                        if client
+                            .push_achievement_progress(
+                                &ctx.title_id,
+                                &ctx.scid,
+                                &id,
+                                outcome.record.progress_percent,
+                            )
+                            .is_ok()
+                        {
+                            if let Some(entry) = store.data.achievements.get_mut(&id) {
+                                entry.pending_cloud_sync = false;
+                                entry.synced_at_epoch = Some(krait_cloud::unix_now_secs());
+                            }
+                        }
+                    }
+                }
+                if outcome.newly_unlocked {
+                    stats.unlocked_count += 1;
+                    let _ =
+                        notify_achievement_unlocked(notify_cfg, &ctx.display_name, &outcome.record);
+                }
+            }
+            SpoolEvent::AchievementShowUi => {
+                stats.ui_requests += 1;
+                let summary = store.summary();
+                let _ = notify_achievements_summary(notify_cfg, &ctx.display_name, &summary);
+            }
+            SpoolEvent::GameEvent { name, increment } => {
+                stats.game_events += 1;
+                let outcomes = store.record_game_event(&name, increment);
+                if !outcomes.is_empty() {
+                    store_dirty = true;
+                }
+                for outcome in outcomes {
+                    if outcome.newly_unlocked {
+                        stats.unlocked_count += 1;
+                        let _ = notify_achievement_unlocked(
+                            notify_cfg,
+                            &ctx.display_name,
+                            &outcome.record,
+                        );
+                    }
+                }
+            }
+            SpoolEvent::SaveDirty { .. } => {
+                stats.dirty_save_events += 1;
+            }
+        }
+    }
+
+    if store_dirty {
+        let _ = store.save();
+    }
+}
+
+impl SessionMonitor {
+    pub fn start(
+        ctx: TitleSyncContext,
+        notify_cfg: NotificationConfig,
+        auth: Option<XboxAuthContext>,
+    ) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop_flag);
+        let handle = thread::spawn(move || {
+            let mut reader = SpoolReader::new(ctx.event_spool.clone());
+            let mut stats = SessionMonitorStats::default();
+            while !stop_worker.load(Ordering::Acquire) {
+                let events = reader.poll();
+                process_spool_events(events, &ctx, &notify_cfg, auth.as_ref(), &mut stats);
+                thread::sleep(Duration::from_millis(250));
+            }
+            let tail = reader.poll();
+            process_spool_events(tail, &ctx, &notify_cfg, auth.as_ref(), &mut stats);
+            stats
+        });
+        Self {
+            stop_flag,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn stop_and_join(mut self) -> SessionMonitorStats {
+        self.stop_flag.store(true, Ordering::Release);
+        self.handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+pub fn handle_sync_command(args: &[String]) -> Result<i32, String> {
+    let mut target: Option<String> = None;
+    let mut direction = SyncDirection::Bidirectional;
+    let mut status_only = false;
+    let mut remote: Option<String> = None;
+    let mut scid: Option<String> = None;
+    let mut policy = ConflictPolicy::Newest;
+    let mut data_dir = default_data_dir();
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--pull" {
+            direction = SyncDirection::PullOnly;
+        } else if a == "--push" {
+            direction = SyncDirection::PushOnly;
+        } else if a == "--status" {
+            status_only = true;
+        } else if a == "--json" {
+            json_out = true;
+        } else if a == "--remote" {
+            i += 1;
+            remote = Some(args.get(i).ok_or("--remote requires a value")?.clone());
+        } else if let Some(v) = a.strip_prefix("--remote=") {
+            remote = Some(v.to_owned());
+        } else if a == "--scid" {
+            i += 1;
+            scid = Some(args.get(i).ok_or("--scid requires a value")?.clone());
+        } else if let Some(v) = a.strip_prefix("--scid=") {
+            scid = Some(v.to_owned());
+        } else if let Some(v) = a.strip_prefix("--conflict=") {
+            policy = ConflictPolicy::parse(v).ok_or_else(|| {
+                format!("invalid conflict policy '{v}' (expected newest, local, remote, or both)")
+            })?;
+        } else if a == "--conflict" {
+            i += 1;
+            let v = args.get(i).ok_or("--conflict requires a value")?;
+            policy = ConflictPolicy::parse(v).ok_or_else(|| {
+                format!("invalid conflict policy '{v}' (expected newest, local, remote, or both)")
+            })?;
+        } else if a == "--data-dir" {
+            i += 1;
+            data_dir = PathBuf::from(args.get(i).ok_or("--data-dir requires a path")?);
+        } else if let Some(v) = a.strip_prefix("--data-dir=") {
+            data_dir = PathBuf::from(v);
+        } else if a.starts_with('-') {
+            return Err(format!("unknown flag for sync: {a}"));
+        } else if target.is_none() {
+            target = Some(a.to_owned());
+        } else {
+            return Err(format!("unexpected extra argument for sync: {a}"));
+        }
+        i += 1;
+    }
+
+    let tgt = target.ok_or("sync requires a game directory or TitleId")?;
+    let ctx = TitleSyncContext::from_target(&tgt, &data_dir, scid.as_deref())?;
+    let session = resolve_online_session(&data_dir);
+    let auth = session
+        .as_ref()
+        .map(|s| auth_from_session(s, &ctx.title_id, &ctx.scid));
+    let remote_spec = resolve_remote_spec(remote.as_deref(), auth.as_ref())?;
+    let backend = build_backend(&remote_spec, auth.as_ref())?;
+
+    if status_only {
+        let status =
+            compute_sync_status(&ctx.save_dir, &ctx.title_id, &ctx.scid, backend.as_ref())?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("Title:        {} ({})", ctx.display_name, ctx.title_id);
+            println!("Remote:       {}", status.remote_id);
+            println!("To upload:    {}", status.to_upload.len());
+            println!("To download:  {}", status.to_download.len());
+            println!("Delete local: {}", status.to_delete_local.len());
+            println!("Delete remote:{}", status.to_delete_remote.len());
+            println!("Conflicts:    {}", status.conflicts.len());
+            println!("Unchanged:    {}", status.unchanged);
+        }
+        return Ok(0);
+    }
+
+    let report = sync_saves(
+        &ctx.save_dir,
+        &ctx.title_id,
+        &ctx.scid,
+        backend.as_ref(),
+        direction,
+        policy,
+    )?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Title:        {} ({})", ctx.display_name, ctx.title_id);
+        println!("Remote:       {}", report.remote_id);
+        println!("Uploaded:     {}", report.uploaded.len());
+        println!("Downloaded:   {}", report.downloaded.len());
+        println!("Deleted loc:  {}", report.deleted_local.len());
+        println!("Deleted rem:  {}", report.deleted_remote.len());
+        println!("Conflicts:    {}", report.conflicts.len());
+        println!("Unchanged:    {}", report.unchanged);
+    }
+    Ok(0)
+}
+
+#[allow(clippy::cognitive_complexity)]
+pub fn handle_achievements_command(args: &[String]) -> Result<i32, String> {
+    let mut target: Option<String> = None;
+    let mut list_mode = false;
+    let mut unlocked_only = false;
+    let mut do_sync = false;
+    let mut remote: Option<String> = None;
+    let mut unlock_id: Option<String> = None;
+    let mut progress_op: Option<(String, u32)> = None;
+    let mut meta_name: Option<String> = None;
+    let mut meta_desc: Option<String> = None;
+    let mut meta_gs: Option<u32> = None;
+    let mut do_reset = false;
+    let mut scid: Option<String> = None;
+    let mut data_dir = default_data_dir();
+    let mut json_out = false;
+    let mut no_notifications = env::var("KRAIT_NOTIFICATIONS")
+        .ok()
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"));
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--list" {
+            list_mode = true;
+        } else if a == "--unlocked" {
+            list_mode = true;
+            unlocked_only = true;
+        } else if a == "--sync" {
+            do_sync = true;
+        } else if a == "--reset" {
+            do_reset = true;
+        } else if a == "--json" {
+            json_out = true;
+        } else if a == "--no-notifications" {
+            no_notifications = true;
+        } else if a == "--remote" {
+            i += 1;
+            remote = Some(args.get(i).ok_or("--remote requires a value")?.clone());
+        } else if let Some(v) = a.strip_prefix("--remote=") {
+            remote = Some(v.to_owned());
+        } else if a == "--unlock" {
+            i += 1;
+            unlock_id = Some(args.get(i).ok_or("--unlock requires an id")?.clone());
+        } else if a == "--progress" {
+            i += 1;
+            let id = args
+                .get(i)
+                .ok_or("--progress requires <id> <percent>")?
+                .clone();
+            i += 1;
+            let pct_raw = args.get(i).ok_or("--progress requires <id> <percent>")?;
+            let pct = pct_raw
+                .parse::<u32>()
+                .map_err(|_| format!("invalid progress percentage: {pct_raw}"))?;
+            progress_op = Some((id, pct));
+        } else if a == "--name" {
+            i += 1;
+            meta_name = Some(args.get(i).ok_or("--name requires a value")?.clone());
+        } else if a == "--description" {
+            i += 1;
+            meta_desc = Some(args.get(i).ok_or("--description requires a value")?.clone());
+        } else if a == "--gamerscore" {
+            i += 1;
+            let raw = args.get(i).ok_or("--gamerscore requires a number")?;
+            meta_gs = Some(
+                raw.parse::<u32>()
+                    .map_err(|_| format!("invalid gamerscore: {raw}"))?,
+            );
+        } else if a == "--scid" {
+            i += 1;
+            scid = Some(args.get(i).ok_or("--scid requires a value")?.clone());
+        } else if let Some(v) = a.strip_prefix("--scid=") {
+            scid = Some(v.to_owned());
+        } else if a == "--data-dir" {
+            i += 1;
+            data_dir = PathBuf::from(args.get(i).ok_or("--data-dir requires a path")?);
+        } else if let Some(v) = a.strip_prefix("--data-dir=") {
+            data_dir = PathBuf::from(v);
+        } else if a.starts_with('-') {
+            return Err(format!("unknown flag for achievements: {a}"));
+        } else if target.is_none() {
+            target = Some(a.to_owned());
+        } else {
+            return Err(format!("unexpected extra argument for achievements: {a}"));
+        }
+        i += 1;
+    }
+
+    let tgt = target.ok_or("achievements requires a game directory or TitleId")?;
+    let ctx = TitleSyncContext::from_target(&tgt, &data_dir, scid.as_deref())?;
+    let notify_cfg = if no_notifications {
+        NotificationConfig::disabled()
+    } else {
+        NotificationConfig::from_env()
+    };
+    let mut store = AchievementStore::load_or_create(
+        &ctx.achievements_dir,
+        &ctx.title_id,
+        &ctx.scid,
+        &ctx.display_name,
+    )?;
+
+    if do_reset {
+        store.reset()?;
+        if json_out {
+            println!("{{\"reset\":true}}");
+        } else {
+            println!(
+                "Reset achievements for {} ({})",
+                ctx.display_name, ctx.title_id
+            );
+        }
+        return Ok(0);
+    }
+
+    let update_target = unlock_id.map(|id| (id, 100u32)).or(progress_op);
+    if let Some((id, pct)) = update_target {
+        if meta_name.is_some() || meta_desc.is_some() || meta_gs.is_some() {
+            store.upsert_metadata(AchievementRecord {
+                id: id.clone(),
+                title_id: ctx.title_id.clone(),
+                scid: ctx.scid.clone(),
+                name: meta_name.unwrap_or_default(),
+                description: meta_desc.unwrap_or_default(),
+                gamerscore: meta_gs.unwrap_or(0),
+                ..Default::default()
+            });
+        }
+        let outcome = store.update_progress(&id, pct);
+        store.save()?;
+        if outcome.newly_unlocked {
+            let _ = notify_achievement_unlocked(&notify_cfg, &ctx.display_name, &outcome.record);
+        }
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&outcome.record).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Achievement {} -> {}% ({:?})",
+                outcome.record.id, outcome.record.progress_percent, outcome.record.state
+            );
+        }
+    }
+
+    if do_sync {
+        let session = resolve_online_session(&data_dir);
+        let auth = session
+            .as_ref()
+            .map(|s| auth_from_session(s, &ctx.title_id, &ctx.scid));
+        let remote_spec = resolve_remote_spec(remote.as_deref(), auth.as_ref())?;
+        let report = if matches!(RemoteSpec::parse(&remote_spec)?, RemoteSpec::XboxLive) {
+            let a = auth.ok_or(
+                "Xbox Live achievement sync requires an active session (run `krait-run xodus-auth` and `krait-run xodus-token`)",
+            )?;
+            let client = XboxAchievementsClient::new(a, None);
+            client.sync_store(&mut store)?
+        } else {
+            let backend = build_backend(&remote_spec, auth.as_ref())?;
+            sync_achievements_with_backend(&mut store, backend.as_ref(), &ctx.title_id, &ctx.scid)?
+        };
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Synced achievements: pulled={} pushed={} unlocked={} errors={}",
+                report.pulled_count,
+                report.pushed_count,
+                report.newly_unlocked.len(),
+                report.errors.len()
+            );
+        }
+        return Ok(0);
+    }
+
+    if list_mode || !store.data.achievements.is_empty() {
+        let items: Vec<&AchievementRecord> = store.list(unlocked_only);
+        let summary = store.summary();
+        if json_out {
+            let payload = serde_json::json!({
+                "title_id": ctx.title_id,
+                "scid": ctx.scid,
+                "summary": summary,
+                "achievements": items,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{} ({}) — {}/{} unlocked, {}/{} G ({} pending sync)",
+                ctx.display_name,
+                ctx.title_id,
+                summary.unlocked_count,
+                summary.total_count,
+                summary.earned_gamerscore,
+                summary.total_gamerscore,
+                summary.pending_sync_count
+            );
+            for rec in items {
+                let mark = match rec.state {
+                    AchievementState::Achieved => "[x]",
+                    AchievementState::InProgress => "[~]",
+                    AchievementState::NotStarted => "[ ]",
+                };
+                let label = if rec.name.is_empty() {
+                    rec.id.as_str()
+                } else {
+                    rec.name.as_str()
+                };
+                println!(
+                    "  {mark} {} ({}% / {} G) - {label}",
+                    rec.id, rec.progress_percent, rec.gamerscore
+                );
+            }
+        }
+    } else if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "title_id": ctx.title_id,
+                "scid": ctx.scid,
+                "summary": store.summary(),
+                "achievements": [],
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "No achievements recorded yet for {} ({})",
+            ctx.display_name, ctx.title_id
+        );
+    }
+
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krait_cloud::spool::append_spool_event;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("krait_launcher_cloud_{tag}_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_context_from_manifest_and_raw_title_id() {
+        let root = temp_root("ctx");
+        let game = root.join("game");
+        let data = root.join("data");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(
+            game.join("MicrosoftGame.config"),
+            r#"<Game><TitleId>12345678</TitleId><ShellVisuals DefaultDisplayName="SampleTitle"/><ServiceConfigId>scid-from-cfg</ServiceConfigId></Game>"#,
+        )
+        .unwrap();
+
+        let ctx = TitleSyncContext::from_target(&game.to_string_lossy(), &data, None).unwrap();
+        assert_eq!(ctx.title_id, "12345678");
+        assert_eq!(ctx.scid, "scid-from-cfg");
+        assert_eq!(ctx.display_name, "SampleTitle");
+
+        let raw = TitleSyncContext::from_target("11223344", &data, Some("override-scid")).unwrap();
+        assert_eq!(raw.title_id, "11223344");
+        assert_eq!(raw.scid, "override-scid");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_and_achievements_cli_local_roundtrip() {
+        let root = temp_root("cli");
+        let data_a = root.join("data_a");
+        let data_b = root.join("data_b");
+        let remote = root.join("remote");
+        let save_a = data_a.join("saves/12345678");
+        fs::create_dir_all(&save_a).unwrap();
+        fs::write(save_a.join("slot.bin"), b"hello-cloud").unwrap();
+
+        let push_args: Vec<String> = [
+            "12345678",
+            "--push",
+            "--remote",
+            &remote.to_string_lossy(),
+            "--data-dir",
+            &data_a.to_string_lossy(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(handle_sync_command(&push_args).unwrap(), 0);
+
+        let pull_args: Vec<String> = [
+            "12345678",
+            "--pull",
+            "--remote",
+            &remote.to_string_lossy(),
+            "--data-dir",
+            &data_b.to_string_lossy(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(handle_sync_command(&pull_args).unwrap(), 0);
+        assert_eq!(
+            fs::read(data_b.join("saves/12345678/slot.bin")).unwrap(),
+            b"hello-cloud"
+        );
+
+        let ach_args: Vec<String> = [
+            "12345678",
+            "--unlock",
+            "ach_1",
+            "--name",
+            "First",
+            "--gamerscore",
+            "50",
+            "--sync",
+            "--remote",
+            &remote.to_string_lossy(),
+            "--data-dir",
+            &data_a.to_string_lossy(),
+            "--no-notifications",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(handle_achievements_command(&ach_args).unwrap(), 0);
+
+        let ach_sync_b: Vec<String> = [
+            "12345678",
+            "--sync",
+            "--remote",
+            &remote.to_string_lossy(),
+            "--data-dir",
+            &data_b.to_string_lossy(),
+            "--no-notifications",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(handle_achievements_command(&ach_sync_b).unwrap(), 0);
+        let store_b = AchievementStore::load_or_create(
+            &data_b.join("achievements/12345678"),
+            "12345678",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(store_b.summary().earned_gamerscore, 50);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_monitor_consumes_spool_events() {
+        let root = temp_root("mon");
+        let data = root.join("data");
+        let ctx = TitleSyncContext::from_target("12345678", &data, None).unwrap();
+        let mon = SessionMonitor::start(ctx.clone(), NotificationConfig::disabled(), None);
+        append_spool_event(
+            &ctx.event_spool,
+            &SpoolEvent::AchievementUpdate {
+                id: "ach_spool".to_owned(),
+                percent: 100,
+            },
+        )
+        .unwrap();
+        append_spool_event(
+            &ctx.event_spool,
+            &SpoolEvent::SaveDirty {
+                container: "slot1".to_owned(),
+            },
+        )
+        .unwrap();
+        append_spool_event(&ctx.event_spool, &SpoolEvent::AchievementShowUi).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        let stats = mon.stop_and_join();
+        assert_eq!(stats.achievement_updates, 1);
+        assert_eq!(stats.unlocked_count, 1);
+        assert_eq!(stats.dirty_save_events, 1);
+        assert_eq!(stats.ui_requests, 1);
+
+        let store =
+            AchievementStore::load_or_create(&ctx.achievements_dir, "12345678", &ctx.scid, "")
+                .unwrap();
+        assert_eq!(store.summary().unlocked_count, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
