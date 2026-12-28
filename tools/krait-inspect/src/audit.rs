@@ -1342,6 +1342,29 @@ pub const XAUDIO2_EXPORTS: &[&str] = &[
     "X3DAudioCalculate",
 ];
 
+pub const WINML_EXPORTS: &[&str] = &[
+    "MLCreateOperatorRegistry",
+    "WinMLCreateRuntime",
+    "WinMlGetActivationFactory",
+    "LearningModelCreateFromFilePath",
+    "LearningModelCreateFromBuffer",
+    "LearningModelClose",
+    "LearningModelDeviceCreate",
+    "LearningModelDeviceClose",
+    "LearningModelSessionCreate",
+    "LearningModelSessionClose",
+    "LearningModelBindingCreate",
+    "LearningModelBindingBind",
+    "LearningModelBindingClear",
+    "LearningModelBindingClose",
+    "LearningModelSessionEvaluate",
+    "LearningModelEvaluationResultGetOutput",
+    "LearningModelEvaluationResultClose",
+    "TensorFloatCreate",
+    "TensorFloatGetData",
+    "TensorFloatClose",
+];
+
 pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str>> {
     let entries: &[(&'static str, &[&'static str])] = &[
         (
@@ -2709,6 +2732,26 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "XboxGameBarDestroyWidget",
             ],
         ),
+        (
+            "directml.dll",
+            &[
+                "DMLCreateDevice",
+                "DMLCreateDevice1",
+                "DMLCreateDeviceAndDirectMLOperator",
+                "DMLCreateDeviceX",
+            ],
+        ),
+        (
+            "dml_xs.dll",
+            &[
+                "DMLCreateDevice",
+                "DMLCreateDevice1",
+                "DMLCreateDeviceAndDirectMLOperator",
+                "DMLCreateDeviceX",
+            ],
+        ),
+        ("windows.ai.machinelearning.dll", WINML_EXPORTS),
+        ("microsoft.ai.machinelearning.dll", WINML_EXPORTS),
     ];
 
     let mut map = HashMap::new();

@@ -1,0 +1,7 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY DirectML.dll
+EXPORTS
+    DMLCreateDevice
+    DMLCreateDevice1
+    DMLCreateDeviceAndDirectMLOperator
+    DMLCreateDeviceX

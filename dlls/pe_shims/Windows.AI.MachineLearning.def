@@ -1,0 +1,23 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY Windows.AI.MachineLearning.dll
+EXPORTS
+    MLCreateOperatorRegistry
+    WinMLCreateRuntime
+    WinMlGetActivationFactory
+    LearningModelCreateFromFilePath
+    LearningModelCreateFromBuffer
+    LearningModelClose
+    LearningModelDeviceCreate
+    LearningModelDeviceClose
+    LearningModelSessionCreate
+    LearningModelSessionClose
+    LearningModelBindingCreate
+    LearningModelBindingBind
+    LearningModelBindingClear
+    LearningModelBindingClose
+    LearningModelSessionEvaluate
+    LearningModelEvaluationResultGetOutput
+    LearningModelEvaluationResultClose
+    TensorFloatCreate
+    TensorFloatGetData
+    TensorFloatClose

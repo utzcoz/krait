@@ -21,7 +21,11 @@ for spec in \
     "Windows.Gaming.XboxLive.Storage.dll:DllGetActivationFactory:XblStorageCreateProvider:XblStorageWriteBlob:XblStorageReadBlob" \
     "XboxLiveInProc.dll:XblInProcInitialize:XblInProcGetDefaultUser:XblInProcGetGamertag:XblInProcUnlockAchievement" \
     "EraAdapter.dll:EraAdapterInitialize:EraAdapterGetDeviceType:EraAdapterQueryLicense:EraAdapterGetMemoryBudget" \
-    "Microsoft.Gaming.XboxGameBar.dll:DllGetActivationFactory:XboxGameBarIsEnabled:XboxGameBarCreateWidget"; do
+    "Microsoft.Gaming.XboxGameBar.dll:DllGetActivationFactory:XboxGameBarIsEnabled:XboxGameBarCreateWidget" \
+    "DirectML.dll:DMLCreateDevice:DMLCreateDevice1:DMLCreateDeviceAndDirectMLOperator:DMLCreateDeviceX" \
+    "dml_xs.dll:DMLCreateDevice:DMLCreateDevice1:DMLCreateDeviceAndDirectMLOperator:DMLCreateDeviceX" \
+    "Windows.AI.MachineLearning.dll:MLCreateOperatorRegistry:WinMLCreateRuntime:LearningModelSessionEvaluate:TensorFloatCreate" \
+    "Microsoft.AI.MachineLearning.dll:MLCreateOperatorRegistry:WinMLCreateRuntime:LearningModelSessionEvaluate:TensorFloatCreate"; do
     IFS=':' read -r dll_name syms <<< "$spec"
     dll_path="${PE_DIR}/${dll_name}"
     if [[ ! -f "$dll_path" ]]; then

@@ -113,6 +113,22 @@ krait_add_pe_shim(Microsoft.Gaming.XboxGameBar
     "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Gaming.XboxGameBar.def"
     "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
 )
+krait_add_pe_shim(DirectML
+    "${CMAKE_CURRENT_SOURCE_DIR}/DirectML.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/directml_pe.c"
+)
+krait_add_pe_shim(dml_xs
+    "${CMAKE_CURRENT_SOURCE_DIR}/dml_xs.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/directml_pe.c"
+)
+krait_add_pe_shim(Windows.AI.MachineLearning
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.AI.MachineLearning.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/directml_pe.c"
+)
+krait_add_pe_shim(Microsoft.AI.MachineLearning
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.AI.MachineLearning.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/directml_pe.c"
+)
 
 add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/xgameruntime.dll"
@@ -131,6 +147,10 @@ add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/XboxLiveInProc.dll"
     "${PE_OUT_DIR}/EraAdapter.dll"
     "${PE_OUT_DIR}/Microsoft.Gaming.XboxGameBar.dll"
+    "${PE_OUT_DIR}/DirectML.dll"
+    "${PE_OUT_DIR}/dml_xs.dll"
+    "${PE_OUT_DIR}/Windows.AI.MachineLearning.dll"
+    "${PE_OUT_DIR}/Microsoft.AI.MachineLearning.dll"
 )
 
 add_test(
