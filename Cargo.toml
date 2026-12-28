@@ -15,6 +15,7 @@ members = [
     "crates/krait-gamingservices",
     "crates/krait-directml",
     "crates/krait-console-os",
+    "crates/krait-cloud",
     "crates/krait-xg",
     "crates/krait-d3d12",
     "tools/krait-inspect",

@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+pub mod achievements;
+pub mod http;
+pub mod notify;
+pub mod spool;
+pub mod sync;
+pub mod xbox_auth;
+
+pub use achievements::{
+    sync_achievements_with_backend, AchievementRecord, AchievementRule, AchievementState,
+    AchievementStore, AchievementStoreData, AchievementSummary, AchievementSyncReport,
+    UnlockOutcome, XboxAchievementsClient,
+};
+pub use http::{base64_encode, percent_encode_segment, send, HttpRequest, HttpResponse};
+pub use notify::{notify_achievement_unlocked, notify_achievements_summary, NotificationConfig};
+pub use spool::{append_spool_event, format_spool_line, parse_spool_line, SpoolEvent, SpoolReader};
+pub use sync::{
+    compute_sync_status, scan_local_saves, sync_saves, BlobMeta, CloudSaveBackend, ConflictPolicy,
+    LocalDirBackend, RemoteSpec, SaveManifest, SyncConflict, SyncDirection, SyncReport, SyncState,
+    SyncStatus, WebDavBackend, XboxConnectedStorageBackend, XboxTitleStorageClient,
+};
+pub use xbox_auth::XboxAuthContext;
+
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io;
+use std::path::{Component, Path};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn is_safe_rel_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains('\0')
+        || rel.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let normalized = rel.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.ends_with('/') {
+        return false;
+    }
+    let path = Path::new(&normalized);
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.is_empty() || s == "." || s == ".." {
+                    return false;
+                }
+                saw_normal = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_normal
+}
+
+pub fn normalize_rel_path(rel: &str) -> Option<String> {
+    let norm = rel.replace('\\', "/");
+    let trimmed = norm.trim_matches('/');
+    if is_safe_rel_path(trimmed) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!("{fname}.krait_tmp.{}.{stamp}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn title_id_to_u32(title_id: &str) -> Option<u32> {
+    let trimmed = title_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    u32::from_str_radix(trimmed, 16)
+        .ok()
+        .or_else(|| trimmed.parse::<u32>().ok())
+}
+
+pub fn derive_scid(title_id: &str, explicit: Option<&str>) -> String {
+    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return s.to_owned();
+    }
+    let tid = title_id_to_u32(title_id).unwrap_or(0);
+    format!("00000000-0000-0000-0000-0000{tid:08x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_relative_paths() {
+        assert!(is_safe_rel_path("slot1/save.dat"));
+        assert!(is_safe_rel_path("profile.json"));
+        assert!(!is_safe_rel_path(""));
+        assert!(!is_safe_rel_path("/etc/passwd"));
+        assert!(!is_safe_rel_path("../escape"));
+        assert!(!is_safe_rel_path("slot1/../escape"));
+        assert!(!is_safe_rel_path("bad\0name"));
+        assert!(!is_safe_rel_path("trailing/"));
+    }
+
+    #[test]
+    fn parses_title_id_and_derives_scid() {
+        assert_eq!(title_id_to_u32("12345678"), Some(0x77BB_5AFB));
+        assert_eq!(title_id_to_u32("0x77bb5afb"), Some(0x77BB_5AFB));
+        assert_eq!(
+            derive_scid("12345678", None),
+            "00000000-0000-0000-0000-000077bb5afb"
+        );
+        assert_eq!(
+            derive_scid("12345678", Some("12345678-1234-1234-1234-1234567890ab")),
+            "12345678-1234-1234-1234-1234567890ab"
+        );
+    }
+}

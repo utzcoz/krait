@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+const MAX_REDIRECTS: usize = 5;
+
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub timeout_ms: u64,
+}
+
+impl HttpRequest {
+    pub fn new(method: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            method: method.into(),
+            url: url.into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout_ms: 15_000,
+        }
+    }
+
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn body(mut self, bytes: Vec<u8>) -> Self {
+        self.body = bytes;
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedUrl {
+    scheme: String,
+    host: String,
+    port: u16,
+    target: String,
+}
+
+fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
+    let (scheme, rest) = raw
+        .split_once("://")
+        .ok_or_else(|| format!("invalid URL (missing scheme): {raw}"))?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let default_port = match scheme_lower.as_str() {
+        "http" => 80u16,
+        "https" => 443u16,
+        _ => return Err(format!("unsupported URL scheme: {scheme}")),
+    };
+
+    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let path_clean = path_and_query.split('#').next().unwrap_or("/").to_owned();
+    let target = if path_clean.is_empty() {
+        "/".to_owned()
+    } else if path_clean.starts_with('?') {
+        format!("/{path_clean}")
+    } else {
+        path_clean
+    };
+
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or_else(|| format!("invalid IPv6 host in URL: {raw}"))?;
+        let host_inner = authority[1..close].to_owned();
+        let after = &authority[close + 1..];
+        let port = if let Some(pstr) = after.strip_prefix(':') {
+            pstr.parse::<u16>()
+                .map_err(|_| format!("invalid port in URL: {raw}"))?
+        } else {
+            default_port
+        };
+        (host_inner, port)
+    } else if let Some((h, pstr)) = authority.rsplit_once(':') {
+        let port = pstr
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port in URL: {raw}"))?;
+        (h.to_owned(), port)
+    } else {
+        (authority.to_owned(), default_port)
+    };
+
+    if host.is_empty() {
+        return Err(format!("empty host in URL: {raw}"));
+    }
+
+    Ok(ParsedUrl {
+        scheme: scheme_lower,
+        host,
+        port,
+        target,
+    })
+}
+
+fn format_host_header(parsed: &ParsedUrl) -> String {
+    let default_port = if parsed.scheme == "https" { 443 } else { 80 };
+    let host_part = if parsed.host.contains(':') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host.clone()
+    };
+    if parsed.port == default_port {
+        host_part
+    } else {
+        format!("{host_part}:{}", parsed.port)
+    }
+}
+
+fn resolve_redirect(base: &ParsedUrl, location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.to_owned();
+    }
+    let origin = format!("{}://{}", base.scheme, format_host_header(base));
+    if location.starts_with('/') {
+        format!("{origin}{location}")
+    } else {
+        format!("{origin}/{location}")
+    }
+}
+
+#[allow(deprecated)]
+fn tls_config() -> Arc<ClientConfig> {
+    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    Arc::clone(CFG.get_or_init(|| {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("default TLS protocol versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Arc::new(cfg)
+    }))
+}
+
+fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked transfer header".to_owned());
+        };
+        let line = String::from_utf8_lossy(&raw[pos..pos + rel_end]);
+        let size_token = line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_token, 16)
+            .map_err(|_| format!("invalid chunk length: {size_token}"))?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > raw.len() {
+            return Err("truncated chunked transfer body".to_owned());
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_status_and_headers(raw_head: &[u8]) -> Result<(u16, Vec<(String, String)>), String> {
+    let head_str = std::str::from_utf8(raw_head)
+        .map_err(|_| "HTTP response headers are not valid UTF-8".to_owned())?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP response".to_owned())?;
+    let mut parts = status_line.split_whitespace();
+    let _version = parts.next();
+    let code_str = parts
+        .next()
+        .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
+    let status = code_str
+        .parse::<u16>()
+        .map_err(|_| format!("invalid HTTP status code: {code_str}"))?;
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
+    }
+    Ok((status, headers))
+}
+
+fn read_http_response<S: Read>(stream: &mut S, method: &str) -> Result<HttpResponse, String> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => return Err("connection closed before HTTP headers completed".to_owned()),
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("HTTP read error: {e}")),
+        }
+    };
+
+    let (status, headers) = parse_status_and_headers(&buf[..header_end])?;
+    let body_start = header_end + 4;
+    let body_already = buf[body_start..].to_vec();
+
+    if method.eq_ignore_ascii_case("HEAD")
+        || status == 204
+        || status == 304
+        || (100..200).contains(&status)
+    {
+        return Ok(HttpResponse {
+            status,
+            headers,
+            body: Vec::new(),
+        });
+    }
+
+    let is_chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    let content_length = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+
+    let body = if is_chunked {
+        let mut raw = body_already;
+        while !raw.windows(5).any(|w| w == b"0\r\n\r\n") && !raw.starts_with(b"0\r\n\r\n") {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("HTTP chunked read error: {e}")),
+            }
+        }
+        decode_chunked(&raw)?
+    } else if let Some(expected) = content_length {
+        let mut raw = body_already;
+        while raw.len() < expected {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("HTTP body read error: {e}")),
+            }
+        }
+        raw.truncate(expected);
+        raw
+    } else {
+        let mut raw = body_already;
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("HTTP EOF read error: {e}")),
+            }
+        }
+        raw
+    };
+
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn write_http_request<S: Write>(
+    stream: &mut S,
+    parsed: &ParsedUrl,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<(), String> {
+    let mut head = String::new();
+    head.push_str(&format!("{method} {} HTTP/1.1\r\n", parsed.target));
+
+    let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    if !has_host {
+        head.push_str(&format!("Host: {}\r\n", format_host_header(parsed)));
+    }
+    let has_conn = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
+    if !has_conn {
+        head.push_str("Connection: close\r\n");
+    }
+    let has_ua = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+    if !has_ua {
+        head.push_str("User-Agent: Krait-Cloud/1.0\r\n");
+    }
+    let has_cl = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    if !has_cl && (!body.is_empty() || matches!(method, "PUT" | "POST")) {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| format!("HTTP header write error: {e}"))?;
+    if !body.is_empty() {
+        stream
+            .write_all(body)
+            .map_err(|e| format!("HTTP body write error: {e}"))?;
+    }
+    stream
+        .flush()
+        .map_err(|e| format!("HTTP flush error: {e}"))?;
+    Ok(())
+}
+
+fn send_once(
+    parsed: &ParsedUrl,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout_ms: u64,
+) -> Result<HttpResponse, String> {
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let addrs = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| {
+            format!(
+                "DNS resolve failed for {}:{}: {e}",
+                parsed.host, parsed.port
+            )
+        })?;
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = connected.ok_or_else(|| {
+        let msg = last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no addresses resolved".to_owned());
+        format!(
+            "TCP connect failed for {}:{}: {msg}",
+            parsed.host, parsed.port
+        )
+    })?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+
+    if parsed.scheme == "https" {
+        let server_name = ServerName::try_from(parsed.host.clone())
+            .map_err(|_| format!("invalid TLS server name: {}", parsed.host))?;
+        let conn = ClientConnection::new(tls_config(), server_name)
+            .map_err(|e| format!("TLS initialization failed: {e}"))?;
+        let mut tls = StreamOwned::new(conn, tcp);
+        write_http_request(&mut tls, parsed, method, headers, body)?;
+        read_http_response(&mut tls, method)
+    } else {
+        let mut stream = tcp;
+        write_http_request(&mut stream, parsed, method, headers, body)?;
+        read_http_response(&mut stream, method)
+    }
+}
+
+pub fn send(req: &HttpRequest) -> Result<HttpResponse, String> {
+    let mut url = req.url.clone();
+    let mut method = req.method.clone();
+    let mut body = req.body.clone();
+
+    for _ in 0..=MAX_REDIRECTS {
+        let parsed = parse_url(&url)?;
+        let resp = send_once(&parsed, &method, &req.headers, &body, req.timeout_ms)?;
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = resp.header("location") {
+                url = resolve_redirect(&parsed, loc);
+                if resp.status == 303 {
+                    method = "GET".to_owned();
+                    body.clear();
+                }
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    Err("too many HTTP redirects".to_owned())
+}
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let n = (rem[0] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn percent_encode_segment(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_base64_and_path_segments() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(percent_encode_segment("slot 1/a"), "slot%201%2Fa");
+    }
+}
