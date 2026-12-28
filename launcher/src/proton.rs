@@ -144,11 +144,84 @@ pub fn stage_pe_shims(shims_dir: &Path, dst_dir: &Path) -> io::Result<Vec<String
     stage_pe_shims_with_options(shims_dir, dst_dir, true, &[])
 }
 
+fn collect_dlls_recursive_inner(dir: &Path, out: &mut std::collections::HashSet<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_dlls_recursive_inner(&path, out);
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                out.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+pub fn collect_bundled_dll_names_recursive(game_root: &Path) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    collect_dlls_recursive_inner(game_root, &mut names);
+    names
+}
+
+pub fn remove_skipped_shims(
+    dst_dir: &Path,
+    skip_names: &std::collections::HashSet<String>,
+    always_overwrite: &[&str],
+) {
+    if skip_names.is_empty() || !dst_dir.is_dir() {
+        return;
+    }
+    let forced: std::collections::HashSet<String> = always_overwrite
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let Ok(entries) = fs::read_dir(dst_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let lower = fname.to_string_lossy().to_ascii_lowercase();
+        if skip_names.contains(&lower) && !forced.contains(&lower) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub fn stage_pe_shims_with_options(
     shims_dir: &Path,
     dst_dir: &Path,
     overwrite_existing: bool,
     always_overwrite: &[&str],
+) -> io::Result<Vec<String>> {
+    stage_pe_shims_with_skip(
+        shims_dir,
+        dst_dir,
+        overwrite_existing,
+        always_overwrite,
+        &std::collections::HashSet::new(),
+    )
+}
+
+pub fn stage_pe_shims_with_skip(
+    shims_dir: &Path,
+    dst_dir: &Path,
+    overwrite_existing: bool,
+    always_overwrite: &[&str],
+    skip_names: &std::collections::HashSet<String>,
 ) -> io::Result<Vec<String>> {
     fs::create_dir_all(dst_dir)?;
     let existing_lower: std::collections::HashSet<String> = fs::read_dir(dst_dir)
@@ -180,6 +253,9 @@ pub fn stage_pe_shims_with_options(
         }
         let fname = entry.file_name();
         let fname_lower = fname.to_string_lossy().to_ascii_lowercase();
+        if skip_names.contains(&fname_lower) && !forced.contains(&fname_lower) {
+            continue;
+        }
         let exists = existing_lower.contains(&fname_lower);
         if exists && !overwrite_existing && !forced.contains(&fname_lower) {
             continue;
@@ -337,6 +413,80 @@ mod tests {
         let stems_all = stage_pe_shims_with_options(&src, &dst, true, &[]).unwrap();
         assert_eq!(stems_all, vec!["gameinput", "xcurl", "xgameruntime"]);
         assert_eq!(fs::read(dst.join("XCurl.dll")).unwrap(), b"SHIM");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preserves_nested_bundled_plugins_unless_overridden() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_stage_recursive_{stamp}"));
+        let shims = root.join("shims");
+        let game = root.join("game");
+        let plugins = game.join("Game_Data/Plugins/x86_64");
+        let sys32 = root.join("sys32");
+        fs::create_dir_all(&shims).unwrap();
+        fs::create_dir_all(&plugins).unwrap();
+        fs::create_dir_all(&sys32).unwrap();
+
+        fs::write(
+            shims.join("Microsoft.Xbox.Services.GDK.C.Thunks.dll"),
+            b"SHIM_XS",
+        )
+        .unwrap();
+        fs::write(shims.join("xgameruntime.dll"), b"SHIM_XGR").unwrap();
+        fs::write(shims.join("dstorage.dll"), b"SHIM_DS").unwrap();
+        fs::write(
+            plugins.join("Microsoft.Xbox.Services.GDK.C.Thunks.dll"),
+            b"BUNDLED_XS",
+        )
+        .unwrap();
+        fs::write(
+            sys32.join("Microsoft.Xbox.Services.GDK.C.Thunks.dll"),
+            b"STALE_SHIM",
+        )
+        .unwrap();
+
+        let skip = collect_bundled_dll_names_recursive(&game);
+        assert!(skip.contains("microsoft.xbox.services.gdk.c.thunks.dll"));
+
+        let root_stems =
+            stage_pe_shims_with_skip(&shims, &game, false, &["xgameruntime.dll"], &skip).unwrap();
+        assert_eq!(root_stems, vec!["dstorage", "xgameruntime"]);
+        assert!(!game
+            .join("Microsoft.Xbox.Services.GDK.C.Thunks.dll")
+            .exists());
+        assert_eq!(
+            fs::read(plugins.join("Microsoft.Xbox.Services.GDK.C.Thunks.dll")).unwrap(),
+            b"BUNDLED_XS"
+        );
+
+        remove_skipped_shims(&sys32, &skip, &["xgameruntime.dll"]);
+        assert!(!sys32
+            .join("Microsoft.Xbox.Services.GDK.C.Thunks.dll")
+            .exists());
+        let sys32_stems =
+            stage_pe_shims_with_skip(&shims, &sys32, true, &["xgameruntime.dll"], &skip).unwrap();
+        assert_eq!(sys32_stems, vec!["dstorage", "xgameruntime"]);
+
+        let override_stems = stage_pe_shims_with_skip(
+            &shims,
+            &sys32,
+            true,
+            &["xgameruntime.dll"],
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            override_stems,
+            vec![
+                "dstorage",
+                "microsoft.xbox.services.gdk.c.thunks",
+                "xgameruntime"
+            ]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

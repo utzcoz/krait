@@ -46,7 +46,29 @@ for spec in \
     "PartyXboxLiveWin.dll:PartyXblInitialize:PartyXblCleanup:PartyXblLoginToPlayFab" \
     "GameChat2.dll:GameChat2Initialize:GameChat2Cleanup:GameChat2AddLocalUser:GameChat2AddRemoteUser" \
     "dstorage.dll:DStorageGetFactory:DStorageSetConfiguration:DStorageSetConfiguration1:DStorageCreateCompressionCodec" \
-    "dstoragecore.dll:DStorageGetFactory:DStorageSetConfiguration:DStorageSetConfiguration1:DStorageCreateCompressionCodec"; do
+    "dstoragecore.dll:DStorageGetFactory:DStorageSetConfiguration:DStorageSetConfiguration1:DStorageCreateCompressionCodec" \
+    "dstorage_xs.dll:DStorageGetFactory:DStorageSetConfiguration:DStorageSetConfiguration1:DStorageCreateCompressionCodec" \
+    "dstorage_x.dll:DStorageGetFactory:DStorageSetConfiguration:DStorageSetConfiguration1:DStorageCreateCompressionCodec" \
+    "kernelx.dll:XSystemGetDeviceType:XMemVirtualAlloc:XMemAlloc:KraitWaitOnAddress:KraitCreateFiber:KraitOrdinal42" \
+    "xmem.dll:XMemVirtualAlloc:XMemVirtualFree:XMemAlloc:XMemFree:KraitVirtualAlloc:KraitVirtualFree" \
+    "d3d12_xs.dll:D3D12XboxCreateDevice:D3D12XCreatePlacedResource:D3D12XPresentX:D3D12XGetRuntimeStats" \
+    "d3d12_x.dll:D3D12XboxCreateDevice:D3D12XCreatePlacedResource:D3D12XPresentX:D3D12XGetRuntimeStats" \
+    "xg_xs.dll:XGGetFormatInfo:XGCreateTexture2DComputer:XGCopyTexture2DLinearToTiled:XGComputeHtileSize" \
+    "xg_x.dll:XGGetFormatInfo:XGCreateTexture2DComputer:XGCopyTexture2DLinearToTiled:XGComputeHtileSize" \
+    "xaudio2_x.dll:XAudio2Create:X3DAudioInitialize:KraitSpatialAudioClientCreate:KraitSpatialAudioStreamRenderStereo" \
+    "pix_x.dll:PIXBeginEvent:PIXEndEvent:PIXSetMarker:PIXBeginCapture:PIXEndCapture" \
+    "xruntime.dll:XGameRuntimeInitialize:XUserAddAsync:XGameSaveInitializeProvider:XStoreQueryGameLicenseAsync" \
+    "xgameruntime.thunks.dll:XGameRuntimeInitialize:XUserAddAsync:XGameSaveInitializeProvider:XStoreQueryGameLicenseAsync" \
+    "XGamingRuntimeThunks.dll:XGameRuntimeInitialize:XUserAddAsync:XGameSaveInitializeProvider:XStoreQueryGameLicenseAsync" \
+    "libHttpClient.dll:HCInitialize:HCCleanup:HCHttpCallCreate:HCHttpCallPerformAsync:HCWebSocketCreate" \
+    "Xal.GDK.dll:XalInitialize:XalCleanupAsync:XalGetVersion:XalUserGetGamertag" \
+    "Xal.Win32.dll:XalInitialize:XalCleanupAsync:XalGetVersion:XalUserGetGamertag" \
+    "PlayFabCore.GDK.dll:PFInitialize:PFUninitializeAsync:PFServiceConfigCreateHandle:PFEntityCloseHandle" \
+    "PlayFabServices.GDK.dll:PFServicesInitialize:PFProfilesGetProfileAsync:PFLeaderboardsGetLeaderboardAsync" \
+    "PlayFabGameSaveGDK.dll:PFGameSaveFilesInitialize:PFGameSaveFilesGetFolder:PFGameSaveFilesGetRemainingQuota" \
+    "Party.dll:PartyInitialize:PartyCleanup:PartyCreateLocalUser:PartyCreateNewNetwork" \
+    "PartyGDK.dll:PartyInitialize:PartyCleanup:PartyCreateLocalUser:PartyCreateNewNetwork" \
+    "PartyXboxLiveGDK.dll:PartyXblInitialize:PartyXblCleanup:PartyXblLoginToPlayFab"; do
     IFS=':' read -r dll_name syms <<< "$spec"
     dll_path="${PE_DIR}/${dll_name}"
     if [[ ! -f "$dll_path" ]]; then
@@ -81,6 +103,25 @@ min_counts = {
     "PartyWin.dll": 43,
     "PartyXboxLiveWin.dll": 14,
     "GameChat2.dll": 22,
+    "kernelx.dll": 41,
+    "xmem.dll": 12,
+    "d3d12_xs.dll": 38,
+    "d3d12_x.dll": 38,
+    "xg_xs.dll": 16,
+    "xg_x.dll": 16,
+    "xaudio2_x.dll": 37,
+    "xruntime.dll": 365,
+    "xgameruntime.thunks.dll": 365,
+    "XGamingRuntimeThunks.dll": 365,
+    "libHttpClient.dll": 112,
+    "Xal.GDK.dll": 42,
+    "Xal.Win32.dll": 42,
+    "PlayFabCore.GDK.dll": 46,
+    "PlayFabServices.GDK.dll": 37,
+    "PlayFabGameSaveGDK.dll": 20,
+    "Party.dll": 43,
+    "PartyGDK.dll": 43,
+    "PartyXboxLiveGDK.dll": 14,
 }
 if dll_name in min_counts:
     req_n = min_counts[dll_name]

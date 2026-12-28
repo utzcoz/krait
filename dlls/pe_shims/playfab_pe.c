@@ -1,8 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include <stddef.h>
 #include <stdint.h>
 
 extern void OutputDebugStringA(const char* msg);
 static uint64_t g_next_handle = 1u;
+
+typedef struct KraitPfAsyncBlock {
+    void* queue;
+    void* context;
+    void (*callback)(struct KraitPfAsyncBlock* async);
+    uint8_t internal[32];
+} KraitPfAsyncBlock;
+
+static void pf_complete_async(KraitPfAsyncBlock* async) {
+    if (async && async->callback) {
+        async->callback(async);
+    }
+}
 
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
@@ -83,61 +97,136 @@ int32_t GameChat2StartProcessingDataFrames(void) {
 int32_t GameChat2StartProcessingStateChanges(void) {
     return 0;
 }
-int32_t PFAuthenticationLoginWithCustomIDAsync(void) {
+int32_t PFAuthenticationLoginWithCustomIDAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFAuthenticationLoginWithCustomIDResult(void) {
+int32_t PFAuthenticationLoginWithCustomIDResult(KraitPfAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFAuthenticationLoginWithXUserAsync(void) {
+int32_t PFAuthenticationLoginWithXUserAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFAuthenticationLoginWithXUserResult(void) {
+int32_t PFAuthenticationLoginWithXUserResult(KraitPfAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFAuthenticationReLoginWithXUserAsync(void) {
+int32_t PFAuthenticationReLoginWithXUserAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFAuthenticationReLoginWithXUserResult(void) {
+int32_t PFAuthenticationReLoginWithXUserResult(KraitPfAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
-int32_t PFAuthenticationValidateEntityTokenAsync(void) {
+int32_t PFAuthenticationValidateEntityTokenAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFAuthenticationValidateEntityTokenResult(void) {
+int32_t PFAuthenticationValidateEntityTokenResult(KraitPfAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
-int32_t PFCatalogSearchItemsAsync(void) {
+int32_t PFCatalogSearchItemsAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFCatalogSearchItemsResult(void) {
+int32_t PFCatalogSearchItemsResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFCatalogSearchItemsResultSize(void) {
+int32_t PFCatalogSearchItemsResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t PFCloudScriptExecuteEntityCloudScriptAsync(void) {
+int32_t PFCloudScriptExecuteEntityCloudScriptAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFCloudScriptExecuteEntityCloudScriptResult(void) {
+int32_t PFCloudScriptExecuteEntityCloudScriptResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFCloudScriptExecuteEntityCloudScriptResultSize(void) {
+int32_t PFCloudScriptExecuteEntityCloudScriptResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t PFDataGetObjectsAsync(void) {
+int32_t PFDataGetObjectsAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFDataGetObjectsResult(void) {
+int32_t PFDataGetObjectsResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFDataGetObjectsResultSize(void) {
+int32_t PFDataGetObjectsResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t PFDataSetObjectsAsync(void) {
+int32_t PFDataSetObjectsAsync(void* p0, const char* p1, const char* p2, KraitPfAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    pf_complete_async(p3);
     return 0;
 }
-int32_t PFDataSetObjectsResult(void) {
+int32_t PFDataSetObjectsResult(KraitPfAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
 void PFEntityCloseHandle(void* h) {
@@ -161,13 +250,28 @@ int32_t PFEntityGetEntityKey(void) {
 int32_t PFEntityGetEntityKeySize(void) {
     return 0;
 }
-int32_t PFEntityGetEntityTokenAsync(void) {
+int32_t PFEntityGetEntityTokenAsync(void* p0, KraitPfAsyncBlock* p1) {
+    (void)p0;
+    pf_complete_async(p1);
     return 0;
 }
-int32_t PFEntityGetEntityTokenResult(void) {
+int32_t PFEntityGetEntityTokenResult(KraitPfAsyncBlock* p0, size_t p1, char* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFEntityGetEntityTokenResultSize(void) {
+int32_t PFEntityGetEntityTokenResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
 int32_t PFEntityRegisterTokenExpiredEventHandler(void) {
@@ -191,19 +295,39 @@ int32_t PFEventPipelineCreateTelemetryPipelineHandleWithEntity(void) {
 int32_t PFEventPipelineEmitEvent(void) {
     return 0;
 }
-int32_t PFFriendsClientGetFriendsListAsync(void) {
+int32_t PFFriendsClientGetFriendsListAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFFriendsClientGetFriendsListResult(void) {
+int32_t PFFriendsClientGetFriendsListResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFFriendsClientGetFriendsListResultSize(void) {
+int32_t PFFriendsClientGetFriendsListResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t PFGameSaveFilesAddUserWithUiAsync(void) {
+int32_t PFGameSaveFilesAddUserWithUiAsync(void* p0, uint32_t p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFGameSaveFilesAddUserWithUiResult(void) {
+int32_t PFGameSaveFilesAddUserWithUiResult(KraitPfAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
 int32_t PFGameSaveFilesGetFolder(void) {
@@ -221,10 +345,13 @@ int32_t PFGameSaveFilesInitialize(void) {
 int32_t PFGameSaveFilesIsConnectedToCloud(void) {
     return 0;
 }
-int32_t PFGameSaveFilesResetCloudAsync(void) {
+int32_t PFGameSaveFilesResetCloudAsync(void* p0, KraitPfAsyncBlock* p1) {
+    (void)p0;
+    pf_complete_async(p1);
     return 0;
 }
-int32_t PFGameSaveFilesResetCloudResult(void) {
+int32_t PFGameSaveFilesResetCloudResult(KraitPfAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
 int32_t PFGameSaveFilesSetActiveDeviceChangedCallback(void) {
@@ -248,37 +375,75 @@ int32_t PFGameSaveFilesSetUiProgressResponse(void) {
 int32_t PFGameSaveFilesSetUiSyncFailedResponse(void) {
     return 0;
 }
-int32_t PFGameSaveFilesUninitializeAsync(void) {
+int32_t PFGameSaveFilesUninitializeAsync(KraitPfAsyncBlock* p0) {
+    pf_complete_async(p0);
     return 0;
 }
-int32_t PFGameSaveFilesUninitializeResult(void) {
+int32_t PFGameSaveFilesUninitializeResult(KraitPfAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
-int32_t PFGameSaveFilesUploadWithUiAsync(void) {
+int32_t PFGameSaveFilesUploadWithUiAsync(void* p0, uint32_t p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFGameSaveFilesUploadWithUiResult(void) {
+int32_t PFGameSaveFilesUploadWithUiResult(KraitPfAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
 int32_t PFInitialize(void) {
     return 0;
 }
-int32_t PFInventoryGetInventoryItemsAsync(void) {
+int32_t PFInventoryGetInventoryItemsAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFInventoryGetInventoryItemsResult(void) {
+int32_t PFInventoryGetInventoryItemsResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFInventoryGetInventoryItemsResultSize(void) {
+int32_t PFInventoryGetInventoryItemsResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t PFLeaderboardsGetLeaderboardAsync(void) {
+int32_t PFLeaderboardsGetLeaderboardAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFLeaderboardsGetLeaderboardResult(void) {
+int32_t PFLeaderboardsGetLeaderboardResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFLeaderboardsGetLeaderboardResultSize(void) {
+int32_t PFLeaderboardsGetLeaderboardResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
 int32_t PFLobbyAddMember(void) {
@@ -368,10 +533,17 @@ int32_t PFLocalUserDuplicateHandle(void* h, void** out) {
 int32_t PFLocalUserGetEntityHandle(void) {
     return 0;
 }
-int32_t PFLocalUserTryLoginAsync(void) {
+int32_t PFLocalUserTryLoginAsync(void* p0, uint8_t p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFLocalUserTryLoginResult(void) {
+int32_t PFLocalUserTryLoginResult(KraitPfAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
 int32_t PFMatchmakingTicketCancel(void) {
@@ -463,28 +635,66 @@ int32_t PFMultiplayerStartProcessingMatchmakingStateChanges(void) {
 int32_t PFMultiplayerUninitialize(void) {
     return 0;
 }
-int32_t PFPlayerDataManagementClientGetUserDataAsync(void) {
+int32_t PFPlayerDataManagementClientGetUserDataAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFPlayerDataManagementClientGetUserDataResult(void) {
+int32_t PFPlayerDataManagementClientGetUserDataResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFPlayerDataManagementClientGetUserDataResultSize(void) {
+int32_t PFPlayerDataManagementClientGetUserDataResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t PFPlayerDataManagementClientUpdateUserDataAsync(void) {
+int32_t PFPlayerDataManagementClientUpdateUserDataAsync(void* p0, const char* p1, const char* p2,
+                                                        KraitPfAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    pf_complete_async(p3);
     return 0;
 }
-int32_t PFPlayerDataManagementClientUpdateUserDataResult(void) {
+int32_t PFPlayerDataManagementClientUpdateUserDataResult(KraitPfAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
-int32_t PFProfilesGetProfileAsync(void) {
+int32_t PFProfilesGetProfileAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFProfilesGetProfileResult(void) {
+int32_t PFProfilesGetProfileResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFProfilesGetProfileResultSize(void) {
+int32_t PFProfilesGetProfileResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
 void PFServiceConfigCloseHandle(void* h) {
@@ -514,28 +724,62 @@ int32_t PFServiceConfigGetTitleIdSize(void) {
 int32_t PFServicesInitialize(void) {
     return 0;
 }
-int32_t PFServicesUninitializeAsync(void) {
+int32_t PFServicesUninitializeAsync(KraitPfAsyncBlock* p0) {
+    pf_complete_async(p0);
     return 0;
 }
-int32_t PFServicesUninitializeResult(void) {
+int32_t PFServicesUninitializeResult(KraitPfAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
-int32_t PFStatisticsGetStatisticsAsync(void) {
+int32_t PFStatisticsGetStatisticsAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFStatisticsGetStatisticsResult(void) {
+int32_t PFStatisticsGetStatisticsResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFStatisticsGetStatisticsResultSize(void) {
+int32_t PFStatisticsGetStatisticsResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t PFTitleDataManagementClientGetTitleDataAsync(void) {
+int32_t PFTitleDataManagementClientGetTitleDataAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    pf_complete_async(p2);
     return 0;
 }
-int32_t PFTitleDataManagementClientGetTitleDataResult(void) {
+int32_t PFTitleDataManagementClientGetTitleDataResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t PFTitleDataManagementClientGetTitleDataResultSize(void) {
+int32_t PFTitleDataManagementClientGetTitleDataResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
 int32_t PFTraceEnableTraceToFile(void) {
@@ -547,10 +791,12 @@ int32_t PFTraceGetTraceLevel(void) {
 int32_t PFTraceSetTraceLevel(void) {
     return 0;
 }
-int32_t PFUninitializeAsync(void) {
+int32_t PFUninitializeAsync(KraitPfAsyncBlock* p0) {
+    pf_complete_async(p0);
     return 0;
 }
-int32_t PFUninitializeResult(void) {
+int32_t PFUninitializeResult(KraitPfAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
 int32_t PartyCleanup(void) {

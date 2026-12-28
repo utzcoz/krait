@@ -504,7 +504,8 @@ int32_t XblAchievementsUpdateAchievementForTitleIdAsync(void* context, uint64_t 
 int32_t XblAddServiceCallRoutedHandler(void) {
     return 0;
 }
-int32_t XblCleanupAsync(void) {
+int32_t XblCleanupAsync(KraitXblAsyncBlock* p0) {
+    xs_complete_async(p0, 0, (void*)(uintptr_t)1u);
     return 0;
 }
 void XblContextCloseHandle(void* h) {
@@ -641,7 +642,10 @@ int32_t XblHttpCallGetResponseString(void) {
 int32_t XblHttpCallGetStatusCode(void) {
     return 0;
 }
-int32_t XblHttpCallPerformAsync(void) {
+int32_t XblHttpCallPerformAsync(void* p0, uint32_t p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
 int32_t XblHttpCallRequestSetHeader(void) {
@@ -679,49 +683,146 @@ int32_t XblInitialize(const KraitXblInitArgs* args) {
     xs_load_ach_tsv();
     return kXsHrOk;
 }
-int32_t XblLeaderboardGetLeaderboardAsync(void) {
+int32_t XblLeaderboardGetLeaderboardAsync(void* p0, const void* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblLeaderboardGetLeaderboardResult(void) {
+int32_t XblLeaderboardGetLeaderboardResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblLeaderboardGetLeaderboardResultSize(void) {
+int32_t XblLeaderboardGetLeaderboardResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblLeaderboardResultGetNextAsync(void) {
+int32_t XblLeaderboardResultGetNextAsync(const void* p0, uint32_t p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblLeaderboardResultGetNextResult(void) {
+int32_t XblLeaderboardResultGetNextResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblLeaderboardResultGetNextResultSize(void) {
+int32_t XblLeaderboardResultGetNextResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblMatchmakingCreateMatchTicketAsync(void) {
+int32_t XblMatchmakingCreateMatchTicketAsync(void* p0, void* p1, const char* p2, uint64_t p3, uint32_t p4,
+                                             const char* p5, KraitXblAsyncBlock* p6) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    (void)p5;
+    xs_complete_async(p6, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMatchmakingCreateMatchTicketResult(void) {
+int32_t XblMatchmakingCreateMatchTicketResult(KraitXblAsyncBlock* p0, char* p1) {
+    (void)p0;
+    (void)p1;
     return 0;
 }
-int32_t XblMatchmakingDeleteMatchTicketAsync(void) {
+int32_t XblMatchmakingDeleteMatchTicketAsync(void* p0, const char* p1, const char* p2, const char* p3,
+                                             KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMatchmakingGetHopperStatisticsAsync(void) {
+int32_t XblMatchmakingGetHopperStatisticsAsync(void* p0, const char* p1, const char* p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMatchmakingGetHopperStatisticsResult(void) {
+int32_t XblMatchmakingGetHopperStatisticsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblMatchmakingGetHopperStatisticsResultSize(void) {
+int32_t XblMatchmakingGetHopperStatisticsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblMatchmakingGetMatchTicketDetailsAsync(void) {
+int32_t XblMatchmakingGetMatchTicketDetailsAsync(void* p0, const char* p1, const char* p2, const char* p3,
+                                                 KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMatchmakingGetMatchTicketDetailsResult(void) {
+int32_t XblMatchmakingGetMatchTicketDetailsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
+                                                  size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblMatchmakingGetMatchTicketDetailsResultSize(void) {
+int32_t XblMatchmakingGetMatchTicketDetailsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
 int32_t XblMemGetFunctions(void) {
@@ -730,25 +831,64 @@ int32_t XblMemGetFunctions(void) {
 int32_t XblMemSetFunctions(void) {
     return 0;
 }
-int32_t XblMultiplayerActivityDeleteActivityAsync(void) {
+int32_t XblMultiplayerActivityDeleteActivityAsync(void* p0, KraitXblAsyncBlock* p1) {
+    (void)p0;
+    xs_complete_async(p1, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerActivityFlushRecentPlayersAsync(void) {
+int32_t XblMultiplayerActivityFlushRecentPlayersAsync(void* p0, KraitXblAsyncBlock* p1) {
+    (void)p0;
+    xs_complete_async(p1, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerActivityGetActivityAsync(void) {
+int32_t XblMultiplayerActivityGetActivityAsync(void* p0, const uint64_t* p1, size_t p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerActivityGetActivityResult(void) {
+int32_t XblMultiplayerActivityGetActivityResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4,
+                                                size_t* p5) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    if (p5) {
+        *p5 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblMultiplayerActivityGetActivityResultSize(void) {
+int32_t XblMultiplayerActivityGetActivityResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblMultiplayerActivitySendInvitesAsync(void) {
+int32_t XblMultiplayerActivitySendInvitesAsync(void* p0, const uint64_t* p1, size_t p2, uint8_t p3, const char* p4,
+                                               KraitXblAsyncBlock* p5) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    xs_complete_async(p5, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerActivitySetActivityAsync(void) {
+int32_t XblMultiplayerActivitySetActivityAsync(void* p0, const void* p1, uint8_t p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
 int32_t XblMultiplayerActivityUpdateRecentPlayers(void) {
@@ -763,16 +903,36 @@ int32_t XblMultiplayerAddSessionChangedHandler(void) {
 int32_t XblMultiplayerAddSubscriptionLostHandler(void) {
     return 0;
 }
-int32_t XblMultiplayerClearActivityAsync(void) {
+int32_t XblMultiplayerClearActivityAsync(void* p0, const char* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerCreateSearchHandleAsync(void) {
+int32_t XblMultiplayerCreateSearchHandleAsync(void* p0, const void* p1, const void* p2, size_t p3, const void* p4,
+                                              size_t p5, const void* p6, size_t p7, KraitXblAsyncBlock* p8) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    (void)p5;
+    (void)p6;
+    (void)p7;
+    xs_complete_async(p8, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerCreateSearchHandleResult(void) {
+int32_t XblMultiplayerCreateSearchHandleResult(KraitXblAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblMultiplayerDeleteSearchHandleAsync(void) {
+int32_t XblMultiplayerDeleteSearchHandleAsync(void* p0, const char* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
 int32_t XblMultiplayerEventArgsFindMatchCompleted(void) {
@@ -802,61 +962,165 @@ int32_t XblMultiplayerEventArgsTournamentRegistrationStateChanged(void) {
 int32_t XblMultiplayerEventArgsXuid(void) {
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesForSocialGroupAsync(void) {
+int32_t XblMultiplayerGetActivitiesForSocialGroupAsync(void* p0, const char* p1, uint64_t p2, const char* p3,
+                                                       KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesForSocialGroupResult(void) {
+int32_t XblMultiplayerGetActivitiesForSocialGroupResult(KraitXblAsyncBlock* p0, size_t p1, void* p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesForSocialGroupResultCount(void) {
+int32_t XblMultiplayerGetActivitiesForSocialGroupResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 0u;
+    }
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesForUsersAsync(void) {
+int32_t XblMultiplayerGetActivitiesForUsersAsync(void* p0, const char* p1, const uint64_t* p2, size_t p3,
+                                                 KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesForUsersResult(void) {
+int32_t XblMultiplayerGetActivitiesForUsersResult(KraitXblAsyncBlock* p0, size_t p1, void* p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesForUsersResultCount(void) {
+int32_t XblMultiplayerGetActivitiesForUsersResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 0u;
+    }
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupAsync(void) {
+int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupAsync(void* p0, const char* p1, uint64_t p2,
+                                                                     const char* p3, KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResult(void) {
+int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2,
+                                                                      size_t* p3, size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResultSize(void) {
+int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersAsync(void) {
+int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersAsync(void* p0, const char* p1, const uint64_t* p2, size_t p3,
+                                                               KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersResult(void) {
+int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2,
+                                                                size_t* p3, size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersResultSize(void) {
+int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblMultiplayerGetSearchHandlesAsync(void) {
+int32_t XblMultiplayerGetSearchHandlesAsync(void* p0, const char* p1, const char* p2, const char* p3, const char* p4,
+                                            uint8_t p5, size_t p6, size_t p7, const char* p8, KraitXblAsyncBlock* p9) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    (void)p5;
+    (void)p6;
+    (void)p7;
+    (void)p8;
+    xs_complete_async(p9, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerGetSearchHandlesResult(void) {
+int32_t XblMultiplayerGetSearchHandlesResult(KraitXblAsyncBlock* p0, void** p1, size_t p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
     return 0;
 }
-int32_t XblMultiplayerGetSearchHandlesResultCount(void) {
+int32_t XblMultiplayerGetSearchHandlesResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 0u;
+    }
     return 0;
 }
-int32_t XblMultiplayerGetSessionAsync(void) {
+int32_t XblMultiplayerGetSessionAsync(void* p0, const void* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerGetSessionByHandleAsync(void) {
+int32_t XblMultiplayerGetSessionByHandleAsync(void* p0, const char* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerGetSessionByHandleResult(void) {
+int32_t XblMultiplayerGetSessionByHandleResult(KraitXblAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblMultiplayerGetSessionResult(void) {
+int32_t XblMultiplayerGetSessionResult(KraitXblAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
 int32_t XblMultiplayerManagerAutoFillMembersDuringMatchmaking(void) {
@@ -952,7 +1216,7 @@ int32_t XblMultiplayerManagerLobbySessionInviteUsers(void) {
 int32_t XblMultiplayerManagerLobbySessionIsHost(void) {
     return 0;
 }
-int32_t XblMultiplayerManagerLobbySessionLastTournamentTeamResult(void) {
+void* XblMultiplayerManagerLobbySessionLastTournamentTeamResult(void) {
     return 0;
 }
 int32_t XblMultiplayerManagerLobbySessionLocalMembers(void) {
@@ -1006,13 +1270,23 @@ int32_t XblMultiplayerManagerSetJoinability(void) {
 int32_t XblMultiplayerManagerSetQosMeasurements(void) {
     return 0;
 }
-int32_t XblMultiplayerQuerySessionsAsync(void) {
+int32_t XblMultiplayerQuerySessionsAsync(void* p0, const void* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerQuerySessionsResult(void) {
+int32_t XblMultiplayerQuerySessionsResult(KraitXblAsyncBlock* p0, size_t p1, void* p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
     return 0;
 }
-int32_t XblMultiplayerQuerySessionsResultCount(void) {
+int32_t XblMultiplayerQuerySessionsResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 0u;
+    }
     return 0;
 }
 int32_t XblMultiplayerRemoveConnectionIdChangedHandler(void) {
@@ -1069,10 +1343,22 @@ int32_t XblMultiplayerSearchHandleGetTags(void) {
 int32_t XblMultiplayerSearchHandleGetVisibility(void) {
     return 0;
 }
-int32_t XblMultiplayerSendInvitesAsync(void) {
+int32_t XblMultiplayerSendInvitesAsync(void* p0, const void* p1, const uint64_t* p2, size_t p3, uint32_t p4,
+                                       const char* p5, const char* p6, KraitXblAsyncBlock* p7) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    (void)p5;
+    (void)p6;
+    xs_complete_async(p7, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerSendInvitesResult(void) {
+int32_t XblMultiplayerSendInvitesResult(KraitXblAsyncBlock* p0, size_t p1, void* p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
     return 0;
 }
 int32_t XblMultiplayerSessionAddMemberReservation(void) {
@@ -1292,31 +1578,58 @@ int32_t XblMultiplayerSessionTournamentsServer(void) {
 int32_t XblMultiplayerSessionWriteStatus(void) {
     return 0;
 }
-int32_t XblMultiplayerSetActivityAsync(void) {
+int32_t XblMultiplayerSetActivityAsync(void* p0, const void* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
 int32_t XblMultiplayerSetSubscriptionsEnabled(void) {
     return 0;
 }
-int32_t XblMultiplayerSetTransferHandleAsync(void) {
+int32_t XblMultiplayerSetTransferHandleAsync(void* p0, void* p1, void* p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerSetTransferHandleResult(void) {
+int32_t XblMultiplayerSetTransferHandleResult(KraitXblAsyncBlock* p0, char* p1) {
+    (void)p0;
+    (void)p1;
     return 0;
 }
 int32_t XblMultiplayerSubscriptionsEnabled(void) {
     return 0;
 }
-int32_t XblMultiplayerWriteSessionAsync(void) {
+int32_t XblMultiplayerWriteSessionAsync(void* p0, void* p1, uint32_t p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerWriteSessionByHandleAsync(void) {
+int32_t XblMultiplayerWriteSessionByHandleAsync(void* p0, void* p1, uint32_t p2, const char* p3,
+                                                KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblMultiplayerWriteSessionByHandleResult(void) {
+int32_t XblMultiplayerWriteSessionByHandleResult(KraitXblAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblMultiplayerWriteSessionResult(void) {
+int32_t XblMultiplayerWriteSessionResult(KraitXblAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
 int32_t XblPresenceAddDevicePresenceChangedHandler(void) {
@@ -1325,28 +1638,61 @@ int32_t XblPresenceAddDevicePresenceChangedHandler(void) {
 int32_t XblPresenceAddTitlePresenceChangedHandler(void) {
     return 0;
 }
-int32_t XblPresenceGetPresenceAsync(void) {
+int32_t XblPresenceGetPresenceAsync(void* p0, uint64_t p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblPresenceGetPresenceForMultipleUsersAsync(void) {
+int32_t XblPresenceGetPresenceForMultipleUsersAsync(void* p0, const uint64_t* p1, size_t p2, const void* p3,
+                                                    KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblPresenceGetPresenceForMultipleUsersResult(void) {
+int32_t XblPresenceGetPresenceForMultipleUsersResult(KraitXblAsyncBlock* p0, void** p1, size_t p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
     return 0;
 }
-int32_t XblPresenceGetPresenceForMultipleUsersResultCount(void) {
+int32_t XblPresenceGetPresenceForMultipleUsersResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 0u;
+    }
     return 0;
 }
-int32_t XblPresenceGetPresenceForSocialGroupAsync(void) {
+int32_t XblPresenceGetPresenceForSocialGroupAsync(void* p0, const char* p1, const uint64_t* p2, const void* p3,
+                                                  KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblPresenceGetPresenceForSocialGroupResult(void) {
+int32_t XblPresenceGetPresenceForSocialGroupResult(KraitXblAsyncBlock* p0, void** p1, size_t p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
     return 0;
 }
-int32_t XblPresenceGetPresenceForSocialGroupResultCount(void) {
+int32_t XblPresenceGetPresenceForSocialGroupResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 0u;
+    }
     return 0;
 }
-int32_t XblPresenceGetPresenceResult(void) {
+int32_t XblPresenceGetPresenceResult(KraitXblAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
 void XblPresenceRecordCloseHandle(void* h) {
@@ -1373,7 +1719,11 @@ int32_t XblPresenceRemoveDevicePresenceChangedHandler(void) {
 int32_t XblPresenceRemoveTitlePresenceChangedHandler(void) {
     return 0;
 }
-int32_t XblPresenceSetPresenceAsync(void) {
+int32_t XblPresenceSetPresenceAsync(void* p0, uint8_t p1, const void* p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
 int32_t XblPresenceSubscribeToDevicePresenceChange(void) {
@@ -1388,49 +1738,139 @@ int32_t XblPresenceUnsubscribeFromDevicePresenceChange(void) {
 int32_t XblPresenceUnsubscribeFromTitlePresenceChange(void) {
     return 0;
 }
-int32_t XblPrivacyBatchCheckPermissionAsync(void) {
+int32_t XblPrivacyBatchCheckPermissionAsync(void* p0, const uint32_t* p1, size_t p2, const uint64_t* p3, size_t p4,
+                                            const uint32_t* p5, size_t p6, KraitXblAsyncBlock* p7) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    (void)p5;
+    (void)p6;
+    xs_complete_async(p7, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblPrivacyBatchCheckPermissionResult(void) {
+int32_t XblPrivacyBatchCheckPermissionResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4,
+                                             size_t* p5) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    if (p5) {
+        *p5 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblPrivacyBatchCheckPermissionResultSize(void) {
+int32_t XblPrivacyBatchCheckPermissionResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblPrivacyCheckPermissionAsync(void) {
+int32_t XblPrivacyCheckPermissionAsync(void* p0, uint32_t p1, uint64_t p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblPrivacyCheckPermissionForAnonymousUserAsync(void) {
+int32_t XblPrivacyCheckPermissionForAnonymousUserAsync(void* p0, uint32_t p1, uint32_t p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblPrivacyCheckPermissionForAnonymousUserResult(void) {
+int32_t XblPrivacyCheckPermissionForAnonymousUserResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
+                                                        size_t* p4) {
+    (void)p0;
+    if (p2 && p1 >= 16u) {
+        xs_zero(p2, 16u);
+        p2[0] = 1u;
+    }
+    if (p3) {
+        *p3 = p2;
+    }
+    if (p4) {
+        *p4 = 16u;
+    }
     return 0;
 }
-int32_t XblPrivacyCheckPermissionForAnonymousUserResultSize(void) {
+int32_t XblPrivacyCheckPermissionForAnonymousUserResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 16u;
+    }
     return 0;
 }
-int32_t XblPrivacyCheckPermissionResult(void) {
+int32_t XblPrivacyCheckPermissionResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4) {
+    (void)p0;
+    if (p2 && p1 >= 16u) {
+        xs_zero(p2, 16u);
+        p2[0] = 1u;
+    }
+    if (p3) {
+        *p3 = p2;
+    }
+    if (p4) {
+        *p4 = 16u;
+    }
     return 0;
 }
-int32_t XblPrivacyCheckPermissionResultSize(void) {
+int32_t XblPrivacyCheckPermissionResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 16u;
+    }
     return 0;
 }
-int32_t XblPrivacyGetAvoidListAsync(void) {
+int32_t XblPrivacyGetAvoidListAsync(void* p0, KraitXblAsyncBlock* p1) {
+    (void)p0;
+    xs_complete_async(p1, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblPrivacyGetAvoidListResult(void) {
+int32_t XblPrivacyGetAvoidListResult(KraitXblAsyncBlock* p0, size_t p1, uint64_t* p2) {
+    if (p2) {
+        *p2 = 0u;
+    }
+    (void)p0;
+    (void)p1;
     return 0;
 }
-int32_t XblPrivacyGetAvoidListResultCount(void) {
+int32_t XblPrivacyGetAvoidListResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 0u;
+    }
     return 0;
 }
-int32_t XblPrivacyGetMuteListAsync(void) {
+int32_t XblPrivacyGetMuteListAsync(void* p0, KraitXblAsyncBlock* p1) {
+    (void)p0;
+    xs_complete_async(p1, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblPrivacyGetMuteListResult(void) {
+int32_t XblPrivacyGetMuteListResult(KraitXblAsyncBlock* p0, size_t p1, uint64_t* p2) {
+    if (p2) {
+        *p2 = 0u;
+    }
+    (void)p0;
+    (void)p1;
     return 0;
 }
-int32_t XblPrivacyGetMuteListResultCount(void) {
+int32_t XblPrivacyGetMuteListResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 0u;
+    }
     return 0;
 }
 int32_t XblProfileGetUserProfileAsync(void* context, uint64_t xuid, KraitXblAsyncBlock* async) {
@@ -1465,22 +1905,43 @@ int32_t XblProfileGetUserProfileResult(KraitXblAsyncBlock* async, KraitXblUserPr
     }
     return kXsHrOk;
 }
-int32_t XblProfileGetUserProfilesAsync(void) {
+int32_t XblProfileGetUserProfilesAsync(void* p0, const uint64_t* p1, size_t p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblProfileGetUserProfilesForSocialGroupAsync(void) {
+int32_t XblProfileGetUserProfilesForSocialGroupAsync(void* p0, const char* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblProfileGetUserProfilesForSocialGroupResult(void) {
+int32_t XblProfileGetUserProfilesForSocialGroupResult(KraitXblAsyncBlock* p0, size_t p1, void* p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
     return 0;
 }
-int32_t XblProfileGetUserProfilesForSocialGroupResultCount(void) {
+int32_t XblProfileGetUserProfilesForSocialGroupResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 0u;
+    }
     return 0;
 }
-int32_t XblProfileGetUserProfilesResult(void) {
+int32_t XblProfileGetUserProfilesResult(KraitXblAsyncBlock* p0, size_t p1, void* p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
     return 0;
 }
-int32_t XblProfileGetUserProfilesResultCount(void) {
+int32_t XblProfileGetUserProfilesResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 0u;
+    }
     return 0;
 }
 int32_t XblRealTimeActivityActivate(void) {
@@ -1522,10 +1983,21 @@ int32_t XblSetOverrideConfiguration(void) {
 int32_t XblSocialAddSocialRelationshipChangedHandler(void) {
     return 0;
 }
-int32_t XblSocialGetSocialRelationshipsAsync(void) {
+int32_t XblSocialGetSocialRelationshipsAsync(void* p0, uint64_t p1, uint32_t p2, size_t p3, size_t p4,
+                                             KraitXblAsyncBlock* p5) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    xs_complete_async(p5, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblSocialGetSocialRelationshipsResult(void) {
+int32_t XblSocialGetSocialRelationshipsResult(KraitXblAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
 int32_t XblSocialManagerAddLocalUser(void) {
@@ -1587,10 +2059,17 @@ int32_t XblSocialRelationshipResultDuplicateHandle(void* h, void** out) {
     }
     return 0;
 }
-int32_t XblSocialRelationshipResultGetNextAsync(void) {
+int32_t XblSocialRelationshipResultGetNextAsync(void* p0, size_t p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblSocialRelationshipResultGetNextResult(void) {
+int32_t XblSocialRelationshipResultGetNextResult(KraitXblAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
 int32_t XblSocialRelationshipResultGetRelationships(void) {
@@ -1605,10 +2084,22 @@ int32_t XblSocialRelationshipResultHasNext(void) {
 int32_t XblSocialRemoveSocialRelationshipChangedHandler(void) {
     return 0;
 }
-int32_t XblSocialSubmitBatchReputationFeedbackAsync(void) {
+int32_t XblSocialSubmitBatchReputationFeedbackAsync(void* p0, const void* p1, size_t p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblSocialSubmitReputationFeedbackAsync(void) {
+int32_t XblSocialSubmitReputationFeedbackAsync(void* p0, uint64_t p1, uint32_t p2, const void* p3, const char* p4,
+                                               const char* p5, KraitXblAsyncBlock* p6) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    (void)p5;
+    xs_complete_async(p6, 0, (void*)(uintptr_t)1u);
     return 0;
 }
 int32_t XblSocialSubscribeToSocialRelationshipChange(void) {
@@ -1617,31 +2108,86 @@ int32_t XblSocialSubscribeToSocialRelationshipChange(void) {
 int32_t XblSocialUnsubscribeFromSocialRelationshipChange(void) {
     return 0;
 }
-int32_t XblStringVerifyStringAsync(void) {
+int32_t XblStringVerifyStringAsync(void* p0, const char* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblStringVerifyStringResult(void) {
+int32_t XblStringVerifyStringResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblStringVerifyStringResultSize(void) {
+int32_t XblStringVerifyStringResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblStringVerifyStringsAsync(void) {
+int32_t XblStringVerifyStringsAsync(void* p0, const void* const* p1, size_t p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblStringVerifyStringsResult(void) {
+int32_t XblStringVerifyStringsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4,
+                                     size_t* p5) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    if (p5) {
+        *p5 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblStringVerifyStringsResultSize(void) {
+int32_t XblStringVerifyStringsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblTitleManagedStatsDeleteStatsAsync(void) {
+int32_t XblTitleManagedStatsDeleteStatsAsync(void* p0, const char* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblTitleManagedStatsUpdateStatsAsync(void) {
+int32_t XblTitleManagedStatsUpdateStatsAsync(void* p0, const char* p1, const char* p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblTitleManagedStatsWriteAsync(void) {
+int32_t XblTitleManagedStatsWriteAsync(void* p0, uint64_t p1, const char* p2, const char* p3, KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
 void XblTitleStorageBlobMetadataResultCloseHandle(void* h) {
@@ -1656,79 +2202,235 @@ int32_t XblTitleStorageBlobMetadataResultDuplicateHandle(void* h, void** out) {
 int32_t XblTitleStorageBlobMetadataResultGetItems(void) {
     return 0;
 }
-int32_t XblTitleStorageBlobMetadataResultGetNextAsync(void) {
+int32_t XblTitleStorageBlobMetadataResultGetNextAsync(void* p0, uint32_t p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblTitleStorageBlobMetadataResultGetNextResult(void) {
+int32_t XblTitleStorageBlobMetadataResultGetNextResult(KraitXblAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
 int32_t XblTitleStorageBlobMetadataResultHasNext(void) {
     return 0;
 }
-int32_t XblTitleStorageDeleteBlobAsync(void) {
+int32_t XblTitleStorageDeleteBlobAsync(void* p0, const void* p1, uint8_t p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblTitleStorageDownloadBlobAsync(void) {
+int32_t XblTitleStorageDownloadBlobAsync(void* p0, const void* p1, uint8_t* p2, size_t p3, uint32_t p4, const char* p5,
+                                         size_t p6, KraitXblAsyncBlock* p7) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    (void)p5;
+    (void)p6;
+    xs_complete_async(p7, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblTitleStorageDownloadBlobResult(void) {
+int32_t XblTitleStorageDownloadBlobResult(KraitXblAsyncBlock* p0, void* p1) {
+    (void)p0;
+    (void)p1;
     return 0;
 }
-int32_t XblTitleStorageGetBlobMetadataAsync(void) {
+int32_t XblTitleStorageGetBlobMetadataAsync(void* p0, const char* p1, uint32_t p2, const char* p3, uint64_t p4,
+                                            uint32_t p5, uint32_t p6, KraitXblAsyncBlock* p7) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    (void)p5;
+    (void)p6;
+    xs_complete_async(p7, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblTitleStorageGetBlobMetadataResult(void) {
+int32_t XblTitleStorageGetBlobMetadataResult(KraitXblAsyncBlock* p0, void** p1) {
+    if (p1) {
+        *p1 = (void*)(uintptr_t)(g_next_handle++);
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblTitleStorageGetQuotaAsync(void) {
+int32_t XblTitleStorageGetQuotaAsync(void* p0, const char* p1, uint32_t p2, KraitXblAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblTitleStorageGetQuotaResult(void) {
+int32_t XblTitleStorageGetQuotaResult(KraitXblAsyncBlock* p0, size_t* p1, size_t* p2) {
+    if (p1) {
+        *p1 = 0u;
+    }
+    if (p2) {
+        *p2 = 0u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblTitleStorageUploadBlobAsync(void) {
+int32_t XblTitleStorageUploadBlobAsync(void* p0, const void* p1, const uint8_t* p2, size_t p3, uint32_t p4, size_t p5,
+                                       KraitXblAsyncBlock* p6) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    (void)p5;
+    xs_complete_async(p6, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblTitleStorageUploadBlobResult(void) {
+int32_t XblTitleStorageUploadBlobResult(KraitXblAsyncBlock* p0, void* p1) {
+    (void)p0;
+    (void)p1;
     return 0;
 }
 int32_t XblUserStatisticsAddStatisticChangedHandler(void) {
     return 0;
 }
-int32_t XblUserStatisticsGetMultipleUserStatisticsAsync(void) {
+int32_t XblUserStatisticsGetMultipleUserStatisticsAsync(void* p0, const uint64_t* p1, size_t p2, const char* p3,
+                                                        const void* const* p4, size_t p5, KraitXblAsyncBlock* p6) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    (void)p5;
+    xs_complete_async(p6, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsAsync(void) {
+int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsAsync(void* p0, const uint64_t* p1,
+                                                                                        size_t p2, const void* p3,
+                                                                                        size_t p4,
+                                                                                        KraitXblAsyncBlock* p5) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    xs_complete_async(p5, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsResult(void) {
+int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsResult(KraitXblAsyncBlock* p0,
+                                                                                         size_t p1, uint8_t* p2,
+                                                                                         void** p3, size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsResultSize(void) {
+int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsResultSize(KraitXblAsyncBlock* p0,
+                                                                                             size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblUserStatisticsGetMultipleUserStatisticsResult(void) {
+int32_t XblUserStatisticsGetMultipleUserStatisticsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
+                                                         size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblUserStatisticsGetMultipleUserStatisticsResultSize(void) {
+int32_t XblUserStatisticsGetMultipleUserStatisticsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblUserStatisticsGetSingleUserStatisticAsync(void) {
+int32_t XblUserStatisticsGetSingleUserStatisticAsync(void* p0, uint64_t p1, const char* p2, const char* p3,
+                                                     KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblUserStatisticsGetSingleUserStatisticResult(void) {
+int32_t XblUserStatisticsGetSingleUserStatisticResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
+                                                      size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblUserStatisticsGetSingleUserStatisticResultSize(void) {
+int32_t XblUserStatisticsGetSingleUserStatisticResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
-int32_t XblUserStatisticsGetSingleUserStatisticsAsync(void) {
+int32_t XblUserStatisticsGetSingleUserStatisticsAsync(void* p0, uint64_t p1, const char* p2, const void* const* p3,
+                                                      size_t p4, KraitXblAsyncBlock* p5) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    (void)p4;
+    xs_complete_async(p5, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XblUserStatisticsGetSingleUserStatisticsResult(void) {
+int32_t XblUserStatisticsGetSingleUserStatisticsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
+                                                       size_t* p4) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 0;
+    }
+    if (p4) {
+        *p4 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XblUserStatisticsGetSingleUserStatisticsResultSize(void) {
+int32_t XblUserStatisticsGetSingleUserStatisticsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
 int32_t XblUserStatisticsRemoveStatisticChangedHandler(void) {
@@ -1747,16 +2449,22 @@ int32_t XblWrapper_XblInitialize(const char* scid, void* queue) {
     return XblInitialize(&args);
 }
 
-int32_t XalAddUserWithUiAsync(void) {
+int32_t XalAddUserWithUiAsync(void* p0, KraitXblAsyncBlock* p1) {
+    (void)p0;
+    xs_complete_async(p1, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XalAddUserWithUiResult(void) {
+int32_t XalAddUserWithUiResult(KraitXblAsyncBlock* p0, void* p1) {
+    (void)p0;
+    (void)p1;
     return 0;
 }
-int32_t XalCleanupAsync(void) {
+int32_t XalCleanupAsync(KraitXblAsyncBlock* p0) {
+    xs_complete_async(p0, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XalCleanupResult(void) {
+int32_t XalCleanupResult(KraitXblAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
 int32_t XalFindUserByLocalId(void) {
@@ -1789,34 +2497,52 @@ int32_t XalMemGetFunctions(void) {
 int32_t XalMemSetFunctions(void) {
     return 0;
 }
-int32_t XalPlatformStorageClearResult(void) {
+int32_t XalPlatformStorageClearResult(void* p0, int32_t p1) {
+    (void)p0;
+    (void)p1;
     return 0;
 }
-int32_t XalPlatformStorageReadResult(void) {
+int32_t XalPlatformStorageReadResult(void* p0, int32_t p1, size_t p2, const uint8_t* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
     return 0;
 }
 int32_t XalPlatformStorageSetEventHandlers(void) {
     return 0;
 }
-int32_t XalPlatformStorageWriteResult(void) {
+int32_t XalPlatformStorageWriteResult(void* p0, int32_t p1) {
+    (void)p0;
+    (void)p1;
     return 0;
 }
 int32_t XalPlatformWebSetEventHandler(void) {
     return 0;
 }
-int32_t XalPlatformWebShowUrlResult(void) {
+int32_t XalPlatformWebShowUrlResult(void* p0, int32_t p1, const char* p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
     return 0;
 }
-int32_t XalSignOutUserAsync(void) {
+int32_t XalSignOutUserAsync(void* p0, KraitXblAsyncBlock* p1) {
+    (void)p0;
+    xs_complete_async(p1, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XalSignOutUserResult(void) {
+int32_t XalSignOutUserResult(KraitXblAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
-int32_t XalTryAddDefaultUserSilentlyAsync(void) {
+int32_t XalTryAddDefaultUserSilentlyAsync(void* p0, KraitXblAsyncBlock* p1) {
+    (void)p0;
+    xs_complete_async(p1, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XalTryAddDefaultUserSilentlyResult(void) {
+int32_t XalTryAddDefaultUserSilentlyResult(KraitXblAsyncBlock* p0, void* p1) {
+    (void)p0;
+    (void)p1;
     return 0;
 }
 int32_t XalUserCheckPrivilege(void) {
@@ -1837,13 +2563,29 @@ int32_t XalUserDuplicateHandle(void* h, void** out) {
 int32_t XalUserGetAgeGroup(void) {
     return 0;
 }
-int32_t XalUserGetGamerPictureAsync(void) {
+int32_t XalUserGetGamerPictureAsync(void* p0, uint32_t p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XalUserGetGamerPictureResult(void) {
+int32_t XalUserGetGamerPictureResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XalUserGetGamerPictureResultSize(void) {
+int32_t XalUserGetGamerPictureResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
 int32_t XalUserGetGamertag(void) {
@@ -1861,13 +2603,32 @@ int32_t XalUserGetLocalId(void) {
 int32_t XalUserGetState(void) {
     return 0;
 }
-int32_t XalUserGetTokenAndSignatureSilentlyAsync(void) {
+int32_t XalUserGetTokenAndSignatureSilentlyAsync(void* p0, uint32_t p1, const char* p2, const char* p3,
+                                                 KraitXblAsyncBlock* p4) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    (void)p3;
+    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XalUserGetTokenAndSignatureSilentlyResult(void) {
+int32_t XalUserGetTokenAndSignatureSilentlyResult(KraitXblAsyncBlock* p0, size_t p1, char* p2, size_t* p3) {
+    if (p2 && p1 >= 3u) {
+        p2[0] = '{';
+        p2[1] = '}';
+        p2[2] = '\0';
+    }
+    if (p3) {
+        *p3 = 3u;
+    }
+    (void)p0;
     return 0;
 }
-int32_t XalUserGetTokenAndSignatureSilentlyResultSize(void) {
+int32_t XalUserGetTokenAndSignatureSilentlyResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 3u;
+    }
     return 0;
 }
 int32_t XalUserIsDevice(void) {
@@ -1876,10 +2637,14 @@ int32_t XalUserIsDevice(void) {
 int32_t XalUserRegisterForChangeEvent(void) {
     return 0;
 }
-int32_t XalUserResolveIssueWithUiAsync(void) {
+int32_t XalUserResolveIssueWithUiAsync(void* p0, const char* p1, KraitXblAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    xs_complete_async(p2, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XalUserResolveIssueWithUiResult(void) {
+int32_t XalUserResolveIssueWithUiResult(KraitXblAsyncBlock* p0) {
+    (void)p0;
     return 0;
 }
 int32_t XalUserUnregisterForChangeEvent(void) {

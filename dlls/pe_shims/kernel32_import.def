@@ -33,3 +33,13 @@ EXPORTS
     CreateThread
     GetLastError
     SetLastError
+    VirtualAlloc
+    VirtualFree
+    VirtualProtect
+    VirtualQuery
+    GetCurrentThreadId
+    GetCurrentProcessId
+    TlsAlloc
+    TlsFree
+    TlsGetValue
+    TlsSetValue

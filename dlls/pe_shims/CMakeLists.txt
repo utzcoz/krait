@@ -18,22 +18,30 @@ add_custom_command(
     VERBATIM
 )
 
+set(KRAIT_COMPILED_PE_OBJS "" CACHE INTERNAL "")
+set(_KRAIT_SEEN_OBJS)
+
 function(krait_add_pe_shim SHIM_NAME DEF_FILE)
     set(OBJ_FILES)
     foreach(SRC_FILE IN LISTS ARGN)
         get_filename_component(SRC_BASE "${SRC_FILE}" NAME_WE)
         set(OBJ_FILE "${CMAKE_CURRENT_BINARY_DIR}/${SRC_BASE}.obj")
         list(APPEND OBJ_FILES "${OBJ_FILE}")
-        add_custom_command(
-            OUTPUT "${OBJ_FILE}"
-            COMMAND "${KRAIT_CLANG_PE}" --target=x86_64-pc-windows-msvc
-                -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
-                -O2 -Wall -Wextra -Werror
-                -c "${SRC_FILE}" -o "${OBJ_FILE}"
-            DEPENDS "${SRC_FILE}"
-            COMMENT "Compiling freestanding PE32+ shim object ${SRC_BASE}.obj"
-            VERBATIM
-        )
+        list(FIND _KRAIT_SEEN_OBJS "${OBJ_FILE}" _OBJ_IDX)
+        if(_OBJ_IDX EQUAL -1)
+            list(APPEND _KRAIT_SEEN_OBJS "${OBJ_FILE}")
+            set(_KRAIT_SEEN_OBJS "${_KRAIT_SEEN_OBJS}" PARENT_SCOPE)
+            add_custom_command(
+                OUTPUT "${OBJ_FILE}"
+                COMMAND "${KRAIT_CLANG_PE}" --target=x86_64-pc-windows-msvc
+                    -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
+                    -O2 -Wall -Wextra -Werror
+                    -c "${SRC_FILE}" -o "${OBJ_FILE}"
+                DEPENDS "${SRC_FILE}"
+                COMMENT "Compiling freestanding PE32+ shim object ${SRC_BASE}.obj"
+                VERBATIM
+            )
+        endif()
     endforeach()
     set(DLL_FILE "${PE_OUT_DIR}/${SHIM_NAME}.dll")
     set(EXP_LIB "${CMAKE_CURRENT_BINARY_DIR}/${SHIM_NAME}.lib")
@@ -213,6 +221,97 @@ krait_add_pe_shim(dstoragecore
     "${CMAKE_CURRENT_SOURCE_DIR}/dstoragecore.def"
     "${CMAKE_CURRENT_SOURCE_DIR}/dstorage_pe.c"
 )
+krait_add_pe_shim(dstorage_xs
+    "${CMAKE_CURRENT_SOURCE_DIR}/dstorage_xs.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/dstorage_pe.c"
+)
+krait_add_pe_shim(dstorage_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/dstorage_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/dstorage_pe.c"
+)
+krait_add_pe_shim(kernelx
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernelx.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_core_pe.c"
+)
+krait_add_pe_shim(xmem
+    "${CMAKE_CURRENT_SOURCE_DIR}/xmem.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_core_pe.c"
+)
+krait_add_pe_shim(d3d12_xs
+    "${CMAKE_CURRENT_SOURCE_DIR}/d3d12_xs.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_core_pe.c"
+)
+krait_add_pe_shim(d3d12_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/d3d12_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_core_pe.c"
+)
+krait_add_pe_shim(xg_xs
+    "${CMAKE_CURRENT_SOURCE_DIR}/xg_xs.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_core_pe.c"
+)
+krait_add_pe_shim(xg_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/xg_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_core_pe.c"
+)
+krait_add_pe_shim(xaudio2_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/xaudio2_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_core_pe.c"
+)
+krait_add_pe_shim(pix_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/pix_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pixevt_pe.c"
+)
+krait_add_pe_shim(xruntime
+    "${CMAKE_CURRENT_SOURCE_DIR}/xruntime.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime_pe.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime_ext_pe.c"
+)
+krait_add_pe_shim(xgameruntime.thunks
+    "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime.thunks.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime_pe.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime_ext_pe.c"
+)
+krait_add_pe_shim(XGamingRuntimeThunks
+    "${CMAKE_CURRENT_SOURCE_DIR}/XGamingRuntimeThunks.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime_pe.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime_ext_pe.c"
+)
+krait_add_pe_shim(libHttpClient
+    "${CMAKE_CURRENT_SOURCE_DIR}/libHttpClient.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xcurl_http_pe.c"
+)
+krait_add_pe_shim(Xal.GDK
+    "${CMAKE_CURRENT_SOURCE_DIR}/Xal.GDK.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(Xal.Win32
+    "${CMAKE_CURRENT_SOURCE_DIR}/Xal.Win32.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(PlayFabCore.GDK
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabCore.GDK.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PlayFabServices.GDK
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabServices.GDK.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PlayFabGameSaveGDK
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabGameSaveGDK.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(Party
+    "${CMAKE_CURRENT_SOURCE_DIR}/Party.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PartyGDK
+    "${CMAKE_CURRENT_SOURCE_DIR}/PartyGDK.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PartyXboxLiveGDK
+    "${CMAKE_CURRENT_SOURCE_DIR}/PartyXboxLiveGDK.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
 
 add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/xgameruntime.dll"
@@ -256,6 +355,28 @@ add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/GameChat2.dll"
     "${PE_OUT_DIR}/dstorage.dll"
     "${PE_OUT_DIR}/dstoragecore.dll"
+    "${PE_OUT_DIR}/dstorage_xs.dll"
+    "${PE_OUT_DIR}/dstorage_x.dll"
+    "${PE_OUT_DIR}/kernelx.dll"
+    "${PE_OUT_DIR}/xmem.dll"
+    "${PE_OUT_DIR}/d3d12_xs.dll"
+    "${PE_OUT_DIR}/d3d12_x.dll"
+    "${PE_OUT_DIR}/xg_xs.dll"
+    "${PE_OUT_DIR}/xg_x.dll"
+    "${PE_OUT_DIR}/xaudio2_x.dll"
+    "${PE_OUT_DIR}/pix_x.dll"
+    "${PE_OUT_DIR}/xruntime.dll"
+    "${PE_OUT_DIR}/xgameruntime.thunks.dll"
+    "${PE_OUT_DIR}/XGamingRuntimeThunks.dll"
+    "${PE_OUT_DIR}/libHttpClient.dll"
+    "${PE_OUT_DIR}/Xal.GDK.dll"
+    "${PE_OUT_DIR}/Xal.Win32.dll"
+    "${PE_OUT_DIR}/PlayFabCore.GDK.dll"
+    "${PE_OUT_DIR}/PlayFabServices.GDK.dll"
+    "${PE_OUT_DIR}/PlayFabGameSaveGDK.dll"
+    "${PE_OUT_DIR}/Party.dll"
+    "${PE_OUT_DIR}/PartyGDK.dll"
+    "${PE_OUT_DIR}/PartyXboxLiveGDK.dll"
 )
 
 add_test(

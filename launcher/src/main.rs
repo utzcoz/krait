@@ -22,8 +22,9 @@ use krait_run::overlay::{
     cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_options, OverlayMode,
 };
 use krait_run::proton::{
-    find_pe_shims_dir, find_proton_dir, find_steam_client_dir, find_xodus_service_binary,
-    merge_winedlloverrides, stage_pe_shims, stage_pe_shims_with_options,
+    collect_bundled_dll_names_recursive, find_pe_shims_dir, find_proton_dir, find_steam_client_dir,
+    find_xodus_service_binary, merge_winedlloverrides, remove_skipped_shims,
+    stage_pe_shims_with_skip,
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
@@ -923,6 +924,11 @@ fn run() -> Result<i32, String> {
             None
         };
 
+    let bundled_skip = if !override_bundled {
+        collect_bundled_dll_names_recursive(&source_dir)
+    } else {
+        std::collections::HashSet::new()
+    };
     let import_report = layout.log_dir.join("unimplemented_imports.json");
     let mut staged_stems = Vec::new();
     if let Some(ref sdir) = resolved_shims_dir {
@@ -930,11 +936,12 @@ fn run() -> Result<i32, String> {
             eprintln!("note: skipping game-dir PE shim staging because overlay=none");
         } else {
             let shim_dst = exe_path.parent().unwrap_or(effective_game_dir);
-            match stage_pe_shims_with_options(
+            match stage_pe_shims_with_skip(
                 sdir,
                 shim_dst,
                 override_bundled,
                 &["xgameruntime.dll"],
+                &bundled_skip,
             ) {
                 Ok(stems) => staged_stems = stems,
                 Err(e) => eprintln!("warning: failed to stage PE shims: {e}"),
@@ -996,7 +1003,16 @@ fn run() -> Result<i32, String> {
         RuntimeBackend::Wine => {
             if let Some(ref sdir) = resolved_shims_dir {
                 let sys32 = layout.prefix_dir.join("drive_c/windows/system32");
-                if let Ok(stems) = stage_pe_shims(sdir, &sys32) {
+                if !override_bundled {
+                    remove_skipped_shims(&sys32, &bundled_skip, &["xgameruntime.dll"]);
+                }
+                if let Ok(stems) = stage_pe_shims_with_skip(
+                    sdir,
+                    &sys32,
+                    true,
+                    &["xgameruntime.dll"],
+                    &bundled_skip,
+                ) {
                     staged_stems.extend(stems);
                     staged_stems.sort();
                     staged_stems.dedup();
@@ -1072,7 +1088,16 @@ fn run() -> Result<i32, String> {
                         .env_remove(BRIDGE_ARGV_ENV)
                         .status();
                 }
-                match stage_pe_shims(sdir, &sys32) {
+                if !override_bundled {
+                    remove_skipped_shims(&sys32, &bundled_skip, &["xgameruntime.dll"]);
+                }
+                match stage_pe_shims_with_skip(
+                    sdir,
+                    &sys32,
+                    true,
+                    &["xgameruntime.dll"],
+                    &bundled_skip,
+                ) {
                     Ok(stems) => {
                         staged_stems.extend(stems);
                         staged_stems.sort();

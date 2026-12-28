@@ -1,0 +1,19 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY xg_xs.dll
+EXPORTS
+    XGGetFormatInfo
+    XGCreateTexture1DComputer
+    XGComputeTexture1DLayout
+    XGCreateTexture2DComputer
+    XGReleaseTextureComputer
+    XGSuggestSwizzleMode
+    XGComputeTexture2DLayout
+    XGCopyTexture2DLinearToTiled
+    XGCopyTexture2DTiledToLinear
+    XGCreateTexture3DComputer
+    XGComputeTexture3DLayout
+    XGCopyTexture3DLinearToTiled
+    XGCopyTexture3DTiledToLinear
+    XGComputeCmaskSize
+    XGComputeHtileSize
+    XGComputeFmaskSize

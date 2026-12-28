@@ -1,9 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include <stddef.h>
 #include <stdint.h>
 
 extern void OutputDebugStringA(const char* msg);
 static uint64_t g_next_handle = 1u;
 static uint64_t g_curl_ver_info[16];
+
+typedef struct KraitHcAsyncBlock {
+    void* queue;
+    void* context;
+    void (*callback)(struct KraitHcAsyncBlock* async);
+    uint8_t internal[32];
+} KraitHcAsyncBlock;
+
+static void hc_complete_async(KraitHcAsyncBlock* async) {
+    if (async && async->callback) {
+        async->callback(async);
+    }
+}
 
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
@@ -216,7 +230,8 @@ int32_t HCAddWebSocketRoutedHandler(void) {
 int32_t HCCleanup(void) {
     return 0;
 }
-int32_t HCCleanupAsync(void) {
+int32_t HCCleanupAsync(KraitHcAsyncBlock* p0) {
+    hc_complete_async(p0);
     return 0;
 }
 int32_t HCGetHttpCallPerformFunction(void) {
@@ -228,13 +243,17 @@ int32_t HCGetLibVersion(const char** out) {
     }
     return 0;
 }
-int32_t HCGetWebSocketConnectResult(void) {
+int32_t HCGetWebSocketConnectResult(KraitHcAsyncBlock* p0, void* p1) {
+    (void)p0;
+    (void)p1;
     return 0;
 }
 int32_t HCGetWebSocketFunctions(void) {
     return 0;
 }
-int32_t HCGetWebSocketSendMessageResult(void) {
+int32_t HCGetWebSocketSendMessageResult(KraitHcAsyncBlock* p0, void* p1) {
+    (void)p0;
+    (void)p1;
     return 0;
 }
 int32_t HCHttpCallCloseHandle(void* h) {
@@ -259,7 +278,9 @@ int32_t HCHttpCallGetId(void) {
 int32_t HCHttpCallGetRequestUrl(void) {
     return 0;
 }
-int32_t HCHttpCallPerformAsync(void) {
+int32_t HCHttpCallPerformAsync(void* p0, KraitHcAsyncBlock* p1) {
+    (void)p0;
+    hc_complete_async(p1);
     return 0;
 }
 int32_t HCHttpCallRequestEnableGzipCompression(void) {
@@ -502,7 +523,11 @@ int32_t HCWebSocketCloseHandle(void* h) {
     (void)h;
     return 0;
 }
-int32_t HCWebSocketConnectAsync(void) {
+int32_t HCWebSocketConnectAsync(const char* p0, const char* p1, void* p2, KraitHcAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    hc_complete_async(p3);
     return 0;
 }
 int32_t HCWebSocketCreate(void** out) {
@@ -535,10 +560,17 @@ int32_t HCWebSocketGetNumHeaders(void) {
 int32_t HCWebSocketGetProxyUri(void) {
     return 0;
 }
-int32_t HCWebSocketSendBinaryMessageAsync(void) {
+int32_t HCWebSocketSendBinaryMessageAsync(void* p0, const uint8_t* p1, uint32_t p2, KraitHcAsyncBlock* p3) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    hc_complete_async(p3);
     return 0;
 }
-int32_t HCWebSocketSendMessageAsync(void) {
+int32_t HCWebSocketSendMessageAsync(void* p0, const char* p1, KraitHcAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    hc_complete_async(p2);
     return 0;
 }
 int32_t HCWebSocketSetBinaryMessageFragmentEventFunction(void) {
