@@ -2,8 +2,8 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    complete_ok, cstr_to_string, save_achievements_json, xsapi_state, XblContextHandle,
-    XBL_DEFAULT_XUID,
+    complete_ok, cstr_to_string, load_achievement_store, xsapi_online_auth, xsapi_state,
+    xsapi_title_id, XblContextHandle, XBL_DEFAULT_XUID,
 };
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use krait_xgameruntime::KraitAsyncBlock;
@@ -52,16 +52,35 @@ impl Default for XblUserProfile {
 }
 
 fn build_profile(xuid: u64) -> XblUserProfile {
+    let resolved_xuid = if xuid != 0 {
+        xuid
+    } else {
+        std::env::var("KRAIT_XUID")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v != 0)
+            .unwrap_or(XBL_DEFAULT_XUID)
+    };
     let mut p = XblUserProfile {
-        xbox_user_id: xuid,
+        xbox_user_id: resolved_xuid,
         ..Default::default()
     };
-    let gs = b"0\0";
-    for (dst, &b) in p.gamerscore.iter_mut().zip(gs) {
+    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let earned_gs = load_achievement_store(&scid)
+        .map(|s| s.summary().earned_gamerscore)
+        .unwrap_or(0);
+    let gs_str = format!("{earned_gs}\0");
+    for (dst, b) in p.gamerscore.iter_mut().zip(gs_str.bytes()) {
         *dst = b as c_char;
     }
-    let gt = b"KraitPlayer\0";
-    for (dst, &b) in p.gamertag.iter_mut().zip(gt) {
+    let gt_owned = std::env::var("KRAIT_GAMERTAG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "KraitPlayer".to_owned());
+    let mut gt_bytes = gt_owned.into_bytes();
+    gt_bytes.truncate(63);
+    gt_bytes.push(0);
+    for (dst, b) in p.gamertag.iter_mut().zip(gt_bytes) {
         *dst = b as c_char;
     }
     p
@@ -252,18 +271,63 @@ pub unsafe extern "win64" fn XblAchievementsUpdateAchievementAsync(
     }
     let id = cstr_to_string(achievement_id);
     let pct = percent_complete.min(100);
-    let state = if pct >= 100 { "Achieved" } else { "InProgress" };
+    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let tid = xsapi_title_id();
+
+    let (final_pct, final_state, notify_rec, title_name) = if let Ok(mut store) =
+        load_achievement_store(&scid)
+    {
+        let outcome = store.update_progress(&id, pct);
+        if outcome.progress_changed {
+            if let Some(auth) = xsapi_online_auth(&scid, &tid) {
+                let client = krait_cloud::XboxAchievementsClient::new(auth, None);
+                if client
+                    .push_achievement_progress(&tid, &scid, &id, outcome.record.progress_percent)
+                    .is_ok()
+                {
+                    if let Some(entry) = store.data.achievements.get_mut(&id) {
+                        entry.pending_cloud_sync = false;
+                        entry.synced_at_epoch = Some(krait_cloud::unix_now_secs());
+                    }
+                }
+            }
+            let _ = store.save();
+        }
+        let st_str = match outcome.record.state {
+            krait_cloud::AchievementState::Achieved => "Achieved",
+            krait_cloud::AchievementState::InProgress => "InProgress",
+            krait_cloud::AchievementState::NotStarted => "NotStarted",
+        };
+        let nrec = if outcome.newly_unlocked {
+            Some(outcome.record.clone())
+        } else {
+            None
+        };
+        (
+            outcome.record.progress_percent,
+            st_str.to_owned(),
+            nrec,
+            store.data.title_name.clone(),
+        )
+    } else {
+        let st_str = if pct >= 100 { "Achieved" } else { "InProgress" };
+        (pct, st_str.to_owned(), None, String::new())
+    };
+
     {
         let mut st = xsapi_state().lock().unwrap();
         let entry = st
             .achievements
             .entry(id)
             .or_insert_with(|| (0, "NotStarted".to_owned()));
-        if pct >= entry.0 {
-            entry.0 = pct;
-            entry.1 = state.to_owned();
+        if final_pct >= entry.0 {
+            entry.0 = final_pct;
+            entry.1 = final_state;
         }
-        save_achievements_json(&st.achievements);
+    }
+    if let Some(rec) = notify_rec {
+        let cfg = krait_cloud::NotificationConfig::from_env();
+        let _ = krait_cloud::notify_achievement_unlocked(&cfg, &title_name, &rec);
     }
     complete_ok(async_blk, 0)
 }

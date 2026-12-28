@@ -225,6 +225,7 @@ name = "krait-xgameruntime"
 version = "0.1.0"
 dependencies = [
  "krait-abi",
+ "krait-cloud",
  "krait-gameinput",
  "krait-xcurl",
 ]
@@ -242,6 +243,7 @@ name = "krait-xsapi"
 version = "0.1.0"
 dependencies = [
  "krait-abi",
+ "krait-cloud",
  "krait-libhttpclient",
  "krait-xgameruntime",
 ]

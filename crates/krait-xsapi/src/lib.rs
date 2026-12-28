@@ -116,6 +116,56 @@ pub(crate) fn xsapi_save_dir() -> PathBuf {
     dir
 }
 
+pub(crate) fn xsapi_achievements_dir() -> PathBuf {
+    let dir = std::env::var_os("KRAIT_ACHIEVEMENTS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(xsapi_save_dir);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub(crate) fn xsapi_title_id() -> String {
+    std::env::var("KRAIT_TITLE_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "00000000".to_owned())
+}
+
+pub(crate) fn xsapi_online_auth(
+    scid: &str,
+    title_id: &str,
+) -> Option<krait_cloud::XboxAuthContext> {
+    if std::env::var("KRAIT_OFFLINE").ok().as_deref() != Some("0") {
+        return None;
+    }
+    let token = std::env::var("KRAIT_XODUS_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())?;
+    let xuid = std::env::var("KRAIT_XUID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| XBL_DEFAULT_XUID.to_string());
+    let gamertag = std::env::var("KRAIT_GAMERTAG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "KraitPlayer".to_owned());
+    Some(krait_cloud::XboxAuthContext {
+        xuid,
+        gamertag,
+        authorization: token,
+        scid: scid.to_owned(),
+        title_id: title_id.to_owned(),
+        not_after_epoch: None,
+    })
+}
+
+pub(crate) fn load_achievement_store(scid: &str) -> Result<krait_cloud::AchievementStore, String> {
+    let dir = xsapi_achievements_dir();
+    let tid = xsapi_title_id();
+    krait_cloud::AchievementStore::load_or_create(&dir, &tid, scid, "")
+}
+
 pub(crate) unsafe fn cstr_to_string(ptr_val: *const c_char) -> String {
     if ptr_val.is_null() {
         return String::new();
@@ -200,15 +250,25 @@ pub(crate) fn load_kv_json(filename: &str) -> HashMap<String, String> {
     map
 }
 
-pub(crate) fn save_achievements_json(map: &HashMap<String, (u32, String)>) {
-    let flat: HashMap<String, String> = map
-        .iter()
-        .map(|(k, (pct, state))| (k.clone(), format!("{pct}|{state}")))
-        .collect();
-    save_kv_json("achievements.json", &flat);
-}
-
 pub(crate) fn load_achievements_json() -> HashMap<String, (u32, String)> {
+    let scid = xsapi_state().lock().unwrap().scid.clone();
+    if let Ok(store) = load_achievement_store(&scid) {
+        if !store.data.achievements.is_empty() {
+            return store
+                .data
+                .achievements
+                .into_iter()
+                .map(|(k, rec)| {
+                    let state_str = match rec.state {
+                        krait_cloud::AchievementState::Achieved => "Achieved",
+                        krait_cloud::AchievementState::InProgress => "InProgress",
+                        krait_cloud::AchievementState::NotStarted => "NotStarted",
+                    };
+                    (k, (rec.progress_percent, state_str.to_owned()))
+                })
+                .collect();
+        }
+    }
     let flat = load_kv_json("achievements.json");
     flat.into_iter()
         .map(|(k, v)| {
@@ -248,9 +308,13 @@ pub unsafe extern "win64" fn XblInitialize(args: *const XblInitArgs) -> i32 {
     let mut st = xsapi_state().lock().unwrap();
     st.initialized = true;
     st.queue = a.queue;
-    st.scid = scid;
-    st.achievements = load_achievements_json();
-    st.stats = load_stats_json();
+    st.scid = scid.clone();
+    drop(st);
+    let loaded_ach = load_achievements_json();
+    let loaded_stats = load_stats_json();
+    let mut st = xsapi_state().lock().unwrap();
+    st.achievements = loaded_ach;
+    st.stats = loaded_stats;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -405,11 +469,43 @@ pub unsafe extern "win64" fn XblEventsWriteInGameEvent(
     if xbox_live_context.is_null() || event_name.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    xsapi_state().lock().unwrap().events.push((
-        cstr_to_string(event_name),
-        cstr_to_string(dimensions_json),
-        cstr_to_string(measurements_json),
-    ));
+    let ev_name = cstr_to_string(event_name);
+    let scid = {
+        let mut st = xsapi_state().lock().unwrap();
+        st.events.push((
+            ev_name.clone(),
+            cstr_to_string(dimensions_json),
+            cstr_to_string(measurements_json),
+        ));
+        st.scid.clone()
+    };
+    if let Ok(mut store) = load_achievement_store(&scid) {
+        let outcomes = store.record_game_event(&ev_name, 1);
+        if !outcomes.is_empty() {
+            let title_name = store.data.title_name.clone();
+            let _ = store.save();
+            let notify_cfg = krait_cloud::NotificationConfig::from_env();
+            let mut st = xsapi_state().lock().unwrap();
+            for outcome in outcomes {
+                let state_str = match outcome.record.state {
+                    krait_cloud::AchievementState::Achieved => "Achieved",
+                    krait_cloud::AchievementState::InProgress => "InProgress",
+                    krait_cloud::AchievementState::NotStarted => "NotStarted",
+                };
+                st.achievements.insert(
+                    outcome.record.id.clone(),
+                    (outcome.record.progress_percent, state_str.to_owned()),
+                );
+                if outcome.newly_unlocked {
+                    let _ = krait_cloud::notify_achievement_unlocked(
+                        &notify_cfg,
+                        &title_name,
+                        &outcome.record,
+                    );
+                }
+            }
+        }
+    }
     KRAIT_STATUS_SUCCESS
 }
 

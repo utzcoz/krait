@@ -1,8 +1,371 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include <stddef.h>
 #include <stdint.h>
 
+extern void* GetProcessHeap(void);
+extern void* HeapAlloc(void* heap, uint32_t flags, size_t bytes);
+extern int32_t HeapFree(void* heap, uint32_t flags, void* ptr);
+extern int32_t CreateDirectoryA(const char* path, void* security_attrs);
+extern void* CreateFileA(const char* filename, uint32_t access, uint32_t share, void* sec, uint32_t disp,
+                         uint32_t flags, void* tmpl);
+extern int32_t ReadFile(void* file, void* buf, uint32_t to_read, uint32_t* read_bytes, void* overlapped);
+extern int32_t WriteFile(void* file, const void* buf, uint32_t to_write, uint32_t* written, void* overlapped);
+extern int32_t CloseHandle(void* handle);
+extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
 extern void OutputDebugStringA(const char* msg);
+
+static void* const kXsInvalidHandle = (void*)(uintptr_t)-1;
+static const uint32_t kXsGenericRead = 0x80000000u;
+static const uint32_t kXsGenericWrite = 0x40000000u;
+static const uint32_t kXsFileAppendData = 0x00000004u;
+static const uint32_t kXsFileShareRead = 0x00000001u;
+static const uint32_t kXsFileShareWrite = 0x00000002u;
+static const uint32_t kXsCreateAlways = 2u;
+static const uint32_t kXsOpenExisting = 3u;
+static const uint32_t kXsOpenAlways = 4u;
+static const uint32_t kXsFileAttrNormal = 0x00000080u;
+static const int32_t kXsHrOk = 0;
+static const int32_t kXsHrInvalidArg = (int32_t)0x80070057u;
+static const uint64_t kXsDefaultXuid = 2533276054864201ULL;
+
+typedef struct KraitXblAsyncBlock {
+    void* queue;
+    void* context;
+    void (*callback)(struct KraitXblAsyncBlock* async);
+    uint8_t internal[32];
+} KraitXblAsyncBlock;
+
+typedef struct KraitXblInitArgs {
+    void* queue;
+    const char* scid;
+} KraitXblInitArgs;
+
+typedef struct KraitXblAchievementEntry {
+    char id[96];
+    uint32_t percent;
+    uint32_t unlocked;
+} KraitXblAchievementEntry;
+
+typedef struct KraitXblAchievementRecord {
+    const char* id;
+    uint32_t progress_percent;
+    uint32_t unlocked;
+} KraitXblAchievementRecord;
+
+typedef struct KraitXblUserProfile {
+    uint64_t xbox_user_id;
+    char gamerscore[16];
+    char gamertag[64];
+} KraitXblUserProfile;
+
+#define KRAIT_XS_MAX_ACH 64u
+
 static uint64_t g_next_handle = 1u;
+static char g_xbl_scid[64] = "00000000-0000-0000-0000-000000000000";
+static KraitXblAchievementEntry g_xbl_ach[KRAIT_XS_MAX_ACH];
+static uint32_t g_xbl_ach_count = 0u;
+static KraitXblAchievementRecord g_xbl_ach_recs[KRAIT_XS_MAX_ACH];
+static uint32_t g_xbl_ach_loaded = 0u;
+
+static size_t xs_strlen(const char* s) {
+    size_t n = 0u;
+    if (!s) {
+        return 0u;
+    }
+    while (s[n] != '\0') {
+        ++n;
+    }
+    return n;
+}
+
+static void xs_strcpy(char* dst, size_t cap, const char* src) {
+    size_t i = 0u;
+    if (!dst || cap == 0u) {
+        return;
+    }
+    if (src) {
+        while (src[i] != '\0' && i + 1u < cap) {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+static int xs_streq(const char* a, const char* b) {
+    size_t i = 0u;
+    if (!a || !b) {
+        return 0;
+    }
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+static void xs_zero(void* dst, size_t n) {
+    volatile uint8_t* p = (volatile uint8_t*)dst;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        p[i] = 0u;
+    }
+}
+
+static void xs_copy(void* dst, const void* src, size_t n) {
+    volatile uint8_t* d = (volatile uint8_t*)dst;
+    const uint8_t* s = (const uint8_t*)src;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        d[i] = s[i];
+    }
+}
+
+static void xs_append_str(char* dst, size_t cap, size_t* pos, const char* src) {
+    size_t i = 0u;
+    if (!src) {
+        return;
+    }
+    while (src[i] != '\0' && *pos + 1u < cap) {
+        dst[*pos] = src[i];
+        (*pos)++;
+        ++i;
+    }
+    if (*pos < cap) {
+        dst[*pos] = '\0';
+    }
+}
+
+static void xs_append_u32(char* dst, size_t cap, size_t* pos, uint32_t value) {
+    char tmp[16];
+    size_t n = 0u;
+    if (value == 0u) {
+        xs_append_str(dst, cap, pos, "0");
+        return;
+    }
+    while (value > 0u && n < sizeof(tmp)) {
+        tmp[n++] = (char)('0' + (value % 10u));
+        value /= 10u;
+    }
+    while (n > 0u && *pos + 1u < cap) {
+        dst[*pos] = tmp[--n];
+        (*pos)++;
+    }
+    if (*pos < cap) {
+        dst[*pos] = '\0';
+    }
+}
+
+static void xs_normalize_env_path(const char* raw, char* out, size_t cap) {
+    if (!raw || raw[0] == '\0' || cap < 4u) {
+        if (cap > 0u) {
+            out[0] = '\0';
+        }
+        return;
+    }
+    if (raw[0] == '/') {
+        size_t i = 0u;
+        size_t pos = 0u;
+        out[pos++] = 'Z';
+        out[pos++] = ':';
+        while (raw[i] != '\0' && pos + 1u < cap) {
+            out[pos++] = (raw[i] == '/') ? '\\' : raw[i];
+            ++i;
+        }
+        out[pos] = '\0';
+    } else {
+        xs_strcpy(out, cap, raw);
+    }
+}
+
+static uint64_t xs_resolve_xuid(void) {
+    char buf[32];
+    uint32_t n = GetEnvironmentVariableA("KRAIT_XUID", buf, (uint32_t)sizeof(buf));
+    uint64_t val = 0u;
+    size_t i;
+    if (n == 0u || n >= (uint32_t)sizeof(buf)) {
+        return kXsDefaultXuid;
+    }
+    for (i = 0u; buf[i] != '\0'; ++i) {
+        if (buf[i] < '0' || buf[i] > '9') {
+            return kXsDefaultXuid;
+        }
+        val = val * 10u + (uint64_t)(buf[i] - '0');
+    }
+    return val != 0u ? val : kXsDefaultXuid;
+}
+
+static void xs_resolve_gamertag(char* out, size_t cap) {
+    char buf[64];
+    uint32_t n = GetEnvironmentVariableA("KRAIT_GAMERTAG", buf, (uint32_t)sizeof(buf));
+    if (n > 0u && n < (uint32_t)sizeof(buf)) {
+        xs_strcpy(out, cap, buf);
+    } else {
+        xs_strcpy(out, cap, "KraitPlayer");
+    }
+}
+
+static void xs_append_spool(const char* line) {
+    char raw[260];
+    char path[260];
+    uint32_t n = GetEnvironmentVariableA("KRAIT_EVENT_SPOOL", raw, (uint32_t)sizeof(raw));
+    void* fh;
+    uint32_t written = 0u;
+    if (n == 0u || n >= (uint32_t)sizeof(raw) || !line) {
+        return;
+    }
+    xs_normalize_env_path(raw, path, sizeof(path));
+    fh = CreateFileA(path, kXsFileAppendData, kXsFileShareRead | kXsFileShareWrite, 0, kXsOpenAlways, kXsFileAttrNormal,
+                     0);
+    if (fh == kXsInvalidHandle) {
+        return;
+    }
+    WriteFile(fh, line, (uint32_t)xs_strlen(line), &written, 0);
+    CloseHandle(fh);
+}
+
+static int xs_get_tsv_path(char* out, size_t cap) {
+    char raw[260];
+    char dir[260];
+    uint32_t n = GetEnvironmentVariableA("KRAIT_ACHIEVEMENTS_DIR", raw, (uint32_t)sizeof(raw));
+    size_t pos = 0u;
+    if (n == 0u || n >= (uint32_t)sizeof(raw)) {
+        return 0;
+    }
+    xs_normalize_env_path(raw, dir, sizeof(dir));
+    CreateDirectoryA(dir, 0);
+    out[0] = '\0';
+    xs_append_str(out, cap, &pos, dir);
+    if (pos > 0u && out[pos - 1u] != '\\') {
+        xs_append_str(out, cap, &pos, "\\");
+    }
+    xs_append_str(out, cap, &pos, "pe_achievements.tsv");
+    return 1;
+}
+
+static void xs_upsert_ach_mem(const char* id, uint32_t percent) {
+    uint32_t i;
+    uint32_t pct = percent > 100u ? 100u : percent;
+    if (!id || id[0] == '\0') {
+        return;
+    }
+    for (i = 0u; i < g_xbl_ach_count; ++i) {
+        if (xs_streq(g_xbl_ach[i].id, id)) {
+            if (pct >= g_xbl_ach[i].percent) {
+                g_xbl_ach[i].percent = pct;
+                if (pct >= 100u) {
+                    g_xbl_ach[i].unlocked = 1u;
+                }
+            }
+            return;
+        }
+    }
+    if (g_xbl_ach_count < KRAIT_XS_MAX_ACH) {
+        xs_strcpy(g_xbl_ach[g_xbl_ach_count].id, sizeof(g_xbl_ach[g_xbl_ach_count].id), id);
+        g_xbl_ach[g_xbl_ach_count].percent = pct;
+        g_xbl_ach[g_xbl_ach_count].unlocked = (pct >= 100u) ? 1u : 0u;
+        g_xbl_ach_count++;
+    }
+}
+
+static void xs_load_ach_tsv(void) {
+    char path[300];
+    char buf[4096];
+    void* fh;
+    uint32_t nread = 0u;
+    size_t i = 0u;
+    g_xbl_ach_loaded = 1u;
+    if (!xs_get_tsv_path(path, sizeof(path))) {
+        return;
+    }
+    fh = CreateFileA(path, kXsGenericRead, kXsFileShareRead, 0, kXsOpenExisting, kXsFileAttrNormal, 0);
+    if (fh == kXsInvalidHandle) {
+        return;
+    }
+    if (!ReadFile(fh, buf, (uint32_t)(sizeof(buf) - 1u), &nread, 0)) {
+        CloseHandle(fh);
+        return;
+    }
+    CloseHandle(fh);
+    buf[nread] = '\0';
+    while (i < nread) {
+        char id[96];
+        size_t id_pos = 0u;
+        uint32_t pct = 0u;
+        while (i < nread && buf[i] != '\t' && buf[i] != '\n' && buf[i] != '\r') {
+            if (id_pos + 1u < sizeof(id)) {
+                id[id_pos++] = buf[i];
+            }
+            ++i;
+        }
+        id[id_pos] = '\0';
+        if (i < nread && buf[i] == '\t') {
+            ++i;
+            while (i < nread && buf[i] >= '0' && buf[i] <= '9') {
+                pct = pct * 10u + (uint32_t)(buf[i] - '0');
+                ++i;
+            }
+        }
+        while (i < nread && buf[i] != '\n') {
+            ++i;
+        }
+        if (i < nread && buf[i] == '\n') {
+            ++i;
+        }
+        if (id_pos > 0u) {
+            xs_upsert_ach_mem(id, pct);
+        }
+    }
+}
+
+static void xs_save_ach_tsv(void) {
+    char path[300];
+    char buf[4096];
+    size_t pos = 0u;
+    uint32_t i;
+    void* fh;
+    uint32_t written = 0u;
+    if (!xs_get_tsv_path(path, sizeof(path))) {
+        return;
+    }
+    buf[0] = '\0';
+    for (i = 0u; i < g_xbl_ach_count; ++i) {
+        xs_append_str(buf, sizeof(buf), &pos, g_xbl_ach[i].id);
+        xs_append_str(buf, sizeof(buf), &pos, "\t");
+        xs_append_u32(buf, sizeof(buf), &pos, g_xbl_ach[i].percent);
+        xs_append_str(buf, sizeof(buf), &pos, "\n");
+    }
+    fh = CreateFileA(path, kXsGenericWrite, 0u, 0, kXsCreateAlways, kXsFileAttrNormal, 0);
+    if (fh == kXsInvalidHandle) {
+        return;
+    }
+    if (pos > 0u) {
+        WriteFile(fh, buf, (uint32_t)pos, &written, 0);
+    }
+    CloseHandle(fh);
+}
+
+static void xs_complete_async(KraitXblAsyncBlock* async, int32_t hr, void* result_ptr) {
+    if (!async) {
+        return;
+    }
+    xs_copy(&async->internal[0], &result_ptr, sizeof(result_ptr));
+    xs_copy(&async->internal[8], &hr, sizeof(hr));
+    if (async->callback) {
+        async->callback(async);
+    }
+}
+
+static void* xs_async_take_result(KraitXblAsyncBlock* async) {
+    void* ptr = 0;
+    if (!async) {
+        return 0;
+    }
+    xs_copy(&ptr, &async->internal[0], sizeof(ptr));
+    return ptr;
+}
 
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
@@ -13,17 +376,52 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     return 1;
 }
 
-int32_t XblAchievementsGetAchievementAsync(void) {
-    return 0;
+int32_t XblAchievementsGetAchievementAsync(void* context, uint64_t xuid, const char* scid, const char* achievement_id,
+                                           KraitXblAsyncBlock* async) {
+    (void)xuid;
+    (void)scid;
+    (void)achievement_id;
+    if (!context || !async) {
+        return kXsHrInvalidArg;
+    }
+    if (!g_xbl_ach_loaded) {
+        xs_load_ach_tsv();
+    }
+    xs_complete_async(async, kXsHrOk, (void*)(uintptr_t)1u);
+    return kXsHrOk;
 }
-int32_t XblAchievementsGetAchievementResult(void) {
-    return 0;
+int32_t XblAchievementsGetAchievementResult(KraitXblAsyncBlock* async, void** out_result) {
+    if (!async || !out_result) {
+        return kXsHrInvalidArg;
+    }
+    *out_result = xs_async_take_result(async);
+    if (!*out_result) {
+        *out_result = (void*)(uintptr_t)1u;
+    }
+    return kXsHrOk;
 }
-int32_t XblAchievementsGetAchievementsForTitleIdAsync(void) {
-    return 0;
+int32_t XblAchievementsGetAchievementsForTitleIdAsync(void* context, uint64_t xuid, uint32_t title_id,
+                                                      uint32_t ach_type, uint8_t unlocked_only, uint32_t order_by,
+                                                      uint32_t skip_items, uint32_t max_items,
+                                                      KraitXblAsyncBlock* async) {
+    (void)xuid;
+    (void)title_id;
+    (void)ach_type;
+    (void)unlocked_only;
+    (void)order_by;
+    (void)skip_items;
+    (void)max_items;
+    if (!context || !async) {
+        return kXsHrInvalidArg;
+    }
+    if (!g_xbl_ach_loaded) {
+        xs_load_ach_tsv();
+    }
+    xs_complete_async(async, kXsHrOk, (void*)(uintptr_t)1u);
+    return kXsHrOk;
 }
-int32_t XblAchievementsGetAchievementsForTitleIdResult(void) {
-    return 0;
+int32_t XblAchievementsGetAchievementsForTitleIdResult(KraitXblAsyncBlock* async, void** out_result) {
+    return XblAchievementsGetAchievementResult(async, out_result);
 }
 void XblAchievementsResultCloseHandle(void* h) {
     (void)h;
@@ -32,25 +430,76 @@ int32_t XblAchievementsResultDuplicateHandle(void* h, void** out) {
     if (out) {
         *out = h;
     }
-    return 0;
+    return kXsHrOk;
 }
-int32_t XblAchievementsResultGetAchievements(void) {
-    return 0;
+int32_t XblAchievementsResultGetAchievements(void* result, const KraitXblAchievementRecord** out_achievements,
+                                             size_t* out_count) {
+    uint32_t i;
+    if (!result || !out_count) {
+        return kXsHrInvalidArg;
+    }
+    if (!g_xbl_ach_loaded) {
+        xs_load_ach_tsv();
+    }
+    for (i = 0u; i < g_xbl_ach_count; ++i) {
+        g_xbl_ach_recs[i].id = g_xbl_ach[i].id;
+        g_xbl_ach_recs[i].progress_percent = g_xbl_ach[i].percent;
+        g_xbl_ach_recs[i].unlocked = g_xbl_ach[i].unlocked;
+    }
+    *out_count = (size_t)g_xbl_ach_count;
+    if (out_achievements) {
+        *out_achievements = g_xbl_ach_count > 0u ? g_xbl_ach_recs : 0;
+    }
+    return kXsHrOk;
 }
-int32_t XblAchievementsResultGetNextAsync(void) {
-    return 0;
+int32_t XblAchievementsResultGetNextAsync(void* result, uint32_t max_items, KraitXblAsyncBlock* async) {
+    (void)max_items;
+    if (!result || !async) {
+        return kXsHrInvalidArg;
+    }
+    xs_complete_async(async, kXsHrOk, (void*)(uintptr_t)1u);
+    return kXsHrOk;
 }
-int32_t XblAchievementsResultGetNextResult(void) {
-    return 0;
+int32_t XblAchievementsResultGetNextResult(KraitXblAsyncBlock* async, void** out_result) {
+    return XblAchievementsGetAchievementResult(async, out_result);
 }
-int32_t XblAchievementsResultHasNext(void) {
-    return 0;
+int32_t XblAchievementsResultHasNext(void* result, uint8_t* has_next) {
+    if (!result || !has_next) {
+        return kXsHrInvalidArg;
+    }
+    *has_next = 0u;
+    return kXsHrOk;
 }
-int32_t XblAchievementsUpdateAchievementAsync(void) {
-    return 0;
+int32_t XblAchievementsUpdateAchievementAsync(void* context, uint64_t xuid, const char* achievement_id,
+                                              uint32_t percent_complete, KraitXblAsyncBlock* async) {
+    char msg[192];
+    size_t pos = 0u;
+    uint32_t pct = percent_complete > 100u ? 100u : percent_complete;
+    (void)xuid;
+    if (!context || !achievement_id || !async) {
+        return kXsHrInvalidArg;
+    }
+    if (!g_xbl_ach_loaded) {
+        xs_load_ach_tsv();
+    }
+    xs_upsert_ach_mem(achievement_id, pct);
+    xs_save_ach_tsv();
+    msg[0] = '\0';
+    xs_append_str(msg, sizeof(msg), &pos, "ACH_UPDATE|");
+    xs_append_str(msg, sizeof(msg), &pos, achievement_id);
+    xs_append_str(msg, sizeof(msg), &pos, "|");
+    xs_append_u32(msg, sizeof(msg), &pos, pct);
+    xs_append_str(msg, sizeof(msg), &pos, "\n");
+    xs_append_spool(msg);
+    xs_complete_async(async, kXsHrOk, 0);
+    return kXsHrOk;
 }
-int32_t XblAchievementsUpdateAchievementForTitleIdAsync(void) {
-    return 0;
+int32_t XblAchievementsUpdateAchievementForTitleIdAsync(void* context, uint64_t xuid, uint32_t title_id,
+                                                        const char* scid, const char* achievement_id,
+                                                        uint32_t percent_complete, KraitXblAsyncBlock* async) {
+    (void)title_id;
+    (void)scid;
+    return XblAchievementsUpdateAchievementAsync(context, xuid, achievement_id, percent_complete, async);
 }
 int32_t XblAddServiceCallRoutedHandler(void) {
     return 0;
@@ -77,8 +526,13 @@ int32_t XblContextDuplicateHandle(void* h, void** out) {
 int32_t XblContextGetUser(void) {
     return 0;
 }
-int32_t XblContextGetXboxUserId(void) {
-    return 0;
+int32_t XblContextGetXboxUserId(void* context, uint64_t* out_xuid) {
+    (void)context;
+    if (!out_xuid) {
+        return kXsHrInvalidArg;
+    }
+    *out_xuid = xs_resolve_xuid();
+    return kXsHrOk;
 }
 int32_t XblContextSettingsGetHttpRetryDelay(void) {
     return 0;
@@ -113,8 +567,21 @@ int32_t XblContextSettingsSetWebsocketTimeoutWindow(void) {
 int32_t XblDisableAssertsForXboxLiveThrottlingInDevSandboxes(void) {
     return 0;
 }
-int32_t XblEventsWriteInGameEvent(void) {
-    return 0;
+int32_t XblEventsWriteInGameEvent(void* context, const char* event_name, const char* dimensions_json,
+                                  const char* measurements_json) {
+    char msg[256];
+    size_t pos = 0u;
+    (void)dimensions_json;
+    (void)measurements_json;
+    if (!context || !event_name) {
+        return kXsHrInvalidArg;
+    }
+    msg[0] = '\0';
+    xs_append_str(msg, sizeof(msg), &pos, "GAME_EVENT|");
+    xs_append_str(msg, sizeof(msg), &pos, event_name);
+    xs_append_str(msg, sizeof(msg), &pos, "|1\n");
+    xs_append_spool(msg);
+    return kXsHrOk;
 }
 int32_t XblFormatSecureDeviceAddress(void) {
     return 0;
@@ -126,10 +593,11 @@ uint32_t XblGetErrorCondition(int32_t hr) {
     return hr == 0 ? 0u : 1u;
 }
 int32_t XblGetScid(const char** out) {
-    if (out) {
-        *out = "00000000-0000-0000-0000-000000000000";
+    if (!out) {
+        return kXsHrInvalidArg;
     }
-    return 0;
+    *out = g_xbl_scid;
+    return kXsHrOk;
 }
 void XblHttpCallCloseHandle(void* h) {
     (void)h;
@@ -197,8 +665,19 @@ int32_t XblHttpCallRequestSetRetryCacheId(void) {
 int32_t XblHttpCallSetTracing(void) {
     return 0;
 }
-int32_t XblInitialize(void) {
-    return 0;
+int32_t XblInitialize(const KraitXblInitArgs* args) {
+    char env_scid[64];
+    uint32_t n;
+    if (args && args->scid && args->scid[0] != '\0') {
+        xs_strcpy(g_xbl_scid, sizeof(g_xbl_scid), args->scid);
+    } else {
+        n = GetEnvironmentVariableA("KRAIT_SCID", env_scid, (uint32_t)sizeof(env_scid));
+        if (n > 0u && n < (uint32_t)sizeof(env_scid)) {
+            xs_strcpy(g_xbl_scid, sizeof(g_xbl_scid), env_scid);
+        }
+    }
+    xs_load_ach_tsv();
+    return kXsHrOk;
 }
 int32_t XblLeaderboardGetLeaderboardAsync(void) {
     return 0;
@@ -954,11 +1433,37 @@ int32_t XblPrivacyGetMuteListResult(void) {
 int32_t XblPrivacyGetMuteListResultCount(void) {
     return 0;
 }
-int32_t XblProfileGetUserProfileAsync(void) {
-    return 0;
+int32_t XblProfileGetUserProfileAsync(void* context, uint64_t xuid, KraitXblAsyncBlock* async) {
+    KraitXblUserProfile* prof;
+    if (!context || !async) {
+        return kXsHrInvalidArg;
+    }
+    prof = (KraitXblUserProfile*)HeapAlloc(GetProcessHeap(), 8u, sizeof(KraitXblUserProfile));
+    if (prof) {
+        xs_zero(prof, sizeof(*prof));
+        prof->xbox_user_id = (xuid != 0u) ? xuid : xs_resolve_xuid();
+        xs_strcpy(prof->gamerscore, sizeof(prof->gamerscore), "0");
+        xs_resolve_gamertag(prof->gamertag, sizeof(prof->gamertag));
+    }
+    xs_complete_async(async, kXsHrOk, prof);
+    return kXsHrOk;
 }
-int32_t XblProfileGetUserProfileResult(void) {
-    return 0;
+int32_t XblProfileGetUserProfileResult(KraitXblAsyncBlock* async, KraitXblUserProfile* out_profile) {
+    KraitXblUserProfile* prof;
+    if (!async || !out_profile) {
+        return kXsHrInvalidArg;
+    }
+    prof = (KraitXblUserProfile*)xs_async_take_result(async);
+    if (prof) {
+        xs_copy(out_profile, prof, sizeof(*out_profile));
+        HeapFree(GetProcessHeap(), 0u, prof);
+    } else {
+        xs_zero(out_profile, sizeof(*out_profile));
+        out_profile->xbox_user_id = xs_resolve_xuid();
+        xs_strcpy(out_profile->gamerscore, sizeof(out_profile->gamerscore), "0");
+        xs_resolve_gamertag(out_profile->gamertag, sizeof(out_profile->gamertag));
+    }
+    return kXsHrOk;
 }
 int32_t XblProfileGetUserProfilesAsync(void) {
     return 0;
@@ -1235,8 +1740,11 @@ int32_t XblUserStatisticsSubscribeToStatisticChange(void) {
 int32_t XblUserStatisticsUnsubscribeFromStatisticChange(void) {
     return 0;
 }
-int32_t XblWrapper_XblInitialize(void) {
-    return 0;
+int32_t XblWrapper_XblInitialize(const char* scid, void* queue) {
+    KraitXblInitArgs args;
+    args.queue = queue;
+    args.scid = scid;
+    return XblInitialize(&args);
 }
 
 int32_t XalAddUserWithUiAsync(void) {

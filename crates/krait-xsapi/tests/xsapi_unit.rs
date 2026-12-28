@@ -29,8 +29,14 @@ unsafe fn with_xbl<F: FnOnce(XblContextHandle, KraitUserHandle)>(tag: &str, f: F
     fs::create_dir_all(dir.join("save")).unwrap();
     fs::create_dir_all(dir.join("profile")).unwrap();
     std::env::set_var("KRAIT_OFFLINE", "1");
+    std::env::set_var("KRAIT_NOTIFICATIONS", "0");
     std::env::set_var("KRAIT_SAVE_DIR", dir.join("save"));
+    std::env::set_var("KRAIT_ACHIEVEMENTS_DIR", dir.join("save").join("xsapi"));
     std::env::set_var("KRAIT_PROFILE_DIR", dir.join("profile"));
+    std::env::remove_var("KRAIT_GAMERTAG");
+    std::env::remove_var("KRAIT_XUID");
+    std::env::remove_var("KRAIT_XODUS_TOKEN");
+    std::env::remove_var("KRAIT_XBL_ACHIEVEMENTS_URL");
     assert_eq!(XGameRuntimeInitialize(), KRAIT_STATUS_SUCCESS);
 
     let scid = CString::new(XBL_DEFAULT_SCID).unwrap();
@@ -1140,6 +1146,131 @@ fn test_xbl_events_routed_handlers_and_error_paths() {
                 XblAddServiceCallRoutedHandler(ptr::null_mut(), ptr::null_mut()),
                 0
             );
+        });
+    }
+}
+
+#[test]
+fn test_xbl_achievements_gamerscore_rules_and_online_push() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    unsafe {
+        with_xbl("ach_cloud", |ctx, _user| {
+            let ach_dir =
+                std::path::PathBuf::from(std::env::var("KRAIT_ACHIEVEMENTS_DIR").unwrap());
+            let mut store = krait_cloud::AchievementStore::load_or_create(
+                &ach_dir,
+                "12345678",
+                XBL_DEFAULT_SCID,
+                "SampleTitle",
+            )
+            .unwrap();
+            store.add_rule(krait_cloud::AchievementRule {
+                event_name: "BossDefeated".to_owned(),
+                achievement_id: "ach_boss".to_owned(),
+                target_count: 1,
+                progress_per_event: None,
+                name: "Boss Hunter".to_owned(),
+                description: "Defeat a boss".to_owned(),
+                gamerscore: 100,
+            });
+            store.save().unwrap();
+
+            let ev = CString::new("BossDefeated").unwrap();
+            assert_eq!(
+                XblEventsWriteInGameEvent(ctx, ev.as_ptr(), ptr::null(), ptr::null()),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            let mut blk = KraitAsyncBlock::default();
+            assert_eq!(
+                XblProfileGetUserProfileAsync(ctx, XBL_DEFAULT_XUID, &mut blk),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut p = XblUserProfile::default();
+            assert_eq!(
+                XblProfileGetUserProfileResult(&mut blk, &mut p),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                CStr::from_ptr(p.gamerscore.as_ptr()).to_str().unwrap(),
+                "100"
+            );
+
+            // Mock Achievements v2 endpoint for online progress push.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let got_update = Arc::new(Mutex::new(false));
+            let got_c = Arc::clone(&got_update);
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match sock.read(&mut tmp) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body = buf[header_end + 4..].to_vec();
+                    while body.len() < content_len {
+                        match sock.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let body_str = String::from_utf8_lossy(&body);
+                    if head.contains("/update/") && body_str.contains("ach_online") {
+                        *got_c.lock().unwrap() = true;
+                    }
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = sock.flush();
+                }
+            });
+
+            std::env::set_var("KRAIT_OFFLINE", "0");
+            std::env::set_var("KRAIT_XODUS_TOKEN", "XBL3.0 x=u;t");
+            std::env::set_var("KRAIT_XBL_ACHIEVEMENTS_URL", format!("http://{addr}"));
+            let online_id = CString::new("ach_online").unwrap();
+            assert_eq!(
+                XblAchievementsUpdateAchievementAsync(
+                    ctx,
+                    XBL_DEFAULT_XUID,
+                    online_id.as_ptr(),
+                    100,
+                    &mut blk
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            let _ = handle.join();
+            assert!(*got_update.lock().unwrap());
+
+            let reloaded = krait_cloud::AchievementStore::load_or_create(
+                &ach_dir,
+                "12345678",
+                XBL_DEFAULT_SCID,
+                "SampleTitle",
+            )
+            .unwrap();
+            assert!(!reloaded.data.achievements["ach_online"].pending_cloud_sync);
         });
     }
 }

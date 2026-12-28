@@ -7,6 +7,7 @@ license = "GPL-3.0-only"
 
 [dependencies]
 krait-abi = { path = "../krait-abi" }
+krait-cloud = { path = "../krait-cloud" }
 
 [dev-dependencies]
 krait-gameinput = { path = "../krait-gameinput" }

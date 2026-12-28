@@ -209,10 +209,34 @@ pub unsafe extern "win64" fn XGameUiSetNotificationPositionHint(_position: u32) 
 pub unsafe extern "win64" fn XGameUiShowAchievementsAsync(
     async_blk: *mut KraitAsyncBlock,
     _user: *mut c_void,
-    _title_id: u32,
+    title_id: u32,
 ) -> i32 {
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let cfg = krait_cloud::notify::NotificationConfig::from_env();
+    if cfg.enabled {
+        let dir = std::env::var_os("KRAIT_ACHIEVEMENTS_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                crate::runtime_state()
+                    .lock()
+                    .unwrap()
+                    .save_root
+                    .join("xsapi")
+            });
+        let tid_hex = format!("{title_id:08X}");
+        let scid = std::env::var("KRAIT_SCID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| krait_cloud::derive_scid(&tid_hex, None));
+        if let Ok(store) =
+            krait_cloud::achievements::AchievementStore::load_or_create(&dir, &tid_hex, &scid, "")
+        {
+            let title_name = store.data.title_name.clone();
+            let summary = store.summary();
+            let _ = krait_cloud::notify::notify_achievements_summary(&cfg, &title_name, &summary);
+        }
     }
     complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
     KRAIT_STATUS_SUCCESS

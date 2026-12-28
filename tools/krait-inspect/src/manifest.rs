@@ -26,6 +26,7 @@ pub struct GameManifest {
     pub splash_screen_image: Option<String>,
     pub store_id: Option<String>,
     pub msa_app_id: Option<String>,
+    pub scid: Option<String>,
     pub executables: Vec<ExecutableEntry>,
 }
 
@@ -115,6 +116,8 @@ pub fn parse_microsoft_game_config(xml: &str) -> GameManifest {
         .and_then(|tag| extract_attr(tag, "SplashScreenImage"));
     let store_id = extract_element_text(xml, "StoreId");
     let msa_app_id = extract_element_text(xml, "MSAAppId");
+    let scid =
+        extract_element_text(xml, "ServiceConfigId").or_else(|| extract_element_text(xml, "Scid"));
 
     let executables = find_tags(xml, "Executable")
         .into_iter()
@@ -133,6 +136,7 @@ pub fn parse_microsoft_game_config(xml: &str) -> GameManifest {
         splash_screen_image,
         store_id,
         msa_app_id,
+        scid,
         executables,
     }
 }
@@ -193,6 +197,7 @@ mod tests {
   <ShellVisuals DefaultDisplayName="Krait &amp; Test" Square150x150Logo="logo.png" SplashScreenImage="splash.png" />
   <StoreId>9NEXAMPLE123</StoreId>
   <MSAAppId>0000000048123456</MSAAppId>
+  <ServiceConfigId>00000000-0000-0000-0000-00004b524149</ServiceConfigId>
 </Game>"#;
         let m = parse_microsoft_game_config(xml);
         assert_eq!(m.title_id.as_deref(), Some("4B524149"));
@@ -201,6 +206,10 @@ mod tests {
         assert_eq!(m.splash_screen_image.as_deref(), Some("splash.png"));
         assert_eq!(m.store_id.as_deref(), Some("9NEXAMPLE123"));
         assert_eq!(m.msa_app_id.as_deref(), Some("0000000048123456"));
+        assert_eq!(
+            m.scid.as_deref(),
+            Some("00000000-0000-0000-0000-00004b524149")
+        );
         assert_eq!(m.identity.as_ref().unwrap().name, "Example.Title");
         assert_eq!(m.identity.as_ref().unwrap().version, "1.2.3.4");
         assert_eq!(m.executables.len(), 2);

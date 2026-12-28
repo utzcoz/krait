@@ -575,6 +575,19 @@ pub unsafe extern "win64" fn XGameRuntimeInitialize() -> i32 {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         load_or_create_profile_locked(&mut state);
+        if let Ok(gt) = std::env::var("KRAIT_GAMERTAG") {
+            let trimmed = gt.trim();
+            if !trimmed.is_empty() {
+                state.profile.gamertag = trimmed.to_owned();
+            }
+        }
+        if let Ok(xuid_raw) = std::env::var("KRAIT_XUID") {
+            if let Ok(parsed) = xuid_raw.trim().parse::<u64>() {
+                if parsed != 0 {
+                    state.profile.xuid = parsed;
+                }
+            }
+        }
     }
     state.init_refcount += 1;
     KRAIT_STATUS_SUCCESS

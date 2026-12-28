@@ -60,9 +60,12 @@ typedef struct KraitWin32FindDataA {
 static void* const kInvalidHandle = (void*)(uintptr_t)-1;
 static const uint32_t kGenericRead = 0x80000000u;
 static const uint32_t kGenericWrite = 0x40000000u;
+static const uint32_t kFileAppendData = 0x00000004u;
 static const uint32_t kFileShareRead = 0x00000001u;
+static const uint32_t kFileShareWrite = 0x00000002u;
 static const uint32_t kCreateAlways = 2u;
 static const uint32_t kOpenExisting = 3u;
+static const uint32_t kOpenAlways = 4u;
 static const uint32_t kFileAttrNormal = 0x00000080u;
 static const uint32_t kFileAttrDirectory = 0x00000010u;
 static const uint32_t kWaitObject0 = 0x00000000u;
@@ -463,6 +466,125 @@ static void k_ensure_save_root(void) {
         k_strcpy(g_save_root, sizeof(g_save_root), raw);
     }
     k_mkdir_recursive(g_save_root);
+}
+
+static void k_normalize_env_path(const char* raw, char* out, size_t cap) {
+    if (!raw || raw[0] == '\0' || cap == 0u) {
+        if (cap > 0u) {
+            out[0] = '\0';
+        }
+        return;
+    }
+    if (raw[0] == '/') {
+        size_t i = 0u;
+        size_t pos = 0u;
+        if (cap < 4u) {
+            out[0] = '\0';
+            return;
+        }
+        out[pos++] = 'Z';
+        out[pos++] = ':';
+        while (raw[i] != '\0' && pos + 1u < cap) {
+            out[pos++] = (raw[i] == '/') ? '\\' : raw[i];
+            ++i;
+        }
+        out[pos] = '\0';
+    } else {
+        k_strcpy(out, cap, raw);
+    }
+}
+
+void krait_append_event_spool(const char* line) {
+    char raw[260];
+    char win_path[260];
+    uint32_t n;
+    void* fh;
+    uint32_t written = 0u;
+    size_t len;
+    if (!line || line[0] == '\0') {
+        return;
+    }
+    n = GetEnvironmentVariableA("KRAIT_EVENT_SPOOL", raw, (uint32_t)sizeof(raw));
+    if (n == 0u || n >= (uint32_t)sizeof(raw)) {
+        return;
+    }
+    k_normalize_env_path(raw, win_path, sizeof(win_path));
+    fh = CreateFileA(win_path, kFileAppendData, kFileShareRead | kFileShareWrite, 0, kOpenAlways, kFileAttrNormal, 0);
+    if (fh == kInvalidHandle) {
+        return;
+    }
+    len = k_strlen(line);
+    if (len > 0u) {
+        WriteFile(fh, line, (uint32_t)len, &written, 0);
+    }
+    CloseHandle(fh);
+}
+
+static void k_emit_save_dirty(const char* name) {
+    char msg[192];
+    size_t pos = 0u;
+    static const char kPrefix[] = "SAVE_DIRTY|";
+    size_t i;
+    if (!name) {
+        name = "";
+    }
+    for (i = 0u; kPrefix[i] != '\0' && pos + 2u < sizeof(msg); ++i) {
+        msg[pos++] = kPrefix[i];
+    }
+    for (i = 0u; name[i] != '\0' && pos + 2u < sizeof(msg); ++i) {
+        char ch = name[i];
+        msg[pos++] = (ch == '\n' || ch == '\r' || ch == '|') ? ' ' : ch;
+    }
+    msg[pos++] = '\n';
+    msg[pos] = '\0';
+    krait_append_event_spool(msg);
+}
+
+static uint64_t k_resolve_xuid(void) {
+    char buf[32];
+    uint32_t n = GetEnvironmentVariableA("KRAIT_XUID", buf, (uint32_t)sizeof(buf));
+    uint64_t val = 0u;
+    size_t i;
+    if (n == 0u || n >= (uint32_t)sizeof(buf)) {
+        return kDefaultXuid;
+    }
+    for (i = 0u; buf[i] != '\0'; ++i) {
+        if (buf[i] < '0' || buf[i] > '9') {
+            return kDefaultXuid;
+        }
+        val = val * 10u + (uint64_t)(buf[i] - '0');
+    }
+    return val != 0u ? val : kDefaultXuid;
+}
+
+static void k_resolve_gamertag(char* out, size_t cap) {
+    char buf[64];
+    uint32_t n = GetEnvironmentVariableA("KRAIT_GAMERTAG", buf, (uint32_t)sizeof(buf));
+    if (n > 0u && n < (uint32_t)sizeof(buf)) {
+        k_strcpy(out, cap, buf);
+    } else {
+        k_strcpy(out, cap, kDefaultGamertag);
+    }
+}
+
+static size_t k_resolve_online_token(char* out, size_t cap) {
+    char offline_buf[8];
+    uint32_t on = GetEnvironmentVariableA("KRAIT_OFFLINE", offline_buf, (uint32_t)sizeof(offline_buf));
+    uint32_t tn;
+    if (!(on == 1u && offline_buf[0] == '0')) {
+        if (cap > 0u) {
+            out[0] = '\0';
+        }
+        return 0u;
+    }
+    tn = GetEnvironmentVariableA("KRAIT_XODUS_TOKEN", out, (uint32_t)cap);
+    if (tn == 0u || tn >= (uint32_t)cap) {
+        if (cap > 0u) {
+            out[0] = '\0';
+        }
+        return 0u;
+    }
+    return (size_t)tn;
 }
 
 static KraitAsyncState* k_async_get_state(KraitAsyncBlock* async) {
@@ -1411,7 +1533,7 @@ int32_t XUserAddResult(KraitAsyncBlock* async, void** new_user) {
     }
     u->magic = kMagicUser;
     u->refs = 1;
-    u->xuid = kDefaultXuid;
+    u->xuid = k_resolve_xuid();
     *new_user = u;
     return kHrOk;
 }
@@ -1442,7 +1564,7 @@ int32_t XUserGetId(void* user, uint64_t* user_id) {
     if (!user_id) {
         return kHrInvalidArg;
     }
-    *user_id = (u && u->magic == kMagicUser) ? u->xuid : kDefaultXuid;
+    *user_id = (u && u->magic == kMagicUser) ? u->xuid : k_resolve_xuid();
     return kHrOk;
 }
 
@@ -1456,13 +1578,16 @@ int32_t XUserGetLocalId(void* user, uint64_t* local_id) {
 }
 
 int32_t XUserGetGamertag(void* user, uint32_t component, size_t buf_size, char* buf, size_t* used) {
-    size_t len = k_strlen(kDefaultGamertag);
+    char gt[64];
+    size_t len;
     (void)user;
     (void)component;
+    k_resolve_gamertag(gt, sizeof(gt));
+    len = k_strlen(gt);
     if (!buf || buf_size < len + 1u) {
         return kHrInvalidArg;
     }
-    k_copy(buf, kDefaultGamertag, len + 1u);
+    k_copy(buf, gt, len + 1u);
     if (used) {
         *used = len + 1u;
     }
@@ -1509,6 +1634,15 @@ int32_t XUserGetLocale(size_t buf_size, char* buf) {
  * } */
 static const size_t kTokenResultBytes = 64u;
 
+static size_t k_token_result_bytes(void) {
+    char tok[2048];
+    size_t tlen = k_resolve_online_token(tok, sizeof(tok));
+    if (tlen == 0u) {
+        return kTokenResultBytes;
+    }
+    return 40u + tlen + 1u;
+}
+
 int32_t XUserGetTokenAndSignatureAsync(void* user, uint32_t options, const char* method, const char* url,
                                        size_t header_count, const void* headers, size_t body_size, const void* body,
                                        KraitAsyncBlock* async) {
@@ -1523,7 +1657,7 @@ int32_t XUserGetTokenAndSignatureAsync(void* user, uint32_t options, const char*
     if (!async) {
         return kHrInvalidArg;
     }
-    k_complete_async(async, kHrOk, kTokenResultBytes);
+    k_complete_async(async, kHrOk, k_token_result_bytes());
     return kHrOk;
 }
 
@@ -1532,32 +1666,41 @@ int32_t XUserGetTokenAndSignatureResultSize(KraitAsyncBlock* async, size_t* size
     if (!size) {
         return kHrInvalidArg;
     }
-    *size = kTokenResultBytes;
+    *size = k_token_result_bytes();
     return kHrOk;
 }
 
 int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, size_t buf_size, void* buf, void** result,
                                         size_t* used) {
     uint8_t* base = (uint8_t*)buf;
-    size_t one = 1u;
+    char tok[2048];
+    size_t tlen = k_resolve_online_token(tok, sizeof(tok));
+    size_t needed = tlen > 0u ? (40u + tlen + 1u) : kTokenResultBytes;
+    size_t tok_sz = tlen > 0u ? (tlen + 1u) : 1u;
+    size_t sig_sz = 1u;
     const char* tok_ptr;
     const char* sig_ptr;
     (void)async;
-    if (!buf || buf_size < kTokenResultBytes) {
+    if (!buf || buf_size < needed) {
         return kHrInsufficientBuffer;
     }
-    k_zero(buf, kTokenResultBytes);
+    k_zero(buf, needed);
     tok_ptr = (const char*)(base + 32u);
-    sig_ptr = (const char*)(base + 36u);
-    k_copy(base + 0u, &one, sizeof(one));
-    k_copy(base + 8u, &one, sizeof(one));
+    if (tlen > 0u) {
+        k_copy(base + 32u, tok, tlen + 1u);
+        sig_ptr = (const char*)(base + 32u + tlen + 1u);
+    } else {
+        sig_ptr = (const char*)(base + 36u);
+    }
+    k_copy(base + 0u, &tok_sz, sizeof(tok_sz));
+    k_copy(base + 8u, &sig_sz, sizeof(sig_sz));
     k_copy(base + 16u, &tok_ptr, sizeof(tok_ptr));
     k_copy(base + 24u, &sig_ptr, sizeof(sig_ptr));
     if (result) {
         *result = buf;
     }
     if (used) {
-        *used = kTokenResultBytes;
+        *used = needed;
     }
     return kHrOk;
 }
@@ -1726,11 +1869,16 @@ void XGameSaveCloseProvider(void* provider) {
 int32_t XGameSaveDeleteContainer(void* provider, const char* name) {
     KraitSaveProvider* p = (KraitSaveProvider*)provider;
     char dir[520];
+    int32_t hr;
     if (!p || p->magic != kMagicProvider || !name) {
         return kHrInvalidArg;
     }
     k_path_join(dir, sizeof(dir), p->root_dir, name);
-    return k_gs_delete_dir_contents(dir);
+    hr = k_gs_delete_dir_contents(dir);
+    if (hr == kHrOk) {
+        k_emit_save_dirty(name);
+    }
+    return hr;
 }
 
 int32_t XGameSaveDeleteContainerAsync(void* provider, const char* name, KraitAsyncBlock* async) {
@@ -1929,15 +2077,18 @@ int32_t XGameSaveSubmitBlobDelete(void* update, const char* blob_name) {
 }
 
 int32_t XGameSaveSubmitUpdate(void* update) {
-    (void)update;
+    KraitSaveUpdate* u = (KraitSaveUpdate*)update;
+    if (u && u->magic == kMagicUpdate && u->container) {
+        k_emit_save_dirty(u->container->name);
+    }
     return kHrOk;
 }
 
 int32_t XGameSaveSubmitUpdateAsync(void* update, KraitAsyncBlock* async) {
-    (void)update;
     if (!async) {
         return kHrInvalidArg;
     }
+    (void)XGameSaveSubmitUpdate(update);
     k_complete_async(async, kHrOk, 0u);
     return kHrOk;
 }

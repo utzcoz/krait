@@ -18,6 +18,7 @@ typedef struct KraitAsyncBlock {
 } KraitAsyncBlock;
 
 extern void XAsyncComplete(KraitAsyncBlock* async, int32_t result, size_t result_size);
+extern void krait_append_event_spool(const char* line);
 extern int32_t XUserAddResult(KraitAsyncBlock* async, void** new_user);
 extern int32_t XGameSaveGetRemainingQuota(void* provider, int64_t* remaining);
 extern void XStoreCloseContext(void* context);
@@ -766,6 +767,7 @@ int32_t XGameUiShowAchievementsAsync(KraitAsyncBlock* async, void* user, uint32_
     if (!async) {
         return kExtHrInvalidArg;
     }
+    krait_append_event_spool("ACH_SHOW_UI\n");
     XAsyncComplete(async, kExtHrOk, 0u);
     return kExtHrOk;
 }
