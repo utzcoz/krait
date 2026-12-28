@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#![allow(non_snake_case, clippy::missing_safety_doc)]
+
+use crate::{alloc_token, complete_async, copy_cstr_out, runtime_state, KraitAsyncBlock};
+use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
+use std::ffi::{c_char, c_void};
+use std::ptr;
+
+const DEFAULT_PKG_ID: &str = "Krait.LocalPackage_1.0.0.0_x64__krait";
+const DEFAULT_SANDBOX: &str = "RETAIL";
+
+struct MountObj {
+    path: String,
+}
+
+struct MonitorObj {
+    completed: bool,
+}
+
+fn current_mount_path() -> String {
+    runtime_state()
+        .lock()
+        .unwrap()
+        .game_dir
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned())
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageChangeChunkInstallOrder(
+    _pkg_id: *const c_char,
+    _chunk_count: u32,
+    _chunk_ids: *const u32,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageCloseInstallationMonitorHandle(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<MonitorObj>()));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageCloseMountHandle(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<MountObj>()));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageCreateInstallationMonitor(
+    _pkg_id: *const c_char,
+    _selector_count: u32,
+    _selectors: *const c_void,
+    _min_interval_ms: u32,
+    _queue: *mut c_void,
+    out_monitor: *mut *mut c_void,
+) -> i32 {
+    if out_monitor.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_monitor = Box::into_raw(Box::new(MonitorObj { completed: true })).cast();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageEnumerateChunkAvailability(
+    _pkg_id: *const c_char,
+    _chunk_type: u32,
+    _selector_count: u32,
+    _selectors: *const c_void,
+    _ctx: *mut c_void,
+    _cb: *mut c_void,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageEnumerateFeatures(
+    _pkg_id: *const c_char,
+    _ctx: *mut c_void,
+    _cb: *mut c_void,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageEnumeratePackages(
+    _kind: u32,
+    _scope: u32,
+    _ctx: *mut c_void,
+    _cb: *mut c_void,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageEstimateDownloadSize(
+    _pkg_id: *const c_char,
+    _selector_count: u32,
+    _selectors: *const c_void,
+    download_size: *mut u64,
+    should_confirm: *mut u8,
+) -> i32 {
+    if !download_size.is_null() {
+        *download_size = 0;
+    }
+    if !should_confirm.is_null() {
+        *should_confirm = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageFindChunkAvailability(
+    _pkg_id: *const c_char,
+    _selector_count: u32,
+    _selectors: *const c_void,
+    availability: *mut u32,
+) -> i32 {
+    if !availability.is_null() {
+        *availability = 0; // Ready
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageGetCurrentProcessPackageIdentifier(
+    buf_size: usize,
+    buf: *mut c_char,
+) -> i32 {
+    copy_cstr_out(buf, buf_size, DEFAULT_PKG_ID, ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageGetInstallationProgress(
+    monitor: *mut c_void,
+    out_completed: *mut u8,
+) {
+    if !monitor.is_null() && !out_completed.is_null() {
+        *out_completed = u8::from((*monitor.cast::<MonitorObj>()).completed);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageGetMountPathSize(
+    mount_handle: *mut c_void,
+    out_size: *mut usize,
+) -> i32 {
+    if mount_handle.is_null() || out_size.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let m = &*mount_handle.cast::<MountObj>();
+    *out_size = m.path.len() + 1;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageGetMountPath(
+    mount_handle: *mut c_void,
+    path_size: usize,
+    path: *mut c_char,
+) -> i32 {
+    if mount_handle.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let m = &*mount_handle.cast::<MountObj>();
+    copy_cstr_out(path, path_size, &m.path, ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageGetUserLocale(buf_size: usize, buf: *mut c_char) -> i32 {
+    copy_cstr_out(buf, buf_size, "en-US", ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageGetWriteStats(stats: *mut u64) -> i32 {
+    if stats.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    ptr::write_bytes(stats, 0, 4);
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageInstallChunks(
+    pkg_id: *const c_char,
+    selector_count: u32,
+    selectors: *const c_void,
+    min_interval_ms: u32,
+    _suppress_confirm: u8,
+    queue: *mut c_void,
+    out_monitor: *mut *mut c_void,
+) -> i32 {
+    XPackageCreateInstallationMonitor(
+        pkg_id,
+        selector_count,
+        selectors,
+        min_interval_ms,
+        queue,
+        out_monitor,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageInstallChunksAsync(
+    _pkg_id: *const c_char,
+    _selector_count: u32,
+    _selectors: *const c_void,
+    _min_interval_ms: u32,
+    _suppress_confirm: u8,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageInstallChunksResult(
+    _async_blk: *mut KraitAsyncBlock,
+    out_monitor: *mut *mut c_void,
+) -> i32 {
+    XPackageCreateInstallationMonitor(ptr::null(), 0, ptr::null(), 0, ptr::null_mut(), out_monitor)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageIsPackagedProcess() -> u8 {
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageMountWithUiAsync(
+    _pkg_id: *const c_char,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let m = Box::into_raw(Box::new(MountObj {
+        path: current_mount_path(),
+    }));
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, m.cast());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageMountWithUiResult(
+    async_blk: *mut KraitAsyncBlock,
+    out_mount: *mut *mut c_void,
+) -> i32 {
+    if async_blk.is_null() || out_mount.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_mount = if (*async_blk).result_ptr.is_null() {
+        Box::into_raw(Box::new(MountObj {
+            path: current_mount_path(),
+        }))
+        .cast()
+    } else {
+        let m = (*async_blk).result_ptr;
+        (*async_blk).result_ptr = ptr::null_mut();
+        m
+    };
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageRegisterInstallationProgressChanged(
+    _monitor: *mut c_void,
+    _ctx: *mut c_void,
+    _cb: *mut c_void,
+    out_token: *mut u64,
+) -> i32 {
+    if out_token.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_token = alloc_token();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageUnregisterInstallationProgressChanged(
+    _monitor: *mut c_void,
+    token: u64,
+    _wait: u8,
+) -> u8 {
+    u8::from(token != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageRegisterPackageInstalled(
+    _queue: *mut c_void,
+    _ctx: *mut c_void,
+    _cb: *mut c_void,
+    out_token: *mut u64,
+) -> i32 {
+    if out_token.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_token = alloc_token();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageUnregisterPackageInstalled(token: u64, _wait: u8) -> u8 {
+    u8::from(token != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageUninstallChunks(
+    _pkg_id: *const c_char,
+    _selector_count: u32,
+    _selectors: *const c_void,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageUninstallPackage(_pkg_id: *const c_char) -> u8 {
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageUninstallUWPInstance(_pkg_name: *const c_char) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XPackageUpdateInstallationMonitor(monitor: *mut c_void) -> u8 {
+    u8::from(!monitor.is_null())
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XSystemGetAnalyticsInfo(out_info: *mut u8) -> i32 {
+    if out_info.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    ptr::write_bytes(out_info, 0, 64);
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XSystemGetAppSpecificDeviceId(
+    size: usize,
+    buf: *mut c_char,
+    out_used: *mut usize,
+) -> i32 {
+    copy_cstr_out(buf, size, "KRAIT-DEVICE-0001", out_used)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XSystemGetConsoleId(
+    size: usize,
+    buf: *mut c_char,
+    out_used: *mut usize,
+) -> i32 {
+    copy_cstr_out(buf, size, "KRAIT-CONSOLE-0001", out_used)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XSystemGetDeviceType() -> u32 {
+    1 // XSystemDeviceType::Pc
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XSystemGetRuntimeInfo(out_info: *mut u16) {
+    if out_info.is_null() {
+        return;
+    }
+    ptr::write_bytes(out_info, 0, 8);
+    *out_info = 10;
+    *out_info.add(1) = 0;
+    *out_info.add(2) = 22621;
+    *out_info.add(3) = 0;
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XSystemGetXboxLiveSandboxId(
+    size: usize,
+    buf: *mut c_char,
+    out_used: *mut usize,
+) -> i32 {
+    copy_cstr_out(buf, size, DEFAULT_SANDBOX, out_used)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XSystemHandleTrack(
+    _track_fn: *mut c_void,
+    _ctx: *mut c_void,
+    out_token: *mut u64,
+) -> i32 {
+    if out_token.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_token = alloc_token();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XSystemIsHandleValid(handle: *mut c_void) -> u8 {
+    u8::from(!handle.is_null())
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XSystemIsRemoteConnectEnabled() -> u8 {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameGetXboxTitleId(out_title_id: *mut u32) -> i32 {
+    if out_title_id.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let tid = std::env::var("KRAIT_TITLE_ID")
+        .ok()
+        .and_then(|s| {
+            let trimmed = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"));
+            if let Some(hex) = trimmed {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                s.parse::<u32>().ok()
+            }
+        })
+        .unwrap_or(0x4B52_4149);
+    *out_title_id = tid;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameEventWrite(
+    _user: *mut c_void,
+    _name: *const c_char,
+    _dimensions: *const c_char,
+    _measurements: *const c_char,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XLaunchGetLaunchUri(
+    size: usize,
+    buf: *mut c_char,
+    out_used: *mut usize,
+) -> i32 {
+    copy_cstr_out(buf, size, "", out_used)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XLaunchNewGame(
+    _exe_path: *const c_char,
+    _args: *const c_char,
+    _default_user: *mut c_void,
+) {
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XLaunchRestartOnCrash(_args: *const c_char, _reserved: u32) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XLaunchUri(_user: *mut c_void, _uri: *const c_char) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XDisplayAcquireTimeoutDeferral(out_handle: *mut *mut c_void) -> i32 {
+    if out_handle.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_handle = 0x4453_5031_usize as *mut c_void;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XDisplayCloseTimeoutDeferralHandle(_handle: *mut c_void) {}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XDisplayTryEnableHdrMode(
+    out_result: *mut u32,
+    out_limits: *mut u8,
+) -> i32 {
+    if !out_result.is_null() {
+        *out_result = 0;
+    }
+    if !out_limits.is_null() {
+        ptr::write_bytes(out_limits, 0, 16);
+    }
+    KRAIT_STATUS_SUCCESS
+}

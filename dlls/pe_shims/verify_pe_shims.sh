@@ -6,7 +6,7 @@ INSPECT_BIN="$1"
 PE_DIR="$2"
 
 for spec in \
-    "xgameruntime.dll:XGameRuntimeInitialize:XTaskQueueCreateComposite:XTaskQueueRegisterWaiter:XAsyncRun:XAsyncGetResult:XUserAddAsync:XGameSaveInitializeProvider:XGameSaveDeleteContainer:XGameSaveGetContainerInfo:XGameSaveEnumerateContainerInfoByName:XGameSaveEnumerateBlobInfoByName:XStoreQueryGameLicenseAsync:InitializeApiImplEx2:QueryApiImpl:UninitializeApiImpl:XErrorReport" \
+    "xgameruntime.dll:XGameRuntimeInitialize:XTaskQueueCreateComposite:XTaskQueueRegisterWaiter:XAsyncRun:XAsyncGetResult:XUserAddAsync:XUserGetGamerPictureAsync:XGameSaveInitializeProvider:XGameSaveDeleteContainer:XGameSaveGetContainerInfo:XGameSaveEnumerateContainerInfoByName:XGameSaveEnumerateBlobInfoByName:XGameSaveFilesGetFolderWithUiAsync:XStoreQueryGameLicenseAsync:XStoreQueryProductsAsync:XPackageMountWithUiAsync:XPersistentLocalStorageGetPath:XGameUiShowMessageDialogAsync:XAppCaptureTakeScreenshot:XAppBroadcastGetStatus:XGameStreamingInitialize:XSpeechSynthesizerCreate:XSpeechToTextBeginHypothesisString:XThreadSetTimeSensitive:XSystemGetRuntimeInfo:XDisplayTryEnableHdrMode:XClosedCaptionGetProperties:XHighContrastGetMode:XGameRuntimeIsFeatureAvailable:InitializeApiImplEx2:QueryApiImpl:UninitializeApiImpl:XErrorReport" \
     "etwplus.dll:EtwEventRegister:EtwEventWrite:EtwEventUnregister" \
     "pixevt.dll:PIXBeginEvent:PIXEndEvent:PIXSetMarker"; do
     IFS=':' read -r dll_name syms <<< "$spec"
@@ -30,6 +30,8 @@ imports = {d["dll"].lower() for d in data["imports"]}
 assert imports <= {"kernel32.dll"}, f"{dll_name}: unexpected imports {imports}"
 
 exports = {e["name"] for e in data["exports"] if e["name"]}
+if dll_name == "xgameruntime.dll":
+    assert len(exports) >= 365, f"{dll_name}: expected >= 365 exports, got {len(exports)}"
 for sym in required:
     assert sym in exports, f"{dll_name}: missing export {sym} (got {sorted(exports)[:10]}...)"
 

@@ -1,0 +1,2356 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include <stddef.h>
+#include <stdint.h>
+
+extern void* GetProcessHeap(void);
+extern void* HeapAlloc(void* heap, uint32_t flags, size_t bytes);
+extern int32_t HeapFree(void* heap, uint32_t flags, void* ptr);
+extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
+extern int32_t CreateDirectoryA(const char* path, void* security_attrs);
+extern void OutputDebugStringA(const char* msg);
+extern uint64_t GetTickCount64(void);
+
+typedef struct KraitAsyncBlock {
+    void* queue;
+    void* context;
+    void (*callback)(struct KraitAsyncBlock* async);
+    uint8_t internal[32];
+} KraitAsyncBlock;
+
+extern void XAsyncComplete(KraitAsyncBlock* async, int32_t result, size_t result_size);
+extern int32_t XUserAddResult(KraitAsyncBlock* async, void** new_user);
+extern int32_t XGameSaveGetRemainingQuota(void* provider, int64_t* remaining);
+extern void XStoreCloseContext(void* context);
+extern int32_t XGameGetXboxTitleId(uint32_t* title_id);
+
+static const int32_t kExtHrOk = 0;
+static const int32_t kExtHrInvalidArg = (int32_t)0x80070057u;
+static const int32_t kExtHrOutOfMemory = (int32_t)0x8007000Eu;
+static const int32_t kExtHrNotFound = (int32_t)0x80070002u;
+static const int32_t kExtHrInsufficientBuffer = (int32_t)0x8007007Au;
+static const int32_t kExtHrCanceled = (int32_t)0x800704C7u;
+
+static const uint32_t kExtMagicSpeech = 0x53504348u;
+static const uint32_t kExtMagicStream = 0x5354524Du;
+static const uint32_t kExtMagicQuery = 0x50515259u;
+static const uint32_t kExtMagicMount = 0x4D4E5448u;
+static const uint32_t kExtMagicMonitor = 0x4D4F4E48u;
+static const uint32_t kExtMagicCapStream = 0x43415053u;
+static const uint32_t kExtMagicTextEntry = 0x54455854u;
+
+static uint64_t g_ext_next_token = 0x2000u;
+static uint32_t g_ext_next_hyp = 1u;
+static uint32_t g_ext_cc_enabled = 0u;
+static uint32_t g_ext_streaming_init = 0u;
+static uint32_t g_ext_capture_enabled = 1u;
+static uint32_t g_ext_thread_ts = 0u;
+static uint32_t g_ext_error_options = 0u;
+static void* g_ext_error_callback = 0;
+
+/* Minimal valid 1x1 RGBA PNG. */
+static const uint8_t kExtMiniPng[67] = {
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00,
+    0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+    0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+};
+
+/* Minimal valid 16-bit mono 16kHz PCM RIFF/WAVE header + 16 silent samples (76 bytes). */
+static const uint8_t kExtMiniWav[76] = {
+    'R',  'I',  'F',  'F',  0x44, 0x00, 0x00, 0x00, 'W',  'A',  'V',  'E',  'f',  'm',  't',  ' ',  0x10, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x01, 0x00, 0x80, 0x3E, 0x00, 0x00, 0x00, 0x7D, 0x00, 0x00, 0x02, 0x00, 0x10, 0x00, 'd',  'a',
+    't',  'a',  0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static void ext_zero(void* dst, size_t n) {
+    volatile uint8_t* p = (volatile uint8_t*)dst;
+    for (size_t i = 0u; i < n; ++i) {
+        p[i] = 0u;
+    }
+}
+
+static void ext_copy(void* dst, const void* src, size_t n) {
+    volatile uint8_t* d = (volatile uint8_t*)dst;
+    const uint8_t* s = (const uint8_t*)src;
+    for (size_t i = 0u; i < n; ++i) {
+        d[i] = s[i];
+    }
+}
+
+static size_t ext_strlen(const char* s) {
+    size_t n = 0u;
+    if (!s) {
+        return 0u;
+    }
+    while (s[n] != '\0') {
+        ++n;
+    }
+    return n;
+}
+
+static int32_t ext_copy_str(char* dst, size_t dst_size, const char* src, size_t* used) {
+    size_t len = ext_strlen(src);
+    if (used) {
+        *used = len + 1u;
+    }
+    if (!dst || dst_size == 0u) {
+        return kExtHrInvalidArg;
+    }
+    if (len + 1u > dst_size) {
+        return kExtHrInsufficientBuffer;
+    }
+    ext_copy(dst, src, len + 1u);
+    return kExtHrOk;
+}
+
+static int32_t ext_copy_wstr(uint16_t* dst, size_t dst_chars, const char* ascii_src, size_t* used) {
+    size_t len = ext_strlen(ascii_src);
+    if (used) {
+        *used = len + 1u;
+    }
+    if (!dst || dst_chars == 0u) {
+        return kExtHrInvalidArg;
+    }
+    if (len + 1u > dst_chars) {
+        return kExtHrInsufficientBuffer;
+    }
+    for (size_t i = 0u; i < len; ++i) {
+        dst[i] = (uint16_t)(uint8_t)ascii_src[i];
+    }
+    dst[len] = 0u;
+    return kExtHrOk;
+}
+
+static void* ext_alloc(size_t bytes) {
+    void* heap = GetProcessHeap();
+    void* p;
+    if (!heap) {
+        return 0;
+    }
+    p = HeapAlloc(heap, 8u /* HEAP_ZERO_MEMORY */, bytes ? bytes : 1u);
+    return p;
+}
+
+static void ext_free(void* p) {
+    void* heap = GetProcessHeap();
+    if (heap && p) {
+        HeapFree(heap, 0u, p);
+    }
+}
+
+static uint64_t ext_alloc_token(void) {
+    return __atomic_fetch_add(&g_ext_next_token, 1u, __ATOMIC_RELAXED);
+}
+
+static void ext_get_storage_dir(const char* env_name, const char* fallback, char* out, size_t out_sz) {
+    uint32_t n = GetEnvironmentVariableA(env_name, out, (uint32_t)out_sz);
+    if (n == 0u || n >= (uint32_t)out_sz) {
+        ext_copy_str(out, out_sz, fallback, 0);
+    }
+    CreateDirectoryA(out, 0);
+}
+
+/* ============================================================================
+ * XAppBroadcast (5)
+ * ============================================================================ */
+
+int32_t XAppBroadcastGetStatus(void* user, uint32_t* status) {
+    (void)user;
+    if (!status) {
+        return kExtHrInvalidArg;
+    }
+    *status = 0u;
+    return kExtHrOk;
+}
+
+uint8_t XAppBroadcastIsAppBroadcasting(void) {
+    return 0u;
+}
+
+int32_t XAppBroadcastRegisterIsAppBroadcastingChanged(void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+int32_t XAppBroadcastShowUI(void* user) {
+    (void)user;
+    return kExtHrOk;
+}
+
+uint8_t XAppBroadcastUnregisterIsAppBroadcastingChanged(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+/* ============================================================================
+ * XAppCapture (23)
+ * ============================================================================ */
+
+typedef struct ExtCapStream {
+    uint32_t magic;
+    uint64_t offset;
+} ExtCapStream;
+
+int32_t XAppCaptureCloseLocalStream(void* handle) {
+    ExtCapStream* s = (ExtCapStream*)handle;
+    if (!s || s->magic != kExtMagicCapStream) {
+        return kExtHrInvalidArg;
+    }
+    s->magic = 0u;
+    ext_free(s);
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureCloseScreenshotStream(void* handle) {
+    return XAppCaptureCloseLocalStream(handle);
+}
+
+int32_t XAppCaptureDisableRecord(void) {
+    g_ext_capture_enabled = 0u;
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureEnableRecord(void) {
+    g_ext_capture_enabled = 1u;
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureGetVideoCaptureSettings(void* settings) {
+    if (!settings) {
+        return kExtHrInvalidArg;
+    }
+    ext_zero(settings, 24u);
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureMetadataAddDoubleEvent(const char* name, double value, uint32_t type) {
+    (void)name;
+    (void)value;
+    (void)type;
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureMetadataAddInt32Event(const char* name, int32_t value, uint32_t type) {
+    (void)name;
+    (void)value;
+    (void)type;
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureMetadataAddStringEvent(const char* name, const char* value, uint32_t type) {
+    (void)name;
+    (void)value;
+    (void)type;
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureMetadataRemainingStorageBytesAvailable(uint64_t* value) {
+    if (!value) {
+        return kExtHrInvalidArg;
+    }
+    *value = 1024u * 1024u;
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureMetadataStartDoubleState(const char* name, double value, uint32_t type) {
+    (void)name;
+    (void)value;
+    (void)type;
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureMetadataStartInt32State(const char* name, int32_t value, uint32_t type) {
+    (void)name;
+    (void)value;
+    (void)type;
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureMetadataStartStringState(const char* name, const char* value, uint32_t type) {
+    (void)name;
+    (void)value;
+    (void)type;
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureMetadataStopAllStates(void) {
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureMetadataStopState(const char* name) {
+    (void)name;
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureOpenScreenshotStream(const char* local_id, uint32_t type, void** handle, uint64_t* total_bytes) {
+    ExtCapStream* s;
+    (void)local_id;
+    (void)type;
+    if (!handle) {
+        return kExtHrInvalidArg;
+    }
+    s = (ExtCapStream*)ext_alloc(sizeof(ExtCapStream));
+    if (!s) {
+        return kExtHrOutOfMemory;
+    }
+    s->magic = kExtMagicCapStream;
+    s->offset = 0u;
+    *handle = s;
+    if (total_bytes) {
+        *total_bytes = sizeof(kExtMiniPng);
+    }
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureReadLocalStream(void* handle, size_t start_offset, uint32_t bytes_to_read, void* buffer,
+                                   uint32_t* bytes_written) {
+    ExtCapStream* s = (ExtCapStream*)handle;
+    size_t avail = 0u;
+    if (!s || s->magic != kExtMagicCapStream || !buffer) {
+        return kExtHrInvalidArg;
+    }
+    if (start_offset < sizeof(kExtMiniPng)) {
+        avail = sizeof(kExtMiniPng) - start_offset;
+        if (avail > bytes_to_read) {
+            avail = bytes_to_read;
+        }
+        ext_copy(buffer, kExtMiniPng + start_offset, avail);
+    }
+    s->offset = start_offset + avail;
+    if (bytes_written) {
+        *bytes_written = (uint32_t)avail;
+    }
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureReadScreenshotStream(void* handle, uint64_t start_offset, uint32_t bytes_to_read, void* buffer,
+                                        uint32_t* bytes_written) {
+    return XAppCaptureReadLocalStream(handle, (size_t)start_offset, bytes_to_read, buffer, bytes_written);
+}
+
+int32_t XAppCaptureRecordDiagnosticClip(int64_t start_time, uint32_t duration_ms, const char* file_prefix,
+                                        void* result) {
+    (void)start_time;
+    (void)duration_ms;
+    (void)file_prefix;
+    if (result) {
+        ext_zero(result, 256u);
+    }
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureRecordTimespan(const int64_t* start_time, uint32_t duration_ms, void* result) {
+    (void)start_time;
+    (void)duration_ms;
+    if (result) {
+        ext_zero(result, 128u);
+    }
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureRegisterMetadataPurged(void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureTakeDiagnosticScreenshot(uint8_t steal_focus, uint32_t options, void* result) {
+    (void)steal_focus;
+    (void)options;
+    if (result) {
+        ext_zero(result, 256u);
+    }
+    return kExtHrOk;
+}
+
+int32_t XAppCaptureTakeScreenshot(void* user, char* local_id) {
+    (void)user;
+    if (local_id) {
+        ext_copy_str(local_id, 64u, "krait-shot-0001", 0);
+    }
+    return kExtHrOk;
+}
+
+uint8_t XAppCaptureUnRegisterMetadataPurged(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+/* ============================================================================
+ * XClosedCaption (2) & XHighContrast (1)
+ * ============================================================================ */
+
+int32_t XClosedCaptionGetProperties(void* props) {
+    if (!props) {
+        return kExtHrInvalidArg;
+    }
+    ext_zero(props, 32u);
+    ((uint8_t*)props)[20] = (uint8_t)(g_ext_cc_enabled != 0u ? 1u : 0u);
+    return kExtHrOk;
+}
+
+int32_t XClosedCaptionSetEnabled(uint8_t enabled) {
+    g_ext_cc_enabled = enabled ? 1u : 0u;
+    return kExtHrOk;
+}
+
+int32_t XHighContrastGetMode(uint32_t* mode) {
+    if (!mode) {
+        return kExtHrInvalidArg;
+    }
+    *mode = 0u;
+    return kExtHrOk;
+}
+
+/* ============================================================================
+ * XDisplay (3) & XError (2)
+ * ============================================================================ */
+
+int32_t XDisplayAcquireTimeoutDeferral(void** handle) {
+    if (!handle) {
+        return kExtHrInvalidArg;
+    }
+    *handle = (void*)(uintptr_t)0x44535031u;
+    return kExtHrOk;
+}
+
+void XDisplayCloseTimeoutDeferralHandle(void* handle) {
+    (void)handle;
+}
+
+int32_t XDisplayTryEnableHdrMode(uint32_t* result, void* limits) {
+    if (result) {
+        *result = 0u; /* XDisplayHdrModeResult::Unknown/SDR */
+    }
+    if (limits) {
+        ext_zero(limits, 16u);
+    }
+    return kExtHrOk;
+}
+
+void XErrorSetCallback(void* callback, void* context) {
+    (void)context;
+    g_ext_error_callback = callback;
+}
+
+void XErrorSetOptions(uint32_t options_debugger_present, uint32_t options_debugger_not_present) {
+    (void)options_debugger_not_present;
+    g_ext_error_options = options_debugger_present;
+}
+
+/* ============================================================================
+ * XGameEvent (1), XGameInvite (2), XGameProtocol (2), XGameRuntime (1)
+ * ============================================================================ */
+
+int32_t XGameEventWrite(void* user, const char* name, const char* dimensions, const char* measurements) {
+    (void)user;
+    (void)name;
+    (void)dimensions;
+    (void)measurements;
+    return kExtHrOk;
+}
+
+int32_t XGameInviteRegisterForEvent(void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+uint8_t XGameInviteUnregisterForEvent(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+int32_t XGameProtocolRegisterForActivation(void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+uint8_t XGameProtocolUnregisterForActivation(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+uint8_t XGameRuntimeIsFeatureAvailable(uint32_t feature) {
+    (void)feature;
+    return 1u;
+}
+
+/* ============================================================================
+ * XGameSaveFiles (3)
+ * ============================================================================ */
+
+int32_t XGameSaveFilesGetFolderWithUiAsync(void* user, const char* scid, KraitAsyncBlock* async) {
+    char dir[260];
+    (void)user;
+    (void)scid;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    ext_get_storage_dir("KRAIT_SAVE_DIR", "C:\\krait_saves", dir, sizeof(dir));
+    XAsyncComplete(async, kExtHrOk, ext_strlen(dir) + 1u);
+    return kExtHrOk;
+}
+
+int32_t XGameSaveFilesGetFolderWithUiResult(KraitAsyncBlock* async, size_t folder_size, char* folder) {
+    char dir[260];
+    (void)async;
+    ext_get_storage_dir("KRAIT_SAVE_DIR", "C:\\krait_saves", dir, sizeof(dir));
+    return ext_copy_str(folder, folder_size, dir, 0);
+}
+
+int32_t XGameSaveFilesGetRemainingQuota(void* user, const char* scid, int64_t* remaining_bytes) {
+    (void)user;
+    (void)scid;
+    if (!remaining_bytes) {
+        return kExtHrInvalidArg;
+    }
+    *remaining_bytes = 256LL * 1024LL * 1024LL;
+    return kExtHrOk;
+}
+
+/* ============================================================================
+ * XGameStreaming (30)
+ * ============================================================================ */
+
+uint32_t XGameStreamingGetClientCount(void) {
+    return 0u;
+}
+
+int32_t XGameStreamingGetClientIPAddress(uint64_t client, size_t size, char* ip) {
+    (void)client;
+    (void)size;
+    if (ip && size > 0u) {
+        ip[0] = '\0';
+    }
+    return kExtHrNotFound;
+}
+
+int32_t XGameStreamingGetClients(uint32_t count, uint64_t* clients, uint32_t* used) {
+    (void)count;
+    (void)clients;
+    if (used) {
+        *used = 0u;
+    }
+    return kExtHrOk;
+}
+
+uint32_t XGameStreamingGetConnectionState(uint64_t client) {
+    (void)client;
+    return 0u; /* Disconnected */
+}
+
+int32_t XGameStreamingGetDisplayDetails(uint64_t client, uint32_t max_supported_pixels, float widest_aspect,
+                                        float tallest_aspect, void* details) {
+    (void)client;
+    (void)max_supported_pixels;
+    (void)widest_aspect;
+    (void)tallest_aspect;
+    if (!details) {
+        return kExtHrInvalidArg;
+    }
+    ext_zero(details, 32u);
+    return kExtHrOk;
+}
+
+int32_t XGameStreamingGetLastFrameDisplayed(uint64_t client, uint64_t* token) {
+    (void)client;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = 0u;
+    return kExtHrOk;
+}
+
+int32_t XGameStreamingGetServerLocationName(size_t size, char* name) {
+    return ext_copy_str(name, size, "local", 0);
+}
+
+size_t XGameStreamingGetServerLocationNameSize(void) {
+    return 6u;
+}
+
+int32_t XGameStreamingGetSessionId(uint64_t client, size_t size, char* session_id) {
+    (void)client;
+    return ext_copy_str(session_id, size, "", 0);
+}
+
+int32_t XGameStreamingGetStreamAddedLatency(uint64_t client, uint32_t* avg_us, uint32_t* std_dev_us) {
+    (void)client;
+    if (avg_us) {
+        *avg_us = 0u;
+    }
+    if (std_dev_us) {
+        *std_dev_us = 0u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XGameStreamingGetStreamPhysicalDimensions(uint64_t client, uint32_t* width_mm, uint32_t* height_mm) {
+    (void)client;
+    if (width_mm) {
+        *width_mm = 0u;
+    }
+    if (height_mm) {
+        *height_mm = 0u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XGameStreamingGetTouchBundleVersion(uint64_t client, void* version, size_t name_size, char* name) {
+    (void)client;
+    if (version) {
+        ext_zero(version, 16u);
+    }
+    if (name && name_size > 0u) {
+        name[0] = '\0';
+    }
+    return kExtHrOk;
+}
+
+size_t XGameStreamingGetTouchBundleVersionNameSize(uint64_t client) {
+    (void)client;
+    return 1u;
+}
+
+void XGameStreamingHideTouchControls(void) {}
+
+void XGameStreamingHideTouchControlsOnClient(uint64_t client) {
+    (void)client;
+}
+
+int32_t XGameStreamingInitialize(void) {
+    g_ext_streaming_init = 1u;
+    return kExtHrOk;
+}
+
+uint8_t XGameStreamingIsStreaming(void) {
+    return 0u;
+}
+
+int32_t XGameStreamingIsTouchInputEnabled(uint64_t client, uint8_t* enabled) {
+    (void)client;
+    if (!enabled) {
+        return kExtHrInvalidArg;
+    }
+    *enabled = 0u;
+    return kExtHrOk;
+}
+
+int32_t XGameStreamingRegisterClientPropertiesChanged(uint64_t client, void* queue, void* ctx, void* cb,
+                                                      uint64_t* token) {
+    (void)client;
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+int32_t XGameStreamingRegisterConnectionStateChanged(void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+int32_t XGameStreamingSetResolution(uint32_t width, uint32_t height) {
+    (void)width;
+    (void)height;
+    return kExtHrOk;
+}
+
+void XGameStreamingShowTouchControlLayout(const char* layout) {
+    (void)layout;
+}
+
+void XGameStreamingShowTouchControlLayoutOnClient(uint64_t client, const char* layout) {
+    (void)client;
+    (void)layout;
+}
+
+int32_t XGameStreamingShowTouchControlsWithStateUpdate(const char* layout, uint32_t count, const void* ops) {
+    (void)layout;
+    (void)count;
+    (void)ops;
+    return kExtHrOk;
+}
+
+int32_t XGameStreamingShowTouchControlsWithStateUpdateOnClient(uint64_t client, const char* layout, uint32_t count,
+                                                               const void* ops) {
+    (void)client;
+    (void)layout;
+    (void)count;
+    (void)ops;
+    return kExtHrOk;
+}
+
+void XGameStreamingUninitialize(void) {
+    g_ext_streaming_init = 0u;
+}
+
+uint8_t XGameStreamingUnregisterClientPropertiesChanged(uint64_t client, uint64_t token, uint8_t wait) {
+    (void)client;
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+uint8_t XGameStreamingUnregisterConnectionStateChanged(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+int32_t XGameStreamingUpdateTouchControlsState(uint32_t count, const void* ops) {
+    (void)count;
+    (void)ops;
+    return kExtHrOk;
+}
+
+int32_t XGameStreamingUpdateTouchControlsStateOnClient(uint64_t client, uint32_t count, const void* ops) {
+    (void)client;
+    (void)count;
+    (void)ops;
+    return kExtHrOk;
+}
+
+/* ============================================================================
+ * XGameUi (29)
+ * ============================================================================ */
+
+typedef struct ExtTextEntryHandle {
+    uint32_t magic;
+    char text[256];
+    uint32_t cursor;
+    uint32_t sel_start;
+    uint32_t sel_len;
+} ExtTextEntryHandle;
+
+int32_t XGameUiSetNotificationPositionHint(uint32_t position) {
+    (void)position;
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowAchievementsAsync(KraitAsyncBlock* async, void* user, uint32_t title_id) {
+    (void)user;
+    (void)title_id;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowAchievementsResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowErrorDialogAsync(KraitAsyncBlock* async, int32_t error_code, const char* context) {
+    (void)error_code;
+    (void)context;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowErrorDialogResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowMessageDialogAsync(KraitAsyncBlock* async, const char* title, const char* content,
+                                      const char* first_button, const char* second_button, const char* third_button,
+                                      uint32_t default_button, uint32_t cancel_button) {
+    (void)title;
+    (void)content;
+    (void)first_button;
+    (void)second_button;
+    (void)third_button;
+    (void)default_button;
+    (void)cancel_button;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, sizeof(uint32_t));
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowMessageDialogResult(KraitAsyncBlock* async, uint32_t* result_button) {
+    (void)async;
+    if (result_button) {
+        *result_button = 0u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowMultiplayerActivityGameInviteAsync(KraitAsyncBlock* async, void* user) {
+    (void)user;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowMultiplayerActivityGameInviteResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowPlayerPickerAsync(KraitAsyncBlock* async, void* user, const char* prompt, uint32_t select_from_count,
+                                     const uint64_t* select_from, uint32_t preselected_count,
+                                     const uint64_t* preselected, uint32_t min_count, uint32_t max_count) {
+    (void)user;
+    (void)prompt;
+    (void)select_from_count;
+    (void)select_from;
+    (void)preselected_count;
+    (void)preselected;
+    (void)min_count;
+    (void)max_count;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowPlayerPickerResultCount(KraitAsyncBlock* async, uint32_t* count) {
+    (void)async;
+    if (count) {
+        *count = 0u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowPlayerPickerResult(KraitAsyncBlock* async, uint32_t count, uint64_t* players, uint32_t* used) {
+    (void)async;
+    (void)count;
+    (void)players;
+    if (used) {
+        *used = 0u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowPlayerProfileCardAsync(KraitAsyncBlock* async, void* user, uint64_t target_player) {
+    (void)user;
+    (void)target_player;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowPlayerProfileCardResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowSendGameInviteAsync(KraitAsyncBlock* async, void* user, const char* session_cfg,
+                                       const char* template_name, const char* session_name,
+                                       const char* activation_context, const char* custom_string) {
+    (void)user;
+    (void)session_cfg;
+    (void)template_name;
+    (void)session_name;
+    (void)activation_context;
+    (void)custom_string;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowSendGameInviteResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowTextEntryAsync(KraitAsyncBlock* async, const char* title, const char* description,
+                                  const char* default_text, uint32_t input_scope, uint32_t max_length) {
+    (void)title;
+    (void)description;
+    (void)default_text;
+    (void)input_scope;
+    (void)max_length;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrCanceled, 1u);
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowTextEntryResultSize(KraitAsyncBlock* async, uint32_t* size) {
+    (void)async;
+    if (size) {
+        *size = 1u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowTextEntryResult(KraitAsyncBlock* async, uint32_t size, char* buffer, uint32_t* used) {
+    (void)async;
+    if (buffer && size > 0u) {
+        buffer[0] = '\0';
+    }
+    if (used) {
+        *used = 1u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowWebAuthenticationAsync(KraitAsyncBlock* async, void* user, const char* request_uri,
+                                          const char* completion_uri) {
+    (void)user;
+    (void)request_uri;
+    (void)completion_uri;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrCanceled, 0u);
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowWebAuthenticationWithOptionsAsync(KraitAsyncBlock* async, void* user, const char* request_uri,
+                                                     const char* completion_uri, uint32_t options) {
+    (void)options;
+    return XGameUiShowWebAuthenticationAsync(async, user, request_uri, completion_uri);
+}
+
+int32_t XGameUiShowWebAuthenticationResultSize(KraitAsyncBlock* async, size_t* size) {
+    (void)async;
+    if (size) {
+        *size = 16u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XGameUiShowWebAuthenticationResult(KraitAsyncBlock* async, size_t buf_size, void* buf, void** result,
+                                           size_t* used) {
+    (void)async;
+    if (buf && buf_size >= 16u) {
+        ext_zero(buf, 16u);
+    }
+    if (result) {
+        *result = buf;
+    }
+    if (used) {
+        *used = 16u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XGameUiTextEntryOpen(const void* options, uint32_t max_length, const char* initial_text,
+                             uint32_t cursor_position, void** handle) {
+    ExtTextEntryHandle* h;
+    (void)options;
+    (void)max_length;
+    if (!handle) {
+        return kExtHrInvalidArg;
+    }
+    h = (ExtTextEntryHandle*)ext_alloc(sizeof(ExtTextEntryHandle));
+    if (!h) {
+        return kExtHrOutOfMemory;
+    }
+    h->magic = kExtMagicTextEntry;
+    if (initial_text) {
+        size_t len = ext_strlen(initial_text);
+        if (len > sizeof(h->text) - 1u) {
+            len = sizeof(h->text) - 1u;
+        }
+        ext_copy(h->text, initial_text, len);
+        h->text[len] = '\0';
+    }
+    h->cursor = cursor_position;
+    *handle = h;
+    return kExtHrOk;
+}
+
+void XGameUiTextEntryClose(void* handle) {
+    ExtTextEntryHandle* h = (ExtTextEntryHandle*)handle;
+    if (h && h->magic == kExtMagicTextEntry) {
+        h->magic = 0u;
+        ext_free(h);
+    }
+}
+
+int32_t XGameUiTextEntryGetExtents(void* handle, void* extents) {
+    ExtTextEntryHandle* h = (ExtTextEntryHandle*)handle;
+    if (!h || h->magic != kExtMagicTextEntry || !extents) {
+        return kExtHrInvalidArg;
+    }
+    ext_zero(extents, 16u);
+    return kExtHrOk;
+}
+
+int32_t XGameUiTextEntryGetState(void* handle, uint32_t* change_type, uint32_t* cursor_pos, uint32_t* sel_pos,
+                                 uint32_t* sel_len, uint32_t buf_size, char* buf) {
+    ExtTextEntryHandle* h = (ExtTextEntryHandle*)handle;
+    if (!h || h->magic != kExtMagicTextEntry) {
+        return kExtHrInvalidArg;
+    }
+    if (change_type) {
+        *change_type = 0u;
+    }
+    if (cursor_pos) {
+        *cursor_pos = h->cursor;
+    }
+    if (sel_pos) {
+        *sel_pos = h->sel_start;
+    }
+    if (sel_len) {
+        *sel_len = h->sel_len;
+    }
+    if (buf && buf_size > 0u) {
+        ext_copy_str(buf, buf_size, h->text, 0);
+    }
+    return kExtHrOk;
+}
+
+int32_t XGameUiTextEntryUpdatePositionHint(void* handle, uint32_t position_hint) {
+    (void)handle;
+    (void)position_hint;
+    return kExtHrOk;
+}
+
+int32_t XGameUiTextEntryUpdateVisibility(void* handle, uint32_t visibility_flags) {
+    (void)handle;
+    (void)visibility_flags;
+    return kExtHrOk;
+}
+
+/* ============================================================================
+ * XLaunch (3)
+ * ============================================================================ */
+
+void XLaunchNewGame(const char* exe_path, const char* args, void* default_user) {
+    (void)exe_path;
+    (void)args;
+    (void)default_user;
+}
+
+int32_t XLaunchRestartOnCrash(const char* args, uint32_t reserved) {
+    (void)args;
+    (void)reserved;
+    return kExtHrOk;
+}
+
+int32_t XLaunchUri(void* user, const char* uri) {
+    (void)user;
+    (void)uri;
+    return kExtHrOk;
+}
+
+/* ============================================================================
+ * XNetworking (14)
+ * ============================================================================ */
+
+int32_t XNetworkingQueryConfigurationSetting(uint32_t setting, size_t value_size, uint8_t* value, size_t* used) {
+    (void)setting;
+    if (used) {
+        *used = 0u;
+    }
+    if (value && value_size > 0u) {
+        ext_zero(value, value_size);
+    }
+    return kExtHrOk;
+}
+
+int32_t XNetworkingQueryPreferredLocalUdpMultiplayerPort(uint16_t* port) {
+    if (!port) {
+        return kExtHrInvalidArg;
+    }
+    *port = 3074u;
+    return kExtHrOk;
+}
+
+int32_t XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync(KraitAsyncBlock* async) {
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, sizeof(uint16_t));
+    return kExtHrOk;
+}
+
+int32_t XNetworkingQueryPreferredLocalUdpMultiplayerPortAsyncResult(KraitAsyncBlock* async, uint16_t* port) {
+    (void)async;
+    return XNetworkingQueryPreferredLocalUdpMultiplayerPort(port);
+}
+
+int32_t XNetworkingQuerySecurityInformationForUrlAsync(const char* url, KraitAsyncBlock* async) {
+    (void)url;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 32u);
+    return kExtHrOk;
+}
+
+int32_t XNetworkingQuerySecurityInformationForUrlAsyncResultSize(KraitAsyncBlock* async, size_t* size) {
+    (void)async;
+    if (!size) {
+        return kExtHrInvalidArg;
+    }
+    *size = 32u;
+    return kExtHrOk;
+}
+
+int32_t XNetworkingQuerySecurityInformationForUrlAsyncResult(KraitAsyncBlock* async, size_t buf_size, uint8_t* buf,
+                                                             size_t* used, void** info) {
+    (void)async;
+    if (used) {
+        *used = 32u;
+    }
+    if (!buf || buf_size < 32u) {
+        return kExtHrInsufficientBuffer;
+    }
+    ext_zero(buf, 32u);
+    if (info) {
+        *info = buf;
+    }
+    return kExtHrOk;
+}
+
+int32_t XNetworkingQuerySecurityInformationForUrlUtf16Async(const uint16_t* url, KraitAsyncBlock* async) {
+    (void)url;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 32u);
+    return kExtHrOk;
+}
+
+int32_t XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize(KraitAsyncBlock* async, size_t* size) {
+    return XNetworkingQuerySecurityInformationForUrlAsyncResultSize(async, size);
+}
+
+int32_t XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(KraitAsyncBlock* async, size_t buf_size, uint8_t* buf,
+                                                                  size_t* used, void** info) {
+    return XNetworkingQuerySecurityInformationForUrlAsyncResult(async, buf_size, buf, used, info);
+}
+
+int32_t XNetworkingQueryStatistics(uint32_t stat_type, void* value) {
+    (void)stat_type;
+    if (!value) {
+        return kExtHrInvalidArg;
+    }
+    ext_zero(value, 32u);
+    return kExtHrOk;
+}
+
+int32_t XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged(void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+uint8_t XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+int32_t XNetworkingVerifyServerCertificate(void* sec_info, uint32_t cert_count, const void* certs) {
+    (void)sec_info;
+    (void)cert_count;
+    (void)certs;
+    return kExtHrOk;
+}
+
+/* ============================================================================
+ * XPackage (28)
+ * ============================================================================ */
+
+typedef struct ExtMountHandle {
+    uint32_t magic;
+    char path[260];
+} ExtMountHandle;
+
+typedef struct ExtMonitorHandle {
+    uint32_t magic;
+    uint32_t complete;
+} ExtMonitorHandle;
+
+int32_t XPackageChangeChunkInstallOrder(const char* pkg_id, uint32_t chunk_count, const uint32_t* chunk_ids) {
+    (void)pkg_id;
+    (void)chunk_count;
+    (void)chunk_ids;
+    return kExtHrOk;
+}
+
+void XPackageCloseInstallationMonitorHandle(void* handle) {
+    ExtMonitorHandle* m = (ExtMonitorHandle*)handle;
+    if (m && m->magic == kExtMagicMonitor) {
+        m->magic = 0u;
+        ext_free(m);
+    }
+}
+
+void XPackageCloseMountHandle(void* handle) {
+    ExtMountHandle* m = (ExtMountHandle*)handle;
+    if (m && m->magic == kExtMagicMount) {
+        m->magic = 0u;
+        ext_free(m);
+    }
+}
+
+int32_t XPackageCreateInstallationMonitor(const char* pkg_id, uint32_t selector_count, const void* selectors,
+                                          uint32_t min_interval_ms, void* queue, void** monitor) {
+    ExtMonitorHandle* m;
+    (void)pkg_id;
+    (void)selector_count;
+    (void)selectors;
+    (void)min_interval_ms;
+    (void)queue;
+    if (!monitor) {
+        return kExtHrInvalidArg;
+    }
+    m = (ExtMonitorHandle*)ext_alloc(sizeof(ExtMonitorHandle));
+    if (!m) {
+        return kExtHrOutOfMemory;
+    }
+    m->magic = kExtMagicMonitor;
+    m->complete = 1u;
+    *monitor = m;
+    return kExtHrOk;
+}
+
+int32_t XPackageEnumerateChunkAvailability(const char* pkg_id, uint32_t type, uint32_t selector_count,
+                                           const void* selectors, void* ctx, void* cb) {
+    (void)pkg_id;
+    (void)type;
+    (void)selector_count;
+    (void)selectors;
+    (void)ctx;
+    (void)cb;
+    return kExtHrOk;
+}
+
+int32_t XPackageEnumerateFeatures(const char* pkg_id, void* ctx, void* cb) {
+    (void)pkg_id;
+    (void)ctx;
+    (void)cb;
+    return kExtHrOk;
+}
+
+int32_t XPackageEnumeratePackages(uint32_t kind, uint32_t scope, void* ctx, void* cb) {
+    (void)kind;
+    (void)scope;
+    (void)ctx;
+    (void)cb;
+    return kExtHrOk;
+}
+
+int32_t XPackageEstimateDownloadSize(const char* pkg_id, uint32_t selector_count, const void* selectors,
+                                     uint64_t* download_size, uint8_t* should_present_user_confirmation) {
+    (void)pkg_id;
+    (void)selector_count;
+    (void)selectors;
+    if (download_size) {
+        *download_size = 0u;
+    }
+    if (should_present_user_confirmation) {
+        *should_present_user_confirmation = 0u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XPackageFindChunkAvailability(const char* pkg_id, uint32_t selector_count, const void* selectors,
+                                      uint32_t* availability) {
+    (void)pkg_id;
+    (void)selector_count;
+    (void)selectors;
+    if (availability) {
+        *availability = 0u; /* Ready */
+    }
+    return kExtHrOk;
+}
+
+int32_t XPackageGetCurrentProcessPackageIdentifier(size_t buf_size, char* buf) {
+    return ext_copy_str(buf, buf_size, "Krait.LocalPackage_1.0.0.0_x64__krait", 0);
+}
+
+void XPackageGetInstallationProgress(void* monitor, uint32_t* installed_bytes_low) {
+    (void)monitor;
+    if (installed_bytes_low) {
+        ext_zero(installed_bytes_low, 32u);
+        installed_bytes_low[6] = 1u; /* completed = true at typical offset */
+    }
+}
+
+int32_t XPackageGetMountPath(void* mount_handle, size_t path_size, char* path) {
+    ExtMountHandle* m = (ExtMountHandle*)mount_handle;
+    if (!m || m->magic != kExtMagicMount) {
+        return kExtHrInvalidArg;
+    }
+    return ext_copy_str(path, path_size, m->path, 0);
+}
+
+int32_t XPackageGetMountPathSize(void* mount_handle, size_t* path_size) {
+    ExtMountHandle* m = (ExtMountHandle*)mount_handle;
+    if (!m || m->magic != kExtMagicMount || !path_size) {
+        return kExtHrInvalidArg;
+    }
+    *path_size = ext_strlen(m->path) + 1u;
+    return kExtHrOk;
+}
+
+int32_t XPackageGetUserLocale(size_t buf_size, char* buf) {
+    return ext_copy_str(buf, buf_size, "en-US", 0);
+}
+
+int32_t XPackageGetWriteStats(void* stats) {
+    if (!stats) {
+        return kExtHrInvalidArg;
+    }
+    ext_zero(stats, 32u);
+    return kExtHrOk;
+}
+
+int32_t XPackageInstallChunks(const char* pkg_id, uint32_t selector_count, const void* selectors,
+                              uint32_t minimum_update_interval_ms, uint8_t suppress_user_confirmation, void* queue,
+                              void** monitor) {
+    (void)suppress_user_confirmation;
+    return XPackageCreateInstallationMonitor(pkg_id, selector_count, selectors, minimum_update_interval_ms, queue,
+                                             monitor);
+}
+
+int32_t XPackageInstallChunksAsync(const char* pkg_id, uint32_t selector_count, const void* selectors,
+                                   uint32_t minimum_update_interval_ms, uint8_t suppress_user_confirmation,
+                                   KraitAsyncBlock* async) {
+    (void)pkg_id;
+    (void)selector_count;
+    (void)selectors;
+    (void)minimum_update_interval_ms;
+    (void)suppress_user_confirmation;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, sizeof(void*));
+    return kExtHrOk;
+}
+
+int32_t XPackageInstallChunksResult(KraitAsyncBlock* async, void** monitor) {
+    (void)async;
+    return XPackageCreateInstallationMonitor(0, 0u, 0, 0u, 0, monitor);
+}
+
+uint8_t XPackageIsPackagedProcess(void) {
+    return 1u;
+}
+
+int32_t XPackageMountWithUiAsync(const char* pkg_id, KraitAsyncBlock* async) {
+    (void)pkg_id;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, sizeof(void*));
+    return kExtHrOk;
+}
+
+int32_t XPackageMountWithUiResult(KraitAsyncBlock* async, void** mount_handle) {
+    ExtMountHandle* m;
+    (void)async;
+    if (!mount_handle) {
+        return kExtHrInvalidArg;
+    }
+    m = (ExtMountHandle*)ext_alloc(sizeof(ExtMountHandle));
+    if (!m) {
+        return kExtHrOutOfMemory;
+    }
+    m->magic = kExtMagicMount;
+    ext_get_storage_dir("KRAIT_GAME_DIR", "C:\\krait_game", m->path, sizeof(m->path));
+    *mount_handle = m;
+    return kExtHrOk;
+}
+
+int32_t XPackageRegisterInstallationProgressChanged(void* monitor, void* ctx, void* cb, uint64_t* token) {
+    (void)monitor;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+int32_t XPackageRegisterPackageInstalled(void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+int32_t XPackageUninstallChunks(const char* pkg_id, uint32_t selector_count, const void* selectors) {
+    (void)pkg_id;
+    (void)selector_count;
+    (void)selectors;
+    return kExtHrOk;
+}
+
+uint8_t XPackageUninstallPackage(const char* pkg_id) {
+    (void)pkg_id;
+    return 1u;
+}
+
+int32_t XPackageUninstallUWPInstance(const char* pkg_name) {
+    (void)pkg_name;
+    return kExtHrOk;
+}
+
+uint8_t XPackageUnregisterInstallationProgressChanged(void* monitor, uint64_t token, uint8_t wait) {
+    (void)monitor;
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+uint8_t XPackageUnregisterPackageInstalled(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+uint8_t XPackageUpdateInstallationMonitor(void* monitor) {
+    ExtMonitorHandle* m = (ExtMonitorHandle*)monitor;
+    return (m && m->magic == kExtMagicMonitor) ? 1u : 0u;
+}
+
+/* ============================================================================
+ * XPersistentLocalStorage (5)
+ * ============================================================================ */
+
+int32_t XPersistentLocalStorageGetPath(size_t path_size, char* path, size_t* used) {
+    char dir[260];
+    ext_get_storage_dir("KRAIT_PLS_DIR", "C:\\krait_pls", dir, sizeof(dir));
+    return ext_copy_str(path, path_size, dir, used);
+}
+
+int32_t XPersistentLocalStorageGetPathSize(size_t* path_size) {
+    char dir[260];
+    if (!path_size) {
+        return kExtHrInvalidArg;
+    }
+    ext_get_storage_dir("KRAIT_PLS_DIR", "C:\\krait_pls", dir, sizeof(dir));
+    *path_size = ext_strlen(dir) + 1u;
+    return kExtHrOk;
+}
+
+int32_t XPersistentLocalStorageGetSpaceInfo(void* info) {
+    uint64_t* fields = (uint64_t*)info;
+    if (!info) {
+        return kExtHrInvalidArg;
+    }
+    fields[0] = 1024ULL * 1024ULL * 1024ULL;
+    fields[1] = 1024ULL * 1024ULL * 1024ULL;
+    fields[2] = 0ULL;
+    fields[3] = 0ULL;
+    return kExtHrOk;
+}
+
+int32_t XPersistentLocalStoragePromptUserForSpaceAsync(uint64_t requested_bytes, KraitAsyncBlock* async) {
+    (void)requested_bytes;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XPersistentLocalStoragePromptUserForSpaceResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+/* ============================================================================
+ * XSpeechSynthesizer (10)
+ * ============================================================================ */
+
+typedef struct ExtSpeechHandle {
+    uint32_t magic;
+} ExtSpeechHandle;
+
+typedef struct ExtSpeechStream {
+    uint32_t magic;
+    size_t size;
+} ExtSpeechStream;
+
+int32_t XSpeechSynthesizerCreate(void** handle) {
+    ExtSpeechHandle* h;
+    if (!handle) {
+        return kExtHrInvalidArg;
+    }
+    h = (ExtSpeechHandle*)ext_alloc(sizeof(ExtSpeechHandle));
+    if (!h) {
+        return kExtHrOutOfMemory;
+    }
+    h->magic = kExtMagicSpeech;
+    *handle = h;
+    return kExtHrOk;
+}
+
+int32_t XSpeechSynthesizerCloseHandle(void* handle) {
+    ExtSpeechHandle* h = (ExtSpeechHandle*)handle;
+    if (!h || h->magic != kExtMagicSpeech) {
+        return kExtHrInvalidArg;
+    }
+    h->magic = 0u;
+    ext_free(h);
+    return kExtHrOk;
+}
+
+int32_t XSpeechSynthesizerCreateStreamFromText(void* synth, const char* text, void** stream) {
+    ExtSpeechHandle* h = (ExtSpeechHandle*)synth;
+    ExtSpeechStream* s;
+    (void)text;
+    if (!h || h->magic != kExtMagicSpeech || !stream) {
+        return kExtHrInvalidArg;
+    }
+    s = (ExtSpeechStream*)ext_alloc(sizeof(ExtSpeechStream));
+    if (!s) {
+        return kExtHrOutOfMemory;
+    }
+    s->magic = kExtMagicStream;
+    s->size = sizeof(kExtMiniWav);
+    *stream = s;
+    return kExtHrOk;
+}
+
+int32_t XSpeechSynthesizerCreateStreamFromSsml(void* synth, const char* ssml, void** stream) {
+    return XSpeechSynthesizerCreateStreamFromText(synth, ssml, stream);
+}
+
+int32_t XSpeechSynthesizerGetStreamDataSize(void* stream, size_t* size) {
+    ExtSpeechStream* s = (ExtSpeechStream*)stream;
+    if (!s || s->magic != kExtMagicStream || !size) {
+        return kExtHrInvalidArg;
+    }
+    *size = s->size;
+    return kExtHrOk;
+}
+
+int32_t XSpeechSynthesizerGetStreamData(void* stream, size_t buffer_size, void* buffer, size_t* written) {
+    ExtSpeechStream* s = (ExtSpeechStream*)stream;
+    if (!s || s->magic != kExtMagicStream || !buffer) {
+        return kExtHrInvalidArg;
+    }
+    if (buffer_size < s->size) {
+        return kExtHrInsufficientBuffer;
+    }
+    ext_copy(buffer, kExtMiniWav, s->size);
+    if (written) {
+        *written = s->size;
+    }
+    return kExtHrOk;
+}
+
+int32_t XSpeechSynthesizerCloseStreamHandle(void* stream) {
+    ExtSpeechStream* s = (ExtSpeechStream*)stream;
+    if (!s || s->magic != kExtMagicStream) {
+        return kExtHrInvalidArg;
+    }
+    s->magic = 0u;
+    ext_free(s);
+    return kExtHrOk;
+}
+
+int32_t XSpeechSynthesizerEnumerateInstalledVoices(void* ctx, void* cb) {
+    (void)ctx;
+    (void)cb;
+    return kExtHrOk;
+}
+
+int32_t XSpeechSynthesizerSetCustomVoice(void* synth, const char* voice_id) {
+    (void)synth;
+    (void)voice_id;
+    return kExtHrOk;
+}
+
+int32_t XSpeechSynthesizerSetDefaultVoice(void* synth) {
+    (void)synth;
+    return kExtHrOk;
+}
+
+/* ============================================================================
+ * XSpeechToText (6)
+ * ============================================================================ */
+
+int32_t XSpeechToTextBeginHypothesisString(const char* speaker, const char* content, uint32_t format,
+                                           uint32_t* hypothesis_id) {
+    (void)speaker;
+    (void)content;
+    (void)format;
+    if (!hypothesis_id) {
+        return kExtHrInvalidArg;
+    }
+    *hypothesis_id = __atomic_fetch_add(&g_ext_next_hyp, 1u, __ATOMIC_RELAXED);
+    return kExtHrOk;
+}
+
+int32_t XSpeechToTextCancelHypothesisString(uint32_t hypothesis_id) {
+    (void)hypothesis_id;
+    return kExtHrOk;
+}
+
+int32_t XSpeechToTextFinalizeHypothesisString(uint32_t hypothesis_id, const char* content) {
+    (void)hypothesis_id;
+    (void)content;
+    return kExtHrOk;
+}
+
+int32_t XSpeechToTextSendString(const char* speaker, const char* content, uint32_t format) {
+    (void)speaker;
+    (void)content;
+    (void)format;
+    return kExtHrOk;
+}
+
+int32_t XSpeechToTextSetPositionHint(uint32_t position_hint) {
+    (void)position_hint;
+    return kExtHrOk;
+}
+
+int32_t XSpeechToTextUpdateHypothesisString(uint32_t hypothesis_id, const char* content) {
+    (void)hypothesis_id;
+    (void)content;
+    return kExtHrOk;
+}
+
+/* ============================================================================
+ * XStore (62)
+ * ============================================================================ */
+
+typedef struct ExtProductsQuery {
+    uint32_t magic;
+} ExtProductsQuery;
+
+static int32_t ext_store_complete_ok(KraitAsyncBlock* async, size_t size) {
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, size);
+    return kExtHrOk;
+}
+
+static int32_t ext_store_create_query_handle(void** out_query) {
+    ExtProductsQuery* q;
+    if (!out_query) {
+        return kExtHrInvalidArg;
+    }
+    q = (ExtProductsQuery*)ext_alloc(sizeof(ExtProductsQuery));
+    if (!q) {
+        return kExtHrOutOfMemory;
+    }
+    q->magic = kExtMagicQuery;
+    *out_query = q;
+    return kExtHrOk;
+}
+
+int32_t XStoreAcquireLicenseForDurablesAsync(void* ctx, const char* store_id, KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)store_id;
+    return ext_store_complete_ok(async, sizeof(void*));
+}
+
+int32_t XStoreAcquireLicenseForDurablesResult(KraitAsyncBlock* async, void** handle) {
+    (void)async;
+    if (!handle) {
+        return kExtHrInvalidArg;
+    }
+    *handle = (void*)(uintptr_t)0x4C494331u;
+    return kExtHrOk;
+}
+
+int32_t XStoreCanAcquireLicenseForPackageAsync(void* ctx, const char* pkg_id, KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)pkg_id;
+    return ext_store_complete_ok(async, 20u);
+}
+
+int32_t XStoreCanAcquireLicenseForPackageResult(KraitAsyncBlock* async, void* result) {
+    (void)async;
+    if (result) {
+        ext_zero(result, 20u);
+        ((uint32_t*)result)[4] = 1u; /* status = Licensable */
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreCanAcquireLicenseForStoreIdAsync(void* ctx, const char* store_id, KraitAsyncBlock* async) {
+    return XStoreCanAcquireLicenseForPackageAsync(ctx, store_id, async);
+}
+
+int32_t XStoreCanAcquireLicenseForStoreIdResult(KraitAsyncBlock* async, void* result) {
+    return XStoreCanAcquireLicenseForPackageResult(async, result);
+}
+
+void XStoreCloseContextHandle(void* ctx) {
+    XStoreCloseContext(ctx);
+}
+
+void XStoreCloseProductsQueryHandle(void* query_handle) {
+    ExtProductsQuery* q = (ExtProductsQuery*)query_handle;
+    if (q && q->magic == kExtMagicQuery) {
+        q->magic = 0u;
+        ext_free(q);
+    }
+}
+
+int32_t XStoreDownloadAndInstallPackageUpdatesAsync(void* ctx, uint32_t count, const char** pkg_ids,
+                                                    KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)count;
+    (void)pkg_ids;
+    return ext_store_complete_ok(async, 0u);
+}
+
+int32_t XStoreDownloadAndInstallPackageUpdatesResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XStoreDownloadAndInstallPackagesAsync(void* ctx, uint32_t count, const char** store_ids,
+                                              KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)count;
+    (void)store_ids;
+    return ext_store_complete_ok(async, 0u);
+}
+
+int32_t XStoreDownloadAndInstallPackagesResultCount(KraitAsyncBlock* async, uint32_t* count) {
+    (void)async;
+    if (count) {
+        *count = 0u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreDownloadAndInstallPackagesResult(KraitAsyncBlock* async, uint32_t count, char (*pkg_ids)[32]) {
+    (void)async;
+    (void)count;
+    (void)pkg_ids;
+    return kExtHrOk;
+}
+
+int32_t XStoreDownloadPackageUpdatesAsync(void* ctx, uint32_t count, const char** pkg_ids, KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)count;
+    (void)pkg_ids;
+    return ext_store_complete_ok(async, 0u);
+}
+
+int32_t XStoreDownloadPackageUpdatesResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XStoreEnumerateProductsQuery(void* query_handle, void* ctx, void* cb) {
+    ExtProductsQuery* q = (ExtProductsQuery*)query_handle;
+    (void)ctx;
+    (void)cb;
+    if (!q || q->magic != kExtMagicQuery) {
+        return kExtHrInvalidArg;
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreGetUserCollectionsIdAsync(void* ctx, const char* service_ticket, const char* publisher_user_id,
+                                        KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)service_ticket;
+    (void)publisher_user_id;
+    return ext_store_complete_ok(async, 16u);
+}
+
+int32_t XStoreGetUserCollectionsIdResultSize(KraitAsyncBlock* async, size_t* size) {
+    (void)async;
+    if (size) {
+        *size = 16u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreGetUserCollectionsIdResult(KraitAsyncBlock* async, size_t size, char* value) {
+    (void)async;
+    return ext_copy_str(value, size, "offline-col-id", 0);
+}
+
+int32_t XStoreGetUserPurchaseIdAsync(void* ctx, const char* service_ticket, const char* publisher_user_id,
+                                     KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)service_ticket;
+    (void)publisher_user_id;
+    return ext_store_complete_ok(async, 16u);
+}
+
+int32_t XStoreGetUserPurchaseIdResultSize(KraitAsyncBlock* async, size_t* size) {
+    (void)async;
+    if (size) {
+        *size = 16u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreGetUserPurchaseIdResult(KraitAsyncBlock* async, size_t size, char* value) {
+    (void)async;
+    return ext_copy_str(value, size, "offline-pur-id", 0);
+}
+
+uint8_t XStoreIsAvailabilityPurchasable(const void* availability) {
+    (void)availability;
+    return 0u;
+}
+
+uint8_t XStoreProductsQueryHasMorePages(void* query_handle) {
+    (void)query_handle;
+    return 0u;
+}
+
+int32_t XStoreProductsQueryNextPageAsync(void* query_handle, KraitAsyncBlock* async) {
+    (void)query_handle;
+    return ext_store_complete_ok(async, sizeof(void*));
+}
+
+int32_t XStoreProductsQueryNextPageResult(KraitAsyncBlock* async, void** query_handle) {
+    (void)async;
+    return ext_store_create_query_handle(query_handle);
+}
+
+int32_t XStoreQueryAddOnLicensesResultCount(KraitAsyncBlock* async, uint32_t* count) {
+    (void)async;
+    if (count) {
+        *count = 0u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreQueryAssociatedProductsAsync(void* ctx, uint32_t product_kinds, uint8_t max_items_to_retrieve_per_page,
+                                           KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)product_kinds;
+    (void)max_items_to_retrieve_per_page;
+    return ext_store_complete_ok(async, sizeof(void*));
+}
+
+int32_t XStoreQueryAssociatedProductsResult(KraitAsyncBlock* async, void** query_handle) {
+    (void)async;
+    return ext_store_create_query_handle(query_handle);
+}
+
+int32_t XStoreQueryConsumableBalanceRemainingAsync(void* ctx, const char* store_id, KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)store_id;
+    return ext_store_complete_ok(async, 16u);
+}
+
+int32_t XStoreQueryConsumableBalanceRemainingResult(KraitAsyncBlock* async, void* result) {
+    (void)async;
+    if (result) {
+        ext_zero(result, 16u);
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreQueryEntitledProductsAsync(void* ctx, uint32_t product_kinds, uint8_t max_items_to_retrieve_per_page,
+                                         KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)product_kinds;
+    (void)max_items_to_retrieve_per_page;
+    return ext_store_complete_ok(async, sizeof(void*));
+}
+
+int32_t XStoreQueryEntitledProductsResult(KraitAsyncBlock* async, void** query_handle) {
+    (void)async;
+    return ext_store_create_query_handle(query_handle);
+}
+
+int32_t XStoreQueryGameAndDlcPackageUpdatesAsync(void* ctx, KraitAsyncBlock* async) {
+    (void)ctx;
+    return ext_store_complete_ok(async, 0u);
+}
+
+int32_t XStoreQueryGameAndDlcPackageUpdatesResultCount(KraitAsyncBlock* async, uint32_t* count) {
+    (void)async;
+    if (count) {
+        *count = 0u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreQueryGameAndDlcPackageUpdatesResult(KraitAsyncBlock* async, uint32_t count, void* updates) {
+    (void)async;
+    (void)count;
+    (void)updates;
+    return kExtHrOk;
+}
+
+int32_t XStoreQueryLicenseTokenAsync(void* ctx, uint32_t count, const char** product_ids,
+                                     const char* custom_developer_string, KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)count;
+    (void)product_ids;
+    (void)custom_developer_string;
+    return ext_store_complete_ok(async, 16u);
+}
+
+int32_t XStoreQueryLicenseTokenResultSize(KraitAsyncBlock* async, size_t* size) {
+    (void)async;
+    if (size) {
+        *size = 16u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreQueryLicenseTokenResult(KraitAsyncBlock* async, size_t size, char* value) {
+    (void)async;
+    return ext_copy_str(value, size, "offline-lic-tok", 0);
+}
+
+int32_t XStoreQueryPackageIdentifier(const char* store_id, size_t size, char* pkg_id) {
+    (void)store_id;
+    return ext_copy_str(pkg_id, size, "Krait.LocalPackage_1.0.0.0_x64__krait", 0);
+}
+
+int32_t XStoreQueryProductForCurrentGameAsync(void* ctx, KraitAsyncBlock* async) {
+    (void)ctx;
+    return ext_store_complete_ok(async, sizeof(void*));
+}
+
+int32_t XStoreQueryProductForCurrentGameResult(KraitAsyncBlock* async, void** query_handle) {
+    (void)async;
+    return ext_store_create_query_handle(query_handle);
+}
+
+int32_t XStoreQueryProductForPackageAsync(void* ctx, uint32_t product_kinds, const char* pkg_id,
+                                          KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)product_kinds;
+    (void)pkg_id;
+    return ext_store_complete_ok(async, sizeof(void*));
+}
+
+int32_t XStoreQueryProductForPackageResult(KraitAsyncBlock* async, void** query_handle) {
+    (void)async;
+    return ext_store_create_query_handle(query_handle);
+}
+
+int32_t XStoreQueryProductsAsync(void* ctx, uint32_t product_kinds, uint32_t store_ids_count, const char** store_ids,
+                                 uint32_t action_filters_count, const char** action_filters, KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)product_kinds;
+    (void)store_ids_count;
+    (void)store_ids;
+    (void)action_filters_count;
+    (void)action_filters;
+    return ext_store_complete_ok(async, sizeof(void*));
+}
+
+int32_t XStoreQueryProductsResult(KraitAsyncBlock* async, void** query_handle) {
+    (void)async;
+    return ext_store_create_query_handle(query_handle);
+}
+
+int32_t XStoreRegisterGameLicenseChanged(void* ctx, void* queue, void* cb_ctx, void* cb, uint64_t* token) {
+    (void)ctx;
+    (void)queue;
+    (void)cb_ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+int32_t XStoreRegisterPackageLicenseLost(void* license_handle, void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)license_handle;
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+int32_t XStoreReportConsumableFulfillmentAsync(void* ctx, const char* store_id, uint32_t quantity,
+                                               const void* tracking_id, KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)store_id;
+    (void)quantity;
+    (void)tracking_id;
+    return ext_store_complete_ok(async, 16u);
+}
+
+int32_t XStoreReportConsumableFulfillmentResult(KraitAsyncBlock* async, void* result) {
+    (void)async;
+    if (result) {
+        ext_zero(result, 16u);
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreShowAssociatedProductsUIAsync(void* ctx, const char* store_id, uint32_t product_kinds,
+                                            KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)store_id;
+    (void)product_kinds;
+    return ext_store_complete_ok(async, 0u);
+}
+
+int32_t XStoreShowAssociatedProductsUIResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XStoreShowProductPageUIAsync(void* ctx, const char* store_id, KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)store_id;
+    return ext_store_complete_ok(async, 0u);
+}
+
+int32_t XStoreShowProductPageUIResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XStoreShowPurchaseUIAsync(void* ctx, const char* store_id, const char* name, const char* extended_json,
+                                  KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)store_id;
+    (void)name;
+    (void)extended_json;
+    return ext_store_complete_ok(async, 0u);
+}
+
+int32_t XStoreShowPurchaseUIResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XStoreShowRateAndReviewUIAsync(void* ctx, KraitAsyncBlock* async) {
+    (void)ctx;
+    return ext_store_complete_ok(async, 4u);
+}
+
+int32_t XStoreShowRateAndReviewUIResult(KraitAsyncBlock* async, uint8_t* updated) {
+    (void)async;
+    if (updated) {
+        *updated = 0u;
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreShowRedeemTokenUIAsync(void* ctx, const char* token, uint32_t count, const char** allowed_store_ids,
+                                     uint8_t disallow_csv_redemption, KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)token;
+    (void)count;
+    (void)allowed_store_ids;
+    (void)disallow_csv_redemption;
+    return ext_store_complete_ok(async, 0u);
+}
+
+int32_t XStoreShowRedeemTokenUIResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+uint8_t XStoreUnregisterGameLicenseChanged(void* ctx, uint64_t token, uint8_t wait) {
+    (void)ctx;
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+uint8_t XStoreUnregisterPackageLicenseLost(void* license_handle, uint64_t token, uint8_t wait) {
+    (void)license_handle;
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+/* ============================================================================
+ * XSystem (5) & XThread (3)
+ * ============================================================================ */
+
+int32_t XSystemGetAppSpecificDeviceId(size_t size, char* buf, size_t* used) {
+    return ext_copy_str(buf, size, "KRAIT-DEVICE-0001", used);
+}
+
+int32_t XSystemGetConsoleId(size_t size, char* buf, size_t* used) {
+    return ext_copy_str(buf, size, "KRAIT-CONSOLE-0001", used);
+}
+
+void XSystemGetRuntimeInfo(void* info) {
+    uint16_t* v = (uint16_t*)info;
+    if (!info) {
+        return;
+    }
+    ext_zero(info, 16u);
+    v[0] = 10u;
+    v[1] = 0u;
+    v[2] = 22621u;
+    v[3] = 0u;
+}
+
+int32_t XSystemHandleTrack(void* track_fn, void* ctx, uint64_t* token) {
+    (void)track_fn;
+    (void)ctx;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+uint8_t XSystemIsHandleValid(void* handle) {
+    return handle != 0 ? 1u : 0u;
+}
+
+void XThreadAssertNotTimeSensitive(void) {}
+
+uint8_t XThreadIsTimeSensitive(void) {
+    return g_ext_thread_ts != 0u ? 1u : 0u;
+}
+
+int32_t XThreadSetTimeSensitive(uint8_t is_time_sensitive) {
+    g_ext_thread_ts = is_time_sensitive ? 1u : 0u;
+    return kExtHrOk;
+}
+
+/* ============================================================================
+ * XUser (26)
+ * ============================================================================ */
+
+int32_t XUserAddByIdWithUiAsync(uint64_t user_id, KraitAsyncBlock* async) {
+    (void)user_id;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, sizeof(void*));
+    return kExtHrOk;
+}
+
+int32_t XUserAddByIdWithUiResult(KraitAsyncBlock* async, void** new_user) {
+    return XUserAddResult(async, new_user);
+}
+
+void XUserCloseSignOutDeferralHandle(void* handle) {
+    (void)handle;
+}
+
+int32_t XUserCompare(void* user1, void* user2) {
+    return user1 == user2 ? 0 : (user1 < user2 ? -1 : 1);
+}
+
+int32_t XUserFindControllerForUserWithUiAsync(void* user, KraitAsyncBlock* async) {
+    (void)user;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 32u);
+    return kExtHrOk;
+}
+
+int32_t XUserFindControllerForUserWithUiResult(KraitAsyncBlock* async, uint8_t* device_id) {
+    (void)async;
+    if (!device_id) {
+        return kExtHrInvalidArg;
+    }
+    ext_zero(device_id, 32u);
+    ext_copy(device_id, "KRAIT-GI", 8u);
+    return kExtHrOk;
+}
+
+int32_t XUserFindForDevice(const uint8_t* device_id, void** handle) {
+    (void)device_id;
+    return XUserAddResult(0, handle);
+}
+
+int32_t XUserFindUserById(uint64_t user_id, void** handle) {
+    (void)user_id;
+    return XUserAddResult(0, handle);
+}
+
+int32_t XUserFindUserByLocalId(uint64_t local_id, void** handle) {
+    (void)local_id;
+    return XUserAddResult(0, handle);
+}
+
+int32_t XUserGetDefaultAudioEndpointUtf16(uint32_t role, uint32_t usage, size_t size, uint16_t* endpoint,
+                                          size_t* used) {
+    (void)role;
+    (void)usage;
+    return ext_copy_wstr(endpoint, size, "KraitDefaultAudio", used);
+}
+
+int32_t XUserGetGamerPictureAsync(void* user, uint32_t picture_size, KraitAsyncBlock* async) {
+    (void)user;
+    (void)picture_size;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, sizeof(kExtMiniPng));
+    return kExtHrOk;
+}
+
+int32_t XUserGetGamerPictureResultSize(KraitAsyncBlock* async, size_t* size) {
+    (void)async;
+    if (!size) {
+        return kExtHrInvalidArg;
+    }
+    *size = sizeof(kExtMiniPng);
+    return kExtHrOk;
+}
+
+int32_t XUserGetGamerPictureResult(KraitAsyncBlock* async, size_t buffer_size, uint8_t* buffer, size_t* used) {
+    (void)async;
+    if (used) {
+        *used = sizeof(kExtMiniPng);
+    }
+    if (!buffer || buffer_size < sizeof(kExtMiniPng)) {
+        return kExtHrInsufficientBuffer;
+    }
+    ext_copy(buffer, kExtMiniPng, sizeof(kExtMiniPng));
+    return kExtHrOk;
+}
+
+int32_t XUserGetMaxUsers(uint32_t* max_users) {
+    if (!max_users) {
+        return kExtHrInvalidArg;
+    }
+    *max_users = 16u;
+    return kExtHrOk;
+}
+
+int32_t XUserGetSignOutDeferral(void** handle) {
+    if (!handle) {
+        return kExtHrInvalidArg;
+    }
+    *handle = (void*)(uintptr_t)0x5349474Eu;
+    return kExtHrOk;
+}
+
+uint8_t XUserIsStoreUser(void* user) {
+    return user != 0 ? 1u : 0u;
+}
+
+int32_t XUserRegisterForDefaultAudioEndpointUtf16Changed(void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+int32_t XUserRegisterForDeviceAssociationChanged(void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (!token) {
+        return kExtHrInvalidArg;
+    }
+    *token = ext_alloc_token();
+    return kExtHrOk;
+}
+
+int32_t XUserResolveIssueWithUiAsync(void* user, const char* url, KraitAsyncBlock* async) {
+    (void)user;
+    (void)url;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XUserResolveIssueWithUiResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XUserResolveIssueWithUiUtf16Async(void* user, const uint16_t* url, KraitAsyncBlock* async) {
+    (void)user;
+    (void)url;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XUserResolveIssueWithUiUtf16Result(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+int32_t XUserResolvePrivilegeWithUiAsync(void* user, uint32_t options, uint32_t privilege, KraitAsyncBlock* async) {
+    (void)user;
+    (void)options;
+    (void)privilege;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XUserResolvePrivilegeWithUiResult(KraitAsyncBlock* async) {
+    (void)async;
+    return kExtHrOk;
+}
+
+uint8_t XUserUnregisterForDefaultAudioEndpointUtf16Changed(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}
+
+uint8_t XUserUnregisterForDeviceAssociationChanged(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return token != 0u ? 1u : 0u;
+}

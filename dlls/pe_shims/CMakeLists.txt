@@ -18,42 +18,48 @@ add_custom_command(
     VERBATIM
 )
 
-function(krait_add_pe_shim SHIM_NAME SRC_FILE DEF_FILE)
-    set(OBJ_FILE "${CMAKE_CURRENT_BINARY_DIR}/${SHIM_NAME}.obj")
+function(krait_add_pe_shim SHIM_NAME DEF_FILE)
+    set(OBJ_FILES)
+    foreach(SRC_FILE IN LISTS ARGN)
+        get_filename_component(SRC_BASE "${SRC_FILE}" NAME_WE)
+        set(OBJ_FILE "${CMAKE_CURRENT_BINARY_DIR}/${SRC_BASE}.obj")
+        list(APPEND OBJ_FILES "${OBJ_FILE}")
+        add_custom_command(
+            OUTPUT "${OBJ_FILE}"
+            COMMAND "${KRAIT_CLANG_PE}" --target=x86_64-pc-windows-msvc
+                -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
+                -O2 -Wall -Wextra -Werror
+                -c "${SRC_FILE}" -o "${OBJ_FILE}"
+            DEPENDS "${SRC_FILE}"
+            COMMENT "Compiling freestanding PE32+ shim object ${SRC_BASE}.obj"
+            VERBATIM
+        )
+    endforeach()
     set(DLL_FILE "${PE_OUT_DIR}/${SHIM_NAME}.dll")
     set(EXP_LIB "${CMAKE_CURRENT_BINARY_DIR}/${SHIM_NAME}.lib")
-    add_custom_command(
-        OUTPUT "${OBJ_FILE}"
-        COMMAND "${KRAIT_CLANG_PE}" --target=x86_64-pc-windows-msvc
-            -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
-            -O2 -Wall -Wextra -Werror
-            -c "${SRC_FILE}" -o "${OBJ_FILE}"
-        DEPENDS "${SRC_FILE}"
-        COMMENT "Compiling freestanding PE32+ shim ${SHIM_NAME}.dll"
-        VERBATIM
-    )
     add_custom_command(
         OUTPUT "${DLL_FILE}" "${EXP_LIB}"
         COMMAND "${KRAIT_LLD_LINK}" /dll /entry:DllMain /nodefaultlib /machine:x64
             "/def:${DEF_FILE}" "/implib:${EXP_LIB}" "/out:${DLL_FILE}"
-            "${OBJ_FILE}" "${K32_LIB}"
-        DEPENDS "${OBJ_FILE}" "${DEF_FILE}" "${K32_LIB}"
+            ${OBJ_FILES} "${K32_LIB}"
+        DEPENDS ${OBJ_FILES} "${DEF_FILE}" "${K32_LIB}"
         COMMENT "Linking PE32+ shim ${SHIM_NAME}.dll"
         VERBATIM
     )
 endfunction()
 
 krait_add_pe_shim(xgameruntime
-    "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime_pe.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime_pe.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime_ext_pe.c"
 )
 krait_add_pe_shim(etwplus
-    "${CMAKE_CURRENT_SOURCE_DIR}/etwplus_pe.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/etwplus.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/etwplus_pe.c"
 )
 krait_add_pe_shim(pixevt
-    "${CMAKE_CURRENT_SOURCE_DIR}/pixevt_pe.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/pixevt.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pixevt_pe.c"
 )
 
 add_custom_target(krait_pe_shims ALL DEPENDS

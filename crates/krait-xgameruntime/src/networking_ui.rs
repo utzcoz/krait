@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#![allow(non_snake_case, clippy::missing_safety_doc)]
+
+use crate::{alloc_token, complete_async, copy_cstr_out, cstr_to_opt_str, KraitAsyncBlock};
+use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NO_MEMORY, KRAIT_STATUS_SUCCESS};
+use std::ffi::{c_char, c_void};
+use std::ptr;
+
+const KRAIT_STATUS_CANCELED: i32 = 0x8007_04C7_u32 as i32;
+
+struct TextEntryObj {
+    text: String,
+    cursor: u32,
+    sel_start: u32,
+    sel_len: u32,
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingRegisterConnectivityHintChanged(
+    _queue: *mut c_void,
+    _ctx: *mut c_void,
+    _cb: *mut c_void,
+    out_token: *mut u64,
+) -> i32 {
+    if out_token.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_token = alloc_token();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingUnregisterConnectivityHintChanged(
+    token: u64,
+    _wait: u8,
+) -> u8 {
+    u8::from(token != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQueryConfigurationSetting(
+    _setting: u32,
+    value_size: usize,
+    value: *mut u8,
+    out_used: *mut usize,
+) -> i32 {
+    if !out_used.is_null() {
+        *out_used = 0;
+    }
+    if !value.is_null() && value_size > 0 {
+        ptr::write_bytes(value, 0, value_size);
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQueryPreferredLocalUdpMultiplayerPort(
+    out_port: *mut u16,
+) -> i32 {
+    if out_port.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_port = 3074;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync(
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQueryPreferredLocalUdpMultiplayerPortAsyncResult(
+    _async_blk: *mut KraitAsyncBlock,
+    out_port: *mut u16,
+) -> i32 {
+    XNetworkingQueryPreferredLocalUdpMultiplayerPort(out_port)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlAsync(
+    _url: *const c_char,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlAsyncResultSize(
+    _async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    if out_size.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_size = 32;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlAsyncResult(
+    _async_blk: *mut KraitAsyncBlock,
+    buf_size: usize,
+    buf: *mut u8,
+    out_used: *mut usize,
+    out_info: *mut *mut c_void,
+) -> i32 {
+    if !out_used.is_null() {
+        *out_used = 32;
+    }
+    if buf.is_null() || buf_size < 32 {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    ptr::write_bytes(buf, 0, 32);
+    if !out_info.is_null() {
+        *out_info = buf.cast();
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlUtf16Async(
+    _url: *const u16,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    XNetworkingQuerySecurityInformationForUrlAsync(ptr::null(), async_blk)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize(
+    async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    XNetworkingQuerySecurityInformationForUrlAsyncResultSize(async_blk, out_size)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(
+    async_blk: *mut KraitAsyncBlock,
+    buf_size: usize,
+    buf: *mut u8,
+    out_used: *mut usize,
+    out_info: *mut *mut c_void,
+) -> i32 {
+    XNetworkingQuerySecurityInformationForUrlAsyncResult(
+        async_blk, buf_size, buf, out_used, out_info,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingQueryStatistics(
+    _stat_type: u32,
+    out_value: *mut u8,
+) -> i32 {
+    if out_value.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    ptr::write_bytes(out_value, 0, 32);
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged(
+    _queue: *mut c_void,
+    _ctx: *mut c_void,
+    _cb: *mut c_void,
+    out_token: *mut u64,
+) -> i32 {
+    if out_token.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_token = alloc_token();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged(
+    token: u64,
+    _wait: u8,
+) -> u8 {
+    u8::from(token != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XNetworkingVerifyServerCertificate(
+    _sec_info: *mut c_void,
+    _cert_count: u32,
+    _certs: *const c_void,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiSetNotificationPositionHint(_position: u32) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowAchievementsAsync(
+    async_blk: *mut KraitAsyncBlock,
+    _user: *mut c_void,
+    _title_id: u32,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowAchievementsResult(
+    _async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowErrorDialogAsync(
+    async_blk: *mut KraitAsyncBlock,
+    _error_code: i32,
+    _context: *const c_char,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowErrorDialogResult(_async_blk: *mut KraitAsyncBlock) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowMessageDialogAsync(
+    async_blk: *mut KraitAsyncBlock,
+    _title: *const c_char,
+    _content: *const c_char,
+    _first: *const c_char,
+    _second: *const c_char,
+    _third: *const c_char,
+    _default_btn: u32,
+    _cancel_btn: u32,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowMessageDialogResult(
+    _async_blk: *mut KraitAsyncBlock,
+    out_button: *mut u32,
+) -> i32 {
+    if !out_button.is_null() {
+        *out_button = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowMultiplayerActivityGameInviteAsync(
+    async_blk: *mut KraitAsyncBlock,
+    _user: *mut c_void,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowMultiplayerActivityGameInviteResult(
+    _async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowPlayerPickerAsync(
+    async_blk: *mut KraitAsyncBlock,
+    _user: *mut c_void,
+    _prompt: *const c_char,
+    _select_from_count: u32,
+    _select_from: *const u64,
+    _preselected_count: u32,
+    _preselected: *const u64,
+    _min_count: u32,
+    _max_count: u32,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowPlayerPickerResultCount(
+    _async_blk: *mut KraitAsyncBlock,
+    out_count: *mut u32,
+) -> i32 {
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowPlayerPickerResult(
+    _async_blk: *mut KraitAsyncBlock,
+    _count: u32,
+    _players: *mut u64,
+    out_used: *mut u32,
+) -> i32 {
+    if !out_used.is_null() {
+        *out_used = 0;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowPlayerProfileCardAsync(
+    async_blk: *mut KraitAsyncBlock,
+    _user: *mut c_void,
+    _target_player: u64,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowPlayerProfileCardResult(
+    _async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowSendGameInviteAsync(
+    async_blk: *mut KraitAsyncBlock,
+    _user: *mut c_void,
+    _session_cfg: *const c_char,
+    _template_name: *const c_char,
+    _session_name: *const c_char,
+    _activation_ctx: *const c_char,
+    _custom: *const c_char,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowSendGameInviteResult(
+    _async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowTextEntryAsync(
+    async_blk: *mut KraitAsyncBlock,
+    _title: *const c_char,
+    _description: *const c_char,
+    _default_text: *const c_char,
+    _input_scope: u32,
+    _max_length: u32,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_CANCELED, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowTextEntryResultSize(
+    _async_blk: *mut KraitAsyncBlock,
+    out_size: *mut u32,
+) -> i32 {
+    if !out_size.is_null() {
+        *out_size = 1;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowTextEntryResult(
+    _async_blk: *mut KraitAsyncBlock,
+    size: u32,
+    buf: *mut c_char,
+    out_used: *mut u32,
+) -> i32 {
+    if !buf.is_null() && size > 0 {
+        *buf = 0;
+    }
+    if !out_used.is_null() {
+        *out_used = 1;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowWebAuthenticationAsync(
+    async_blk: *mut KraitAsyncBlock,
+    _user: *mut c_void,
+    _request_uri: *const c_char,
+    _completion_uri: *const c_char,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_CANCELED, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowWebAuthenticationWithOptionsAsync(
+    async_blk: *mut KraitAsyncBlock,
+    user: *mut c_void,
+    request_uri: *const c_char,
+    completion_uri: *const c_char,
+    _options: u32,
+) -> i32 {
+    XGameUiShowWebAuthenticationAsync(async_blk, user, request_uri, completion_uri)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowWebAuthenticationResultSize(
+    _async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    if !out_size.is_null() {
+        *out_size = 16;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiShowWebAuthenticationResult(
+    _async_blk: *mut KraitAsyncBlock,
+    buf_size: usize,
+    buf: *mut u8,
+    out_result: *mut *mut c_void,
+    out_used: *mut usize,
+) -> i32 {
+    if !buf.is_null() && buf_size >= 16 {
+        ptr::write_bytes(buf, 0, 16);
+    }
+    if !out_result.is_null() {
+        *out_result = buf.cast();
+    }
+    if !out_used.is_null() {
+        *out_used = 16;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiTextEntryOpen(
+    _options: *const c_void,
+    _max_length: u32,
+    initial_text: *const c_char,
+    cursor_position: u32,
+    out_handle: *mut *mut c_void,
+) -> i32 {
+    if out_handle.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let text = cstr_to_opt_str(initial_text).unwrap_or("").to_owned();
+    *out_handle = Box::into_raw(Box::new(TextEntryObj {
+        text,
+        cursor: cursor_position,
+        sel_start: 0,
+        sel_len: 0,
+    }))
+    .cast();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiTextEntryClose(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<TextEntryObj>()));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiTextEntryGetExtents(
+    handle: *mut c_void,
+    out_extents: *mut u8,
+) -> i32 {
+    if handle.is_null() || out_extents.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    ptr::write_bytes(out_extents, 0, 16);
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiTextEntryGetState(
+    handle: *mut c_void,
+    change_type: *mut u32,
+    cursor_pos: *mut u32,
+    sel_pos: *mut u32,
+    sel_len: *mut u32,
+    buf_size: u32,
+    buf: *mut c_char,
+) -> i32 {
+    if handle.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let te = &*handle.cast::<TextEntryObj>();
+    if !change_type.is_null() {
+        *change_type = 0;
+    }
+    if !cursor_pos.is_null() {
+        *cursor_pos = te.cursor;
+    }
+    if !sel_pos.is_null() {
+        *sel_pos = te.sel_start;
+    }
+    if !sel_len.is_null() {
+        *sel_len = te.sel_len;
+    }
+    if !buf.is_null() && buf_size > 0 {
+        return copy_cstr_out(buf, buf_size as usize, &te.text, ptr::null_mut());
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiTextEntryUpdatePositionHint(
+    _handle: *mut c_void,
+    _position_hint: u32,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameUiTextEntryUpdateVisibility(
+    _handle: *mut c_void,
+    _visibility_flags: u32,
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameInviteRegisterForEvent(
+    _queue: *mut c_void,
+    _ctx: *mut c_void,
+    _cb: *mut c_void,
+    out_token: *mut u64,
+) -> i32 {
+    if out_token.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_token = alloc_token();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameInviteUnregisterForEvent(token: u64, _wait: u8) -> u8 {
+    u8::from(token != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameProtocolRegisterForActivation(
+    _queue: *mut c_void,
+    _ctx: *mut c_void,
+    _cb: *mut c_void,
+    out_token: *mut u64,
+) -> i32 {
+    if out_token.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_token = alloc_token();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameProtocolUnregisterForActivation(token: u64, _wait: u8) -> u8 {
+    u8::from(token != 0)
+}

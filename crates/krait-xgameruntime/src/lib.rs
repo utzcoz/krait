@@ -1,15 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+pub mod gamesave;
+pub mod media_streaming;
+pub mod networking_ui;
+pub mod package_system;
+pub mod store;
+pub mod task_async;
+pub mod user;
+
+pub use gamesave::*;
+pub use media_streaming::*;
+pub use networking_ui::*;
+pub use package_system::*;
+pub use store::*;
+pub use task_async::*;
+pub use user::*;
+
 use krait_abi::{
     KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NOT_FOUND, KRAIT_STATUS_NO_MEMORY,
     KRAIT_STATUS_SUCCESS,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -40,9 +57,25 @@ pub const KRAIT_CONNECTIVITY_INTERNET_ACCESS: u32 = 3;
 pub const KRAIT_NETWORK_INIT_UNINITIALIZED: u32 = 0;
 pub const KRAIT_NETWORK_INIT_INITIALIZED: u32 = 1;
 
-const DEFAULT_XUID: u64 = 0x0009_0000_4B52_4149;
-const DEFAULT_SAVE_QUOTA: i64 = 256 * 1024 * 1024;
-const IANA_ETHERNET: u32 = 6;
+pub(crate) const DEFAULT_XUID: u64 = 0x0009_0000_4B52_4149;
+pub(crate) const DEFAULT_SAVE_QUOTA: i64 = 256 * 1024 * 1024;
+pub(crate) const IANA_ETHERNET: u32 = 6;
+
+pub(crate) const MINI_PNG: [u8; 67] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+pub(crate) const MINI_WAV: [u8; 76] = [
+    b'R', b'I', b'F', b'F', 0x44, 0x00, 0x00, 0x00, b'W', b'A', b'V', b'E', b'f', b'm', b't', b' ',
+    0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x80, 0x3E, 0x00, 0x00, 0x00, 0x7D, 0x00, 0x00,
+    0x02, 0x00, 0x10, 0x00, b'd', b'a', b't', b'a', 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
 
 pub type KraitTaskQueueCallback = extern "win64" fn(context: *mut c_void, canceled: u32);
 pub type KraitAsyncCallback = extern "win64" fn(async_block: *mut KraitAsyncBlock);
@@ -146,10 +179,10 @@ pub struct KraitConnectivityHint {
 }
 
 #[derive(Debug, Clone)]
-struct ProfileData {
-    gamertag: String,
-    xuid: u64,
-    locale: String,
+pub(crate) struct ProfileData {
+    pub(crate) gamertag: String,
+    pub(crate) xuid: u64,
+    pub(crate) locale: String,
 }
 
 impl Default for ProfileData {
@@ -163,16 +196,16 @@ impl Default for ProfileData {
 }
 
 #[derive(Default)]
-struct RuntimeState {
-    init_refcount: i32,
-    offline_mode: bool,
-    save_root: PathBuf,
-    profile_dir: PathBuf,
-    game_dir: Option<PathBuf>,
-    profile: ProfileData,
+pub(crate) struct RuntimeState {
+    pub(crate) init_refcount: i32,
+    pub(crate) offline_mode: bool,
+    pub(crate) save_root: PathBuf,
+    pub(crate) profile_dir: PathBuf,
+    pub(crate) game_dir: Option<PathBuf>,
+    pub(crate) profile: ProfileData,
 }
 
-fn runtime_state() -> &'static Mutex<RuntimeState> {
+pub(crate) fn runtime_state() -> &'static Mutex<RuntimeState> {
     static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
     STATE.get_or_init(|| {
         Mutex::new(RuntimeState {
@@ -182,62 +215,88 @@ fn runtime_state() -> &'static Mutex<RuntimeState> {
     })
 }
 
-struct TaskItem {
-    context: *mut c_void,
-    callback: KraitTaskQueueCallback,
+pub(crate) fn alloc_token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0x1000);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Default)]
+pub(crate) struct AsyncMeta {
+    pub(crate) result_size: usize,
+    pub(crate) canceled: bool,
+    pub(crate) provider_ctx: usize,
+    pub(crate) provider_fn: usize,
+    pub(crate) result_bytes: Vec<u8>,
+}
+
+pub(crate) fn async_meta_table() -> &'static Mutex<HashMap<usize, AsyncMeta>> {
+    static TBL: OnceLock<Mutex<HashMap<usize, AsyncMeta>>> = OnceLock::new();
+    TBL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) struct TaskItem {
+    pub(crate) context: *mut c_void,
+    pub(crate) callback: KraitTaskQueueCallback,
 }
 
 unsafe impl Send for TaskItem {}
 
-struct TaskPortInner {
-    items: VecDeque<TaskItem>,
-    stopping: bool,
+pub(crate) struct TaskPortInner {
+    pub(crate) items: VecDeque<TaskItem>,
+    pub(crate) stopping: bool,
+    pub(crate) terminated: bool,
 }
 
-struct TaskPort {
-    mode: u32,
-    shared: Arc<(Mutex<TaskPortInner>, Condvar)>,
-    worker: Option<JoinHandle<()>>,
+pub(crate) struct TaskPort {
+    pub(crate) mode: u32,
+    pub(crate) shared: Arc<(Mutex<TaskPortInner>, Condvar)>,
+    pub(crate) worker: Option<JoinHandle<()>>,
 }
 
-struct TaskQueueObj {
-    ports: [TaskPort; 2],
+pub(crate) struct TaskQueueObj {
+    pub(crate) ports: [Arc<Mutex<TaskPort>>; 2],
+    pub(crate) monitors: Mutex<Vec<(u64, usize, usize)>>,
 }
 
-struct UserObj {
-    xuid: u64,
-    gamertag: String,
-    locale: String,
-    state: u32,
+pub(crate) struct UserInner {
+    pub(crate) xuid: u64,
+    pub(crate) local_id: u64,
+    pub(crate) gamertag: String,
+    pub(crate) locale: String,
+    pub(crate) state: u32,
 }
 
-struct SaveProviderObj {
-    root_dir: PathBuf,
-    _scid: String,
+pub(crate) struct UserObj {
+    pub(crate) inner: Arc<UserInner>,
 }
 
-struct SaveContainerObj {
-    dir: PathBuf,
-    _name: String,
+pub(crate) struct SaveProviderObj {
+    pub(crate) root_dir: PathBuf,
+    pub(crate) _scid: String,
 }
 
-struct SaveOp {
-    is_delete: bool,
-    blob_name: String,
-    data: Vec<u8>,
+pub(crate) struct SaveContainerObj {
+    pub(crate) dir: PathBuf,
+    pub(crate) _name: String,
 }
 
-struct SaveUpdateObj {
-    container_dir: PathBuf,
-    _display_name: String,
-    ops: Vec<SaveOp>,
+pub(crate) struct SaveOp {
+    pub(crate) is_delete: bool,
+    pub(crate) blob_name: String,
+    pub(crate) data: Vec<u8>,
 }
 
-struct StoreContextObj {
-    _xuid: u64,
+pub(crate) struct SaveUpdateObj {
+    pub(crate) container_dir: PathBuf,
+    pub(crate) _display_name: String,
+    pub(crate) ops: Vec<SaveOp>,
 }
 
-unsafe fn cstr_to_opt_str<'a>(ptr_val: *const c_char) -> Option<&'a str> {
+pub(crate) struct StoreContextObj {
+    pub(crate) _xuid: u64,
+}
+
+pub(crate) unsafe fn cstr_to_opt_str<'a>(ptr_val: *const c_char) -> Option<&'a str> {
     if ptr_val.is_null() {
         None
     } else {
@@ -245,7 +304,7 @@ unsafe fn cstr_to_opt_str<'a>(ptr_val: *const c_char) -> Option<&'a str> {
     }
 }
 
-fn is_safe_name(raw: *const c_char) -> Option<String> {
+pub(crate) fn is_safe_name(raw: *const c_char) -> Option<String> {
     let s = unsafe { cstr_to_opt_str(raw)? };
     if s.is_empty() || s.contains("..") || s.contains('/') || s.contains('\\') {
         None
@@ -254,7 +313,7 @@ fn is_safe_name(raw: *const c_char) -> Option<String> {
     }
 }
 
-fn copy_c_string(dst: &mut [c_char], src: &str) {
+pub(crate) fn copy_c_string(dst: &mut [c_char], src: &str) {
     let bytes = src.as_bytes();
     let max_copy = dst.len().saturating_sub(1);
     let n = bytes.len().min(max_copy);
@@ -266,7 +325,48 @@ fn copy_c_string(dst: &mut [c_char], src: &str) {
     }
 }
 
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
+pub(crate) unsafe fn copy_cstr_out(
+    dst: *mut c_char,
+    dst_size: usize,
+    src: &str,
+    out_used: *mut usize,
+) -> i32 {
+    if !out_used.is_null() {
+        *out_used = src.len() + 1;
+    }
+    if dst.is_null() || dst_size == 0 {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if src.len() + 1 > dst_size {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    let slice = std::slice::from_raw_parts_mut(dst, dst_size);
+    copy_c_string(slice, src);
+    KRAIT_STATUS_SUCCESS
+}
+
+pub(crate) unsafe fn copy_wstr_out(
+    dst: *mut u16,
+    dst_chars: usize,
+    src: &str,
+    out_used: *mut usize,
+) -> i32 {
+    let units: Vec<u16> = src.encode_utf16().collect();
+    if !out_used.is_null() {
+        *out_used = units.len() + 1;
+    }
+    if dst.is_null() || dst_chars == 0 {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if units.len() + 1 > dst_chars {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+    *dst.add(units.len()) = 0;
+    KRAIT_STATUS_SUCCESS
+}
+
+pub(crate) fn extract_json_string(json: &str, key: &str) -> Option<String> {
     let pattern = format!("\"{key}\"");
     let key_pos = json.find(&pattern)?;
     let colon = json[key_pos + pattern.len()..].find(':')? + key_pos + pattern.len();
@@ -275,7 +375,7 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     Some(json[q1 + 1..q2].to_owned())
 }
 
-fn extract_json_u64(json: &str, key: &str, fallback: u64) -> u64 {
+pub(crate) fn extract_json_u64(json: &str, key: &str, fallback: u64) -> u64 {
     let pattern = format!("\"{key}\"");
     let Some(key_pos) = json.find(&pattern) else {
         return fallback;
@@ -328,7 +428,7 @@ fn load_or_create_profile_locked(state: &mut RuntimeState) {
     let _ = fs::write(&profile_path, content);
 }
 
-fn count_local_dlc(game_dir: Option<&Path>) -> u32 {
+pub(crate) fn count_local_dlc(game_dir: Option<&Path>) -> u32 {
     let Some(gdir) = game_dir else {
         return 0;
     };
@@ -348,11 +448,12 @@ fn count_local_dlc(game_dir: Option<&Path>) -> u32 {
         .count() as u32
 }
 
-fn start_port(mode: u32) -> TaskPort {
+pub(crate) fn start_port(mode: u32) -> Arc<Mutex<TaskPort>> {
     let shared = Arc::new((
         Mutex::new(TaskPortInner {
             items: VecDeque::new(),
             stopping: false,
+            terminated: false,
         }),
         Condvar::new(),
     ));
@@ -377,14 +478,15 @@ fn start_port(mode: u32) -> TaskPort {
     } else {
         None
     };
-    TaskPort {
+    Arc::new(Mutex::new(TaskPort {
         mode,
         shared,
         worker,
-    }
+    }))
 }
 
-fn stop_port(port: &mut TaskPort) {
+pub(crate) fn stop_port(port: &Arc<Mutex<TaskPort>>) {
+    let mut port = port.lock().unwrap();
     {
         let (lock, cv) = &*port.shared;
         let mut inner = lock.lock().unwrap();
@@ -415,7 +517,11 @@ extern "win64" fn async_completion_thunk(ctx: *mut c_void, _canceled: u32) {
     }
 }
 
-unsafe fn complete_async(async_blk: *mut KraitAsyncBlock, status: i32, result_ptr: *mut c_void) {
+pub(crate) unsafe fn complete_async(
+    async_blk: *mut KraitAsyncBlock,
+    status: i32,
+    result_ptr: *mut c_void,
+) {
     if async_blk.is_null() {
         return;
     }
@@ -436,7 +542,7 @@ unsafe fn complete_async(async_blk: *mut KraitAsyncBlock, status: i32, result_pt
     }
 }
 
-fn dir_size_recursive(root: &Path) -> u64 {
+pub(crate) fn dir_size_recursive(root: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(root) else {
         return 0;
     };
@@ -494,10 +600,11 @@ pub unsafe extern "win64" fn XTaskQueueCreate(
     {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let q = Box::new(TaskQueueObj {
+    let q = Arc::new(TaskQueueObj {
         ports: [start_port(work_mode), start_port(completion_mode)],
+        monitors: Mutex::new(Vec::new()),
     });
-    *out_queue = Box::into_raw(q).cast();
+    *out_queue = Arc::into_raw(q).cast_mut().cast();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -506,9 +613,11 @@ pub unsafe extern "win64" fn XTaskQueueCloseHandle(queue: KraitTaskQueueHandle) 
     if queue.is_null() {
         return;
     }
-    let mut q = Box::from_raw(queue.cast::<TaskQueueObj>());
-    stop_port(&mut q.ports[KRAIT_TASK_QUEUE_PORT_WORK as usize]);
-    stop_port(&mut q.ports[KRAIT_TASK_QUEUE_PORT_COMPLETION as usize]);
+    let q = Arc::from_raw(queue.cast::<TaskQueueObj>());
+    if Arc::strong_count(&q) == 1 {
+        stop_port(&q.ports[KRAIT_TASK_QUEUE_PORT_WORK as usize]);
+        stop_port(&q.ports[KRAIT_TASK_QUEUE_PORT_COMPLETION as usize]);
+    }
 }
 
 #[no_mangle]
@@ -525,17 +634,29 @@ pub unsafe extern "win64" fn XTaskQueueSubmitCallback(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let q = &*queue.cast::<TaskQueueObj>();
-    let port = &q.ports[port_idx as usize];
-    if port.mode == KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE {
+    let (mode, shared) = {
+        let port = q.ports[port_idx as usize].lock().unwrap();
+        (port.mode, Arc::clone(&port.shared))
+    };
+    if mode == KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE {
         cb(context, 0);
         return KRAIT_STATUS_SUCCESS;
     }
-    let (lock, cv) = &*port.shared;
-    lock.lock().unwrap().items.push_back(TaskItem {
-        context,
-        callback: cb,
-    });
+    let (lock, cv) = &*shared;
+    {
+        let mut inner = lock.lock().unwrap();
+        if inner.terminated {
+            drop(inner);
+            cb(context, 1);
+            return KRAIT_STATUS_SUCCESS;
+        }
+        inner.items.push_back(TaskItem {
+            context,
+            callback: cb,
+        });
+    }
     cv.notify_one();
+    task_async::fire_queue_monitors(queue, port_idx);
     KRAIT_STATUS_SUCCESS
 }
 
@@ -549,9 +670,9 @@ pub unsafe extern "win64" fn XTaskQueueDispatch(
         return 0;
     }
     let q = &*queue.cast::<TaskQueueObj>();
-    let port = &q.ports[port_idx as usize];
+    let shared = Arc::clone(&q.ports[port_idx as usize].lock().unwrap().shared);
     let item = {
-        let (lock, cv) = &*port.shared;
+        let (lock, cv) = &*shared;
         let mut inner = lock.lock().unwrap();
         if inner.items.is_empty() {
             if timeout_ms == 0 {
@@ -597,10 +718,13 @@ pub unsafe extern "win64" fn XUserAddAsync(_options: u32, async_blk: *mut KraitA
     }
     let profile = runtime_state().lock().unwrap().profile.clone();
     let user = Box::into_raw(Box::new(UserObj {
-        xuid: profile.xuid,
-        gamertag: profile.gamertag,
-        locale: profile.locale,
-        state: KRAIT_USER_STATE_SIGNED_IN,
+        inner: Arc::new(UserInner {
+            xuid: profile.xuid,
+            local_id: 1,
+            gamertag: profile.gamertag,
+            locale: profile.locale,
+            state: KRAIT_USER_STATE_SIGNED_IN,
+        }),
     }));
     complete_async(async_blk, KRAIT_STATUS_SUCCESS, user.cast());
     KRAIT_STATUS_SUCCESS
@@ -624,7 +748,7 @@ pub unsafe extern "win64" fn XUserGetId(user: KraitUserHandle, out_xuid: *mut u6
     if user.is_null() || out_xuid.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_xuid = (*user.cast::<UserObj>()).xuid;
+    *out_xuid = (&*user.cast::<UserObj>()).inner.xuid;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -638,7 +762,7 @@ pub unsafe extern "win64" fn XUserGetGamertag(
     if user.is_null() || buffer.is_null() || buffer_size == 0 {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let u = &*user.cast::<UserObj>();
+    let u = &(*user.cast::<UserObj>()).inner;
     let slice = std::slice::from_raw_parts_mut(buffer, buffer_size as usize);
     copy_c_string(slice, &u.gamertag);
     if !out_used.is_null() {
@@ -652,7 +776,7 @@ pub unsafe extern "win64" fn XUserGetState(user: KraitUserHandle, out_state: *mu
     if user.is_null() || out_state.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_state = (*user.cast::<UserObj>()).state;
+    *out_state = (&*user.cast::<UserObj>()).inner.state;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -666,7 +790,7 @@ pub unsafe extern "win64" fn XUserGetLocale(
     if user.is_null() || buffer.is_null() || buffer_size == 0 {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let u = &*user.cast::<UserObj>();
+    let u = &(*user.cast::<UserObj>()).inner;
     let slice = std::slice::from_raw_parts_mut(buffer, buffer_size as usize);
     copy_c_string(slice, &u.locale);
     if !out_used.is_null() {
@@ -685,27 +809,7 @@ pub unsafe extern "win64" fn XUserGetTokenAndSignatureAsync(
     if user.is_null() || async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut token = "XBL3.0 x=offline;krait_local_token".to_owned();
-    let (offline, profile_dir) = {
-        let st = runtime_state().lock().unwrap();
-        (st.offline_mode, st.profile_dir.clone())
-    };
-    if !offline {
-        if let Ok(env_tok) = std::env::var("KRAIT_XODUS_TOKEN") {
-            if !env_tok.is_empty() {
-                token = env_tok;
-            }
-        } else {
-            let sess = profile_dir.join("xodus_session.json");
-            if let Ok(text) = fs::read_to_string(sess) {
-                if let Some(t) = extract_json_string(&text, "token") {
-                    if !t.is_empty() {
-                        token = t;
-                    }
-                }
-            }
-        }
-    }
+    let token = user::resolve_token_string();
     let heap_tok = Box::into_raw(Box::new(token));
     complete_async(async_blk, KRAIT_STATUS_SUCCESS, heap_tok.cast());
     KRAIT_STATUS_SUCCESS
@@ -1047,7 +1151,7 @@ pub unsafe extern "win64" fn XStoreCreateContext(
     let xuid = if user.is_null() {
         DEFAULT_XUID
     } else {
-        (*user.cast::<UserObj>()).xuid
+        (&*user.cast::<UserObj>()).inner.xuid
     };
     *out_context = Box::into_raw(Box::new(StoreContextObj { _xuid: xuid })).cast();
     KRAIT_STATUS_SUCCESS
