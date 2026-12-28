@@ -116,8 +116,22 @@ pub fn parse_microsoft_game_config(xml: &str) -> GameManifest {
         .and_then(|tag| extract_attr(tag, "SplashScreenImage"));
     let store_id = extract_element_text(xml, "StoreId");
     let msa_app_id = extract_element_text(xml, "MSAAppId");
-    let scid =
-        extract_element_text(xml, "ServiceConfigId").or_else(|| extract_element_text(xml, "Scid"));
+    let scid = extract_element_text(xml, "ServiceConfigId")
+        .or_else(|| extract_element_text(xml, "Scid"))
+        .or_else(|| {
+            find_tags(xml, "ExtendedAttribute")
+                .into_iter()
+                .find_map(|tag| {
+                    let name = extract_attr(tag, "Name")?;
+                    if name.eq_ignore_ascii_case("Scid")
+                        || name.eq_ignore_ascii_case("ServiceConfigId")
+                    {
+                        extract_attr(tag, "Value").filter(|v| !v.trim().is_empty())
+                    } else {
+                        None
+                    }
+                })
+        });
 
     let executables = find_tags(xml, "Executable")
         .into_iter()
@@ -216,5 +230,23 @@ mod tests {
         assert_eq!(m.executables[0].name, "TitleScarlett.exe");
         assert_eq!(m.executables[0].target_device_family, "Scarlett");
         assert_eq!(m.executables[1].target_device_family, "PC");
+    }
+
+    #[test]
+    fn parses_extended_attribute_scid() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Game configVersion="1">
+  <TitleId>12345678</TitleId>
+  <ExtendedAttributeList>
+    <ExtendedAttribute Name="SandboxIds" Value="TEST.0" />
+    <ExtendedAttribute Name="Scid" Value="00000000-0000-0000-0000-000012345678" />
+  </ExtendedAttributeList>
+</Game>"#;
+        let m = parse_microsoft_game_config(xml);
+        assert_eq!(m.title_id.as_deref(), Some("12345678"));
+        assert_eq!(
+            m.scid.as_deref(),
+            Some("00000000-0000-0000-0000-000012345678")
+        );
     }
 }
