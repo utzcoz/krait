@@ -181,6 +181,8 @@ typedef struct {
     KraitGBoolean (*gst_structure_get_fraction)(const void* s, const char* fieldname, int* num, int* den);
     const char* (*gst_structure_get_string)(const void* s, const char* fieldname);
     const void* (*gst_structure_get_value)(const void* s, const char* fieldname);
+    unsigned int (*gst_value_array_get_size)(const void* value);
+    const void* (*gst_value_array_get_value)(const void* value, unsigned int index);
 
     void (*gst_event_parse_caps)(void* event, void** caps);
     void* (*gst_event_new_caps)(void* caps);
@@ -224,6 +226,7 @@ typedef struct {
     const char* sink_caps;
     enum AVCodecID default_codec_id;
     int is_wmv;
+    int is_theora;
     KraitGstStaticPadTemplate sink_tmpl;
     KraitGstStaticPadTemplate src_tmpl;
     KraitGType parent_type;
@@ -266,7 +269,9 @@ static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static KraitGstApi g_gst = {0};
 static KraitFfmpegApi g_ff = {0};
 
-static KraitCodecSpec g_specs[5] = {
+#define KRAIT_NUM_CODEC_SPECS 10
+
+static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
     {
         .gst_name = "kraitavdec_h264",
         .type_name = "KraitAvDecH264",
@@ -275,6 +280,7 @@ static KraitCodecSpec g_specs[5] = {
         .sink_caps = "video/x-h264, stream-format=(string)byte-stream, alignment=(string)au",
         .default_codec_id = AV_CODEC_ID_H264,
         .is_wmv = 0,
+        .is_theora = 0,
     },
     {
         .gst_name = "kraitavdec_hevc",
@@ -284,6 +290,7 @@ static KraitCodecSpec g_specs[5] = {
         .sink_caps = "video/x-h265, stream-format=(string)byte-stream, alignment=(string)au",
         .default_codec_id = AV_CODEC_ID_HEVC,
         .is_wmv = 0,
+        .is_theora = 0,
     },
     {
         .gst_name = "kraitavdec_mpeg4",
@@ -293,6 +300,7 @@ static KraitCodecSpec g_specs[5] = {
         .sink_caps = "video/mpeg, mpegversion=(int)4, systemstream=(boolean)false",
         .default_codec_id = AV_CODEC_ID_MPEG4,
         .is_wmv = 0,
+        .is_theora = 0,
     },
     {
         .gst_name = "kraitavdec_mpeg2",
@@ -302,6 +310,7 @@ static KraitCodecSpec g_specs[5] = {
         .sink_caps = "video/mpeg, mpegversion=(int){ 1, 2 }, systemstream=(boolean)false",
         .default_codec_id = AV_CODEC_ID_MPEG2VIDEO,
         .is_wmv = 0,
+        .is_theora = 0,
     },
     {
         .gst_name = "kraitavdec_wmv",
@@ -311,6 +320,57 @@ static KraitCodecSpec g_specs[5] = {
         .sink_caps = "video/x-wmv, wmvversion=(int){ 1, 2, 3 }",
         .default_codec_id = AV_CODEC_ID_WMV3,
         .is_wmv = 1,
+        .is_theora = 0,
+    },
+    {
+        .gst_name = "kraitavdec_vp8",
+        .type_name = "KraitAvDecVp8",
+        .long_name = "Krait FFmpeg VP8 Decoder",
+        .description = "Decodes VP8 video via host libavcodec",
+        .sink_caps = "video/x-vp8",
+        .default_codec_id = AV_CODEC_ID_VP8,
+        .is_wmv = 0,
+        .is_theora = 0,
+    },
+    {
+        .gst_name = "kraitavdec_vp9",
+        .type_name = "KraitAvDecVp9",
+        .long_name = "Krait FFmpeg VP9 Decoder",
+        .description = "Decodes VP9 video via host libavcodec",
+        .sink_caps = "video/x-vp9",
+        .default_codec_id = AV_CODEC_ID_VP9,
+        .is_wmv = 0,
+        .is_theora = 0,
+    },
+    {
+        .gst_name = "kraitavdec_theora",
+        .type_name = "KraitAvDecTheora",
+        .long_name = "Krait FFmpeg Theora Decoder",
+        .description = "Decodes Theora video via host libavcodec",
+        .sink_caps = "video/x-theora",
+        .default_codec_id = AV_CODEC_ID_THEORA,
+        .is_wmv = 0,
+        .is_theora = 1,
+    },
+    {
+        .gst_name = "kraitavdec_av1",
+        .type_name = "KraitAvDecAv1",
+        .long_name = "Krait FFmpeg AV1 Decoder",
+        .description = "Decodes AV1 video via host libavcodec",
+        .sink_caps = "video/x-av1",
+        .default_codec_id = AV_CODEC_ID_AV1,
+        .is_wmv = 0,
+        .is_theora = 0,
+    },
+    {
+        .gst_name = "kraitavdec_mjpeg",
+        .type_name = "KraitAvDecMjpeg",
+        .long_name = "Krait FFmpeg MJPEG Decoder",
+        .description = "Decodes Motion-JPEG video via host libavcodec",
+        .sink_caps = "image/jpeg",
+        .default_codec_id = AV_CODEC_ID_MJPEG,
+        .is_wmv = 0,
+        .is_theora = 0,
     },
 };
 
@@ -418,6 +478,16 @@ static int krait_gst_load_runtime(void) {
         LOAD_SYM(g_gst.gst_handle, g_gst, gst_structure_get_fraction);
         LOAD_SYM(g_gst.gst_handle, g_gst, gst_structure_get_string);
         LOAD_SYM(g_gst.gst_handle, g_gst, gst_structure_get_value);
+        {
+            void* _opt = NULL;
+            if (krait_load_sym(g_gst.gst_handle, "gst_value_array_get_size", &_opt) == 0) {
+                memcpy(&g_gst.gst_value_array_get_size, &_opt, sizeof(_opt));
+            }
+            _opt = NULL;
+            if (krait_load_sym(g_gst.gst_handle, "gst_value_array_get_value", &_opt) == 0) {
+                memcpy(&g_gst.gst_value_array_get_value, &_opt, sizeof(_opt));
+            }
+        }
         LOAD_SYM(g_gst.gst_handle, g_gst, gst_event_parse_caps);
         LOAD_SYM(g_gst.gst_handle, g_gst, gst_event_new_caps);
         LOAD_SYM(g_gst.gst_handle, g_gst, gst_plugin_register_static);
@@ -917,7 +987,37 @@ static int krait_sink_chain_impl(KraitAvDecState* st, void* buffer) {
     return krait_drain_frames(st);
 }
 
-static KraitGBoolean krait_sink_event_impl(KraitAvDecState* st, void* event) {
+static int krait_pack_xiph_extradata(const uint8_t* const* packets, const size_t* sizes, size_t count,
+                                     uint8_t** out_buf, size_t* out_size) {
+    if (!packets || !sizes || !out_buf || !out_size || count == 0) {
+        return -1;
+    }
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (sizes[i] > UINT16_MAX) {
+            return -1;
+        }
+        total += 2u + sizes[i];
+    }
+    uint8_t* dst = (uint8_t*)malloc(total);
+    if (!dst) {
+        return -1;
+    }
+    size_t off = 0;
+    for (size_t i = 0; i < count; ++i) {
+        dst[off++] = (uint8_t)((sizes[i] >> 8) & 0xFFu);
+        dst[off++] = (uint8_t)(sizes[i] & 0xFFu);
+        if (sizes[i] > 0 && packets[i]) {
+            memcpy(dst + off, packets[i], sizes[i]);
+        }
+        off += sizes[i];
+    }
+    *out_buf = dst;
+    *out_size = total;
+    return 0;
+}
+
+static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
     uint32_t etype = krait_gst_event_type(event);
 
     if (etype == KRAIT_GST_EVENT_CAPS) {
@@ -991,6 +1091,38 @@ static KraitGBoolean krait_sink_event_impl(KraitAvDecState* st, void* event) {
                                 }
                             }
                             g_gst.gst_buffer_unmap(cd_buf, &cm);
+                        }
+                    }
+                } else if (st->spec->is_theora && g_gst.gst_value_array_get_size && g_gst.gst_value_array_get_value) {
+                    const void* sh_val = g_gst.gst_structure_get_value(s, "streamheader");
+                    if (sh_val) {
+                        unsigned int n = g_gst.gst_value_array_get_size(sh_val);
+                        if (n >= 1 && n <= 3) {
+                            void* bufs[3] = {NULL, NULL, NULL};
+                            KraitGstMapInfo maps[3];
+                            const uint8_t* ptrs[3] = {NULL, NULL, NULL};
+                            size_t lens[3] = {0, 0, 0};
+                            unsigned int mapped = 0;
+                            memset(maps, 0, sizeof(maps));
+                            for (unsigned int k = 0; k < n; ++k) {
+                                const void* item = g_gst.gst_value_array_get_value(sh_val, k);
+                                if (!item) {
+                                    break;
+                                }
+                                bufs[k] = g_gst.g_value_get_boxed(item);
+                                if (!bufs[k] || !g_gst.gst_buffer_map(bufs[k], &maps[k], KRAIT_GST_MAP_READ)) {
+                                    break;
+                                }
+                                ptrs[k] = maps[k].data;
+                                lens[k] = maps[k].size;
+                                mapped++;
+                            }
+                            if (mapped == n) {
+                                (void)krait_pack_xiph_extradata(ptrs, lens, n, &st->extradata, &st->extradata_size);
+                            }
+                            for (unsigned int k = 0; k < mapped; ++k) {
+                                g_gst.gst_buffer_unmap(bufs[k], &maps[k]);
+                            }
                         }
                     }
                 }
@@ -1152,6 +1284,11 @@ DEFINE_SPEC_TRAMPOLINES(1)
 DEFINE_SPEC_TRAMPOLINES(2)
 DEFINE_SPEC_TRAMPOLINES(3)
 DEFINE_SPEC_TRAMPOLINES(4)
+DEFINE_SPEC_TRAMPOLINES(5)
+DEFINE_SPEC_TRAMPOLINES(6)
+DEFINE_SPEC_TRAMPOLINES(7)
+DEFINE_SPEC_TRAMPOLINES(8)
+DEFINE_SPEC_TRAMPOLINES(9)
 
 static int krait_gst_plugin_init(void* plugin) {
     if (krait_gst_load_runtime() != 0) {
@@ -1175,16 +1312,18 @@ static int krait_gst_plugin_init(void* plugin) {
         return 0;
     }
 
-    void (*class_inits[5])(void*, void*) = {
+    void (*class_inits[KRAIT_NUM_CODEC_SPECS])(void*, void*) = {
         krait_class_init_0, krait_class_init_1, krait_class_init_2, krait_class_init_3, krait_class_init_4,
+        krait_class_init_5, krait_class_init_6, krait_class_init_7, krait_class_init_8, krait_class_init_9,
     };
-    void (*inst_inits[5])(void*, void*) = {
-        krait_instance_init_0, krait_instance_init_1, krait_instance_init_2,
-        krait_instance_init_3, krait_instance_init_4,
+    void (*inst_inits[KRAIT_NUM_CODEC_SPECS])(void*, void*) = {
+        krait_instance_init_0, krait_instance_init_1, krait_instance_init_2, krait_instance_init_3,
+        krait_instance_init_4, krait_instance_init_5, krait_instance_init_6, krait_instance_init_7,
+        krait_instance_init_8, krait_instance_init_9,
     };
 
     int registered = 0;
-    for (size_t i = 0; i < 5; ++i) {
+    for (size_t i = 0; i < KRAIT_NUM_CODEC_SPECS; ++i) {
         KraitCodecSpec* sp = &g_specs[i];
         if (!g_ff.avcodec_find_decoder(sp->default_codec_id)) {
             continue;
@@ -1254,17 +1393,94 @@ static const uint8_t k_test_h264_16x16[54] = {
     0x88, 0x84, 0x3f, 0x11, 0x8a, 0x00, 0x02, 0x08, 0x71, 0xc0, 0x00, 0x40, 0xca, 0x38, 0x00, 0x08, 0x00, 0x60,
 };
 
+/* Minimal synthetic 16x16 VP8 keyframe generated via libvpx. */
+static const uint8_t k_test_vp8_16x16[56] = {
+    0xb0, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x10, 0x00, 0x10, 0x00, 0x00, 0x47, 0x08, 0x85, 0x85, 0x88, 0x85, 0x84, 0x88,
+    0x02, 0x02, 0x02, 0x75, 0xaa, 0x03, 0xf8, 0x02, 0x0c, 0xfd, 0x28, 0x00, 0xfe, 0xff, 0x4d, 0x12, 0xff, 0xfc, 0x58,
+    0x57, 0xf1, 0x61, 0x5f, 0xc5, 0x85, 0x7f, 0xf1, 0x61, 0x5f, 0xfc, 0xfc, 0xce, 0xed, 0xc5, 0xfc, 0xe6, 0x00,
+};
+
+static int krait_self_test_decode_16x16(enum AVCodecID cid, const uint8_t* data, size_t len) {
+    const AVCodec* codec = g_ff.avcodec_find_decoder(cid);
+    AVCodecContext* ctx = g_ff.avcodec_alloc_context3(codec);
+    AVPacket* pkt = g_ff.av_packet_alloc();
+    AVFrame* frame = g_ff.av_frame_alloc();
+    if (!codec || !ctx || !pkt || !frame) {
+        if (ctx) {
+            g_ff.avcodec_free_context(&ctx);
+        }
+        if (pkt) {
+            g_ff.av_packet_free(&pkt);
+        }
+        if (frame) {
+            g_ff.av_frame_free(&frame);
+        }
+        return 20;
+    }
+
+    int rc = 21;
+    if (g_ff.avcodec_open2(ctx, codec, NULL) == 0) {
+        uint8_t* padded = (uint8_t*)calloc(1, len + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (padded) {
+            memcpy(padded, data, len);
+            pkt->data = padded;
+            pkt->size = (int)len;
+            int sr = g_ff.avcodec_send_packet(ctx, pkt);
+            g_ff.av_packet_unref(pkt);
+            if (sr == 0) {
+                (void)g_ff.avcodec_send_packet(ctx, NULL);
+                if (g_ff.avcodec_receive_frame(ctx, frame) == 0 && frame->width == 16 && frame->height == 16) {
+                    uint8_t nv12_16[384];
+                    rc = (krait_pack_frame_nv12(frame, nv12_16, sizeof(nv12_16)) == 0) ? 0 : 24;
+                } else {
+                    rc = 23;
+                }
+            } else {
+                rc = 22;
+            }
+            free(padded);
+        }
+    }
+
+    g_ff.av_frame_free(&frame);
+    g_ff.av_packet_free(&pkt);
+    g_ff.avcodec_free_context(&ctx);
+    return rc;
+}
+
 KRAIT_EXPORT int krait_avdec_self_test(void) {
     if (krait_ff_load() != 0) {
         return 1;
     }
 
     enum AVCodecID required[] = {
-        AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_MPEG4, AV_CODEC_ID_MPEG2VIDEO, AV_CODEC_ID_WMV3,
+        AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_MPEG4,  AV_CODEC_ID_MPEG2VIDEO, AV_CODEC_ID_WMV3,
+        AV_CODEC_ID_VP8,  AV_CODEC_ID_VP9,  AV_CODEC_ID_THEORA, AV_CODEC_ID_MJPEG,
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
         if (!g_ff.avcodec_find_decoder(required[i])) {
             return 2 + (int)i;
+        }
+    }
+
+    /* Verify Xiph 2-byte big-endian length-prefixed extradata packing (Theora). */
+    {
+        const uint8_t p0[3] = {0x80, 't', 'h'};
+        const uint8_t p1[2] = {0x81, 'c'};
+        const uint8_t p2[4] = {0x82, 0x11, 0x22, 0x33};
+        const uint8_t* ptrs[3] = {p0, p1, p2};
+        const size_t lens[3] = {sizeof(p0), sizeof(p1), sizeof(p2)};
+        uint8_t* packed = NULL;
+        size_t packed_len = 0;
+        if (krait_pack_xiph_extradata(ptrs, lens, 3, &packed, &packed_len) != 0) {
+            return 14;
+        }
+        int ok = (packed_len == 15) && (packed[0] == 0x00 && packed[1] == 0x03 && packed[2] == 0x80) &&
+                 (packed[5] == 0x00 && packed[6] == 0x02 && packed[7] == 0x81) &&
+                 (packed[9] == 0x00 && packed[10] == 0x04 && packed[14] == 0x33);
+        free(packed);
+        if (!ok) {
+            return 15;
         }
     }
 
@@ -1324,52 +1540,14 @@ KRAIT_EXPORT int krait_avdec_self_test(void) {
         }
     }
 
-    /* Decode the embedded 16x16 H.264 Annex-B IDR frame through host libavcodec. */
-    const AVCodec* codec = g_ff.avcodec_find_decoder(AV_CODEC_ID_H264);
-    AVCodecContext* ctx = g_ff.avcodec_alloc_context3(codec);
-    AVPacket* pkt = g_ff.av_packet_alloc();
-    AVFrame* frame = g_ff.av_frame_alloc();
-    if (!codec || !ctx || !pkt || !frame) {
-        if (ctx) {
-            g_ff.avcodec_free_context(&ctx);
-        }
-        if (pkt) {
-            g_ff.av_packet_free(&pkt);
-        }
-        if (frame) {
-            g_ff.av_frame_free(&frame);
-        }
-        return 20;
+    /* Decode embedded 16x16 H.264 IDR and VP8 keyframe through host libavcodec. */
+    int rc = krait_self_test_decode_16x16(AV_CODEC_ID_H264, k_test_h264_16x16, sizeof(k_test_h264_16x16));
+    if (rc != 0) {
+        return rc;
     }
-
-    int rc = 21;
-    if (g_ff.avcodec_open2(ctx, codec, NULL) == 0) {
-        uint8_t padded[sizeof(k_test_h264_16x16) + AV_INPUT_BUFFER_PADDING_SIZE];
-        memset(padded, 0, sizeof(padded));
-        memcpy(padded, k_test_h264_16x16, sizeof(k_test_h264_16x16));
-        pkt->data = padded;
-        pkt->size = (int)sizeof(k_test_h264_16x16);
-        int sr = g_ff.avcodec_send_packet(ctx, pkt);
-        g_ff.av_packet_unref(pkt);
-        if (sr == 0) {
-            (void)g_ff.avcodec_send_packet(ctx, NULL);
-            if (g_ff.avcodec_receive_frame(ctx, frame) == 0 && frame->width == 16 && frame->height == 16) {
-                uint8_t nv12_16[384];
-                if (krait_pack_frame_nv12(frame, nv12_16, sizeof(nv12_16)) == 0) {
-                    rc = 0;
-                } else {
-                    rc = 24;
-                }
-            } else {
-                rc = 23;
-            }
-        } else {
-            rc = 22;
-        }
+    rc = krait_self_test_decode_16x16(AV_CODEC_ID_VP8, k_test_vp8_16x16, sizeof(k_test_vp8_16x16));
+    if (rc != 0) {
+        return 100 + rc;
     }
-
-    g_ff.av_frame_free(&frame);
-    g_ff.av_packet_free(&pkt);
-    g_ff.avcodec_free_context(&ctx);
-    return rc;
+    return 0;
 }

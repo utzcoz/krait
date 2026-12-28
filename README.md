@@ -270,7 +270,7 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `tools/krait-play/` | Zero-device-permission gameplay automation CLI, daemon, PNG analyzer, and playbook runner |
 | `launcher/` | `krait-run` CLI, overlay prefix manager, `MSIXVC` inspector, and Steam/Heroic/Lutris installers |
 | `runtime/pe_loader/` | Native PE32+ host loader (`krait-host`) and chained `SIGSEGV`/`SIGBUS` crash handler |
-| `runtime/gst_codec/` | GStreamer 1.x video decoder plugin (`libgstkraitavdec.so`) backed by host FFmpeg libraries |
+| `runtime/gst_codec/` | GStreamer 1.x video decoder plugin (`libgstkraitavdec.so`) backed by host FFmpeg libraries (`H.264`, `HEVC`, `MPEG-1/2/4`, `WMV/VC-1`, `VP8`, `VP9`, `Theora`, `AV1`, `MJPEG`) |
 | `dlls/` | Compatibility modules: `kernelx`, `xmem`, `d3d12_xs`, `xg_xs`, `dstorage_xs`, `xaudio2_x`, `xgameruntime`, `xcurl`, `gameinput_x`, `etwplus`, `pixevt`, and freestanding PE32+ overrides in `pe_shims/` |
 | `shaders/rdna2-spirv/` | Container parser, GFX10.3 ISA decoder/assembler, SSA IR, direct SPIR-V 1.6 emitter, HLSL lifter, disk cache, and `krait-shader-bake` |
 | `wine-patches/` | Upstreamable `LGPL-2.1-or-later` Wine/Proton loader and API-set patches |
