@@ -61,11 +61,16 @@ krait_add_pe_shim(pixevt
     "${CMAKE_CURRENT_SOURCE_DIR}/pixevt.def"
     "${CMAKE_CURRENT_SOURCE_DIR}/pixevt_pe.c"
 )
+krait_add_pe_shim(WinPixEventRuntime
+    "${CMAKE_CURRENT_SOURCE_DIR}/WinPixEventRuntime.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pixevt_pe.c"
+)
 
 add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/xgameruntime.dll"
     "${PE_OUT_DIR}/etwplus.dll"
     "${PE_OUT_DIR}/pixevt.dll"
+    "${PE_OUT_DIR}/WinPixEventRuntime.dll"
 )
 
 add_test(

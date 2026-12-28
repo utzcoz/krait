@@ -2,7 +2,16 @@
 LIBRARY etwplus.dll
 EXPORTS
     EtwEventRegister
-    EtwEventWrite
     EtwEventUnregister
+    EtwEventWrite
+    EtwEventWriteTransfer
+    EtwEventWriteString
+    EtwEventWriteEx
     EtwEventEnabled
     EtwEventProviderEnabled
+    EtwEventActivityIdControl
+    EtwEventSetInformation
+    EtwRegisterTraceGuidsW
+    EtwRegisterTraceGuidsA
+    EtwUnregisterTraceGuids
+    EtwTraceMessage

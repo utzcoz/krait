@@ -4,5 +4,20 @@ EXPORTS
     PIXBeginEvent
     PIXEndEvent
     PIXSetMarker
+    PIXBeginEventOnCommandList
+    PIXEndEventOnCommandList
+    PIXSetMarkerOnCommandList
+    PIXBeginEventOnCommandQueue
+    PIXEndEventOnCommandQueue
+    PIXSetMarkerOnCommandQueue
     PIXReportCounter
     PIXNotifyWakeFromFenceSignal
+    PIXGetThreadInfo
+    PIXEventsReplaceBlock
+    PIXGetCaptureState
+    PIXBeginCapture
+    PIXEndCapture
+    PIXLoadLatestWinPixGpuCapturerLibrary
+    PIXLoadLatestWinPixTimingCapturerLibrary
+    PIXSetTargetWindow
+    PIXGpuCaptureNextFrames

@@ -1,22 +1,192 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
+pub const ERROR_SUCCESS: u32 = 0;
+pub const ERROR_INVALID_HANDLE: u32 = 6;
+pub const ERROR_INVALID_PARAMETER: u32 = 87;
+
+pub const EVENT_ACTIVITY_CTRL_GET_ID: u32 = 1;
+pub const EVENT_ACTIVITY_CTRL_SET_ID: u32 = 2;
+pub const EVENT_ACTIVITY_CTRL_CREATE_ID: u32 = 3;
+pub const EVENT_ACTIVITY_CTRL_GET_SET_ID: u32 = 4;
+pub const EVENT_ACTIVITY_CTRL_CREATE_SET_ID: u32 = 5;
+
+pub const PIX_CAPTURE_TIMING: u32 = 1 << 0;
+pub const PIX_CAPTURE_GPU: u32 = 1 << 1;
+
 pub type PixLabelCallback = extern "C" fn(kind: i32, label: *const c_char, color: u32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EtwGuid {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+impl EtwGuid {
+    pub const fn zero() -> Self {
+        Self {
+            data1: 0,
+            data2: 0,
+            data3: 0,
+            data4: [0u8; 8],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct EtwEventDescriptor {
+    pub id: u16,
+    pub version: u8,
+    pub channel: u8,
+    pub level: u8,
+    pub opcode: u8,
+    pub task: u16,
+    pub keyword: u64,
+}
+
+#[repr(C)]
+pub struct PixEventsThreadInfo {
+    pub block: *mut u64,
+    pub end: *mut u64,
+    pub biased_event_memory: *mut u64,
+    pub reserved: u64,
+}
+
+#[derive(Clone, Debug)]
+struct EtwProvider {
+    provider_id: EtwGuid,
+    enabled: bool,
+    level: u8,
+    keyword_any: u64,
+    info_class: u32,
+    info_data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct TraceGuidRegistration {
+    guid: EtwGuid,
+    active: bool,
+}
+
+struct TelemetryState {
+    etw_providers: HashMap<u64, EtwProvider>,
+    trace_guids: HashMap<u64, TraceGuidRegistration>,
+    pix_counters: HashMap<String, f32>,
+    pix_target_window: usize,
+    pix_last_fence_event: usize,
+}
+
+impl TelemetryState {
+    fn new() -> Self {
+        Self {
+            etw_providers: HashMap::new(),
+            trace_guids: HashMap::new(),
+            pix_counters: HashMap::new(),
+            pix_target_window: 0,
+            pix_last_fence_event: 0,
+        }
+    }
+}
+
+fn state() -> &'static Mutex<TelemetryState> {
+    static STATE: OnceLock<Mutex<TelemetryState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(TelemetryState::new()))
+}
 
 static ETW_WRITES: AtomicU64 = AtomicU64::new(0);
 static NEXT_ETW_HANDLE: AtomicU64 = AtomicU64::new(1);
+static NEXT_TRACE_GUID_HANDLE: AtomicU64 = AtomicU64::new(1);
+static NEXT_ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(1);
 static PIX_MARKERS: AtomicU64 = AtomicU64::new(0);
+static PIX_CAPTURE_STATE: AtomicU32 = AtomicU32::new(0);
+static PIX_GPU_CAPTURE_FRAMES: AtomicU32 = AtomicU32::new(0);
+static PIX_FENCE_WAKE_COUNT: AtomicU64 = AtomicU64::new(0);
 static PIX_CALLBACK: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ETW_DEFAULT_ENABLED: AtomicBool = AtomicBool::new(false);
+static PIX_TIMING_CAPTURE_RESULT: AtomicI32 = AtomicI32::new(0);
+
+const PIX_BLOCK_WORDS: usize = 64;
+
+struct LocalPixBlock {
+    words: Box<[u64; PIX_BLOCK_WORDS]>,
+    info: PixEventsThreadInfo,
+}
+
+impl LocalPixBlock {
+    fn new() -> Self {
+        let mut words = Box::new([0u64; PIX_BLOCK_WORDS]);
+        let start = words.as_mut_ptr();
+        let end = unsafe { start.add(PIX_BLOCK_WORDS) };
+        Self {
+            words,
+            info: PixEventsThreadInfo {
+                block: start,
+                end,
+                biased_event_memory: start,
+                reserved: 0,
+            },
+        }
+    }
+
+    fn reset(&mut self) {
+        let start = self.words.as_mut_ptr();
+        self.info.block = start;
+        self.info.end = unsafe { start.add(PIX_BLOCK_WORDS) };
+        self.info.biased_event_memory = start;
+    }
+}
+
+thread_local! {
+    static LOCAL_ACTIVITY_ID: RefCell<EtwGuid> = const { RefCell::new(EtwGuid::zero()) };
+    static LOCAL_PIX_BLOCK: RefCell<LocalPixBlock> = RefCell::new(LocalPixBlock::new());
+}
 
 fn pix_stacks() -> &'static Mutex<HashMap<ThreadId, Vec<String>>> {
     static STACKS: OnceLock<Mutex<HashMap<ThreadId, Vec<String>>>> = OnceLock::new();
     STACKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn generate_activity_id() -> EtwGuid {
+    let seq = NEXT_ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed);
+    EtwGuid {
+        data1: (seq & 0xFFFF_FFFF) as u32,
+        data2: ((seq >> 32) & 0xFFFF) as u16,
+        data3: 0x4000 | (((seq >> 48) & 0x0FFF) as u16),
+        data4: [
+            0x80 | ((seq & 0x3F) as u8),
+            0x4B,
+            0x52,
+            0x41,
+            0x49,
+            0x54,
+            ((seq >> 8) & 0xFF) as u8,
+            (seq & 0xFF) as u8,
+        ],
+    }
+}
+
+fn utf16_ptr_to_lossy(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while len < 4096 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
 }
 
 pub fn pix_set_label_callback(cb: Option<PixLabelCallback>) {
@@ -42,11 +212,76 @@ pub fn pix_current_breadcrumb() -> String {
     }
 }
 
+pub fn pix_get_counter(name: &str) -> Option<f32> {
+    state().lock().unwrap().pix_counters.get(name).copied()
+}
+
+pub fn pix_fence_wake_count() -> u64 {
+    PIX_FENCE_WAKE_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn pix_gpu_capture_frame_count() -> u32 {
+    PIX_GPU_CAPTURE_FRAMES.load(Ordering::Relaxed)
+}
+
+pub fn pix_target_window() -> usize {
+    state().lock().unwrap().pix_target_window
+}
+
+pub fn etw_set_default_enabled(enabled: bool) {
+    ETW_DEFAULT_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn etw_set_provider_enabled(handle: u64, enabled: bool, level: u8, keyword_any: u64) -> bool {
+    let mut st = state().lock().unwrap();
+    if let Some(provider) = st.etw_providers.get_mut(&handle) {
+        provider.enabled = enabled;
+        provider.level = level;
+        provider.keyword_any = keyword_any;
+        true
+    } else {
+        false
+    }
+}
+
+pub fn etw_provider_info(handle: u64) -> Option<(u32, Vec<u8>)> {
+    state()
+        .lock()
+        .unwrap()
+        .etw_providers
+        .get(&handle)
+        .map(|p| (p.info_class, p.info_data.clone()))
+}
+
+pub fn etw_registered_provider_count() -> usize {
+    state().lock().unwrap().etw_providers.len()
+}
+
+pub fn etw_registered_trace_guid_count() -> usize {
+    state().lock().unwrap().trace_guids.len()
+}
+
 pub fn reset_telemetry_counters() {
     PIX_MARKERS.store(0, Ordering::Relaxed);
-    let mut guard = pix_stacks().lock().unwrap();
-    guard.remove(&std::thread::current().id());
+    PIX_CAPTURE_STATE.store(0, Ordering::Relaxed);
+    PIX_GPU_CAPTURE_FRAMES.store(0, Ordering::Relaxed);
+    PIX_FENCE_WAKE_COUNT.store(0, Ordering::Relaxed);
+    PIX_TIMING_CAPTURE_RESULT.store(0, Ordering::Relaxed);
     ETW_WRITES.store(0, Ordering::Relaxed);
+    ETW_DEFAULT_ENABLED.store(false, Ordering::Relaxed);
+    {
+        let mut guard = pix_stacks().lock().unwrap();
+        guard.remove(&std::thread::current().id());
+    }
+    {
+        let mut st = state().lock().unwrap();
+        st.pix_counters.clear();
+        st.pix_target_window = 0;
+        st.pix_last_fence_event = 0;
+    }
+    LOCAL_ACTIVITY_ID.with(|id| {
+        *id.borrow_mut() = EtwGuid::zero();
+    });
 }
 
 pub fn etw_event_count() -> u64 {
@@ -57,45 +292,13 @@ pub fn pix_marker_count() -> u64 {
     PIX_MARKERS.load(Ordering::Relaxed)
 }
 
-#[no_mangle]
-pub unsafe extern "win64" fn EtwEventRegister(
-    _provider_id: *const c_void,
-    _enable_cb: *const c_void,
-    _ctx: *mut c_void,
-    handle: *mut u64,
-) -> u32 {
-    if !handle.is_null() {
-        *handle = NEXT_ETW_HANDLE.fetch_add(1, Ordering::Relaxed);
-    }
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "win64" fn EtwEventWrite(
-    _handle: u64,
-    _descriptor: *const c_void,
-    _count: u32,
-    _data: *const c_void,
-) -> u32 {
-    ETW_WRITES.fetch_add(1, Ordering::Relaxed);
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "win64" fn EtwEventUnregister(_handle: u64) -> u32 {
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "win64" fn PIXBeginEvent(
-    _cmd_list: *mut c_void,
-    color: u32,
-    format: *const c_char,
-) {
+fn emit_pix_begin(color: u32, format: *const c_char) {
     let label = if format.is_null() {
         "<unnamed>".to_owned()
     } else {
-        CStr::from_ptr(format).to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(format) }
+            .to_string_lossy()
+            .into_owned()
     };
     {
         let mut guard = pix_stacks().lock().unwrap();
@@ -111,8 +314,7 @@ pub unsafe extern "win64" fn PIXBeginEvent(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "win64" fn PIXEndEvent(_cmd_list: *mut c_void) {
+fn emit_pix_end() {
     {
         let mut guard = pix_stacks().lock().unwrap();
         let tid = std::thread::current().id();
@@ -128,20 +330,475 @@ pub unsafe extern "win64" fn PIXEndEvent(_cmd_list: *mut c_void) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "win64" fn PIXSetMarker(
-    _cmd_list: *mut c_void,
-    color: u32,
-    format: *const c_char,
-) {
+fn emit_pix_marker(color: u32, format: *const c_char) {
     let label = if format.is_null() {
         "<marker>".to_owned()
     } else {
-        CStr::from_ptr(format).to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(format) }
+            .to_string_lossy()
+            .into_owned()
     };
     PIX_MARKERS.fetch_add(1, Ordering::Relaxed);
     if let Some(cb) = load_pix_callback() {
         let c_label = CString::new(label).unwrap_or_default();
         cb(3, c_label.as_ptr(), color);
     }
+}
+
+fn record_etw_write(handle: u64) -> u32 {
+    let st = state().lock().unwrap();
+    if !st.etw_providers.contains_key(&handle) {
+        return ERROR_INVALID_HANDLE;
+    }
+    drop(st);
+    ETW_WRITES.fetch_add(1, Ordering::Relaxed);
+    ERROR_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwEventRegister(
+    provider_id: *const c_void,
+    _enable_cb: *const c_void,
+    _ctx: *mut c_void,
+    handle: *mut u64,
+) -> u32 {
+    if handle.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let guid = if provider_id.is_null() {
+        EtwGuid::zero()
+    } else {
+        *(provider_id as *const EtwGuid)
+    };
+    let h = NEXT_ETW_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let enabled = ETW_DEFAULT_ENABLED.load(Ordering::Relaxed);
+    state().lock().unwrap().etw_providers.insert(
+        h,
+        EtwProvider {
+            provider_id: guid,
+            enabled,
+            level: if enabled { 5 } else { 0 },
+            keyword_any: if enabled { u64::MAX } else { 0 },
+            info_class: 0,
+            info_data: Vec::new(),
+        },
+    );
+    *handle = h;
+    ERROR_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwEventUnregister(handle: u64) -> u32 {
+    if handle == 0 {
+        return ERROR_SUCCESS;
+    }
+    let mut st = state().lock().unwrap();
+    if st.etw_providers.remove(&handle).is_some() {
+        ERROR_SUCCESS
+    } else {
+        ERROR_INVALID_HANDLE
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwEventWrite(
+    handle: u64,
+    _descriptor: *const c_void,
+    _count: u32,
+    _data: *const c_void,
+) -> u32 {
+    record_etw_write(handle)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwEventWriteTransfer(
+    handle: u64,
+    _descriptor: *const c_void,
+    _activity_id: *const c_void,
+    _related_activity_id: *const c_void,
+    _count: u32,
+    _data: *const c_void,
+) -> u32 {
+    record_etw_write(handle)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwEventWriteString(
+    handle: u64,
+    _level: u8,
+    _keyword: u64,
+    message: *const u16,
+) -> u32 {
+    let _text = utf16_ptr_to_lossy(message);
+    record_etw_write(handle)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwEventWriteEx(
+    handle: u64,
+    _descriptor: *const c_void,
+    _filter: u64,
+    _flags: u32,
+    _activity_id: *const c_void,
+    _related_activity_id: *const c_void,
+    _count: u32,
+    _data: *const c_void,
+) -> u32 {
+    record_etw_write(handle)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwEventEnabled(handle: u64, descriptor: *const c_void) -> u8 {
+    let st = state().lock().unwrap();
+    let Some(provider) = st.etw_providers.get(&handle) else {
+        return 0;
+    };
+    if !provider.enabled {
+        return 0;
+    }
+    if descriptor.is_null() {
+        return 1;
+    }
+    let desc = *(descriptor as *const EtwEventDescriptor);
+    let level_ok = provider.level == 0 || desc.level <= provider.level;
+    let kw_ok = desc.keyword == 0
+        || provider.keyword_any == 0
+        || (desc.keyword & provider.keyword_any) != 0;
+    u8::from(level_ok && kw_ok)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwEventProviderEnabled(handle: u64, level: u8, keyword: u64) -> u8 {
+    let st = state().lock().unwrap();
+    let Some(provider) = st.etw_providers.get(&handle) else {
+        return 0;
+    };
+    if !provider.enabled {
+        return 0;
+    }
+    let level_ok = provider.level == 0 || level <= provider.level;
+    let kw_ok = keyword == 0 || provider.keyword_any == 0 || (keyword & provider.keyword_any) != 0;
+    u8::from(level_ok && kw_ok)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwEventActivityIdControl(
+    control_code: u32,
+    activity_id: *mut EtwGuid,
+) -> u32 {
+    if activity_id.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    match control_code {
+        EVENT_ACTIVITY_CTRL_GET_ID => {
+            LOCAL_ACTIVITY_ID.with(|id| {
+                *activity_id = *id.borrow();
+            });
+            ERROR_SUCCESS
+        }
+        EVENT_ACTIVITY_CTRL_SET_ID => {
+            let new_id = *activity_id;
+            LOCAL_ACTIVITY_ID.with(|id| {
+                *id.borrow_mut() = new_id;
+            });
+            ERROR_SUCCESS
+        }
+        EVENT_ACTIVITY_CTRL_CREATE_ID => {
+            *activity_id = generate_activity_id();
+            ERROR_SUCCESS
+        }
+        EVENT_ACTIVITY_CTRL_GET_SET_ID => {
+            let new_id = *activity_id;
+            LOCAL_ACTIVITY_ID.with(|id| {
+                let mut slot = id.borrow_mut();
+                let prev = *slot;
+                *slot = new_id;
+                *activity_id = prev;
+            });
+            ERROR_SUCCESS
+        }
+        EVENT_ACTIVITY_CTRL_CREATE_SET_ID => {
+            let created = generate_activity_id();
+            LOCAL_ACTIVITY_ID.with(|id| {
+                let mut slot = id.borrow_mut();
+                let prev = *slot;
+                *slot = created;
+                *activity_id = prev;
+            });
+            ERROR_SUCCESS
+        }
+        _ => ERROR_INVALID_PARAMETER,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwEventSetInformation(
+    handle: u64,
+    information_class: u32,
+    event_information: *const c_void,
+    information_length: u32,
+) -> u32 {
+    if information_length > 0 && event_information.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let mut st = state().lock().unwrap();
+    let Some(provider) = st.etw_providers.get_mut(&handle) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    provider.info_class = information_class;
+    provider.info_data = if information_length == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(event_information as *const u8, information_length as usize)
+            .to_vec()
+    };
+    ERROR_SUCCESS
+}
+
+unsafe fn register_trace_guids_impl(
+    control_guid: *const EtwGuid,
+    registration_handle: *mut u64,
+) -> u32 {
+    if registration_handle.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let guid = if control_guid.is_null() {
+        EtwGuid::zero()
+    } else {
+        *control_guid
+    };
+    let h = NEXT_TRACE_GUID_HANDLE.fetch_add(1, Ordering::Relaxed);
+    state()
+        .lock()
+        .unwrap()
+        .trace_guids
+        .insert(h, TraceGuidRegistration { guid, active: true });
+    *registration_handle = h;
+    ERROR_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwRegisterTraceGuidsW(
+    _request_address: *const c_void,
+    _request_context: *mut c_void,
+    control_guid: *const EtwGuid,
+    _guid_count: u32,
+    _trace_guid_reg: *const c_void,
+    _mof_image_path: *const u16,
+    _mof_resource_name: *const u16,
+    registration_handle: *mut u64,
+) -> u32 {
+    register_trace_guids_impl(control_guid, registration_handle)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwRegisterTraceGuidsA(
+    _request_address: *const c_void,
+    _request_context: *mut c_void,
+    control_guid: *const EtwGuid,
+    _guid_count: u32,
+    _trace_guid_reg: *const c_void,
+    _mof_image_path: *const c_char,
+    _mof_resource_name: *const c_char,
+    registration_handle: *mut u64,
+) -> u32 {
+    register_trace_guids_impl(control_guid, registration_handle)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwUnregisterTraceGuids(registration_handle: u64) -> u32 {
+    if registration_handle == 0 {
+        return ERROR_INVALID_HANDLE;
+    }
+    let mut st = state().lock().unwrap();
+    if st.trace_guids.remove(&registration_handle).is_some() {
+        ERROR_SUCCESS
+    } else {
+        ERROR_INVALID_HANDLE
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn EtwTraceMessage(
+    logger_handle: u64,
+    _message_flags: u32,
+    _message_guid: *const EtwGuid,
+    _message_number: u16,
+) -> u32 {
+    if logger_handle == 0 {
+        return ERROR_INVALID_HANDLE;
+    }
+    let st = state().lock().unwrap();
+    let valid_provider = st.etw_providers.contains_key(&logger_handle);
+    let valid_trace = st.trace_guids.get(&logger_handle).is_some_and(|r| r.active);
+    let _provider_guid = st.etw_providers.get(&logger_handle).map(|p| p.provider_id);
+    let _trace_guid = st.trace_guids.get(&logger_handle).map(|r| r.guid);
+    if !valid_provider && !valid_trace {
+        return ERROR_INVALID_HANDLE;
+    }
+    drop(st);
+    ETW_WRITES.fetch_add(1, Ordering::Relaxed);
+    ERROR_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXBeginEvent(
+    _cmd_list: *mut c_void,
+    color: u32,
+    format: *const c_char,
+) {
+    emit_pix_begin(color, format);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXEndEvent(_cmd_list: *mut c_void) {
+    emit_pix_end();
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXSetMarker(
+    _cmd_list: *mut c_void,
+    color: u32,
+    format: *const c_char,
+) {
+    emit_pix_marker(color, format);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXBeginEventOnCommandList(
+    _cmd_list: *mut c_void,
+    color: u64,
+    format: *const c_char,
+) {
+    emit_pix_begin(color as u32, format);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXEndEventOnCommandList(_cmd_list: *mut c_void) {
+    emit_pix_end();
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXSetMarkerOnCommandList(
+    _cmd_list: *mut c_void,
+    color: u64,
+    format: *const c_char,
+) {
+    emit_pix_marker(color as u32, format);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXBeginEventOnCommandQueue(
+    _cmd_queue: *mut c_void,
+    color: u64,
+    format: *const c_char,
+) {
+    emit_pix_begin(color as u32, format);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXEndEventOnCommandQueue(_cmd_queue: *mut c_void) {
+    emit_pix_end();
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXSetMarkerOnCommandQueue(
+    _cmd_queue: *mut c_void,
+    color: u64,
+    format: *const c_char,
+) {
+    emit_pix_marker(color as u32, format);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXReportCounter(name: *const u16, value: f32) {
+    if name.is_null() {
+        return;
+    }
+    let key = utf16_ptr_to_lossy(name);
+    state().lock().unwrap().pix_counters.insert(key, value);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXNotifyWakeFromFenceSignal(event_handle: *mut c_void) {
+    PIX_FENCE_WAKE_COUNT.fetch_add(1, Ordering::Relaxed);
+    state().lock().unwrap().pix_last_fence_event = event_handle as usize;
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXGetThreadInfo() -> *mut PixEventsThreadInfo {
+    LOCAL_PIX_BLOCK.with(|block| &raw mut block.borrow_mut().info)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXEventsReplaceBlock(
+    thread_info: *mut PixEventsThreadInfo,
+    _get_earliest_time: u64,
+) -> u64 {
+    if !thread_info.is_null() {
+        LOCAL_PIX_BLOCK.with(|block| {
+            let mut b = block.borrow_mut();
+            b.reset();
+            *thread_info = PixEventsThreadInfo {
+                block: b.info.block,
+                end: b.info.end,
+                biased_event_memory: b.info.biased_event_memory,
+                reserved: 0,
+            };
+        });
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXGetCaptureState() -> u32 {
+    PIX_CAPTURE_STATE.load(Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXBeginCapture(
+    capture_flags: u32,
+    _capture_parameters: *const c_void,
+) -> i32 {
+    let valid = PIX_CAPTURE_TIMING | PIX_CAPTURE_GPU;
+    if capture_flags == 0 || (capture_flags & !valid) != 0 {
+        return -2147024809; // E_INVALIDARG
+    }
+    PIX_CAPTURE_STATE.fetch_or(capture_flags, Ordering::Relaxed);
+    PIX_TIMING_CAPTURE_RESULT.load(Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXEndCapture(discard: i32) -> i32 {
+    let _ = discard;
+    PIX_CAPTURE_STATE.store(0, Ordering::Relaxed);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXLoadLatestWinPixGpuCapturerLibrary() -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXLoadLatestWinPixTimingCapturerLibrary() -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXSetTargetWindow(hwnd: *mut c_void) -> i32 {
+    state().lock().unwrap().pix_target_window = hwnd as usize;
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PIXGpuCaptureNextFrames(
+    _file_name: *const u16,
+    num_frames: u32,
+) -> i32 {
+    if num_frames == 0 {
+        return -2147024809; // E_INVALIDARG
+    }
+    PIX_GPU_CAPTURE_FRAMES.fetch_add(num_frames, Ordering::Relaxed);
+    0
 }
