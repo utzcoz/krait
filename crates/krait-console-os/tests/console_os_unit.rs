@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::ptr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use krait_console_os::*;
+
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn utf16_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[test]
+fn test_acp_hal_lifecycle_src_mixer_and_graph() {
+    unsafe {
+        let mut hal = ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut hal), S_OK);
+        assert_eq!(AcpHalAllocateShapeContexts(hal, 8 * 1024 * 1024), S_OK);
+
+        let (mut xma, mut opus, mut src, mut eq, mut mix) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        assert_eq!(AcpHalCreateXmaContext(48_000, 2, &mut xma), S_OK);
+        assert_eq!(AcpHalCreateOpusContext(48_000, 2, &mut opus), S_OK);
+        assert_eq!(AcpHalCreateSrcContext(&mut src), S_OK);
+        assert_eq!(AcpHalCreateEqContext(&mut eq), S_OK);
+        assert_eq!(AcpHalCreateMixerContext(&mut mix), S_OK);
+
+        assert_eq!(AcpHalSubmitXmaPacket(xma, b"xma".as_ptr(), 3), S_OK);
+        let mut pos = 0u64;
+        assert_eq!(AcpHalGetXmaPosition(xma, &mut pos), S_OK);
+        assert_eq!(pos, 512);
+
+        let mut pcm = [1.0f32; 64];
+        let mut decoded = 0u32;
+        assert_eq!(
+            AcpHalDecodeOpusPacket(opus, b"op".as_ptr(), 2, pcm.as_mut_ptr(), 64, &mut decoded),
+            S_OK
+        );
+        assert_eq!(decoded, 32);
+
+        let src_in = [0.0f32, 10.0];
+        let mut src_out = [0.0f32; 3];
+        assert_eq!(
+            AcpHalProcessSrc(src, src_in.as_ptr(), 2, src_out.as_mut_ptr(), 3),
+            S_OK
+        );
+        assert_eq!(src_out, [0.0, 5.0, 10.0]);
+
+        assert_eq!(AcpHalSetMixerGain(mix, 0.5), S_OK);
+        let a = [2.0f32, 4.0];
+        let b = [6.0f32, 8.0];
+        let mut mout = [0.0f32; 2];
+        assert_eq!(
+            AcpHalMixBuffers(mix, a.as_ptr(), b.as_ptr(), mout.as_mut_ptr(), 2),
+            S_OK
+        );
+        assert_eq!(mout, [4.0, 6.0]);
+
+        assert_eq!(AcpHalConnectNodes(src, eq), S_OK);
+        assert_eq!(AcpHalConnectNodes(eq, mix), S_OK);
+        assert_eq!(AcpHalDisconnectNodes(src, eq), S_OK);
+        assert_eq!(AcpHalSubmitCommands(5), S_OK);
+        let (mut sub, mut comp) = (0u64, 0u64);
+        assert_eq!(AcpHalQueryQueueStatus(&mut sub, &mut comp), S_OK);
+        assert!(sub >= 5 && comp == sub);
+        assert_eq!(AcpHalWaitForApuInterrupt(10), S_OK);
+        let mut active = 0u32;
+        assert_eq!(AcpHalGetApuStatus(&mut active), S_OK);
+        assert_eq!(active, 1);
+
+        let (mut used, mut pool) = (0u64, 0u64);
+        assert_eq!(AcpHalGetMemoryUsage(&mut used, &mut pool), S_OK);
+        assert!(used > 0 && pool >= 8 * 1024 * 1024);
+
+        assert_eq!(AcpHalDestroyMixerContext(mix), S_OK);
+        assert_eq!(AcpHalDestroyEqContext(eq), S_OK);
+        assert_eq!(AcpHalDestroySrcContext(src), S_OK);
+        assert_eq!(AcpHalDestroyOpusContext(opus), S_OK);
+        assert_eq!(AcpHalDestroyXmaContext(xma), S_OK);
+        assert_eq!(AcpHalReleaseShapeContexts(hal), S_OK);
+        assert_eq!(AcpHalRelease(hal), S_OK);
+    }
+}
+
+#[test]
+fn test_combase_x_hstring_guid_and_task_mem() {
+    unsafe {
+        assert_eq!(CoInitializeEx(ptr::null_mut(), 0), S_OK);
+        assert_eq!(RoInitialize(1), S_OK);
+        let (mut apt, mut qual) = (0u32, 0u32);
+        assert_eq!(CoGetApartmentType(&mut apt, &mut qual), S_OK);
+        assert_eq!(apt, 1);
+        let mut cookie = ptr::null_mut();
+        assert_eq!(CoIncrementMTAUsage(&mut cookie), S_OK);
+        assert_eq!(CoDecrementMTAUsage(cookie), S_OK);
+
+        let mem = CoTaskMemAlloc(32);
+        assert!(!mem.is_null());
+        let mem2 = CoTaskMemRealloc(mem, 64);
+        assert!(!mem2.is_null());
+        CoTaskMemFree(mem2);
+
+        let mut g = Guid::default();
+        assert_eq!(CoCreateGuid(&mut g), S_OK);
+        let mut gbuf = [0u16; 64];
+        assert_eq!(StringFromGUID2(&g, gbuf.as_mut_ptr(), 64), 39);
+        let mut parsed = Guid::default();
+        assert_eq!(CLSIDFromString(gbuf.as_ptr(), &mut parsed), S_OK);
+        assert_eq!(parsed, g);
+        assert_eq!(IIDFromString(gbuf.as_ptr(), &mut parsed), S_OK);
+        assert_eq!(parsed, g);
+
+        let s_a = utf16("Hello ");
+        let s_b = utf16("Krait");
+        let (mut ha, mut hb, mut hdup, mut hcat, mut hsub) = (
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        assert_eq!(
+            WindowsCreateString(s_a.as_ptr(), s_a.len() as u32, &mut ha),
+            S_OK
+        );
+        assert_eq!(
+            WindowsCreateStringReference(s_b.as_ptr(), s_b.len() as u32, ptr::null_mut(), &mut hb),
+            S_OK
+        );
+        assert_eq!(WindowsDuplicateString(ha, &mut hdup), S_OK);
+        assert_eq!(WindowsIsStringEmpty(ha), 0);
+        assert_eq!(WindowsGetStringLen(ha), 6);
+        assert_eq!(WindowsConcatString(ha, hb, &mut hcat), S_OK);
+        assert_eq!(WindowsGetStringLen(hcat), 11);
+        assert_eq!(WindowsSubstring(hcat, 6, &mut hsub), S_OK);
+        let mut cmp = 99i32;
+        assert_eq!(WindowsCompareStringOrdinal(hsub, hb, &mut cmp), S_OK);
+        assert_eq!(cmp, 0);
+        let mut raw_len = 0u32;
+        let raw_ptr = WindowsGetStringRawBuffer(hsub, &mut raw_len);
+        assert_eq!(raw_len, 5);
+        assert_eq!(
+            String::from_utf16_lossy(std::slice::from_raw_parts(raw_ptr, 5)),
+            "Krait"
+        );
+
+        assert_eq!(WindowsDeleteString(hsub), S_OK);
+        assert_eq!(WindowsDeleteString(hcat), S_OK);
+        assert_eq!(WindowsDeleteString(hdup), S_OK);
+        assert_eq!(WindowsDeleteString(hb), S_OK);
+        assert_eq!(WindowsDeleteString(ha), S_OK);
+        assert_eq!(WindowsIsStringEmpty(ptr::null_mut()), 1);
+
+        RoUninitialize();
+        CoUninitialize();
+    }
+}
+
+#[test]
+fn test_ws2_32_x_loopback_tcp_udp_events_and_endian() {
+    unsafe {
+        let mut wsa = [0u8; 16];
+        assert_eq!(WSAStartup(0x0202, wsa.as_mut_ptr()), 0);
+        assert_eq!(ws2x_ntohs(ws2x_htons(0x1234)), 0x1234);
+        assert_eq!(ws2x_ntohl(ws2x_htonl(0x1234_5678)), 0x1234_5678);
+
+        let ev = WSACreateEvent();
+        assert!(!ev.is_null());
+        let hs = [ev];
+        assert_eq!(WSAWaitForMultipleEvents(1, hs.as_ptr(), 0, 0, 0), 0x102);
+        assert_eq!(WSASetEvent(ev), 1);
+        assert_eq!(WSAWaitForMultipleEvents(1, hs.as_ptr(), 0, 0, 0), 0);
+        assert_eq!(WSAResetEvent(ev), 1);
+        assert_eq!(WSACloseEvent(ev), 1);
+
+        // Real UDP loopback round-trip.
+        let s1 = ws2x_socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        let s2 = ws2x_socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        assert!(s1 >= 0 && s2 >= 0);
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as u16;
+        addr.sin_port = 0;
+        let ip = CString::new("127.0.0.1").unwrap();
+        assert_eq!(
+            ws2x_inet_pton(libc::AF_INET, ip.as_ptr(), (&raw mut addr.sin_addr).cast()),
+            1
+        );
+        let mut alen = core::mem::size_of::<libc::sockaddr_in>() as u32;
+        assert_eq!(
+            ws2x_bind(s1, (&addr as *const libc::sockaddr_in).cast(), alen),
+            0
+        );
+        assert_eq!(
+            ws2x_getsockname(s1, (&mut addr as *mut libc::sockaddr_in).cast(), &mut alen),
+            0
+        );
+        let msg = b"krait-udp";
+        assert_eq!(
+            ws2x_sendto(
+                s2,
+                msg.as_ptr().cast(),
+                msg.len(),
+                0,
+                (&addr as *const libc::sockaddr_in).cast(),
+                alen
+            ),
+            msg.len() as i32
+        );
+        let mut rx = [0u8; 32];
+        let mut from: libc::sockaddr_in = std::mem::zeroed();
+        let mut flen = core::mem::size_of::<libc::sockaddr_in>() as u32;
+        let n = ws2x_recvfrom(
+            s1,
+            rx.as_mut_ptr().cast(),
+            rx.len(),
+            0,
+            (&mut from as *mut libc::sockaddr_in).cast(),
+            &mut flen,
+        );
+        assert_eq!(n, msg.len() as i32);
+        assert_eq!(&rx[..n as usize], msg);
+
+        let mut str_buf = [0 as c_char; 64];
+        let mut str_len = 64u32;
+        assert_eq!(
+            WSAAddressToStringA(
+                (&addr as *const libc::sockaddr_in).cast(),
+                alen,
+                ptr::null_mut(),
+                str_buf.as_mut_ptr(),
+                &mut str_len
+            ),
+            0
+        );
+        assert_eq!(
+            CStr::from_ptr(str_buf.as_ptr()).to_str().unwrap(),
+            "127.0.0.1"
+        );
+        let w_ip = utf16_null("127.0.0.1");
+        let mut parsed: libc::sockaddr_in = std::mem::zeroed();
+        let mut plen = core::mem::size_of::<libc::sockaddr_in>() as i32;
+        assert_eq!(
+            WSAStringToAddressW(
+                w_ip.as_ptr(),
+                libc::AF_INET,
+                ptr::null_mut(),
+                (&mut parsed as *mut libc::sockaddr_in).cast(),
+                &mut plen
+            ),
+            0
+        );
+
+        assert_eq!(closesocket(s1), 0);
+        assert_eq!(closesocket(s2), 0);
+        assert_eq!(WSACleanup(), 0);
+    }
+}
+
+#[test]
+fn test_toolhelpx_and_dbghelpx() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dump_path = std::env::temp_dir().join(format!("krait_minidump_{stamp}.dmp"));
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(0, 0);
+        assert!(!snap.is_null());
+        let mut me = ModuleEntry32A::default();
+        assert_eq!(Module32First(snap, &mut me), 1);
+        assert!(me.mod_base_addr > 0);
+        let mut tid = 0u32;
+        assert_eq!(Thread32First(snap, &mut tid), 1);
+        assert!(tid > 0);
+        let mut pid = 0u32;
+        assert_eq!(Process32First(snap, &mut pid), 1);
+        assert_eq!(pid, libc::getpid() as u32);
+        let mut src_val = 0x1122_3344u32;
+        let mut dst_val = 0u32;
+        let mut rd = 0usize;
+        assert_eq!(
+            Toolhelp32ReadProcessMemory(
+                pid,
+                &mut src_val as *mut _ as *const c_void,
+                &mut dst_val as *mut _ as *mut c_void,
+                4,
+                &mut rd
+            ),
+            1
+        );
+        assert_eq!(dst_val, 0x1122_3344);
+        assert_eq!(rd, 4);
+
+        assert_eq!(SymInitialize(ptr::null_mut(), ptr::null(), 1), 1);
+        SymSetOptions(0x10);
+        assert_eq!(SymGetOptions(), 0x10);
+        let sp = CString::new("/symbols").unwrap();
+        assert_eq!(SymSetSearchPath(ptr::null_mut(), sp.as_ptr()), 1);
+        let mut sbuf = [0 as c_char; 64];
+        assert_eq!(SymGetSearchPath(ptr::null_mut(), sbuf.as_mut_ptr(), 64), 1);
+        assert_eq!(CStr::from_ptr(sbuf.as_ptr()).to_str().unwrap(), "/symbols");
+
+        let mod_base = SymLoadModuleEx(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            0x4000_0000,
+            0x20000,
+            ptr::null_mut(),
+            0,
+        );
+        assert_eq!(mod_base, 0x4000_0000);
+        assert_eq!(
+            SymGetModuleBase64(ptr::null_mut(), 0x4000_1234),
+            0x4000_0000
+        );
+        assert_eq!(
+            SymFromAddr(
+                ptr::null_mut(),
+                0x4000_1234,
+                ptr::null_mut(),
+                sbuf.as_mut_ptr(),
+                64
+            ),
+            1
+        );
+        assert_eq!(
+            CStr::from_ptr(sbuf.as_ptr()).to_str().unwrap(),
+            "sub_40001234"
+        );
+        assert_eq!(SymUnloadModule64(ptr::null_mut(), 0x4000_0000), 1);
+
+        let dpath_c = CString::new(dump_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            MiniDumpWriteDump(
+                ptr::null_mut(),
+                pid,
+                dpath_c.as_ptr(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null()
+            ),
+            1
+        );
+        let bytes = std::fs::read(&dump_path).unwrap();
+        assert_eq!(&bytes[0..4], b"MDMP");
+        assert_eq!(bytes.len(), 32);
+
+        assert_eq!(SymCleanup(ptr::null_mut()), 1);
+    }
+    let _ = std::fs::remove_file(&dump_path);
+}
+
+#[test]
+fn test_dxcompiler_xs_dxbc_reflection() {
+    // Build minimal valid DXBC container with 1 chunk ("DXIL", 4 bytes).
+    let mut dxbc = [0u8; 32 + 4 + 8 + 4];
+    dxbc[0..4].copy_from_slice(b"DXBC");
+    dxbc[28..32].copy_from_slice(&1u32.to_le_bytes());
+    dxbc[32..36].copy_from_slice(&36u32.to_le_bytes());
+    dxbc[36..40].copy_from_slice(b"DXIL");
+    dxbc[40..44].copy_from_slice(&4u32.to_le_bytes());
+    dxbc[44..48].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    unsafe {
+        let mut refl_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            DxcCreateInstance(
+                &CLSID_DXC_CONTAINER_REFLECTION,
+                &IID_IDXC_CONTAINER_REFLECTION,
+                &mut refl_raw
+            ),
+            S_OK
+        );
+        let refl = refl_raw as *mut DxcObj;
+        let vt = &*((*refl).vtbl as *const IDxcReflectionVtbl);
+        assert_eq!((vt.Load)(refl, dxbc.as_ptr(), dxbc.len()), S_OK);
+        let mut count = 0u32;
+        assert_eq!((vt.GetPartCount)(refl, &mut count), S_OK);
+        assert_eq!(count, 1);
+        let mut kind = 0u32;
+        assert_eq!((vt.GetPartKind)(refl, 0, &mut kind), S_OK);
+        assert_eq!(kind, u32::from_le_bytes(*b"DXIL"));
+        let mut blob: *mut DxcObj = ptr::null_mut();
+        assert_eq!((vt.GetPartContent)(refl, 0, &mut blob), S_OK);
+        let bvt = &*((*blob).vtbl as *const IDxcBlobVtbl);
+        assert_eq!((bvt.GetBufferSize)(blob), 4);
+        assert_eq!((bvt.Release)(blob), 0);
+        assert_eq!((vt.Release)(refl), 0);
+    }
+}
+
+#[test]
+fn test_d3d11_x_device_context_dma_and_swapchain() {
+    unsafe {
+        let (mut dev, mut ctx, mut sc) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        assert_eq!(
+            D3D11XCreateDeviceXAndSwapChain(&mut dev, &mut ctx, &mut sc),
+            S_OK
+        );
+        assert_eq!(D3D11XGetDeviceRemovedReason(dev), S_OK);
+
+        let dvt = &*((*dev).vtbl as *const ID3D11DeviceXVtbl);
+        let cvt = &*((*ctx).vtbl as *const ID3D11ContextXVtbl);
+        let svt = &*((*sc).vtbl as *const IDXGISwapChainXVtbl);
+
+        let mut esram = 0u64;
+        assert_eq!((dvt.GetEsramBudget)(dev, &mut esram), S_OK);
+        assert_eq!(esram, 32 * 1024 * 1024);
+
+        let init = [1u8, 2, 3, 4];
+        let (mut b1, mut b2) = (ptr::null_mut(), ptr::null_mut());
+        assert_eq!((dvt.CreateBuffer)(dev, 4, init.as_ptr(), &mut b1), S_OK);
+        assert_eq!(
+            (dvt.CreatePlacementBuffer)(dev, 4, 0x1000_0000, &mut b2),
+            S_OK
+        );
+        assert_eq!((cvt.CopyResource)(ctx, b2, b1), S_OK);
+        let mut mapped = ptr::null_mut();
+        assert_eq!((cvt.MapResource)(ctx, b2, &mut mapped), S_OK);
+        assert_eq!(std::slice::from_raw_parts(mapped, 4), &init);
+        assert_eq!((cvt.UnmapResource)(ctx, b2), S_OK);
+        assert_eq!((cvt.DmaFill)(ctx, b2, 0xAA, 4), S_OK);
+        assert_eq!((cvt.MapResource)(ctx, b2, &mut mapped), S_OK);
+        assert_eq!(std::slice::from_raw_parts(mapped, 4), &[0xAA; 4]);
+        assert_eq!((cvt.UnmapResource)(ctx, b2), S_OK);
+
+        assert_eq!((svt.PresentX)(sc, 1, 0), S_OK);
+        assert_eq!((svt.GetFrameCount)(sc), 1);
+
+        assert_eq!(D3D11XRelease(b2), 0);
+        assert_eq!(D3D11XRelease(b1), 0);
+        assert_eq!(D3D11XRelease(sc), 0);
+        assert_eq!(D3D11XRelease(ctx), 0);
+        assert_eq!(D3D11XRelease(dev), 0);
+    }
+}

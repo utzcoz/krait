@@ -25,7 +25,15 @@ for spec in \
     "DirectML.dll:DMLCreateDevice:DMLCreateDevice1:DMLCreateDeviceAndDirectMLOperator:DMLCreateDeviceX" \
     "dml_xs.dll:DMLCreateDevice:DMLCreateDevice1:DMLCreateDeviceAndDirectMLOperator:DMLCreateDeviceX" \
     "Windows.AI.MachineLearning.dll:MLCreateOperatorRegistry:WinMLCreateRuntime:LearningModelSessionEvaluate:TensorFloatCreate" \
-    "Microsoft.AI.MachineLearning.dll:MLCreateOperatorRegistry:WinMLCreateRuntime:LearningModelSessionEvaluate:TensorFloatCreate"; do
+    "Microsoft.AI.MachineLearning.dll:MLCreateOperatorRegistry:WinMLCreateRuntime:LearningModelSessionEvaluate:TensorFloatCreate" \
+    "acp.dll:AcpHalCreate:AcpHalCreateXmaContext:AcpHalProcessSrc:AcpHalMixBuffers" \
+    "combase_x.dll:CoInitializeEx:CoTaskMemAlloc:RoInitialize:WindowsCreateString:StringFromGUID2" \
+    "ws2_32_x.dll:WSAStartup:socket:bind:listen:accept:connect:send:recv:WSACreateEvent:WSAAddressToStringA" \
+    "toolhelpx.dll:CreateToolhelp32Snapshot:Module32First:Thread32First:Process32First:Toolhelp32ReadProcessMemory" \
+    "dbghelpx.dll:SymInitialize:SymFromAddr:SymLoadModuleEx:MiniDumpWriteDump:ImageNtHeader" \
+    "dxcompiler_xs.dll:DxcCreateInstance:DxcCreateInstance2:DxcCreateInstanceX" \
+    "dxc_xs.dll:DxcCreateInstance:DxcCreateInstance2:DxcCreateInstanceX" \
+    "d3d11_x.dll:D3D11XCreateDeviceX:D3D11XCreateDeviceXAndSwapChain:D3D11XCreateDmaEngineContext"; do
     IFS=':' read -r dll_name syms <<< "$spec"
     dll_path="${PE_DIR}/${dll_name}"
     if [[ ! -f "$dll_path" ]]; then

@@ -97,6 +97,13 @@ name = "krait-abi"
 version = "0.1.0"
 
 [[package]]
+name = "krait-console-os"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "krait-d3d12"
 version = "0.1.0"
 dependencies = [

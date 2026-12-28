@@ -1,0 +1,34 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY combase_x.dll
+EXPORTS
+    CoInitializeEx
+    CoUninitialize
+    CoCreateInstance
+    CoCreateInstanceFromApp
+    CoGetClassObject
+    CoTaskMemAlloc
+    CoTaskMemRealloc
+    CoTaskMemFree
+    CoCreateGuid
+    CoCreateFreeThreadedMarshaler
+    CoGetApartmentType
+    CoGetContextToken
+    CoIncrementMTAUsage
+    CoDecrementMTAUsage
+    RoInitialize
+    RoUninitialize
+    RoActivateInstance
+    RoGetActivationFactory
+    WindowsCreateString
+    WindowsCreateStringReference
+    WindowsDeleteString
+    WindowsDuplicateString
+    WindowsGetStringRawBuffer
+    WindowsGetStringLen
+    WindowsIsStringEmpty
+    WindowsCompareStringOrdinal
+    WindowsConcatString
+    WindowsSubstring
+    StringFromGUID2
+    CLSIDFromString
+    IIDFromString

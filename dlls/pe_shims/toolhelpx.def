@@ -1,0 +1,17 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY toolhelpx.dll
+EXPORTS
+    CreateToolhelp32Snapshot
+    Module32First
+    Module32Next
+    Module32FirstW
+    Module32NextW
+    Thread32First
+    Thread32Next
+    Process32First
+    Process32Next
+    Heap32ListFirst
+    Heap32ListNext
+    Heap32First
+    Heap32Next
+    Toolhelp32ReadProcessMemory

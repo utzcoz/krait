@@ -129,6 +129,38 @@ krait_add_pe_shim(Microsoft.AI.MachineLearning
     "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.AI.MachineLearning.def"
     "${CMAKE_CURRENT_SOURCE_DIR}/directml_pe.c"
 )
+krait_add_pe_shim(acp
+    "${CMAKE_CURRENT_SOURCE_DIR}/acp.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_os_pe.c"
+)
+krait_add_pe_shim(combase_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/combase_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_os_pe.c"
+)
+krait_add_pe_shim(ws2_32_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/ws2_32_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ws2_32_x_pe.c"
+)
+krait_add_pe_shim(toolhelpx
+    "${CMAKE_CURRENT_SOURCE_DIR}/toolhelpx.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_os_pe.c"
+)
+krait_add_pe_shim(dbghelpx
+    "${CMAKE_CURRENT_SOURCE_DIR}/dbghelpx.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_os_pe.c"
+)
+krait_add_pe_shim(dxcompiler_xs
+    "${CMAKE_CURRENT_SOURCE_DIR}/dxcompiler_xs.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_os_pe.c"
+)
+krait_add_pe_shim(dxc_xs
+    "${CMAKE_CURRENT_SOURCE_DIR}/dxc_xs.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_os_pe.c"
+)
+krait_add_pe_shim(d3d11_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/d3d11_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_os_pe.c"
+)
 
 add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/xgameruntime.dll"
@@ -151,6 +183,14 @@ add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/dml_xs.dll"
     "${PE_OUT_DIR}/Windows.AI.MachineLearning.dll"
     "${PE_OUT_DIR}/Microsoft.AI.MachineLearning.dll"
+    "${PE_OUT_DIR}/acp.dll"
+    "${PE_OUT_DIR}/combase_x.dll"
+    "${PE_OUT_DIR}/ws2_32_x.dll"
+    "${PE_OUT_DIR}/toolhelpx.dll"
+    "${PE_OUT_DIR}/dbghelpx.dll"
+    "${PE_OUT_DIR}/dxcompiler_xs.dll"
+    "${PE_OUT_DIR}/dxc_xs.dll"
+    "${PE_OUT_DIR}/d3d11_x.dll"
 )
 
 add_test(

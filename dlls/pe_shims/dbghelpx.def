@@ -1,0 +1,27 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY dbghelpx.dll
+EXPORTS
+    SymInitialize
+    SymInitializeW
+    SymCleanup
+    SymGetOptions
+    SymSetOptions
+    SymFromAddr
+    SymFromAddrW
+    SymFromName
+    SymGetLineFromAddr64
+    SymGetModuleInfo64
+    SymGetModuleBase64
+    SymLoadModuleEx
+    SymLoadModuleExW
+    SymUnloadModule64
+    SymRefreshModuleList
+    StackWalk64
+    MiniDumpWriteDump
+    UnDecorateSymbolName
+    ImageNtHeader
+    ImageRvaToVa
+    ImageDirectoryEntryToData
+    SymFunctionTableAccess64
+    SymSetSearchPath
+    SymGetSearchPath

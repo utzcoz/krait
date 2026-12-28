@@ -1,0 +1,14 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY d3d11_x.dll
+EXPORTS
+    D3D11XCreateDeviceX
+    D3D11XCreateDeviceXAndSwapChain
+    D3D11XCreateComputeContextX
+    D3D11XCreateFastSemanticsDevice
+    D3D11XCreateDmaEngineContext
+    D3D11XCreateGraphicsContextX
+    D3D11XCreatePerformanceContextX
+    D3D11XGetDeviceRemovedReason
+    D3D11XQueryInterface
+    D3D11XAddRef
+    D3D11XRelease
