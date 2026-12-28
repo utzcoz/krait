@@ -1,7 +1,7 @@
 # 06 — Zero-Permission Gameplay Automation (`krait-play`)
 
 > **Back to:** [Design Index](./README.md)
-> **Modules:** `tools/krait-play/`, `dlls/pe_shims/xinput_virtual_pe.c`, `dlls/pe_shims/krait_input_bridge_pe.c`, `dlls/pe_shims/gameinput_pe.c`
+> **Modules:** `tools/krait-play/`, `dlls/pe_shims/xinput_virtual_pe.c`, `dlls/pe_shims/wgi_virtual_pe.c`, `dlls/pe_shims/krait_input_bridge_pe.c`, `dlls/pe_shims/gameinput_pe.c`
 
 ---
 
@@ -17,13 +17,14 @@ krait-play CLI
         └── krait-play daemon
               ├── gamepad_state.bin (64-byte KPG1, 0600)
               │     ├── build/pe_play_dlls/xinput{1_4,1_3,9_1_0}.dll
+              │     ├── build/pe_play_dlls/windows.gaming.input.dll
               │     └── dlls/pe_shims/gameinput_pe.c
               ├── bridge_cmd.txt / bridge_ack.txt (0600)
               │     └── build/pe_play_dlls/krait-input-bridge.exe (user32.dll)
               └── capture (spectacle -b -n -a -e -S, pure-Rust PNG stats + grid overlay)
 ```
 
-Opt-in playtest PE binaries build into a dedicated `${CMAKE_BINARY_DIR}/pe_play_dlls` directory so normal `krait-run` launches continue using Wine/Proton's native physical-controller `xinput*.dll`.
+Opt-in playtest PE binaries build into a dedicated `${CMAKE_BINARY_DIR}/pe_play_dlls` directory so normal `krait-run` launches continue using Wine/Proton's native physical-controller `xinput*.dll` and `windows.gaming.input.dll`. `wgi_virtual_pe.c` implements WinRT activation factories, `IGamepad`/`IGamepad2`, `IGameController`, `IGameControllerBatteryInfo`, `IRawGameController`/`IRawGameController2`, and parameterized `IVectorView`/`IIterable`/`IIterator` collections over `KPG1` so titles using `Windows.Gaming.Input` receive virtual controller events and readings identically to XInput titles.
 
 ---
 

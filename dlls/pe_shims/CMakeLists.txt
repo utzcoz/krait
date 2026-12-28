@@ -428,6 +428,40 @@ foreach(XI_NAME xinput1_4 xinput1_3 xinput9_1_0)
     )
 endforeach()
 
+set(COMBASE_DEF "${CMAKE_CURRENT_SOURCE_DIR}/combase_import.def")
+set(COMBASE_LIB "${CMAKE_CURRENT_BINARY_DIR}/combase_import.lib")
+add_custom_command(
+    OUTPUT "${COMBASE_LIB}"
+    COMMAND "${KRAIT_DLLTOOL}" -m i386:x86-64 -d "${COMBASE_DEF}" -l "${COMBASE_LIB}"
+    DEPENDS "${COMBASE_DEF}"
+    COMMENT "Generating combase_import.lib import library for WGI playtest shim"
+    VERBATIM
+)
+
+set(WGI_VIRT_OBJ "${CMAKE_CURRENT_BINARY_DIR}/wgi_virtual_pe.obj")
+set(WGI_DEF "${CMAKE_CURRENT_SOURCE_DIR}/windows.gaming.input.def")
+set(WGI_DLL "${PE_PLAY_OUT_DIR}/windows.gaming.input.dll")
+set(WGI_LIB "${CMAKE_CURRENT_BINARY_DIR}/windows.gaming.input.lib")
+add_custom_command(
+    OUTPUT "${WGI_VIRT_OBJ}"
+    COMMAND "${KRAIT_CLANG_PE}" --target=x86_64-pc-windows-msvc
+        -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
+        -O2 -Wall -Wextra -Werror
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/wgi_virtual_pe.c" -o "${WGI_VIRT_OBJ}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/wgi_virtual_pe.c"
+    COMMENT "Compiling freestanding PE32+ object wgi_virtual_pe.obj"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${WGI_DLL}" "${WGI_LIB}"
+    COMMAND "${KRAIT_LLD_LINK}" /dll /entry:DllMain /nodefaultlib /machine:x64
+        "/def:${WGI_DEF}" "/implib:${WGI_LIB}" "/out:${WGI_DLL}"
+        "${WGI_VIRT_OBJ}" "${K32_LIB}" "${COMBASE_LIB}"
+    DEPENDS "${WGI_VIRT_OBJ}" "${WGI_DEF}" "${K32_LIB}" "${COMBASE_LIB}"
+    COMMENT "Linking playtest PE32+ shim windows.gaming.input.dll"
+    VERBATIM
+)
+
 set(BRIDGE_OBJ "${CMAKE_CURRENT_BINARY_DIR}/krait_input_bridge_pe.obj")
 set(BRIDGE_EXE "${PE_PLAY_OUT_DIR}/krait-input-bridge.exe")
 add_custom_command(
@@ -453,6 +487,7 @@ add_custom_target(krait_pe_play_shims ALL DEPENDS
     "${PE_PLAY_OUT_DIR}/xinput1_4.dll"
     "${PE_PLAY_OUT_DIR}/xinput1_3.dll"
     "${PE_PLAY_OUT_DIR}/xinput9_1_0.dll"
+    "${WGI_DLL}"
     "${BRIDGE_EXE}"
 )
 
