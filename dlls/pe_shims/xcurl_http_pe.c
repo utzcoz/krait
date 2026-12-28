@@ -2,9 +2,67 @@
 #include <stddef.h>
 #include <stdint.h>
 
+extern void* GetProcessHeap(void);
+extern void* HeapAlloc(void* heap, uint32_t flags, size_t bytes);
+extern int32_t HeapFree(void* heap, uint32_t flags, void* ptr);
 extern void OutputDebugStringA(const char* msg);
+
+static const uint32_t kHcMagicCall = 0x48434341u;
+static const int32_t kHcHrInvalidArg = (int32_t)0x80070057u;
+static const int32_t kHcHrOutOfMemory = (int32_t)0x8007000Eu;
+static const char kHcEmptyJson[] = "{}";
+
+typedef int32_t (*KraitHcResponseWriteFn)(void* call, const uint8_t* src, size_t bytes_available, void* ctx);
+
+typedef struct KraitHcCall {
+    uint32_t magic;
+    int32_t ref_count;
+    uint64_t id;
+    void* context;
+    char method[16];
+    char url[512];
+    uint32_t status_code;
+    int32_t network_error_code;
+    uint32_t platform_network_error_code;
+    KraitHcResponseWriteFn write_fn;
+    void* write_ctx;
+} KraitHcCall;
+
 static uint64_t g_next_handle = 1u;
+static uint64_t g_next_call_id = 1u;
+static uint8_t g_hc_initialized = 0u;
 static uint64_t g_curl_ver_info[16];
+
+static void hc_zero(void* dst, size_t n) {
+    volatile uint8_t* p = (volatile uint8_t*)dst;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        p[i] = 0u;
+    }
+}
+
+static void hc_copy(void* dst, const void* src, size_t n) {
+    volatile uint8_t* d = (volatile uint8_t*)dst;
+    const uint8_t* s = (const uint8_t*)src;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        d[i] = s[i];
+    }
+}
+
+static void hc_strcpy(char* dst, size_t cap, const char* src) {
+    size_t i = 0u;
+    if (!dst || cap == 0u) {
+        return;
+    }
+    if (src) {
+        while (src[i] != '\0' && i + 1u < cap) {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
 
 typedef struct KraitHcAsyncBlock {
     void* queue;
@@ -14,7 +72,16 @@ typedef struct KraitHcAsyncBlock {
 } KraitHcAsyncBlock;
 
 static void hc_complete_async(KraitHcAsyncBlock* async) {
-    if (async && async->callback) {
+    int32_t hr = 0;
+    size_t sz = 0u;
+    if (!async) {
+        return;
+    }
+    hc_zero(async->internal, sizeof(async->internal));
+    hc_copy(&async->internal[0], &hr, sizeof(hr));
+    hc_copy(&async->internal[8], &sz, sizeof(sz));
+    __atomic_store_n(&async->internal[16], 1u, __ATOMIC_RELEASE);
+    if (async->callback) {
         async->callback(async);
     }
 }
@@ -228,6 +295,7 @@ int32_t HCAddWebSocketRoutedHandler(void) {
     return 0;
 }
 int32_t HCCleanup(void) {
+    g_hc_initialized = 0u;
     return 0;
 }
 int32_t HCCleanupAsync(KraitHcAsyncBlock* p0) {
@@ -257,29 +325,72 @@ int32_t HCGetWebSocketSendMessageResult(KraitHcAsyncBlock* p0, void* p1) {
     return 0;
 }
 int32_t HCHttpCallCloseHandle(void* h) {
-    (void)h;
-    return 0;
-}
-int32_t HCHttpCallCreate(void** out) {
-    if (out) {
-        *out = (void*)(uintptr_t)(g_next_handle++);
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall) {
+        return kHcHrInvalidArg;
+    }
+    call->ref_count -= 1;
+    if (call->ref_count <= 0) {
+        call->magic = 0u;
+        HeapFree(GetProcessHeap(), 0u, call);
     }
     return 0;
 }
-int32_t HCHttpCallDuplicateHandle(void) {
+int32_t HCHttpCallCreate(void** out) {
+    KraitHcCall* call;
+    if (!out) {
+        return kHcHrInvalidArg;
+    }
+    call = (KraitHcCall*)HeapAlloc(GetProcessHeap(), 8u, sizeof(KraitHcCall));
+    if (!call) {
+        return kHcHrOutOfMemory;
+    }
+    call->magic = kHcMagicCall;
+    call->ref_count = 1;
+    call->id = g_next_call_id++;
+    call->status_code = 200u;
+    call->network_error_code = 0;
+    call->platform_network_error_code = 0u;
+    hc_strcpy(call->method, sizeof(call->method), "GET");
+    *out = call;
     return 0;
 }
-int32_t HCHttpCallGetContext(void) {
+void* HCHttpCallDuplicateHandle(void* h) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall) {
+        return 0;
+    }
+    call->ref_count += 1;
+    return call;
+}
+int32_t HCHttpCallGetContext(void* h, void** out_ctx) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall || !out_ctx) {
+        return kHcHrInvalidArg;
+    }
+    *out_ctx = call->context;
     return 0;
 }
-int32_t HCHttpCallGetId(void) {
-    return 0;
+uint64_t HCHttpCallGetId(void* h) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall) {
+        return 0u;
+    }
+    return call->id;
 }
-int32_t HCHttpCallGetRequestUrl(void) {
+int32_t HCHttpCallGetRequestUrl(void* h, const char** out_url) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall || !out_url) {
+        return kHcHrInvalidArg;
+    }
+    *out_url = call->url;
     return 0;
 }
 int32_t HCHttpCallPerformAsync(void* p0, KraitHcAsyncBlock* p1) {
-    (void)p0;
+    KraitHcCall* call = (KraitHcCall*)p0;
+    if (call && call->magic == kHcMagicCall && call->write_fn) {
+        (void)call->write_fn(p0, (const uint8_t*)kHcEmptyJson, 2u, call->write_ctx);
+    }
     hc_complete_async(p1);
     return 0;
 }
@@ -319,7 +430,17 @@ int32_t HCHttpCallRequestGetTimeout(void) {
 int32_t HCHttpCallRequestGetTimeoutWindow(void) {
     return 0;
 }
-int32_t HCHttpCallRequestGetUrl(void) {
+int32_t HCHttpCallRequestGetUrl(void* h, const char** out_method, const char** out_url) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall) {
+        return kHcHrInvalidArg;
+    }
+    if (out_method) {
+        *out_method = call->method;
+    }
+    if (out_url) {
+        *out_url = call->url;
+    }
     return 0;
 }
 int32_t HCHttpCallRequestSetHeader(void) {
@@ -352,40 +473,112 @@ int32_t HCHttpCallRequestSetTimeout(void) {
 int32_t HCHttpCallRequestSetTimeoutWindow(void) {
     return 0;
 }
-int32_t HCHttpCallRequestSetUrl(void) {
+int32_t HCHttpCallRequestSetUrl(void* h, const char* method, const char* url) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall || !method || !url) {
+        return kHcHrInvalidArg;
+    }
+    hc_strcpy(call->method, sizeof(call->method), method);
+    hc_strcpy(call->url, sizeof(call->url), url);
     return 0;
 }
 int32_t HCHttpCallResponseAppendResponseBodyBytes(void) {
     return 0;
 }
-int32_t HCHttpCallResponseGetHeader(void) {
+int32_t HCHttpCallResponseGetHeader(void* h, const char* name, const char** out_val) {
+    (void)h;
+    (void)name;
+    if (out_val) {
+        *out_val = 0;
+    }
     return 0;
 }
-int32_t HCHttpCallResponseGetHeaderAtIndex(void) {
+int32_t HCHttpCallResponseGetHeaderAtIndex(void* h, uint32_t idx, const char** out_name, const char** out_val) {
+    (void)h;
+    (void)idx;
+    if (out_name) {
+        *out_name = 0;
+    }
+    if (out_val) {
+        *out_val = 0;
+    }
+    return kHcHrInvalidArg;
+}
+int32_t HCHttpCallResponseGetNetworkErrorCode(void* h, int32_t* out_net_err, uint32_t* out_plat_err) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall) {
+        return kHcHrInvalidArg;
+    }
+    if (out_net_err) {
+        *out_net_err = call->network_error_code;
+    }
+    if (out_plat_err) {
+        *out_plat_err = call->platform_network_error_code;
+    }
     return 0;
 }
-int32_t HCHttpCallResponseGetNetworkErrorCode(void) {
+int32_t HCHttpCallResponseGetNumHeaders(void* h, uint32_t* out_num) {
+    (void)h;
+    if (out_num) {
+        *out_num = 0u;
+    }
     return 0;
 }
-int32_t HCHttpCallResponseGetNumHeaders(void) {
+int32_t HCHttpCallResponseGetPlatformNetworkErrorMessage(void* h, const char** out_msg) {
+    (void)h;
+    if (out_msg) {
+        *out_msg = "";
+    }
     return 0;
 }
-int32_t HCHttpCallResponseGetPlatformNetworkErrorMessage(void) {
+int32_t HCHttpCallResponseGetResponseBodyBytes(void* h, size_t buf_size, uint8_t* buf, size_t* out_used) {
+    (void)h;
+    if (buf && buf_size >= 2u) {
+        buf[0] = '{';
+        buf[1] = '}';
+        if (out_used) {
+            *out_used = 2u;
+        }
+    } else if (out_used) {
+        *out_used = 0u;
+    }
     return 0;
 }
-int32_t HCHttpCallResponseGetResponseBodyBytes(void) {
+int32_t HCHttpCallResponseGetResponseBodyBytesSize(void* h, size_t* out_size) {
+    (void)h;
+    if (!out_size) {
+        return kHcHrInvalidArg;
+    }
+    *out_size = 2u;
     return 0;
 }
-int32_t HCHttpCallResponseGetResponseBodyBytesSize(void) {
+int32_t HCHttpCallResponseGetResponseBodyWriteFunction(void* h, KraitHcResponseWriteFn* out_fn, void** out_ctx) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall) {
+        return kHcHrInvalidArg;
+    }
+    if (out_fn) {
+        *out_fn = call->write_fn;
+    }
+    if (out_ctx) {
+        *out_ctx = call->write_ctx;
+    }
     return 0;
 }
-int32_t HCHttpCallResponseGetResponseBodyWriteFunction(void) {
+int32_t HCHttpCallResponseGetResponseString(void* h, const char** out_str) {
+    (void)h;
+    if (!out_str) {
+        return kHcHrInvalidArg;
+    }
+    *out_str = kHcEmptyJson;
     return 0;
 }
-int32_t HCHttpCallResponseGetResponseString(void) {
-    return 0;
-}
-int32_t HCHttpCallResponseGetStatusCode(void) {
+int32_t HCHttpCallResponseGetStatusCode(void* h, uint32_t* out_status) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall || !out_status) {
+        return kHcHrInvalidArg;
+    }
+    *out_status = call->status_code;
     return 0;
 }
 int32_t HCHttpCallResponseSetGzipCompressed(void) {
@@ -397,7 +590,13 @@ int32_t HCHttpCallResponseSetHeader(void) {
 int32_t HCHttpCallResponseSetHeaderWithLength(void) {
     return 0;
 }
-int32_t HCHttpCallResponseSetNetworkErrorCode(void) {
+int32_t HCHttpCallResponseSetNetworkErrorCode(void* h, int32_t net_err, uint32_t plat_err) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall) {
+        return kHcHrInvalidArg;
+    }
+    call->network_error_code = net_err;
+    call->platform_network_error_code = plat_err;
     return 0;
 }
 int32_t HCHttpCallResponseSetPlatformNetworkErrorMessage(void) {
@@ -406,13 +605,29 @@ int32_t HCHttpCallResponseSetPlatformNetworkErrorMessage(void) {
 int32_t HCHttpCallResponseSetResponseBodyBytes(void) {
     return 0;
 }
-int32_t HCHttpCallResponseSetResponseBodyWriteFunction(void) {
+int32_t HCHttpCallResponseSetResponseBodyWriteFunction(void* h, KraitHcResponseWriteFn fn, void* ctx) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall) {
+        return kHcHrInvalidArg;
+    }
+    call->write_fn = fn;
+    call->write_ctx = ctx;
     return 0;
 }
-int32_t HCHttpCallResponseSetStatusCode(void) {
+int32_t HCHttpCallResponseSetStatusCode(void* h, uint32_t status) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall) {
+        return kHcHrInvalidArg;
+    }
+    call->status_code = status;
     return 0;
 }
-int32_t HCHttpCallSetContext(void) {
+int32_t HCHttpCallSetContext(void* h, void* ctx) {
+    KraitHcCall* call = (KraitHcCall*)h;
+    if (!call || call->magic != kHcMagicCall) {
+        return kHcHrInvalidArg;
+    }
+    call->context = ctx;
     return 0;
 }
 int32_t HCHttpCallSetTracing(void) {
@@ -421,11 +636,13 @@ int32_t HCHttpCallSetTracing(void) {
 int32_t HCHttpDisableAssertsForSSLValidationInDevSandboxes(void) {
     return 0;
 }
-int32_t HCInitialize(void) {
+int32_t HCInitialize(const void* args) {
+    (void)args;
+    g_hc_initialized = 1u;
     return 0;
 }
-int32_t HCIsInitialized(void) {
-    return 0;
+uint8_t HCIsInitialized(void) {
+    return g_hc_initialized;
 }
 int32_t HCMemGetFunctions(void) {
     return 0;

@@ -313,6 +313,23 @@ pub(crate) fn is_safe_name(raw: *const c_char) -> Option<String> {
     }
 }
 
+pub(crate) fn is_safe_container_name(raw: *const c_char) -> Option<String> {
+    let s = unsafe { cstr_to_opt_str(raw)? };
+    if s.is_empty() || s.contains(':') {
+        return None;
+    }
+    let normalized = s.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.ends_with('/') || normalized.contains("//") {
+        return None;
+    }
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
 pub(crate) fn copy_c_string(dst: &mut [c_char], src: &str) {
     let bytes = src.as_bytes();
     let max_copy = dst.len().saturating_sub(1);
@@ -897,7 +914,7 @@ pub unsafe extern "win64" fn XGameSaveCreateContainer(
     name: *const c_char,
     out_container: *mut KraitGameSaveContainerHandle,
 ) -> i32 {
-    let Some(name_str) = is_safe_name(name) else {
+    let Some(name_str) = is_safe_container_name(name) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     if provider.is_null() || out_container.is_null() {
@@ -1061,6 +1078,55 @@ pub unsafe extern "win64" fn XGameSaveGetRemainingQuota(
     KRAIT_STATUS_SUCCESS
 }
 
+fn collect_containers_recursive(
+    dir: &std::path::Path,
+    rel: &str,
+    pfx: &str,
+    out: &mut Vec<KraitGameSaveContainerInfo>,
+    depth: u32,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut has_subdirs = false;
+    let mut blob_count = 0u32;
+    let mut total_size = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = path.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            has_subdirs = true;
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let child_rel = if rel.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{rel}/{name}")
+            };
+            collect_containers_recursive(&path, &child_rel, pfx, out, depth + 1);
+        } else if meta.is_file() {
+            blob_count += 1;
+            total_size += meta.len();
+        }
+    }
+    if !rel.is_empty()
+        && (blob_count > 0 || !has_subdirs)
+        && (pfx.is_empty() || rel.starts_with(pfx))
+    {
+        let mut info = KraitGameSaveContainerInfo::default();
+        copy_c_string(&mut info.name, rel);
+        info.blob_count = blob_count;
+        info.total_size = total_size;
+        out.push(info);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn XGameSaveEnumerateContainerInfo(
     provider: KraitGameSaveProviderHandle,
@@ -1075,33 +1141,7 @@ pub unsafe extern "win64" fn XGameSaveEnumerateContainerInfo(
     let p = &*provider.cast::<SaveProviderObj>();
     let pfx = cstr_to_opt_str(prefix).unwrap_or("");
     let mut items = Vec::new();
-    if let Ok(entries) = fs::read_dir(&p.root_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !pfx.is_empty() && !name.starts_with(pfx) {
-                continue;
-            }
-            let mut info = KraitGameSaveContainerInfo::default();
-            copy_c_string(&mut info.name, name);
-            if let Ok(files) = fs::read_dir(&path) {
-                for f in files.flatten() {
-                    if let Ok(meta) = f.path().metadata() {
-                        if meta.is_file() {
-                            info.blob_count += 1;
-                            info.total_size += meta.len();
-                        }
-                    }
-                }
-            }
-            items.push(info);
-        }
-    }
+    collect_containers_recursive(&p.root_dir, "", pfx, &mut items, 0);
     *out_count = items.len() as u32;
     if !out_items.is_null() && max_items > 0 {
         let n = items.len().min(max_items as usize);

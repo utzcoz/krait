@@ -129,7 +129,7 @@ fn local_dir_three_way_sync_and_conflict_policies() {
     let remote_dir = root.join("remote");
     let backend = LocalDirBackend::new(remote_dir);
     let tid = "12345678";
-    let scid = "00000000-0000-0000-0000-000077bb5afb";
+    let scid = "00000000-0000-0000-0000-000012345678";
 
     fs::create_dir_all(save_a.join("slot1")).unwrap();
     fs::write(save_a.join("slot1/save.dat"), b"v1").unwrap();

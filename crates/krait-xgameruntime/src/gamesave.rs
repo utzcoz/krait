@@ -2,10 +2,10 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    complete_async, copy_c_string, copy_cstr_out, dir_size_recursive, is_safe_name, runtime_state,
-    KraitAsyncBlock, KraitGameSaveBlobInfo, KraitGameSaveContainerHandle,
-    KraitGameSaveContainerInfo, KraitGameSaveProviderHandle, KraitGameSaveUpdateHandle,
-    KraitUserHandle, SaveProviderObj, DEFAULT_SAVE_QUOTA,
+    complete_async, copy_c_string, copy_cstr_out, dir_size_recursive, is_safe_container_name,
+    is_safe_name, runtime_state, KraitAsyncBlock, KraitGameSaveBlobInfo,
+    KraitGameSaveContainerHandle, KraitGameSaveContainerInfo, KraitGameSaveProviderHandle,
+    KraitGameSaveUpdateHandle, KraitUserHandle, SaveProviderObj, DEFAULT_SAVE_QUOTA,
 };
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NOT_FOUND, KRAIT_STATUS_SUCCESS};
 use std::ffi::c_char;
@@ -164,7 +164,7 @@ pub unsafe extern "win64" fn XGameSaveDeleteContainer(
     provider: KraitGameSaveProviderHandle,
     name: *const c_char,
 ) -> i32 {
-    let Some(name_str) = is_safe_name(name) else {
+    let Some(name_str) = is_safe_container_name(name) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     if provider.is_null() {
@@ -209,7 +209,7 @@ pub unsafe extern "win64" fn XGameSaveGetContainerInfo(
     name: *const c_char,
     out_info: *mut KraitGameSaveContainerInfo,
 ) -> i32 {
-    let Some(name_str) = is_safe_name(name) else {
+    let Some(name_str) = is_safe_container_name(name) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     if provider.is_null() || out_info.is_null() {

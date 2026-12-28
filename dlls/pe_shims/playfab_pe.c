@@ -12,8 +12,34 @@ typedef struct KraitPfAsyncBlock {
     uint8_t internal[32];
 } KraitPfAsyncBlock;
 
+static void pf_zero(void* dst, size_t n) {
+    volatile uint8_t* p = (volatile uint8_t*)dst;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        p[i] = 0u;
+    }
+}
+
+static void pf_copy(void* dst, const void* src, size_t n) {
+    volatile uint8_t* d = (volatile uint8_t*)dst;
+    const uint8_t* s = (const uint8_t*)src;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        d[i] = s[i];
+    }
+}
+
 static void pf_complete_async(KraitPfAsyncBlock* async) {
-    if (async && async->callback) {
+    int32_t hr = 0;
+    size_t sz = 0u;
+    if (!async) {
+        return;
+    }
+    pf_zero(async->internal, sizeof(async->internal));
+    pf_copy(&async->internal[0], &hr, sizeof(hr));
+    pf_copy(&async->internal[8], &sz, sizeof(sz));
+    __atomic_store_n(&async->internal[16], 1u, __ATOMIC_RELEASE);
+    if (async->callback) {
         async->callback(async);
     }
 }

@@ -6,6 +6,7 @@ Krait is a GPL-3.0 Linux compatibility layer for Xbox Series X|S (Scarlett / Gam
 
 - **Do not mention phases, milestones, roadmap steps, sprint labels, numbered/pipeline stage labels, or future/planned work anywhere in source code, code comments, documentation, or commit messages.**
 - Do not write `TODO`, `FIXME`, `XXX`, or similar deferred-work markers in code or comments.
+- Do not mention commercial game titles, game executable names, or store product IDs anywhere in source code, comments, test fixtures, documentation, or commit messages. Use generic placeholders such as `SampleTitle`, `SampleGame.exe`, and `12345678`.
 - Comments must describe only current behavior, ABI contracts, and technical invariants.
 - This rule applies to all `.rs`, `.c`, `.cpp`, `.h`, `.hpp`, `.def`, `.sh`, `CMakeLists.txt`, and `Cargo.toml` files.
 - Enforce automatically with `bash scripts/check_hygiene.sh`.
@@ -91,6 +92,7 @@ bash scripts/check_hygiene.sh
 ## Game Rendering Verification Policy (Mandatory)
 
 - Whenever a change affects runtime launch, PE shims, graphics/Vulkan/D3D12 translation, or real-title bringup, verification must not stop at process exit codes or unit tests alone.
+- Terminate any previously running test game instances (and their Wine/Proton `wineserver` processes) before launching a new test instance, and terminate the test instance immediately after verification completes so no lingering windows or processes remain.
 - Launch an available unpacked title through `krait-run` and confirm the process stays alive past graphics, swapchain, and audio initialization with zero unhandled exceptions or missing GDK/Win32 exports.
 - Confirm the title creates a visible window and renders valid, non-blank, non-corrupted frames by capturing a live screenshot to a temporary path outside the repository (for example, `spectacle` on Wayland or `import`/`xwd` on X11/XWayland) and visually inspecting the captured image to confirm real game UI and graphics are rendered.
 - Confirm ephemeral RAM overlays (`$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*`) are removed after exit, and never commit captured screenshots, runtime logs, or game assets into the repository.
@@ -103,7 +105,7 @@ bash scripts/check_hygiene.sh
 ## Commit Discipline
 
 - Commit one clean, self-contained unit of work per logical change.
-- Write clear Conventional Commits (`type(scope): concise imperative summary`, no trailing period), followed by a blank line and a concise, informative body summarizing what changed, key technical decisions, and verification.
+- Write clear Conventional Commits (`type(scope): concise imperative summary`, no trailing period), followed by a blank line and a concise, informative body summarizing what changed, key technical decisions, and verification. Never mention commercial game titles, game executable names, or store product IDs in commit messages.
 - Enforce a **110-character maximum line length** on every line of every commit message (subject and body), validated automatically by `.githooks/commit-msg` via `bash scripts/check_hygiene.sh --commit-msg <file>`.
 - Enable repository hooks (`git config core.hooksPath .githooks`) so `pre-commit` and `commit-msg` automatically run hygiene, formatting, Clippy, Rust tests, CMake/CTest, and commit-message checks on every commit.
 - Every commit **must** pass `bash scripts/check_hygiene.sh`, `bash scripts/check_format.sh`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and CMake/CTest (matching CI, including headless `lavapipe`) with zero warnings and zero privacy or local-path exposure.

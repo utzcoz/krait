@@ -144,11 +144,11 @@ mod tests {
 
     #[test]
     fn parses_title_id_and_derives_scid() {
-        assert_eq!(title_id_to_u32("12345678"), Some(0x77BB_5AFB));
-        assert_eq!(title_id_to_u32("0x77bb5afb"), Some(0x77BB_5AFB));
+        assert_eq!(title_id_to_u32("12345678"), Some(0x1234_5678));
+        assert_eq!(title_id_to_u32("0x12345678"), Some(0x1234_5678));
         assert_eq!(
             derive_scid("12345678", None),
-            "00000000-0000-0000-0000-000077bb5afb"
+            "00000000-0000-0000-0000-000012345678"
         );
         assert_eq!(
             derive_scid("12345678", Some("12345678-1234-1234-1234-1234567890ab")),

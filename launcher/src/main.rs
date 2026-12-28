@@ -929,6 +929,15 @@ fn run() -> Result<i32, String> {
     } else {
         std::collections::HashSet::new()
     };
+    let always_stage: &[&str] = if offline {
+        &[
+            "xgameruntime.dll",
+            "libHttpClient.GDK.dll",
+            "libHttpClient.dll",
+        ]
+    } else {
+        &["xgameruntime.dll"]
+    };
     let import_report = layout.log_dir.join("unimplemented_imports.json");
     let mut staged_stems = Vec::new();
     if let Some(ref sdir) = resolved_shims_dir {
@@ -940,7 +949,7 @@ fn run() -> Result<i32, String> {
                 sdir,
                 shim_dst,
                 override_bundled,
-                &["xgameruntime.dll"],
+                always_stage,
                 &bundled_skip,
             ) {
                 Ok(stems) => staged_stems = stems,
@@ -1004,15 +1013,11 @@ fn run() -> Result<i32, String> {
             if let Some(ref sdir) = resolved_shims_dir {
                 let sys32 = layout.prefix_dir.join("drive_c/windows/system32");
                 if !override_bundled {
-                    remove_skipped_shims(&sys32, &bundled_skip, &["xgameruntime.dll"]);
+                    remove_skipped_shims(&sys32, &bundled_skip, always_stage);
                 }
-                if let Ok(stems) = stage_pe_shims_with_skip(
-                    sdir,
-                    &sys32,
-                    true,
-                    &["xgameruntime.dll"],
-                    &bundled_skip,
-                ) {
+                if let Ok(stems) =
+                    stage_pe_shims_with_skip(sdir, &sys32, true, always_stage, &bundled_skip)
+                {
                     staged_stems.extend(stems);
                     staged_stems.sort();
                     staged_stems.dedup();
@@ -1089,15 +1094,9 @@ fn run() -> Result<i32, String> {
                         .status();
                 }
                 if !override_bundled {
-                    remove_skipped_shims(&sys32, &bundled_skip, &["xgameruntime.dll"]);
+                    remove_skipped_shims(&sys32, &bundled_skip, always_stage);
                 }
-                match stage_pe_shims_with_skip(
-                    sdir,
-                    &sys32,
-                    true,
-                    &["xgameruntime.dll"],
-                    &bundled_skip,
-                ) {
+                match stage_pe_shims_with_skip(sdir, &sys32, true, always_stage, &bundled_skip) {
                     Ok(stems) => {
                         staged_stems.extend(stems);
                         staged_stems.sort();

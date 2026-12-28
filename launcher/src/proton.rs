@@ -489,4 +489,44 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn offline_always_stage_overrides_libhttpclient_only() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_stage_offline_hc_{stamp}"));
+        let shims = root.join("shims");
+        let game = root.join("game");
+        let plugins = game.join("Game_Data/Plugins/x86_64");
+        fs::create_dir_all(&shims).unwrap();
+        fs::create_dir_all(&plugins).unwrap();
+
+        for name in [
+            "xgameruntime.dll",
+            "libHttpClient.GDK.dll",
+            "Microsoft.Xbox.Services.GDK.C.Thunks.dll",
+            "XCurl.dll",
+        ] {
+            fs::write(shims.join(name), b"SHIM").unwrap();
+            fs::write(plugins.join(name), b"BUNDLED").unwrap();
+        }
+
+        let skip = collect_bundled_dll_names_recursive(&game);
+        let offline_forced = [
+            "xgameruntime.dll",
+            "libHttpClient.GDK.dll",
+            "libHttpClient.dll",
+        ];
+        let stems = stage_pe_shims_with_skip(&shims, &game, false, &offline_forced, &skip).unwrap();
+        assert_eq!(stems, vec!["libhttpclient.gdk", "xgameruntime"]);
+        assert!(game.join("libHttpClient.GDK.dll").is_file());
+        assert!(game.join("xgameruntime.dll").is_file());
+        assert!(!game
+            .join("Microsoft.Xbox.Services.GDK.C.Thunks.dll")
+            .exists());
+        assert!(!game.join("XCurl.dll").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

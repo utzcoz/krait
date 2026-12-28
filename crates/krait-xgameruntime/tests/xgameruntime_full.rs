@@ -2011,3 +2011,94 @@ fn test_plm_state_machine_and_deferrals() {
         );
     }
 }
+
+#[test]
+fn test_gamesave_nested_slash_delimited_containers() {
+    unsafe {
+        with_init("gs_nested", || {
+            let mut prov: KraitGameSaveProviderHandle = ptr::null_mut();
+            let scid = CString::new("00000000-0000-0000-0000-000012345678").unwrap();
+            assert_eq!(
+                XGameSaveInitializeProvider(ptr::null_mut(), scid.as_ptr(), 0, &mut prov),
+                KRAIT_STATUS_SUCCESS
+            );
+            let bad = CString::new("../escape").unwrap();
+            let mut cont: KraitGameSaveContainerHandle = ptr::null_mut();
+            assert_eq!(
+                XGameSaveCreateContainer(prov, bad.as_ptr(), &mut cont),
+                KRAIT_STATUS_INVALID_PARAMETER
+            );
+            let nested = CString::new("ProfileSave/0.meta").unwrap();
+            assert_eq!(
+                XGameSaveCreateContainer(prov, nested.as_ptr(), &mut cont),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut upd: KraitGameSaveUpdateHandle = ptr::null_mut();
+            assert_eq!(
+                XGameSaveCreateUpdate(cont, ptr::null(), &mut upd),
+                KRAIT_STATUS_SUCCESS
+            );
+            let blob = CString::new("data").unwrap();
+            let payload = b"nested-save-ok";
+            assert_eq!(
+                XGameSaveSubmitBlobWrite(
+                    upd,
+                    blob.as_ptr(),
+                    payload.as_ptr(),
+                    payload.len() as u64
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(XGameSaveSubmitUpdate(upd), KRAIT_STATUS_SUCCESS);
+            XGameSaveCloseUpdate(upd);
+
+            let mut info = KraitGameSaveContainerInfo::default();
+            assert_eq!(
+                XGameSaveGetContainerInfo(prov, nested.as_ptr(), &mut info),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(info.blob_count, 1);
+            assert_eq!(info.total_size, payload.len() as u64);
+
+            let prefix = CString::new("ProfileSave/").unwrap();
+            let mut list = [KraitGameSaveContainerInfo::default(); 4];
+            let mut count = 0u32;
+            assert_eq!(
+                XGameSaveEnumerateContainerInfoByName(
+                    prov,
+                    prefix.as_ptr(),
+                    list.as_mut_ptr(),
+                    4,
+                    &mut count
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(count, 1);
+            assert_eq!(
+                CStr::from_ptr(list[0].name.as_ptr()).to_str().unwrap(),
+                "ProfileSave/0.meta"
+            );
+
+            let mut buf = [0u8; 32];
+            let mut read = 0u64;
+            assert_eq!(
+                XGameSaveReadBlobData(
+                    cont,
+                    blob.as_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u64,
+                    &mut read
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(&buf[..read as usize], payload);
+            XGameSaveCloseContainer(cont);
+
+            assert_eq!(
+                XGameSaveDeleteContainer(prov, nested.as_ptr()),
+                KRAIT_STATUS_SUCCESS
+            );
+            XGameSaveCloseProvider(prov);
+        });
+    }
+}

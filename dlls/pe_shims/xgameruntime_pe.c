@@ -108,7 +108,7 @@ typedef struct KraitSaveContainer {
     uint32_t magic;
     KraitSaveProvider* provider;
     char name[128];
-    char dir[260];
+    char dir[520];
 } KraitSaveContainer;
 
 typedef struct KraitSaveUpdate {
@@ -384,7 +384,7 @@ static void k_trace(const char* msg) {
 }
 
 static void k_mkdir_recursive(const char* path) {
-    char tmp[260];
+    char tmp[520];
     size_t i = 0u;
     size_t start = 0u;
     if (!path || path[0] == '\0') {
@@ -405,6 +405,24 @@ static void k_mkdir_recursive(const char* path) {
         }
     }
     CreateDirectoryA(tmp, 0);
+}
+
+static void k_mkdir_parent(const char* file_path) {
+    char tmp[520];
+    size_t len;
+    size_t i;
+    if (!file_path || file_path[0] == '\0') {
+        return;
+    }
+    k_strcpy(tmp, sizeof(tmp), file_path);
+    len = k_strlen(tmp);
+    for (i = len; i > 0u; --i) {
+        if (tmp[i - 1u] == '\\' || tmp[i - 1u] == '/') {
+            tmp[i - 1u] = '\0';
+            k_mkdir_recursive(tmp);
+            return;
+        }
+    }
 }
 
 static int k_parse_hex_u32(const char* s, uint32_t* out) {
@@ -1763,7 +1781,7 @@ uint8_t XUserUnregisterForChangeEvent(uint64_t token, uint8_t wait) {
 }
 
 static void k_gs_scan_container(const char* dir, const char* name, KraitGameSaveContainerInfo* out_info) {
-    char pattern[300];
+    char pattern[560];
     KraitWin32FindDataA fd;
     void* h;
     uint32_t blob_count = 0u;
@@ -1800,7 +1818,7 @@ static void k_gs_scan_container(const char* dir, const char* name, KraitGameSave
 }
 
 static int32_t k_gs_delete_dir_contents(const char* dir) {
-    char pattern[300];
+    char pattern[560];
     KraitWin32FindDataA fd;
     void* h;
     k_path_join(pattern, sizeof(pattern), dir, "*");
@@ -1809,12 +1827,14 @@ static int32_t k_gs_delete_dir_contents(const char* dir) {
         return kHrGsContainerNotFound;
     }
     do {
-        char child[520];
+        char child[560];
         if (k_streq(fd.file_name, ".") || k_streq(fd.file_name, "..")) {
             continue;
         }
         k_path_join(child, sizeof(child), dir, fd.file_name);
-        if ((fd.attributes & kFileAttrDirectory) == 0u) {
+        if ((fd.attributes & kFileAttrDirectory) != 0u) {
+            (void)k_gs_delete_dir_contents(child);
+        } else {
             DeleteFileA(child);
         }
     } while (FindNextFileA(h, &fd));
@@ -1926,39 +1946,80 @@ int32_t XGameSaveGetContainerInfo(void* provider, const char* name, KraitGameSav
     return kHrOk;
 }
 
-int32_t XGameSaveEnumerateContainerInfoByName(void* provider, const char* container_name_prefix, void* ctx,
-                                              KraitSaveContainerInfoCb cb) {
-    KraitSaveProvider* p = (KraitSaveProvider*)provider;
-    char pattern[300];
+static int k_gs_enum_containers_recursive(const char* root_dir, const char* rel_slash, const char* prefix_filter,
+                                          void* ctx, KraitSaveContainerInfoCb cb, uint32_t depth) {
+    char pattern[560];
     KraitWin32FindDataA fd;
     void* h;
-    if (!p || p->magic != kMagicProvider || !cb) {
-        return kHrInvalidArg;
+    int has_subdirs = 0;
+    int has_files = 0;
+    int keep_going = 1;
+
+    if (depth > 8u) {
+        return 1;
     }
-    k_path_join(pattern, sizeof(pattern), p->root_dir, "*");
+    k_path_join(pattern, sizeof(pattern), root_dir, "*");
     h = FindFirstFileA(pattern, &fd);
     if (h == kInvalidHandle) {
-        return kHrOk;
+        return 1;
     }
     do {
-        char child[520];
-        KraitGameSaveContainerInfo info;
-        if ((fd.attributes & kFileAttrDirectory) == 0u) {
-            continue;
-        }
         if (k_streq(fd.file_name, ".") || k_streq(fd.file_name, "..")) {
             continue;
         }
-        if (!k_prefix_ci(fd.file_name, container_name_prefix)) {
-            continue;
-        }
-        k_path_join(child, sizeof(child), p->root_dir, fd.file_name);
-        k_gs_scan_container(child, fd.file_name, &info);
-        if (!cb(&info, ctx)) {
-            break;
+        if ((fd.attributes & kFileAttrDirectory) != 0u) {
+            char child_dir[560];
+            char child_rel[260];
+            size_t pos = 0u;
+            has_subdirs = 1;
+            k_path_join(child_dir, sizeof(child_dir), root_dir, fd.file_name);
+            if (rel_slash && rel_slash[0] != '\0') {
+                size_t rl = k_strlen(rel_slash);
+                size_t i;
+                for (i = 0u; i < rl && pos + 1u < sizeof(child_rel); ++i) {
+                    child_rel[pos++] = rel_slash[i];
+                }
+                if (pos + 1u < sizeof(child_rel)) {
+                    child_rel[pos++] = '/';
+                }
+            }
+            {
+                size_t fl = k_strlen(fd.file_name);
+                size_t i;
+                for (i = 0u; i < fl && pos + 1u < sizeof(child_rel); ++i) {
+                    child_rel[pos++] = fd.file_name[i];
+                }
+                child_rel[pos] = '\0';
+            }
+            if (!k_gs_enum_containers_recursive(child_dir, child_rel, prefix_filter, ctx, cb, depth + 1u)) {
+                keep_going = 0;
+                break;
+            }
+        } else {
+            has_files = 1;
         }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+
+    if (keep_going && rel_slash && rel_slash[0] != '\0' && (has_files || !has_subdirs)) {
+        if (k_prefix_ci(rel_slash, prefix_filter)) {
+            KraitGameSaveContainerInfo info;
+            k_gs_scan_container(root_dir, rel_slash, &info);
+            if (!cb(&info, ctx)) {
+                return 0;
+            }
+        }
+    }
+    return keep_going;
+}
+
+int32_t XGameSaveEnumerateContainerInfoByName(void* provider, const char* container_name_prefix, void* ctx,
+                                              KraitSaveContainerInfoCb cb) {
+    KraitSaveProvider* p = (KraitSaveProvider*)provider;
+    if (!p || p->magic != kMagicProvider || !cb) {
+        return kHrInvalidArg;
+    }
+    (void)k_gs_enum_containers_recursive(p->root_dir, "", container_name_prefix, ctx, cb, 0u);
     return kHrOk;
 }
 
@@ -1980,7 +2041,7 @@ int32_t XGameSaveCreateContainer(void* provider, const char* name, void** contai
     c->provider = p;
     k_strcpy(c->name, sizeof(c->name), name);
     k_path_join(c->dir, sizeof(c->dir), p->root_dir, name);
-    CreateDirectoryA(c->dir, 0);
+    k_mkdir_recursive(c->dir);
     *container = c;
     return kHrOk;
 }
@@ -1996,7 +2057,7 @@ void XGameSaveCloseContainer(void* container) {
 int32_t XGameSaveEnumerateBlobInfoByName(void* container, const char* blob_name_prefix, void* ctx,
                                          KraitSaveBlobInfoCb cb) {
     KraitSaveContainer* c = (KraitSaveContainer*)container;
-    char pattern[300];
+    char pattern[560];
     KraitWin32FindDataA fd;
     void* h;
     if (!c || c->magic != kMagicContainer || !cb) {
@@ -2048,13 +2109,15 @@ int32_t XGameSaveCreateUpdate(void* container, const char* display_name, void** 
 
 int32_t XGameSaveSubmitBlobWrite(void* update, const char* blob_name, const uint8_t* data, size_t size) {
     KraitSaveUpdate* u = (KraitSaveUpdate*)update;
-    char path[520];
+    char path[560];
     void* fh;
     uint32_t written = 0u;
     if (!u || u->magic != kMagicUpdate || !blob_name) {
         return kHrInvalidArg;
     }
+    k_mkdir_recursive(u->container->dir);
     k_path_join(path, sizeof(path), u->container->dir, blob_name);
+    k_mkdir_parent(path);
     fh = CreateFileA(path, kGenericWrite, 0u, 0, kCreateAlways, kFileAttrNormal, 0);
     if (fh == kInvalidHandle) {
         return kHrNotFound;

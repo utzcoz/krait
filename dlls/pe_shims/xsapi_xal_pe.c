@@ -347,24 +347,49 @@ static void xs_save_ach_tsv(void) {
     CloseHandle(fh);
 }
 
+#define KRAIT_XS_ASYNC_RING 32u
+
+typedef struct KraitXsAsyncSlot {
+    KraitXblAsyncBlock* async;
+    void* result_ptr;
+} KraitXsAsyncSlot;
+
+static KraitXsAsyncSlot g_xs_async_slots[KRAIT_XS_ASYNC_RING];
+static uint32_t g_xs_async_cursor = 0u;
+
 static void xs_complete_async(KraitXblAsyncBlock* async, int32_t hr, void* result_ptr) {
+    size_t sz = 0u;
+    uint32_t slot;
     if (!async) {
         return;
     }
-    xs_copy(&async->internal[0], &result_ptr, sizeof(result_ptr));
-    xs_copy(&async->internal[8], &hr, sizeof(hr));
+    slot = g_xs_async_cursor % KRAIT_XS_ASYNC_RING;
+    g_xs_async_cursor += 1u;
+    g_xs_async_slots[slot].async = async;
+    g_xs_async_slots[slot].result_ptr = result_ptr;
+    xs_zero(async->internal, sizeof(async->internal));
+    xs_copy(&async->internal[0], &hr, sizeof(hr));
+    xs_copy(&async->internal[8], &sz, sizeof(sz));
+    __atomic_store_n(&async->internal[16], 1u, __ATOMIC_RELEASE);
     if (async->callback) {
         async->callback(async);
     }
 }
 
 static void* xs_async_take_result(KraitXblAsyncBlock* async) {
-    void* ptr = 0;
+    uint32_t i;
     if (!async) {
         return 0;
     }
-    xs_copy(&ptr, &async->internal[0], sizeof(ptr));
-    return ptr;
+    for (i = 0u; i < KRAIT_XS_ASYNC_RING; ++i) {
+        if (g_xs_async_slots[i].async == async) {
+            void* ptr = g_xs_async_slots[i].result_ptr;
+            g_xs_async_slots[i].async = 0;
+            g_xs_async_slots[i].result_ptr = 0;
+            return ptr;
+        }
+    }
+    return 0;
 }
 
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
