@@ -1240,6 +1240,108 @@ const XSAPI_EXPORTS: &[&str] = &[
     "XblWrapper_XblInitialize",
 ];
 
+pub const XG_EXPORTS: &[&str] = &[
+    "XGGetFormatInfo",
+    "XGCreateTexture1DComputer",
+    "XGComputeTexture1DLayout",
+    "XGCreateTexture2DComputer",
+    "XGReleaseTextureComputer",
+    "XGSuggestSwizzleMode",
+    "XGComputeTexture2DLayout",
+    "XGCopyTexture2DLinearToTiled",
+    "XGCopyTexture2DTiledToLinear",
+    "XGCreateTexture3DComputer",
+    "XGComputeTexture3DLayout",
+    "XGCopyTexture3DLinearToTiled",
+    "XGCopyTexture3DTiledToLinear",
+    "XGComputeCmaskSize",
+    "XGComputeHtileSize",
+    "XGComputeFmaskSize",
+];
+
+pub const D3D12X_EXPORTS: &[&str] = &[
+    "D3D12XboxCreateDevice",
+    "D3D12XQueryInterface",
+    "D3D12XAddRef",
+    "D3D12XRelease",
+    "D3D12XGetCaps",
+    "D3D12XConfigureVirtualMemory",
+    "D3D12XCreatePlacedResource",
+    "D3D12XCreateCommandQueue",
+    "D3D12XCreateCommandList",
+    "D3D12XCreateFence",
+    "D3D12XCreateComputePipelineStateSpirv",
+    "D3D12XCreateGraphicsPipelineStateSpirv",
+    "D3D12XSetPipelineState",
+    "D3D12XSetComputeRoot32BitConstants",
+    "D3D12XSetGraphicsRoot32BitConstants",
+    "D3D12XSetComputeRootBufferView",
+    "D3D12XSetGraphicsRootBufferView",
+    "D3D12XDispatch",
+    "D3D12XDrawInstanced",
+    "D3D12XResetCommandList",
+    "D3D12XCloseCommandList",
+    "D3D12XClearRenderTarget",
+    "D3D12XUploadTiledTexture",
+    "D3D12XWriteBufferImmediate",
+    "D3D12XCopyBuffer",
+    "D3D12XFlushCpuCache",
+    "D3D12XInsertWaitUntilIdle",
+    "D3D12XKickOff",
+    "D3D12XSuspend",
+    "D3D12XResume",
+    "D3D12XExecuteCommandLists",
+    "D3D12XSignalFence",
+    "D3D12XGetFenceCompletedValue",
+    "D3D12XWaitForFence",
+    "D3D12XRegisterFrameEvents",
+    "D3D12XWaitFrameEvent",
+    "D3D12XPresentX",
+    "D3D12XGetRuntimeStats",
+];
+
+pub const DSTORAGE_EXPORTS: &[&str] = &[
+    "DStorageGetFactory",
+    "DStorageReleaseFactory",
+    "DStorageSetStagingBufferSize",
+    "DStorageOpenFile",
+    "DStorageCloseFile",
+    "DStorageCreateQueue",
+    "DStorageReleaseQueue",
+    "DStorageCreateStatusArray",
+    "DStorageReleaseStatusArray",
+    "DStorageIsComplete",
+    "DStorageGetHResult",
+    "DStorageEnqueueRequest",
+    "DStorageEnqueueStatus",
+    "DStorageEnqueueSignal",
+    "DStorageCancelRequestsWithTag",
+    "DStorageSubmit",
+    "DStorageRetrieveErrorRecord",
+];
+
+pub const XAUDIO2_EXPORTS: &[&str] = &[
+    "XAudio2Create",
+    "XAudio2Release",
+    "XAudio2CreateMasteringVoice",
+    "XAudio2CreateSubmixVoice",
+    "XAudio2CreateSourceVoice",
+    "XAudio2DestroyVoice",
+    "XAudio2SubmitSourceBuffer",
+    "XAudio2SubmitSourceBufferAsync",
+    "XAudio2FlushAsyncDecode",
+    "XAudio2SetOutputVoice",
+    "XAudio2SetEffectChain",
+    "XAudio2GetLastVolumeMeterRms",
+    "XAudio2StartVoice",
+    "XAudio2StopVoice",
+    "XAudio2SetVoiceVolume",
+    "XAudio2RenderFrames",
+    "X3DAudioInitialize",
+    "X3DAudioRelease",
+    "X3DAudioCalculate",
+];
+
 pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str>> {
     let entries: &[(&'static str, &[&'static str])] = &[
         (
@@ -1252,6 +1354,10 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "XMemVirtualQuery",
                 "XMemAlloc",
                 "XMemFree",
+                "XMemAllocDefault",
+                "XMemFreeDefault",
+                "XMemSetAllocationHooks",
+                "XMemGetAllocationSize",
                 "KraitSetThreadAffinityMask",
                 "KraitSetThreadIdealProcessor",
                 "KraitGetSystemInfo",
@@ -1268,6 +1374,18 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "KraitQueryPerformanceCounter",
                 "KraitQueryPerformanceFrequency",
                 "KraitSleep",
+                "KraitCreateEvent",
+                "KraitSetEvent",
+                "KraitResetEvent",
+                "KraitWaitForSingleObject",
+                "KraitCloseHandle",
+                "KraitTlsAlloc",
+                "KraitTlsFree",
+                "KraitTlsGetValue",
+                "KraitTlsSetValue",
+                "KraitGetTickCount64",
+                "KraitGetCurrentThreadId",
+                "KraitGetCurrentProcessId",
                 "KraitTestReport",
                 "#42",
             ],
@@ -1281,6 +1399,10 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "XMemVirtualQuery",
                 "XMemAlloc",
                 "XMemFree",
+                "XMemAllocDefault",
+                "XMemFreeDefault",
+                "XMemSetAllocationHooks",
+                "XMemGetAllocationSize",
                 "KraitVirtualAlloc",
                 "KraitVirtualFree",
             ],
@@ -2361,111 +2483,17 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "GameInputEnumerateEvdevDevices",
             ],
         ),
-        (
-            "xg_xs.dll",
-            &[
-                "XGGetFormatInfo",
-                "XGCreateTexture2DComputer",
-                "XGReleaseTextureComputer",
-                "XGSuggestSwizzleMode",
-                "XGComputeTexture2DLayout",
-                "XGCopyTexture2DLinearToTiled",
-                "XGCopyTexture2DTiledToLinear",
-                "XGCreateTexture3DComputer",
-                "XGComputeTexture3DLayout",
-                "XGCopyTexture3DLinearToTiled",
-                "XGCopyTexture3DTiledToLinear",
-            ],
-        ),
-        (
-            "d3d12_xs.dll",
-            &[
-                "D3D12XboxCreateDevice",
-                "D3D12XQueryInterface",
-                "D3D12XAddRef",
-                "D3D12XRelease",
-                "D3D12XGetCaps",
-                "D3D12XConfigureVirtualMemory",
-                "D3D12XCreatePlacedResource",
-                "D3D12XCreateCommandQueue",
-                "D3D12XCreateCommandList",
-                "D3D12XCreateFence",
-                "D3D12XCreateComputePipelineStateSpirv",
-                "D3D12XCreateGraphicsPipelineStateSpirv",
-                "D3D12XSetPipelineState",
-                "D3D12XSetComputeRoot32BitConstants",
-                "D3D12XSetGraphicsRoot32BitConstants",
-                "D3D12XSetComputeRootBufferView",
-                "D3D12XSetGraphicsRootBufferView",
-                "D3D12XDispatch",
-                "D3D12XDrawInstanced",
-                "D3D12XResetCommandList",
-                "D3D12XCloseCommandList",
-                "D3D12XClearRenderTarget",
-                "D3D12XUploadTiledTexture",
-                "D3D12XWriteBufferImmediate",
-                "D3D12XCopyBuffer",
-                "D3D12XFlushCpuCache",
-                "D3D12XInsertWaitUntilIdle",
-                "D3D12XKickOff",
-                "D3D12XSuspend",
-                "D3D12XResume",
-                "D3D12XExecuteCommandLists",
-                "D3D12XSignalFence",
-                "D3D12XGetFenceCompletedValue",
-                "D3D12XWaitForFence",
-                "D3D12XRegisterFrameEvents",
-                "D3D12XWaitFrameEvent",
-                "D3D12XPresentX",
-                "D3D12XGetRuntimeStats",
-            ],
-        ),
-        (
-            "dstorage_xs.dll",
-            &[
-                "DStorageGetFactory",
-                "DStorageReleaseFactory",
-                "DStorageSetStagingBufferSize",
-                "DStorageOpenFile",
-                "DStorageCloseFile",
-                "DStorageCreateQueue",
-                "DStorageReleaseQueue",
-                "DStorageCreateStatusArray",
-                "DStorageReleaseStatusArray",
-                "DStorageIsComplete",
-                "DStorageGetHResult",
-                "DStorageEnqueueRequest",
-                "DStorageEnqueueStatus",
-                "DStorageEnqueueSignal",
-                "DStorageCancelRequestsWithTag",
-                "DStorageSubmit",
-                "DStorageRetrieveErrorRecord",
-            ],
-        ),
-        (
-            "xaudio2_9.dll",
-            &[
-                "XAudio2Create",
-                "XAudio2Release",
-                "XAudio2CreateMasteringVoice",
-                "XAudio2CreateSubmixVoice",
-                "XAudio2CreateSourceVoice",
-                "XAudio2DestroyVoice",
-                "XAudio2SubmitSourceBuffer",
-                "XAudio2SubmitSourceBufferAsync",
-                "XAudio2FlushAsyncDecode",
-                "XAudio2SetOutputVoice",
-                "XAudio2SetEffectChain",
-                "XAudio2GetLastVolumeMeterRms",
-                "XAudio2StartVoice",
-                "XAudio2StopVoice",
-                "XAudio2SetVoiceVolume",
-                "XAudio2RenderFrames",
-                "X3DAudioInitialize",
-                "X3DAudioRelease",
-                "X3DAudioCalculate",
-            ],
-        ),
+        ("xg_xs.dll", XG_EXPORTS),
+        ("xg_x.dll", XG_EXPORTS),
+        ("d3d12_xs.dll", D3D12X_EXPORTS),
+        ("d3d12_x.dll", D3D12X_EXPORTS),
+        ("dstorage_xs.dll", DSTORAGE_EXPORTS),
+        ("dstorage_x.dll", DSTORAGE_EXPORTS),
+        ("dstorage.dll", DSTORAGE_EXPORTS),
+        ("dstoragecore.dll", DSTORAGE_EXPORTS),
+        ("xaudio2_9.dll", XAUDIO2_EXPORTS),
+        ("xaudio2_x.dll", XAUDIO2_EXPORTS),
+        ("xaudio2_9redist.dll", XAUDIO2_EXPORTS),
         ("microsoft.xbox.services.dll", XSAPI_EXPORTS),
         ("xsapi.dll", XSAPI_EXPORTS),
         ("microsoft.xbox.services.gdk.c.thunks.dll", XSAPI_EXPORTS),
@@ -2590,6 +2618,8 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
         | "gamechat2.dll"
         | "microsoft.xbox.gamechat.dll"
         | "winpixeventruntime.dll"
+        | "dstorage.dll"
+        | "dstoragecore.dll"
         | "directml.dll"
         | "windows.ai.machinelearning.dll"
         | "microsoft.ai.machinelearning.dll" => {
@@ -3215,5 +3245,22 @@ mod tests {
         assert!(map["partyxboxlivewin.dll"].len() >= 12);
         assert!(map["gamechat2.dll"].len() >= 20);
         assert!(map["libhttpclient.dll"].len() >= 112);
+        assert_eq!(map["kernelx.dll"].len(), 41);
+        assert_eq!(map["xmem.dll"].len(), 12);
+        assert_eq!(map["xg_xs.dll"].len(), 16);
+        assert_eq!(map["xg_x.dll"].len(), 16);
+        assert_eq!(map["d3d12_x.dll"].len(), 38);
+        assert_eq!(map["etwplus.dll"].len(), 14);
+        assert_eq!(map["pixevt.dll"].len(), 20);
+        assert_eq!(map["winpixeventruntime.dll"].len(), 20);
+        assert_eq!(map["dstorage.dll"].len(), 17);
+        assert_eq!(map["dstoragecore.dll"].len(), 17);
+        assert_eq!(map["xaudio2_x.dll"].len(), 19);
+        assert_eq!(map["xaudio2_9redist.dll"].len(), 19);
+        assert_eq!(classify_dll("dstorage.dll", &empty), DllCategory::XboxGdk);
+        assert_eq!(
+            classify_dll("dstoragecore.dll", &empty),
+            DllCategory::XboxGdk
+        );
     }
 }

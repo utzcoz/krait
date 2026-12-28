@@ -226,6 +226,124 @@ pub unsafe extern "win64" fn XGCopyTexture3DLinearToTiled(
     )
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KraitXgTexture1DDesc {
+    pub width: u32,
+    pub array_size: u32,
+    pub mip_levels: u32,
+    pub format: u32,
+    pub swizzle_mode: u32,
+    pub bind_flags: u32,
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGCreateTexture1DComputer(
+    desc: *const KraitXgTexture1DDesc,
+    device_type: u32,
+    out_computer: *mut KraitXgComputerHandle,
+) -> i32 {
+    if desc.is_null() || out_computer.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let d = *desc;
+    let d2 = KraitXgTexture2DDesc {
+        width: d.width,
+        height: 1,
+        array_size: d.array_size.max(1),
+        mip_levels: d.mip_levels,
+        format: d.format,
+        swizzle_mode: d.swizzle_mode,
+        bind_flags: d.bind_flags,
+        sample_count: 1,
+    };
+    XGCreateTexture2DComputer(&d2, device_type, out_computer)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGComputeTexture1DLayout(
+    computer: KraitXgComputerHandle,
+    out_layout: *mut KraitXgTextureLayout,
+) -> i32 {
+    XGComputeTexture2DLayout(computer, out_layout)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGComputeCmaskSize(
+    width: u32,
+    height: u32,
+    array_size: u32,
+    out_size_bytes: *mut u64,
+    out_alignment_bytes: *mut u64,
+) -> i32 {
+    if width == 0 || height == 0 || out_size_bytes.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let tiles_x = width.div_ceil(8) as u64;
+    let tiles_y = height.div_ceil(8) as u64;
+    let nibbles = tiles_x.saturating_mul(tiles_y);
+    let slice_bytes = nibbles.div_ceil(2);
+    let raw = slice_bytes.saturating_mul(u64::from(array_size.max(1)));
+    let aligned = (raw + 255) & !255;
+    *out_size_bytes = aligned.max(256);
+    if !out_alignment_bytes.is_null() {
+        *out_alignment_bytes = 256;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGComputeHtileSize(
+    width: u32,
+    height: u32,
+    array_size: u32,
+    out_size_bytes: *mut u64,
+    out_alignment_bytes: *mut u64,
+) -> i32 {
+    if width == 0 || height == 0 || out_size_bytes.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let tiles_x = width.div_ceil(8) as u64;
+    let tiles_y = height.div_ceil(8) as u64;
+    let slice_bytes = tiles_x.saturating_mul(tiles_y).saturating_mul(4);
+    let raw = slice_bytes.saturating_mul(u64::from(array_size.max(1)));
+    let aligned = (raw + 255) & !255;
+    *out_size_bytes = aligned.max(256);
+    if !out_alignment_bytes.is_null() {
+        *out_alignment_bytes = 256;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGComputeFmaskSize(
+    width: u32,
+    height: u32,
+    sample_count: u32,
+    array_size: u32,
+    out_size_bytes: *mut u64,
+    out_alignment_bytes: *mut u64,
+) -> i32 {
+    if width == 0 || height == 0 || !matches!(sample_count, 2 | 4 | 8) || out_size_bytes.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let bits_per_pixel = match sample_count {
+        2 => 8u64,
+        4 => 16u64,
+        8 => 32u64,
+        _ => return KRAIT_STATUS_INVALID_PARAMETER,
+    };
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    let slice_bytes = pixels.saturating_mul(bits_per_pixel).div_ceil(8);
+    let raw = slice_bytes.saturating_mul(u64::from(array_size.max(1)));
+    let aligned = (raw + 255) & !255;
+    *out_size_bytes = aligned.max(256);
+    if !out_alignment_bytes.is_null() {
+        *out_alignment_bytes = 256;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn XGCopyTexture3DTiledToLinear(
     computer: KraitXgComputerHandle,

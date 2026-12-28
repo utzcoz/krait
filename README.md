@@ -28,13 +28,13 @@ Krait operates strictly within clean-room boundaries: it contains **zero** Micro
 
 ### Loader, KernelX & Unified Memory
 - **`IMAGE_SUBSYSTEM_XBOX` (`14`) PE32+ Loading:** Native host loader (`runtime/pe_loader/`) and upstreamable Wine patchset (`wine-patches/`) supporting GameCore API-set redirections, import/ordinal resolution, and structured import-gap reporting (`unimplemented_imports.json`).
-- **Zen 2 Topology & UMA Registry:** `dlls/kernelx/` and `dlls/xmem/` expose selectable Series X / Series S hardware profiles, 7-core / 14-thread affinity mapping, high-resolution QPC timing, `XMemVirtualAlloc`/`Free`/`Protect`/`Query`, and page-level dirty-range tracking.
-- **Telemetry & Crash Diagnostics:** `dlls/etwplus/`, `dlls/pixevt/`, and the chained `SIGSEGV`/`SIGBUS` crash handler emit faulting RIP/VA, `UmaRegionRegistry` annotations, and active PIX event breadcrumbs (with optional `VK_EXT_debug_utils` labels via `KRAIT_PIX_LABELS=1`).
+- **Zen 2 Topology & UMA Registry:** `crates/krait-kernelx/` (`dlls/kernelx/`) and `crates/krait-xmem/` (`dlls/xmem/`) expose selectable Series X / Series S hardware profiles, 7-core / 14-thread affinity mapping, high-resolution QPC timing, events, TLS slots, `XMemVirtualAlloc`/`Free`/`Protect`/`Query`, allocation hooks (`XMemAllocDefault`/`XMemFreeDefault`/`XMemSetAllocationHooks`/`XMemGetAllocationSize`), and page-level dirty-range tracking.
+- **Telemetry & Crash Diagnostics:** `crates/krait-telemetry/` (`dlls/etwplus/`, `dlls/pixevt/`), freestanding PE32+ shims (`etwplus.dll` with 14 ETW exports, `pixevt.dll` and `WinPixEventRuntime.dll` with 20 PIX exports), and the chained `SIGSEGV`/`SIGBUS` crash handler emit faulting RIP/VA, `UmaRegionRegistry` annotations, and active PIX event breadcrumbs (with optional `VK_EXT_debug_utils` labels via `KRAIT_PIX_LABELS=1`).
 
 ### D3D12.X Graphics, UMA Manager & Texture Tiling
-- **Pure COM Proxies (`dlls/d3d12_xs/`):** Wraps `DeviceX`, `CommandQueueX`, `CommandListX`, `ResourceX`, and `FenceX` with unknown-GUID diagnostics, `CreatePlacedResourceX` aliasing, `WriteBufferImmediate`, dynamic-rendering `PresentX` with HDR10 metadata and VRR frame-event pacing, and runtime telemetry (`KraitRuntimeStats`).
+- **Pure COM Proxies (`crates/krait-d3d12/`, `dlls/d3d12_xs/`):** Wraps `DeviceX`, `CommandQueueX`, `CommandListX`, `ResourceX`, and `FenceX` with unknown-GUID diagnostics, `CreatePlacedResourceX` aliasing, `WriteBufferImmediate`, dynamic-rendering `PresentX` with HDR10 metadata and VRR frame-event pacing, and runtime telemetry (`KraitRuntimeStats`).
 - **Two-Tier UMA Memory Manager:** Uses zero-copy `VK_EXT_external_memory_host` mappings where available, with a lock-free `mprotect`/`SIGSEGV` dirty-page shadow fallback (and optional `UFFD_USER_MODE_ONLY` tracking) for discrete GPUs.
-- **GFX10.3 Texture Tiling (`dlls/xg_xs/`):** Clean-room `LINEAR`, `4KB`/`64KB` `S`/`D`/`R`, and `_T`/`_X` pipe-XOR swizzle layout computation for Series X and Series S across `R8`–`R32G32B32A32` and `BC1`–`BC7`, backed by CPU LUT conversion and a `spirv-val`-verified Vulkan 1.3 compute detiler.
+- **GFX10.3 Texture Tiling (`crates/krait-xg/`, `dlls/xg_xs/`):** Clean-room `LINEAR`, `4KB`/`64KB` `S`/`D`/`R`, and `_T`/`_X` pipe-XOR swizzle layout computation for 1D/2D/3D textures and CMASK/HTILE/FMASK metadata on Series X and Series S across 18 formats (`R8`–`R32G32B32A32`, `D32`/`D24S8`, `R10G10B10A2`, `R11G11B10`, and `BC1`–`BC7`), backed by CPU LUT conversion and a `spirv-val`-verified Vulkan 1.3 compute detiler.
 - **Upstream `vkd3d-proton` Hooks (`vkd3d-patches/`):** Isolated `LGPL-2.1-or-later` ABI header (`vkd3d_proton_xs.h`) and patches for direct SPIR-V PSO injection, UMA host-memory import, and `PresentX` swapchain configuration.
 
 ### RDNA2 (GFX10.3) Shader Recompiler & Cache
@@ -48,7 +48,7 @@ Krait operates strictly within clean-room boundaries: it contains **zero** Micro
 - **Console Audio (`dlls/xaudio2_x/`):** `XAudio2` mastering/submix/source voice mixing with FFmpeg `AV_CODEC_ID_XMA2` (`0x0166`), `libopus` Xbox Opus (`0x704F`), sample-accurate `PlayBegin`/`PlayLength`/`LoopBegin`/`LoopLength`/`LoopCount` windowing, and 5.1/7.1 spatial downmix to stereo.
 
 ### Xbox Services, Input & Linux Runner UX
-- **Shared GDK Stack:** Offline-first `dlls/xgameruntime/` (`XUser`, `XGameSave`, `XStore`, `XTaskQueue`, `XNetworking`), freestanding cross-compiled Wine/Proton PE32+ overrides in `dlls/pe_shims/` (`xgameruntime.dll`, `etwplus.dll`, `pixevt.dll`) with all 6 GDK bootstrap exports (`InitializeApiImpl*`, `UninitializeApiImpl`, `QueryApiImpl`, `XErrorReport`), all 22 documented `QueryApiImpl` COM classes (+ `IXGameSaveImpl4`), multi-threaded `XTaskQueue` workers/waiters with non-recursive `Immediate` trampoline dispatch, real event-backed `XAsync`, and filesystem-backed `XGameSave`, plus OpenSSL-backed `dlls/xcurl/` and `dlls/gameinput_x/` (gamepad state, rumble, impulse triggers, hot-plug callbacks, evdev enumeration).
+- **Shared GDK, Networking, Live & PlayFab Stack:** Pure-Rust compatibility crates under `crates/` provide `krait-xgameruntime` (367 exports covering `XTaskQueue`, `XAsync`, `XUser`, `XGameSave`, `XStore`, `XPackage`, `XNetworking`, `XGameUi`, capture/streaming, and speech), `krait-gameinput` (full GameInput COM ABI with 6 interfaces and 16 legacy C exports), `krait-xcurl` (72 exports), `krait-libhttpclient` (112 exports including HTTP calls, mocks, and RFC 6455 loopback WebSockets), `krait-xsapi` (397 exports matching `Microsoft.Xbox.Services.GDK.C.Thunks.dll`), `krait-xal` (42 exports), and `krait-playfab` (231 exports across PlayFab Core, Services, GameSave, Multiplayer, Party, PartyXboxLive, and GameChat2). Freestanding cross-compiled Wine/Proton PE32+ overrides in `dlls/pe_shims/` provide `xgameruntime.dll` (365 exports), `etwplus.dll` (14 exports), `pixevt.dll` (20 exports), and `WinPixEventRuntime.dll` (20 exports).
 - **Launcher & Prefix Isolation (`launcher/`):** Parses `MicrosoftGame.config` (case-insensitively on Linux), isolates writes via `fuse-overlayfs` or symlink overlays (`G:\`, `T:\`, `D:\`), transparently bridges Xodus-encrypted MSIXVC executables through RAM-only ephemeral overlays (`$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*`, cleaned up on exit), stages PE32+ shims into both the game directory and Proton/Wine `system32`, inspects `.xvd`/`.msixvc` headers, audits unpacked directories (`krait-run audit`), and generates drop-in **Steam** (`Proton-Krait`), **Heroic**, and **Lutris** runners with `--gamescope`, `--hdr`, and `--mangohud` presets.
 - **Static Inspection (`tools/krait-inspect/`):** Pure-Rust PE32/PE32+ analyzer, case-insensitive `MicrosoftGame.config` parser, recursive directory export auditor (`--audit`), JSON export diffing, and C++20 tracing stub generator.
 
@@ -95,7 +95,7 @@ bash scripts/check_format.sh
 cargo clippy --workspace --all-targets -- -D warnings
 bash scripts/check_hygiene.sh
 
-# 2. Build and test Rust workspace (krait-inspect, krait-run)
+# 2. Build and test Rust workspace (crates/*, krait-inspect, krait-run)
 cargo build --workspace
 cargo test --workspace
 
@@ -107,7 +107,12 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 
 # 4. Run headless software Vulkan verification via Mesa lavapipe
-VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ctest --test-dir build --output-on-failure
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  cargo test --workspace
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  ctest --test-dir build --output-on-failure
 ```
 
 Enable repository Git hooks once per clone so hygiene, formatting, Clippy, build/test, and commit-message checks run automatically on every commit (matching CI):
@@ -215,6 +220,7 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | :--- | :--- |
 | `assets/` | Project emblem (`krait-icon.png`, `krait-icon.svg`) |
 | `include/` | Shared versioned C/C++ ABI headers (`krait_unix_abi.h`, `krait_pe_abi.h`) |
+| `crates/` | Pure-Rust compatibility crates: `krait-abi`, `krait-xmem`, `krait-telemetry`, `krait-kernelx`, `krait-xgameruntime`, `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi`, `krait-xal`, `krait-playfab`, `krait-xg`, and `krait-d3d12` |
 | `tools/krait-inspect/` | Pure-Rust PE32/PE32+ analyzer, manifest parser, export diffing, and stub generator |
 | `launcher/` | `krait-run` CLI, overlay prefix manager, `MSIXVC` inspector, and Steam/Heroic/Lutris installers |
 | `runtime/pe_loader/` | Native PE32+ host loader (`krait-host`) and chained `SIGSEGV`/`SIGBUS` crash handler |

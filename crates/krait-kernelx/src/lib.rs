@@ -13,14 +13,21 @@ use krait_abi::{
 };
 use krait_xmem::{UmaRegion, UmaRegionRegistry, XMemVirtualQuery};
 use log::{KraitLogger, LogChannel, LogLevel};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
+use std::time::{Duration, Instant};
+
+pub const KRAIT_WAIT_OBJECT_0: u32 = 0x0000_0000;
+pub const KRAIT_WAIT_TIMEOUT: u32 = 0x0000_0102;
+pub const KRAIT_WAIT_FAILED: u32 = 0xFFFF_FFFF;
+pub const KRAIT_TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
 pub const KRAIT_RELATION_PROCESSOR_CORE: u32 = 0;
 pub const KRAIT_RELATION_CACHE: u32 = 2;
@@ -686,6 +693,212 @@ pub unsafe extern "win64" fn KraitResolveGamePath(
     );
     *out_host_path.add(resolved_str.len()) = 0;
     KRAIT_STATUS_SUCCESS
+}
+
+struct EventObj {
+    manual_reset: bool,
+    state: Mutex<bool>,
+    cv: Condvar,
+}
+
+static NEXT_EVENT_HANDLE: AtomicU64 = AtomicU64::new(0x1000);
+
+fn event_table() -> &'static Mutex<HashMap<u64, Arc<EventObj>>> {
+    static TABLE: OnceLock<Mutex<HashMap<u64, Arc<EventObj>>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct TlsAllocator {
+    next_slot: u32,
+    allocated: std::collections::HashSet<u32>,
+    free_list: Vec<u32>,
+}
+
+fn tls_allocator() -> &'static Mutex<TlsAllocator> {
+    static ALLOC: OnceLock<Mutex<TlsAllocator>> = OnceLock::new();
+    ALLOC.get_or_init(|| {
+        Mutex::new(TlsAllocator {
+            next_slot: 0,
+            allocated: std::collections::HashSet::new(),
+            free_list: Vec::new(),
+        })
+    })
+}
+
+thread_local! {
+    static TLS_SLOTS: RefCell<HashMap<u32, usize>> = RefCell::new(HashMap::new());
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitCreateEvent(
+    manual_reset: i32,
+    initial_state: i32,
+) -> *mut c_void {
+    let h = NEXT_EVENT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    event_table().lock().unwrap().insert(
+        h,
+        Arc::new(EventObj {
+            manual_reset: manual_reset != 0,
+            state: Mutex::new(initial_state != 0),
+            cv: Condvar::new(),
+        }),
+    );
+    h as usize as *mut c_void
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitSetEvent(handle: *mut c_void) -> i32 {
+    let h = handle as usize as u64;
+    let ev = event_table().lock().unwrap().get(&h).cloned();
+    let Some(ev) = ev else {
+        return 0;
+    };
+    *ev.state.lock().unwrap() = true;
+    if ev.manual_reset {
+        ev.cv.notify_all();
+    } else {
+        ev.cv.notify_one();
+    }
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitResetEvent(handle: *mut c_void) -> i32 {
+    let h = handle as usize as u64;
+    let ev = event_table().lock().unwrap().get(&h).cloned();
+    let Some(ev) = ev else {
+        return 0;
+    };
+    *ev.state.lock().unwrap() = false;
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitWaitForSingleObject(handle: *mut c_void, timeout_ms: u32) -> u32 {
+    let h = handle as usize as u64;
+    let ev = event_table().lock().unwrap().get(&h).cloned();
+    let Some(ev) = ev else {
+        return KRAIT_WAIT_FAILED;
+    };
+    let mut signaled = ev.state.lock().unwrap();
+    if *signaled {
+        if !ev.manual_reset {
+            *signaled = false;
+        }
+        return KRAIT_WAIT_OBJECT_0;
+    }
+    if timeout_ms == 0 {
+        return KRAIT_WAIT_TIMEOUT;
+    }
+    if timeout_ms == u32::MAX {
+        while !*signaled {
+            signaled = ev.cv.wait(signaled).unwrap();
+        }
+        if !ev.manual_reset {
+            *signaled = false;
+        }
+        return KRAIT_WAIT_OBJECT_0;
+    }
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    while !*signaled {
+        let now = Instant::now();
+        if now >= deadline {
+            return KRAIT_WAIT_TIMEOUT;
+        }
+        let (guard, result) = ev.cv.wait_timeout(signaled, deadline - now).unwrap();
+        signaled = guard;
+        if result.timed_out() && !*signaled {
+            return KRAIT_WAIT_TIMEOUT;
+        }
+    }
+    if !ev.manual_reset {
+        *signaled = false;
+    }
+    KRAIT_WAIT_OBJECT_0
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitCloseHandle(handle: *mut c_void) -> i32 {
+    let h = handle as usize as u64;
+    i32::from(event_table().lock().unwrap().remove(&h).is_some())
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitTlsAlloc() -> u32 {
+    let mut alloc = tls_allocator().lock().unwrap();
+    let slot = if let Some(reused) = alloc.free_list.pop() {
+        reused
+    } else if alloc.next_slot < 1088 {
+        let s = alloc.next_slot;
+        alloc.next_slot += 1;
+        s
+    } else {
+        return KRAIT_TLS_OUT_OF_INDEXES;
+    };
+    alloc.allocated.insert(slot);
+    TLS_SLOTS.with(|map| {
+        map.borrow_mut().insert(slot, 0);
+    });
+    slot
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitTlsFree(slot: u32) -> i32 {
+    let mut alloc = tls_allocator().lock().unwrap();
+    if alloc.allocated.remove(&slot) {
+        alloc.free_list.push(slot);
+        TLS_SLOTS.with(|map| {
+            map.borrow_mut().remove(&slot);
+        });
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitTlsGetValue(slot: u32) -> *mut c_void {
+    let is_alloc = tls_allocator().lock().unwrap().allocated.contains(&slot);
+    if !is_alloc {
+        return ptr::null_mut();
+    }
+    TLS_SLOTS.with(|map| map.borrow().get(&slot).copied().unwrap_or(0) as *mut c_void)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitTlsSetValue(slot: u32, val: *mut c_void) -> i32 {
+    let is_alloc = tls_allocator().lock().unwrap().allocated.contains(&slot);
+    if !is_alloc {
+        return 0;
+    }
+    TLS_SLOTS.with(|map| {
+        map.borrow_mut().insert(slot, val as usize);
+    });
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitGetTickCount64() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1000)
+        .saturating_add((ts.tv_nsec as u64) / 1_000_000)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitGetCurrentThreadId() -> u32 {
+    libc::syscall(libc::SYS_gettid) as u32
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn KraitGetCurrentProcessId() -> u32 {
+    libc::getpid() as u32
 }
 
 #[no_mangle]

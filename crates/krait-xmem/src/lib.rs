@@ -14,7 +14,14 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::Bound;
 use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{OnceLock, RwLock};
+
+pub type XMemAllocHookFn = unsafe extern "win64" fn(size: u64, attributes: u64) -> *mut c_void;
+pub type XMemFreeHookFn = unsafe extern "win64" fn(ptr_val: *mut c_void, attributes: u64);
+
+static XMEM_ALLOC_HOOK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static XMEM_FREE_HOOK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageRange {
@@ -490,7 +497,18 @@ pub unsafe extern "win64" fn XMemVirtualQuery(
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn XMemAlloc(size: u64, _attributes: u64) -> *mut c_void {
+pub unsafe extern "win64" fn XMemSetAllocationHooks(
+    alloc_fn: Option<XMemAllocHookFn>,
+    free_fn: Option<XMemFreeHookFn>,
+) {
+    let a = alloc_fn.map_or(ptr::null_mut(), |f| f as *mut c_void);
+    let f = free_fn.map_or(ptr::null_mut(), |f| f as *mut c_void);
+    XMEM_ALLOC_HOOK.store(a, Ordering::Release);
+    XMEM_FREE_HOOK.store(f, Ordering::Release);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XMemAllocDefault(size: u64, _attributes: u64) -> *mut c_void {
     XMemVirtualAlloc(
         ptr::null_mut(),
         size,
@@ -500,8 +518,41 @@ pub unsafe extern "win64" fn XMemAlloc(size: u64, _attributes: u64) -> *mut c_vo
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn XMemFree(ptr_val: *mut c_void, _attributes: u64) {
+pub unsafe extern "win64" fn XMemFreeDefault(ptr_val: *mut c_void, _attributes: u64) {
     let _ = XMemVirtualFree(ptr_val, 0, KRAIT_MEM_RELEASE);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XMemAlloc(size: u64, attributes: u64) -> *mut c_void {
+    let hook = XMEM_ALLOC_HOOK.load(Ordering::Acquire);
+    if !hook.is_null() {
+        let f: XMemAllocHookFn = std::mem::transmute(hook);
+        return f(size, attributes);
+    }
+    XMemAllocDefault(size, attributes)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XMemFree(ptr_val: *mut c_void, attributes: u64) {
+    let hook = XMEM_FREE_HOOK.load(Ordering::Acquire);
+    if !hook.is_null() {
+        let f: XMemFreeHookFn = std::mem::transmute(hook);
+        f(ptr_val, attributes);
+        return;
+    }
+    XMemFreeDefault(ptr_val, attributes);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XMemGetAllocationSize(ptr_val: *const c_void) -> u64 {
+    if ptr_val.is_null() {
+        return 0;
+    }
+    let va = ptr_val as u64;
+    match UmaRegionRegistry::instance().lookup(va) {
+        Some(snap) if snap.base_va == va => snap.size,
+        _ => 0,
+    }
 }
 
 #[no_mangle]
