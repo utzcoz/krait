@@ -141,6 +141,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "krait-playfab"
+version = "0.1.0"
+dependencies = [
+ "krait-abi",
+ "krait-xgameruntime",
+]
+
+[[package]]
 name = "krait-run"
 version = "0.1.0"
 dependencies = [
@@ -150,6 +158,14 @@ dependencies = [
 [[package]]
 name = "krait-telemetry"
 version = "0.1.0"
+
+[[package]]
+name = "krait-xal"
+version = "0.1.0"
+dependencies = [
+ "krait-abi",
+ "krait-xgameruntime",
+]
 
 [[package]]
 name = "krait-xcurl"
