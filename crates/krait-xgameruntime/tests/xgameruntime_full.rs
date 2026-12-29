@@ -2480,3 +2480,31 @@ fn test_invite_and_protocol_uri_dispatch_and_unregister() {
         });
     }
 }
+
+#[test]
+fn test_networking_connectivity_hint_offline_and_online() {
+    unsafe {
+        with_init("net_hint_offline", || {
+            let mut hint = KraitConnectivityHint::default();
+            assert_eq!(
+                XNetworkingGetConnectivityHint(&mut hint),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(hint.connectivity_level, KRAIT_CONNECTIVITY_NONE);
+            assert_eq!(hint.is_offline_mode, 1);
+        });
+
+        let _g = lock_global();
+        std::env::set_var("KRAIT_OFFLINE", "0");
+        assert_eq!(XGameRuntimeInitialize(), KRAIT_STATUS_SUCCESS);
+        let mut hint = KraitConnectivityHint::default();
+        assert_eq!(
+            XNetworkingGetConnectivityHint(&mut hint),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(hint.connectivity_level, KRAIT_CONNECTIVITY_INTERNET_ACCESS);
+        assert_eq!(hint.is_offline_mode, 0);
+        XGameRuntimeUninitialize();
+        std::env::set_var("KRAIT_OFFLINE", "1");
+    }
+}

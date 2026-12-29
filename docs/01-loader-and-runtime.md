@@ -109,7 +109,7 @@ PE DLLs invoke native Linux subsystems (Vulkan, `io_uring`, FFmpeg, `libopus`, D
 | `krait-kernelx` | Zen 2 7C/14T topology mapping, QPC timers, events, fibers, TLS, `WaitOnAddress`, affinity |
 | `krait-xmem` | `XMemVirtualAlloc`/`Free`/`Protect`/`Query`, allocation hooks, page-level dirty-range registry |
 | `krait-telemetry` | `etwplus` (14 ETW exports) and `pixevt` / `WinPixEventRuntime` (20 PIX exports) |
-| `krait-xgameruntime` | 367 exports: `XTaskQueue`, `XAsync`, `XUser`, `XGameSave` (incl. safe slash-delimited nested containers with recursive create/delete/enumerate), `XStore`, `XPackage`, `XNetworking`, `XGameUi`, capture/streaming, speech, plus **PLM state machine** (`Running`/`Constrained`/`Suspending`/`Suspended`/`Resuming`) with callback and deferral tracking |
+| `krait-xgameruntime` | 369 exports: `XTaskQueue`, `XAsync`, `XUser` (incl. 16 KiB async per-URL auth broker client), `XGameSave` (atomic staged updates via temp-file replace, chunked 16 MiB I/O, recursive quota accounting, and safe slash-delimited nested containers), `XStore`, `XPackage`, `XNetworking`, `XGameUi`, `XGameInvite`/`XGameProtocol` URI callbacks, capture/streaming, speech, plus **PLM state machine** (`Running`/`Constrained`/`Suspending`/`Suspended`/`Resuming`) with callback and deferral tracking |
 | `krait-gameinput` | GameInput v0–v3 COM ABI (`IGameInput`, `IGameInputDevice`, `IGameInputReading`, `IGameInputDispatcher`, `IGameInputMapper`) + 16 legacy C exports |
 | `krait-xcurl` | 72 `curl_*` exports |
 | `krait-libhttpclient` | 112 exports: HTTP calls, mock engine, and RFC 6455 loopback WebSockets |

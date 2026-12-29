@@ -2728,6 +2728,7 @@ version = "0.1.0"
 name = "krait-cloud"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rustls",
  "serde",
  "serde_json",

@@ -5,6 +5,7 @@ pub mod http;
 pub mod notify;
 pub mod spool;
 pub mod sync;
+pub mod xbl_sign;
 pub mod xbox_auth;
 
 pub use achievements::{
@@ -19,6 +20,10 @@ pub use sync::{
     compute_sync_status, scan_local_saves, sync_saves, BlobMeta, CloudSaveBackend, ConflictPolicy,
     LocalDirBackend, RemoteSpec, SaveManifest, SyncConflict, SyncDirection, SyncReport, SyncState,
     SyncStatus, WebDavBackend, XboxConnectedStorageBackend, XboxTitleStorageClient,
+};
+pub use xbl_sign::{
+    canonical_signing_buffer, current_filetime, unix_secs_to_filetime, XblRequestSigner,
+    XBL_SIGNATURE_POLICY_VERSION,
 };
 pub use xbox_auth::XboxAuthContext;
 

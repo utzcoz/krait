@@ -1331,7 +1331,7 @@ pub unsafe extern "win64" fn XNetworkingGetConnectivityHint(
     let offline = runtime_state().lock().unwrap().offline_mode;
     *out_hint = KraitConnectivityHint {
         connectivity_level: if offline {
-            KRAIT_CONNECTIVITY_LOCAL_ACCESS
+            KRAIT_CONNECTIVITY_NONE
         } else {
             KRAIT_CONNECTIVITY_INTERNET_ACCESS
         },

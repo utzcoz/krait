@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use crate::msixvc::{fetch_xodus_xsts_session_for_rp, XodusSession};
+use krait_cloud::XblRequestSigner;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const TTL_SKEW_SECS: u64 = 60;
+const DEFAULT_FALLBACK_TTL_SECS: u64 = 3600;
+const AUTH_REQ_HEADER: &str = "KRAIT_AUTH_REQ_V1";
+
+#[derive(Debug, Clone)]
+pub struct BrokerToken {
+    pub token: String,
+    pub not_after_epoch: u64,
+}
+
+impl BrokerToken {
+    pub fn is_valid_at(&self, now_epoch: u64) -> bool {
+        !self.token.is_empty() && now_epoch.saturating_add(TTL_SKEW_SECS) < self.not_after_epoch
+    }
+}
+
+pub fn relying_party_for_url(url: &str) -> String {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return "http://xboxlive.com".to_owned();
+    }
+    if host == "licensing.xboxlive.com" {
+        return "http://licensing.xboxlive.com".to_owned();
+    }
+    if host == "xboxlive.com" || host.ends_with(".xboxlive.com") {
+        return "http://xboxlive.com".to_owned();
+    }
+    if host == "playfabapi.com" || host.ends_with(".playfabapi.com") {
+        return "https://playfabapi.com/".to_owned();
+    }
+    format!("https://{host}/")
+}
+
+pub fn extract_path_and_query(url: &str) -> String {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    match after_scheme.find(['/', '?']) {
+        Some(idx) => {
+            let tail = &after_scheme[idx..];
+            if tail.starts_with('?') {
+                format!("/{tail}")
+            } else {
+                tail.to_owned()
+            }
+        }
+        None => "/".to_owned(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAuthRequest {
+    pub method: String,
+    pub url: String,
+    pub body: Vec<u8>,
+}
+
+pub fn parse_auth_request(raw: &[u8]) -> Option<ParsedAuthRequest> {
+    let sep = raw.windows(2).position(|w| w == b"\n\n")?;
+    let header_text = std::str::from_utf8(&raw[..sep]).ok()?;
+    let mut lines = header_text.lines();
+    if lines.next()?.trim() != AUTH_REQ_HEADER {
+        return None;
+    }
+    let mut method = String::new();
+    let mut url = String::new();
+    let mut body_len = 0usize;
+    for line in lines {
+        if let Some(v) = line.strip_prefix("method=") {
+            method = v.trim().to_owned();
+        } else if let Some(v) = line.strip_prefix("url=") {
+            url = v.trim().to_owned();
+        } else if let Some(v) = line.strip_prefix("body_len=") {
+            body_len = v.trim().parse().ok()?;
+        }
+    }
+    if method.is_empty() || url.is_empty() {
+        return None;
+    }
+    let body_start = sep + 2;
+    let body_end = body_start.saturating_add(body_len).min(raw.len());
+    Some(ParsedAuthRequest {
+        method,
+        url,
+        body: raw[body_start..body_end].to_vec(),
+    })
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub type TokenFetcher = Box<dyn Fn(&str) -> Result<BrokerToken, String> + Send + Sync>;
+
+struct BrokerInner {
+    cache: HashMap<String, BrokerToken>,
+    fallback_token: Option<String>,
+    fetcher: TokenFetcher,
+    signer: Option<XblRequestSigner>,
+}
+
+impl BrokerInner {
+    fn resolve_token(&mut self, relying_party: &str, now: u64) -> (i32, String) {
+        if let Some(entry) = self.cache.get(relying_party) {
+            if entry.is_valid_at(now) {
+                return (0, entry.token.clone());
+            }
+        }
+        match (self.fetcher)(relying_party) {
+            Ok(tok) if !tok.token.is_empty() => {
+                let value = tok.token.clone();
+                self.cache.insert(relying_party.to_owned(), tok);
+                (0, value)
+            }
+            _ => {
+                if let Some(ref fb) = self.fallback_token {
+                    if !fb.is_empty() {
+                        return (0, fb.clone());
+                    }
+                }
+                (0x8923_5107_u32 as i32, String::new())
+            }
+        }
+    }
+
+    fn handle_request(&mut self, req: &ParsedAuthRequest, now: u64) -> (i32, String, String) {
+        let rp = relying_party_for_url(&req.url);
+        let (status, token) = self.resolve_token(&rp, now);
+        if status < 0 {
+            return (status, String::new(), String::new());
+        }
+        let signature = if let Some(ref signer) = self.signer {
+            let path_q = extract_path_and_query(&req.url);
+            signer
+                .sign_request(&req.method, &path_q, &token, &req.body)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (0, token, signature)
+    }
+}
+
+fn write_response_atomic(
+    auth_dir: &Path,
+    id: &str,
+    status: i32,
+    token: &str,
+    signature: &str,
+) -> io::Result<()> {
+    let tmp = auth_dir.join(format!("resp_{id}.tmp"));
+    let dst = auth_dir.join(format!("resp_{id}.resp"));
+    let payload = format!(
+        "status={:08x}\ntoken={}\nsignature={}\n",
+        status as u32, token, signature
+    );
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(payload.as_bytes())?;
+    f.flush()?;
+    drop(f);
+    fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
+fn process_mailbox_once(auth_dir: &Path, inner: &Arc<Mutex<BrokerInner>>) {
+    let Ok(entries) = fs::read_dir(auth_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(rest) = fname.strip_prefix("req_") else {
+            continue;
+        };
+        let Some(id) = rest.strip_suffix(".req") else {
+            continue;
+        };
+        if id.is_empty() || id.contains('/') || id.contains('\\') {
+            continue;
+        }
+        let Ok(raw) = fs::read(&path) else {
+            continue;
+        };
+        let _ = fs::remove_file(&path);
+        let Some(req) = parse_auth_request(&raw) else {
+            let _ = write_response_atomic(auth_dir, id, 0x8007_0057_u32 as i32, "", "");
+            continue;
+        };
+        let (status, token, signature) = {
+            let mut guard = inner.lock().unwrap();
+            guard.handle_request(&req, now_epoch_secs())
+        };
+        let _ = write_response_atomic(auth_dir, id, status, &token, &signature);
+    }
+}
+
+pub struct AuthBrokerHandle {
+    auth_dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AuthBrokerHandle {
+    pub fn start(
+        temp_dir: &Path,
+        initial_session: Option<&XodusSession>,
+        enable_signing: bool,
+    ) -> io::Result<Self> {
+        let fallback_token = initial_session
+            .map(|s| s.token.clone())
+            .filter(|t| !t.is_empty());
+        let mut initial_cache = HashMap::new();
+        if let Some(sess) = initial_session {
+            if !sess.token.is_empty() {
+                let exp = sess
+                    .not_after_epoch
+                    .unwrap_or_else(|| now_epoch_secs() + DEFAULT_FALLBACK_TTL_SECS);
+                initial_cache.insert(
+                    "http://xboxlive.com".to_owned(),
+                    BrokerToken {
+                        token: sess.token.clone(),
+                        not_after_epoch: exp,
+                    },
+                );
+            }
+        }
+        let fetcher: TokenFetcher = Box::new(|rp: &str| {
+            let sess = fetch_xodus_xsts_session_for_rp(rp)?;
+            let exp = sess
+                .not_after_epoch
+                .unwrap_or_else(|| now_epoch_secs() + DEFAULT_FALLBACK_TTL_SECS);
+            Ok(BrokerToken {
+                token: sess.token,
+                not_after_epoch: exp,
+            })
+        });
+        let signer = if enable_signing {
+            XblRequestSigner::generate().ok()
+        } else {
+            None
+        };
+        Self::start_with_parts(temp_dir, initial_cache, fallback_token, fetcher, signer)
+    }
+
+    pub fn start_with_parts(
+        temp_dir: &Path,
+        initial_cache: HashMap<String, BrokerToken>,
+        fallback_token: Option<String>,
+        fetcher: TokenFetcher,
+        signer: Option<XblRequestSigner>,
+    ) -> io::Result<Self> {
+        let auth_dir = temp_dir.join("krait-auth");
+        fs::create_dir_all(&auth_dir)?;
+        let _ = fs::set_permissions(&auth_dir, fs::Permissions::from_mode(0o700));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let dir_bg = auth_dir.clone();
+        let inner = Arc::new(Mutex::new(BrokerInner {
+            cache: initial_cache,
+            fallback_token,
+            fetcher,
+            signer,
+        }));
+        let worker = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                process_mailbox_once(&dir_bg, &inner);
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Ok(Self {
+            auth_dir,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn auth_dir(&self) -> &Path {
+        &self.auth_dir
+    }
+
+    pub fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_dir_all(&self.auth_dir);
+    }
+}
+
+impl Drop for AuthBrokerHandle {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn maps_urls_to_relying_parties_and_paths() {
+        assert_eq!(
+            relying_party_for_url("wss://rta.xboxlive.com/connect"),
+            "http://xboxlive.com"
+        );
+        assert_eq!(
+            relying_party_for_url(
+                "https://achievements.xboxlive.com/users/xuid(1)/achievements?titleId=2"
+            ),
+            "http://xboxlive.com"
+        );
+        assert_eq!(
+            relying_party_for_url("https://licensing.xboxlive.com/v1/licenses"),
+            "http://licensing.xboxlive.com"
+        );
+        assert_eq!(
+            relying_party_for_url("https://title.playfabapi.com/Client/Login"),
+            "https://playfabapi.com/"
+        );
+        assert_eq!(
+            relying_party_for_url("https://api.example.org:8443/v2/auth?x=1"),
+            "https://api.example.org/"
+        );
+        assert_eq!(
+            extract_path_and_query("https://api.example.org/v2/auth?x=1"),
+            "/v2/auth?x=1"
+        );
+        assert_eq!(extract_path_and_query("https://api.example.org"), "/");
+    }
+
+    #[test]
+    fn mailbox_roundtrip_caches_tokens_signs_and_cleans_up() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("krait_auth_broker_test_{stamp}"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let fetcher: TokenFetcher = Box::new(move |rp: &str| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(BrokerToken {
+                token: format!("XBL3.0 x=u;tok_for_{rp}"),
+                not_after_epoch: now_epoch_secs() + 3600,
+            })
+        });
+        let signer = XblRequestSigner::generate().unwrap();
+        let pub_bytes = signer.public_key_bytes().to_vec();
+        let mut broker = AuthBrokerHandle::start_with_parts(
+            &temp_dir,
+            HashMap::new(),
+            None,
+            fetcher,
+            Some(signer),
+        )
+        .unwrap();
+        let auth_dir = broker.auth_dir().to_path_buf();
+
+        // Send two requests targeting the same relying party to verify caching.
+        let body = b"{\"ok\":true}";
+        for seq in [1u32, 2u32] {
+            let req = format!(
+                "{AUTH_REQ_HEADER}\nmethod=POST\nurl=https://userstats.xboxlive.com/batch?op=read\nbody_len={}\n\n",
+                body.len()
+            );
+            let mut full = req.into_bytes();
+            full.extend_from_slice(body);
+            fs::write(auth_dir.join(format!("req_{seq}.req")), full).unwrap();
+
+            let resp_path = auth_dir.join(format!("resp_{seq}.resp"));
+            let mut resp = String::new();
+            for _ in 0..200 {
+                if let Ok(text) = fs::read_to_string(&resp_path) {
+                    resp = text;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(resp.contains("status=00000000\n"), "resp={resp}");
+            let tok = resp
+                .lines()
+                .find_map(|l| l.strip_prefix("token="))
+                .unwrap_or("");
+            let sig = resp
+                .lines()
+                .find_map(|l| l.strip_prefix("signature="))
+                .unwrap_or("");
+            assert_eq!(tok, "XBL3.0 x=u;tok_for_http://xboxlive.com");
+            assert_eq!(sig.len(), 104);
+            XblRequestSigner::verify_signature(
+                &pub_bytes,
+                sig,
+                "POST",
+                "/batch?op=read",
+                tok,
+                body,
+            )
+            .unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        broker.stop_and_join();
+        assert!(!auth_dir.exists());
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}

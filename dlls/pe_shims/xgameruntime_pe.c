@@ -23,6 +23,7 @@ extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t si
 extern void OutputDebugStringA(const char* msg);
 extern uint64_t GetTickCount64(void);
 extern uint32_t GetCurrentThreadId(void);
+extern uint32_t GetCurrentProcessId(void);
 extern void Sleep(uint32_t ms);
 
 typedef struct KraitCriticalSection {
@@ -2318,77 +2319,8 @@ int32_t XUserGetLocale(size_t buf_size, char* buf) {
 /* XUserGetTokenAndSignatureData (x64): { size_t tokenSize; size_t signatureSize; const char* token; const char* sig;
  * } */
 static const size_t kTokenResultBytes = 64u;
-
-static size_t k_token_result_bytes(void) {
-    char tok[2048];
-    size_t tlen = k_resolve_online_token(tok, sizeof(tok));
-    if (tlen == 0u) {
-        return kTokenResultBytes;
-    }
-    return 40u + tlen + 1u;
-}
-
-int32_t XUserGetTokenAndSignatureAsync(void* user, uint32_t options, const char* method, const char* url,
-                                       size_t header_count, const void* headers, size_t body_size, const void* body,
-                                       KraitAsyncBlock* async) {
-    (void)user;
-    (void)options;
-    (void)method;
-    (void)url;
-    (void)header_count;
-    (void)headers;
-    (void)body_size;
-    (void)body;
-    if (!async) {
-        return kHrInvalidArg;
-    }
-    k_complete_async(async, kHrOk, k_token_result_bytes());
-    return kHrOk;
-}
-
-int32_t XUserGetTokenAndSignatureResultSize(KraitAsyncBlock* async, size_t* size) {
-    (void)async;
-    if (!size) {
-        return kHrInvalidArg;
-    }
-    *size = k_token_result_bytes();
-    return kHrOk;
-}
-
-int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, size_t buf_size, void* buf, void** result,
-                                        size_t* used) {
-    uint8_t* base = (uint8_t*)buf;
-    char tok[2048];
-    size_t tlen = k_resolve_online_token(tok, sizeof(tok));
-    size_t needed = tlen > 0u ? (40u + tlen + 1u) : kTokenResultBytes;
-    size_t tok_sz = tlen > 0u ? (tlen + 1u) : 1u;
-    size_t sig_sz = 1u;
-    const char* tok_ptr;
-    const char* sig_ptr;
-    (void)async;
-    if (!buf || buf_size < needed) {
-        return kHrInsufficientBuffer;
-    }
-    k_zero(buf, needed);
-    tok_ptr = (const char*)(base + 32u);
-    if (tlen > 0u) {
-        k_copy(base + 32u, tok, tlen + 1u);
-        sig_ptr = (const char*)(base + 32u + tlen + 1u);
-    } else {
-        sig_ptr = (const char*)(base + 36u);
-    }
-    k_copy(base + 0u, &tok_sz, sizeof(tok_sz));
-    k_copy(base + 8u, &sig_sz, sizeof(sig_sz));
-    k_copy(base + 16u, &tok_ptr, sizeof(tok_ptr));
-    k_copy(base + 24u, &sig_ptr, sizeof(sig_ptr));
-    if (result) {
-        *result = buf;
-    }
-    if (used) {
-        *used = needed;
-    }
-    return kHrOk;
-}
+#define kMaxTokenBytes 16384u
+#define kMaxSigBytes 1024u
 
 typedef struct KraitXUserTokenAndSigUtf16Data {
     size_t token_count;
@@ -2399,81 +2331,510 @@ typedef struct KraitXUserTokenAndSigUtf16Data {
 
 _Static_assert(sizeof(KraitXUserTokenAndSigUtf16Data) == 32, "KraitXUserTokenAndSigUtf16Data must be 32 bytes");
 
-static size_t k_token_utf16_result_bytes(void) {
-    char tok[2048];
-    size_t tlen = k_resolve_online_token(tok, sizeof(tok));
-    size_t bytes;
-    if (tlen == 0u) {
-        return kTokenResultBytes;
+typedef struct KraitTokenAsyncCtx {
+    KraitAsyncBlock* async;
+    uint32_t is_utf16;
+    int32_t status_hr;
+    size_t token_len;
+    size_t sig_len;
+    size_t body_size;
+    uint8_t* body_copy;
+    char auth_dir[260];
+    char method[32];
+    char url[1024];
+    char token[kMaxTokenBytes];
+    char sig[kMaxSigBytes];
+} KraitTokenAsyncCtx;
+
+static volatile uint32_t g_auth_seq = 1u;
+
+static void k_utf16_to_ascii_buf(const uint16_t* src, char* dst, size_t cap) {
+    size_t i = 0u;
+    if (cap == 0u) {
+        return;
     }
-    bytes = sizeof(KraitXUserTokenAndSigUtf16Data) + (tlen + 2u) * sizeof(uint16_t);
+    if (src) {
+        while (src[i] != 0u && i + 1u < cap) {
+            uint16_t ch = src[i];
+            dst[i] = (ch < 128u) ? (char)ch : '?';
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+static size_t k_token_struct_bytes(uint32_t is_utf16, size_t tlen, size_t slen) {
+    size_t bytes;
+    if (is_utf16) {
+        bytes = sizeof(KraitXUserTokenAndSigUtf16Data) + (tlen + 1u + slen + 1u) * sizeof(uint16_t);
+    } else {
+        bytes = 32u + (tlen + 1u) + (slen + 1u);
+    }
     return (bytes < kTokenResultBytes) ? kTokenResultBytes : bytes;
+}
+
+static int32_t k_hex_val(char c) {
+    if (c >= '0' && c <= '9') {
+        return (int32_t)(c - '0');
+    }
+    if (c >= 'a' && c <= 'f') {
+        return (int32_t)(c - 'a' + 10);
+    }
+    if (c >= 'A' && c <= 'F') {
+        return (int32_t)(c - 'A' + 10);
+    }
+    return -1;
+}
+
+static void k_append_dec_u64(char* dst, size_t cap, size_t* pos, uint64_t v) {
+    char rev[24];
+    size_t ri = 0u;
+    if (v == 0u) {
+        if (*pos + 1u < cap) {
+            dst[(*pos)++] = '0';
+            dst[*pos] = '\0';
+        }
+        return;
+    }
+    while (v > 0u && ri < sizeof(rev)) {
+        rev[ri++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (ri > 0u && *pos + 1u < cap) {
+        dst[(*pos)++] = rev[--ri];
+    }
+    dst[*pos] = '\0';
+}
+
+static void k_parse_auth_resp(const char* raw, size_t len, int32_t* out_hr, char* tok, size_t tok_cap, size_t* tok_len,
+                              char* sig, size_t sig_cap, size_t* sig_len) {
+    size_t pos = 0u;
+    *out_hr = kHrOk;
+    *tok_len = 0u;
+    *sig_len = 0u;
+    tok[0] = '\0';
+    sig[0] = '\0';
+    while (pos < len) {
+        size_t start = pos;
+        size_t end;
+        while (pos < len && raw[pos] != '\n' && raw[pos] != '\r') {
+            ++pos;
+        }
+        end = pos;
+        while (pos < len && (raw[pos] == '\n' || raw[pos] == '\r')) {
+            ++pos;
+        }
+        if (end - start >= 7u && k_prefix_ci(raw + start, "status=")) {
+            uint32_t val = 0u;
+            size_t k;
+            for (k = start + 7u; k < end; ++k) {
+                int32_t d = k_hex_val(raw[k]);
+                if (d < 0) {
+                    break;
+                }
+                val = (val << 4) | (uint32_t)d;
+            }
+            *out_hr = (int32_t)val;
+        } else if (end - start >= 6u && k_prefix_ci(raw + start, "token=")) {
+            size_t n = end - (start + 6u);
+            if (n >= tok_cap) {
+                n = tok_cap - 1u;
+            }
+            if (n > 0u) {
+                k_copy(tok, raw + start + 6u, n);
+            }
+            tok[n] = '\0';
+            *tok_len = n;
+        } else if (end - start >= 10u && k_prefix_ci(raw + start, "signature=")) {
+            size_t n = end - (start + 10u);
+            if (n >= sig_cap) {
+                n = sig_cap - 1u;
+            }
+            if (n > 0u) {
+                k_copy(sig, raw + start + 10u, n);
+            }
+            sig[n] = '\0';
+            *sig_len = n;
+        }
+    }
+}
+
+static void k_hex_u32(char* out, uint32_t v);
+static void k_append_str(char* dst, size_t cap, size_t* pos, const char* s);
+static int32_t k_gs_write_all(void* fh, const uint8_t* data, size_t size);
+static int32_t k_gs_read_all(void* fh, uint8_t* dst, size_t size);
+static int32_t k_is_offline_env(void);
+
+static int k_auth_broker_exchange(KraitTokenAsyncCtx* ctx) {
+    char id_buf[32];
+    char req_name[64];
+    char tmp_name[64];
+    char resp_name[64];
+    char req_path[340];
+    char tmp_path[340];
+    char resp_path[340];
+    char hdr[1280];
+    size_t pos = 0u;
+    uint32_t seq = __atomic_add_fetch(&g_auth_seq, 1u, __ATOMIC_RELAXED);
+    uint32_t pid = GetCurrentProcessId();
+    void* fh;
+    uint32_t attempt;
+
+    id_buf[0] = '\0';
+    k_append_dec_u64(id_buf, sizeof(id_buf), &pos, (uint64_t)pid);
+    k_append_str(id_buf, sizeof(id_buf), &pos, "_");
+    k_append_dec_u64(id_buf, sizeof(id_buf), &pos, (uint64_t)seq);
+
+    pos = 0u;
+    req_name[0] = '\0';
+    k_append_str(req_name, sizeof(req_name), &pos, "req_");
+    k_append_str(req_name, sizeof(req_name), &pos, id_buf);
+    k_append_str(req_name, sizeof(req_name), &pos, ".req");
+    pos = 0u;
+    tmp_name[0] = '\0';
+    k_append_str(tmp_name, sizeof(tmp_name), &pos, "req_");
+    k_append_str(tmp_name, sizeof(tmp_name), &pos, id_buf);
+    k_append_str(tmp_name, sizeof(tmp_name), &pos, ".tmp");
+    pos = 0u;
+    resp_name[0] = '\0';
+    k_append_str(resp_name, sizeof(resp_name), &pos, "resp_");
+    k_append_str(resp_name, sizeof(resp_name), &pos, id_buf);
+    k_append_str(resp_name, sizeof(resp_name), &pos, ".resp");
+
+    k_path_join(tmp_path, sizeof(tmp_path), ctx->auth_dir, tmp_name);
+    k_path_join(req_path, sizeof(req_path), ctx->auth_dir, req_name);
+    k_path_join(resp_path, sizeof(resp_path), ctx->auth_dir, resp_name);
+
+    pos = 0u;
+    hdr[0] = '\0';
+    k_append_str(hdr, sizeof(hdr), &pos, "KRAIT_AUTH_REQ_V1\nmethod=");
+    k_append_str(hdr, sizeof(hdr), &pos, ctx->method[0] ? ctx->method : "GET");
+    k_append_str(hdr, sizeof(hdr), &pos, "\nurl=");
+    k_append_str(hdr, sizeof(hdr), &pos, ctx->url);
+    k_append_str(hdr, sizeof(hdr), &pos, "\nbody_len=");
+    k_append_dec_u64(hdr, sizeof(hdr), &pos, (uint64_t)ctx->body_size);
+    k_append_str(hdr, sizeof(hdr), &pos, "\n\n");
+
+    fh = CreateFileA(tmp_path, kGenericWrite, 0u, 0, kCreateAlways, kFileAttrNormal, 0);
+    if (fh == kInvalidHandle) {
+        return 0;
+    }
+    (void)k_gs_write_all(fh, (const uint8_t*)hdr, pos);
+    if (ctx->body_copy && ctx->body_size > 0u) {
+        (void)k_gs_write_all(fh, ctx->body_copy, ctx->body_size);
+    }
+    CloseHandle(fh);
+    if (!MoveFileExA(tmp_path, req_path, kMoveFileReplaceExisting)) {
+        DeleteFileA(tmp_path);
+        return 0;
+    }
+
+    for (attempt = 0u; attempt < 2500u; ++attempt) {
+        fh = CreateFileA(resp_path, kGenericRead, kFileShareRead, 0, kOpenExisting, kFileAttrNormal, 0);
+        if (fh != kInvalidHandle) {
+            int64_t fsz = 0;
+            size_t cap = kMaxTokenBytes + kMaxSigBytes + 256u;
+            char* buf = (char*)k_alloc(cap);
+            if (buf && GetFileSizeEx(fh, &fsz) && fsz > 0) {
+                size_t to_read = ((size_t)fsz >= cap) ? (cap - 1u) : (size_t)fsz;
+                if (k_gs_read_all(fh, (uint8_t*)buf, to_read) == kHrOk) {
+                    buf[to_read] = '\0';
+                    CloseHandle(fh);
+                    DeleteFileA(resp_path);
+                    k_parse_auth_resp(buf, to_read, &ctx->status_hr, ctx->token, sizeof(ctx->token), &ctx->token_len,
+                                      ctx->sig, sizeof(ctx->sig), &ctx->sig_len);
+                    k_free(buf);
+                    return 1;
+                }
+            }
+            CloseHandle(fh);
+            if (buf) {
+                k_free(buf);
+            }
+            DeleteFileA(resp_path);
+            return 0;
+        }
+        Sleep(2u);
+    }
+    DeleteFileA(req_path);
+    return 0;
+}
+
+static uint32_t k_token_worker_proc(void* param) {
+    KraitAsyncState* st = (KraitAsyncState*)param;
+    KraitTokenAsyncCtx* ctx;
+    size_t result_bytes;
+    if (!st || !st->context) {
+        k_async_release(st);
+        return 0u;
+    }
+    ctx = (KraitTokenAsyncCtx*)st->context;
+    if (!k_auth_broker_exchange(ctx)) {
+        ctx->token_len = k_resolve_online_token(ctx->token, sizeof(ctx->token));
+        ctx->sig[0] = '\0';
+        ctx->sig_len = 0u;
+        ctx->status_hr = kHrOk;
+    }
+    if (ctx->body_copy) {
+        k_free(ctx->body_copy);
+        ctx->body_copy = 0;
+        ctx->body_size = 0u;
+    }
+    result_bytes = (ctx->status_hr < 0) ? 0u : k_token_struct_bytes(ctx->is_utf16, ctx->token_len, ctx->sig_len);
+    k_complete_async(ctx->async, ctx->status_hr, result_bytes);
+    k_async_release(st);
+    return 0u;
+}
+
+static int32_t k_start_token_async(uint32_t is_utf16, const char* method, const char* url, size_t body_size,
+                                   const void* body, KraitAsyncBlock* async) {
+    char auth_dir[260];
+    uint32_t ad_len;
+    int32_t hr;
+    KraitAsyncState* st;
+    KraitTokenAsyncCtx* ctx;
+    if (!async) {
+        return kHrInvalidArg;
+    }
+    hr = k_async_begin_internal(async, 0, (const void*)(uintptr_t)k_start_token_async, "XUserGetTokenAndSignature", 0,
+                                sizeof(KraitTokenAsyncCtx));
+    if (hr < 0) {
+        return hr;
+    }
+    st = k_async_acquire_state(async);
+    if (!st || !st->context) {
+        k_async_release(st);
+        return kHrOutOfMemory;
+    }
+    ctx = (KraitTokenAsyncCtx*)st->context;
+    k_zero(ctx, sizeof(*ctx));
+    ctx->async = async;
+    ctx->is_utf16 = is_utf16;
+    k_strcpy(ctx->method, sizeof(ctx->method), method ? method : "GET");
+    k_strcpy(ctx->url, sizeof(ctx->url), url ? url : "");
+
+    ad_len = 0u;
+    if (!k_is_offline_env()) {
+        ad_len = GetEnvironmentVariableA("KRAIT_AUTH_DIR", auth_dir, (uint32_t)sizeof(auth_dir));
+    }
+    if (ad_len > 0u && ad_len < (uint32_t)sizeof(auth_dir)) {
+        void* th;
+        k_strcpy(ctx->auth_dir, sizeof(ctx->auth_dir), auth_dir);
+        if (body && body_size > 0u && body_size <= 1048576u) {
+            ctx->body_copy = (uint8_t*)k_alloc(body_size);
+            if (ctx->body_copy) {
+                k_copy(ctx->body_copy, body, body_size);
+                ctx->body_size = body_size;
+            }
+        }
+        k_async_ref(st);
+        th = CreateThread(0, 0u, k_token_worker_proc, st, 0u, 0);
+        if (th) {
+            CloseHandle(th);
+            k_async_release(st);
+            return kHrOk;
+        }
+        k_async_release(st);
+    }
+
+    if (k_is_offline_env()) {
+        static const int32_t kHrGameUserOffline = (int32_t)0x89235107u;
+        ctx->token[0] = '\0';
+        ctx->token_len = 0u;
+        ctx->sig[0] = '\0';
+        ctx->sig_len = 0u;
+        ctx->status_hr = kHrGameUserOffline;
+        k_async_release(st);
+        k_complete_async(async, kHrGameUserOffline, 0u);
+        return kHrOk;
+    }
+
+    ctx->token_len = k_resolve_online_token(ctx->token, sizeof(ctx->token));
+    ctx->sig[0] = '\0';
+    ctx->sig_len = 0u;
+    ctx->status_hr = kHrOk;
+    if (ctx->body_copy) {
+        k_free(ctx->body_copy);
+        ctx->body_copy = 0;
+        ctx->body_size = 0u;
+    }
+    {
+        size_t bytes = k_token_struct_bytes(is_utf16, ctx->token_len, ctx->sig_len);
+        k_async_release(st);
+        k_complete_async(async, kHrOk, bytes);
+    }
+    return kHrOk;
+}
+
+static int32_t k_token_res_size(KraitAsyncBlock* async, size_t* size, uint32_t is_utf16) {
+    KraitAsyncState* st;
+    if (!size) {
+        return kHrInvalidArg;
+    }
+    st = k_async_acquire_state(async);
+    if (st && st->context) {
+        KraitTokenAsyncCtx* ctx = (KraitTokenAsyncCtx*)st->context;
+        *size = (ctx->status_hr < 0) ? 0u : k_token_struct_bytes(is_utf16, ctx->token_len, ctx->sig_len);
+        k_async_release(st);
+        return (ctx->status_hr < 0) ? ctx->status_hr : kHrOk;
+    }
+    k_async_release(st);
+    {
+        char tok[kMaxTokenBytes];
+        size_t tlen = k_resolve_online_token(tok, sizeof(tok));
+        *size = k_token_struct_bytes(is_utf16, tlen, 0u);
+    }
+    return kHrOk;
+}
+
+int32_t XUserGetTokenAndSignatureAsync(void* user, uint32_t options, const char* method, const char* url,
+                                       size_t header_count, const void* headers, size_t body_size, const void* body,
+                                       KraitAsyncBlock* async) {
+    (void)user;
+    (void)options;
+    (void)header_count;
+    (void)headers;
+    return k_start_token_async(0u, method, url, body_size, body, async);
+}
+
+int32_t XUserGetTokenAndSignatureResultSize(KraitAsyncBlock* async, size_t* size) {
+    return k_token_res_size(async, size, 0u);
+}
+
+int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, size_t buf_size, void* buf, void** result,
+                                        size_t* used) {
+    uint8_t* base = (uint8_t*)buf;
+    KraitAsyncState* st = k_async_acquire_state(async);
+    const char* tok_src = "";
+    const char* sig_src = "";
+    size_t tlen = 0u;
+    size_t slen = 0u;
+    char fallback[kMaxTokenBytes];
+    if (st && st->context) {
+        KraitTokenAsyncCtx* ctx = (KraitTokenAsyncCtx*)st->context;
+        if (ctx->status_hr < 0) {
+            int32_t hr = ctx->status_hr;
+            k_async_release(st);
+            return hr;
+        }
+        tok_src = ctx->token;
+        tlen = ctx->token_len;
+        sig_src = ctx->sig;
+        slen = ctx->sig_len;
+    } else {
+        tlen = k_resolve_online_token(fallback, sizeof(fallback));
+        tok_src = fallback;
+    }
+    {
+        size_t needed = k_token_struct_bytes(0u, tlen, slen);
+        size_t tok_sz = tlen + 1u;
+        size_t sig_sz = slen + 1u;
+        const char* tok_ptr;
+        const char* sig_ptr;
+        if (!buf || buf_size < needed) {
+            k_async_release(st);
+            return kHrInsufficientBuffer;
+        }
+        k_zero(buf, needed);
+        tok_ptr = (const char*)(base + 32u);
+        if (tlen > 0u) {
+            k_copy(base + 32u, tok_src, tlen + 1u);
+        }
+        sig_ptr = (const char*)(base + 32u + tlen + 1u);
+        if (slen > 0u) {
+            k_copy(base + 32u + tlen + 1u, sig_src, slen + 1u);
+        }
+        k_copy(base + 0u, &tok_sz, sizeof(tok_sz));
+        k_copy(base + 8u, &sig_sz, sizeof(sig_sz));
+        k_copy(base + 16u, &tok_ptr, sizeof(tok_ptr));
+        k_copy(base + 24u, &sig_ptr, sizeof(sig_ptr));
+        if (result) {
+            *result = buf;
+        }
+        if (used) {
+            *used = needed;
+        }
+    }
+    k_async_release(st);
+    return kHrOk;
 }
 
 int32_t XUserGetTokenAndSignatureUtf16Async(void* user, uint32_t options, const uint16_t* method, const uint16_t* url,
                                             size_t header_count, const void* headers, size_t body_size,
                                             const void* body, KraitAsyncBlock* async) {
+    char m_buf[32];
+    char u_buf[1024];
     (void)user;
     (void)options;
-    (void)method;
-    (void)url;
     (void)header_count;
     (void)headers;
-    (void)body_size;
-    (void)body;
-    if (!async) {
-        return kHrInvalidArg;
-    }
-    k_complete_async(async, kHrOk, k_token_utf16_result_bytes());
-    return kHrOk;
+    k_utf16_to_ascii_buf(method, m_buf, sizeof(m_buf));
+    k_utf16_to_ascii_buf(url, u_buf, sizeof(u_buf));
+    return k_start_token_async(1u, m_buf, u_buf, body_size, body, async);
 }
 
 int32_t XUserGetTokenAndSignatureUtf16ResultSize(KraitAsyncBlock* async, size_t* size) {
-    (void)async;
-    if (!size) {
-        return kHrInvalidArg;
-    }
-    *size = k_token_utf16_result_bytes();
-    return kHrOk;
+    return k_token_res_size(async, size, 1u);
 }
 
 int32_t XUserGetTokenAndSignatureUtf16Result(KraitAsyncBlock* async, size_t buf_size, void* buf, void** result,
                                              size_t* used) {
     uint8_t* base = (uint8_t*)buf;
-    char tok[2048];
-    size_t tlen = k_resolve_online_token(tok, sizeof(tok));
-    size_t needed =
-        tlen > 0u ? (sizeof(KraitXUserTokenAndSigUtf16Data) + (tlen + 2u) * sizeof(uint16_t)) : kTokenResultBytes;
-    KraitXUserTokenAndSigUtf16Data data;
-    uint16_t* tok_dst;
-    uint16_t* sig_dst;
-    size_t i;
-    (void)async;
-    if (needed < kTokenResultBytes) {
-        needed = kTokenResultBytes;
+    KraitAsyncState* st = k_async_acquire_state(async);
+    const char* tok_src = "";
+    const char* sig_src = "";
+    size_t tlen = 0u;
+    size_t slen = 0u;
+    char fallback[kMaxTokenBytes];
+    if (st && st->context) {
+        KraitTokenAsyncCtx* ctx = (KraitTokenAsyncCtx*)st->context;
+        if (ctx->status_hr < 0) {
+            int32_t hr = ctx->status_hr;
+            k_async_release(st);
+            return hr;
+        }
+        tok_src = ctx->token;
+        tlen = ctx->token_len;
+        sig_src = ctx->sig;
+        slen = ctx->sig_len;
+    } else {
+        tlen = k_resolve_online_token(fallback, sizeof(fallback));
+        tok_src = fallback;
     }
-    if (!buf || buf_size < needed) {
-        return kHrInsufficientBuffer;
+    {
+        size_t needed = k_token_struct_bytes(1u, tlen, slen);
+        KraitXUserTokenAndSigUtf16Data data;
+        uint16_t* tok_dst;
+        uint16_t* sig_dst;
+        size_t i;
+        if (!buf || buf_size < needed) {
+            k_async_release(st);
+            return kHrInsufficientBuffer;
+        }
+        k_zero(buf, needed);
+        tok_dst = (uint16_t*)(base + sizeof(KraitXUserTokenAndSigUtf16Data));
+        for (i = 0u; i < tlen; ++i) {
+            tok_dst[i] = (uint16_t)(uint8_t)tok_src[i];
+        }
+        tok_dst[tlen] = 0u;
+        sig_dst = tok_dst + tlen + 1u;
+        for (i = 0u; i < slen; ++i) {
+            sig_dst[i] = (uint16_t)(uint8_t)sig_src[i];
+        }
+        sig_dst[slen] = 0u;
+        data.token_count = tlen + 1u;
+        data.signature_count = slen + 1u;
+        data.token = tok_dst;
+        data.signature = sig_dst;
+        k_copy(base, &data, sizeof(data));
+        if (result) {
+            *result = buf;
+        }
+        if (used) {
+            *used = needed;
+        }
     }
-    k_zero(buf, needed);
-    tok_dst = (uint16_t*)(base + sizeof(KraitXUserTokenAndSigUtf16Data));
-    for (i = 0u; i < tlen; ++i) {
-        tok_dst[i] = (uint16_t)(uint8_t)tok[i];
-    }
-    tok_dst[tlen] = 0u;
-    sig_dst = tok_dst + tlen + 1u;
-    sig_dst[0] = 0u;
-    data.token_count = tlen + 1u;
-    data.signature_count = 1u;
-    data.token = tok_dst;
-    data.signature = sig_dst;
-    k_copy(base, &data, sizeof(data));
-    if (result) {
-        *result = buf;
-    }
-    if (used) {
-        *used = needed;
-    }
+    k_async_release(st);
     return kHrOk;
 }
 
@@ -2824,9 +3185,6 @@ int32_t XGameSaveEnumerateBlobInfoByName(void* container, const char* blob_name_
 int32_t XGameSaveEnumerateBlobInfo(void* container, void* ctx, KraitSaveBlobInfoCb cb) {
     return XGameSaveEnumerateBlobInfoByName(container, 0, ctx, cb);
 }
-
-static void k_hex_u32(char* out, uint32_t v);
-static void k_append_str(char* dst, size_t cap, size_t* pos, const char* s);
 
 static void k_gs_free_ops(KraitSaveUpdate* u) {
     KraitSaveOp* cur = u->ops_head;
@@ -3359,7 +3717,7 @@ int32_t XNetworkingGetConnectivityHint(void* hint_out) {
         return kHrInvalidArg;
     }
     k_zero(p, 16u);
-    u32[0] = k_is_offline_env() ? 2u : 3u; /* LocalAccess / InternetAccess */
+    u32[0] = k_is_offline_env() ? 1u : 3u; /* None / InternetAccess */
     u32[1] = 1u;                           /* Unrestricted */
     u32[2] = 6u;                           /* Ethernet */
     p[12] = 1u;                            /* networkInitialized */

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+pub mod auth_broker;
 pub mod cloud_sync;
 pub mod config;
 pub mod msixvc;

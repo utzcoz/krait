@@ -256,10 +256,7 @@ pub fn parse_xodus_xsts_json(raw: &str) -> Result<XodusSession, String> {
     })
 }
 
-pub fn refresh_xodus_xsts_session(
-    data_dir: &Path,
-    relying_party: &str,
-) -> Result<XodusSession, String> {
+pub fn fetch_xodus_xsts_session_for_rp(relying_party: &str) -> Result<XodusSession, String> {
     let bin = find_xodus_binary().ok_or(
         "xodus-cli binary not found; set KRAIT_XODUS_BIN, place xodus-cli in ~/.local/bin, or build third_party/xodus",
     )?;
@@ -273,7 +270,14 @@ pub fn refresh_xodus_xsts_session(
         return Err(format!("xodus-cli xsts failed: {}", stderr.trim()));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut session = parse_xodus_xsts_json(&stdout)?;
+    parse_xodus_xsts_json(&stdout)
+}
+
+pub fn refresh_xodus_xsts_session(
+    data_dir: &Path,
+    relying_party: &str,
+) -> Result<XodusSession, String> {
+    let mut session = fetch_xodus_xsts_session_for_rp(relying_party)?;
     if let Some(prev) = load_xodus_session(data_dir) {
         if session.store_id.is_empty() {
             session.store_id = prev.store_id;

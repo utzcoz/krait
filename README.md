@@ -269,6 +269,8 @@ cargo build -p krait-gui --features x11
 | `KRAIT_INVITE_URI` | *(optional)* | Invite URI delivered to registered `XGameInvite` event and pending-event callbacks |
 | `KRAIT_LAUNCH_URI` | *(optional)* | Protocol activation URI delivered to registered `XGameProtocol` activation callbacks |
 | `KRAIT_XODUS_TOKEN` | *(optional)* | Online session token supplied by `xodus` when running with `--online` |
+| `KRAIT_AUTH_DIR` | *(optional)* | Ephemeral `0700` IPC directory created by the host per-URL XSTS auth broker when running with `--online` |
+| `KRAIT_AUTH_SIGN` | `0` (default) / `1` | Enable Xbox Live Policy v1 ECDSA P-256 HTTP request signing in the auth broker for proof-key-bound sessions |
 | `KRAIT_XODUS_BIN` | *(optional)* | Explicit path to `xodus-cli` (otherwise searches `PATH`, `~/.local/bin/xodus-cli`, and `third_party/xodus/target/`) |
 | `KRAIT_ALLOW_XODUS_LOG` | `0` (default) / `1` | Preserve `XODUS_LOG` when invoking `xodus-cli` (stripped by default to avoid leaking tokens in trace logs) |
 | `KRAIT_PROTON_DIR` | *(optional)* | Explicit Proton directory containing `proton` (otherwise searches Steam `Proton - Experimental`, `Proton*`, and `GE-Proton*`) |

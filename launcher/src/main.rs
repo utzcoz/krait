@@ -6,6 +6,7 @@ use krait_cloud::achievements::{
 use krait_cloud::notify::NotificationConfig;
 use krait_cloud::sync::{sync_saves, ConflictPolicy, RemoteSpec, SyncDirection};
 use krait_inspect::manifest::{find_game_config, parse_microsoft_game_config};
+use krait_run::auth_broker::AuthBrokerHandle;
 use krait_run::cloud_sync::{
     auth_from_session, build_backend, handle_achievements_command, handle_checkpoint_command,
     handle_sync_command, SessionMonitor, TitleSyncContext,
@@ -862,6 +863,19 @@ fn run() -> Result<i32, String> {
         None
     };
     let xodus_token = xodus_session.as_ref().map(|s| s.token.clone());
+    let enable_auth_sign = env::var("KRAIT_AUTH_SIGN").ok().as_deref() == Some("1");
+    let mut auth_broker = if !offline {
+        match AuthBrokerHandle::start(&layout.temp_dir, xodus_session.as_ref(), enable_auth_sign) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("warning: failed to start auth broker: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let auth_dir_env = auth_broker.as_ref().map(|b| b.auth_dir().to_path_buf());
     let sync_ctx = TitleSyncContext::from_target(
         &source_dir.to_string_lossy(),
         &data_dir,
@@ -1068,6 +1082,9 @@ fn run() -> Result<i32, String> {
             if let Some(ref tok) = xodus_token {
                 cmd.env("KRAIT_XODUS_TOKEN", tok);
             }
+            if let Some(ref ad) = auth_dir_env {
+                cmd.env("KRAIT_AUTH_DIR", ad);
+            }
             if let Some(ref gpf) = gamepad_state_env {
                 cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
             }
@@ -1143,6 +1160,9 @@ fn run() -> Result<i32, String> {
             }
             if let Some(ref tok) = xodus_token {
                 cmd.env("KRAIT_XODUS_TOKEN", tok);
+            }
+            if let Some(ref ad) = auth_dir_env {
+                cmd.env("KRAIT_AUTH_DIR", ad);
             }
             if let Some(ref gpf) = gamepad_state_env {
                 cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
@@ -1319,6 +1339,9 @@ fn run() -> Result<i32, String> {
             if let Some(ref tok) = xodus_token {
                 cmd.env("KRAIT_XODUS_TOKEN", tok);
             }
+            if let Some(ref ad) = auth_dir_env {
+                cmd.env("KRAIT_AUTH_DIR", ad);
+            }
             if let Some(ref gpf) = gamepad_state_env {
                 cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
             }
@@ -1335,6 +1358,9 @@ fn run() -> Result<i32, String> {
         }
     };
 
+    if let Some(ref mut broker) = auth_broker {
+        broker.stop_and_join();
+    }
     let _mon_stats = monitor.stop_and_join();
 
     if let Some(ref remote_spec) = resolved_cloud_remote {
