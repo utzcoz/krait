@@ -15,7 +15,8 @@ jobs:
       - name: Install formatting and shader tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-format glslang-tools spirv-tools
+          sudo apt-get install -y clang-format glslang-tools spirv-tools \
+            libwayland-dev libxkbcommon-dev libfontconfig-dev libfreetype-dev libxcb1-dev pkg-config
           rustup show
           rustc --version
           cargo clippy --version
@@ -46,6 +47,7 @@ jobs:
             cmake ninja-build python3 \
             clang llvm lld pkg-config \
             libvulkan-dev spirv-tools glslang-tools libssl-dev \
+            libwayland-dev libxkbcommon-dev libfontconfig-dev libfreetype-dev libxcb1-dev \
             zlib1g-dev libavcodec-dev libavutil-dev libopus-dev \
             mesa-vulkan-drivers
 

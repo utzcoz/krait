@@ -1,0 +1,650 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use crate::models::{
+    AccountState, AchievementView, CheckpointInfo, GameEntry, GlobalSettings, PerGameConfig,
+};
+use krait_run::msixvc::{
+    find_xodus_binary, load_xodus_session, parse_xodus_xsts_json, save_xodus_session, XodusSession,
+};
+use krait_run::proton::find_proton_dir;
+use std::env;
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn find_krait_run_bin() -> Option<PathBuf> {
+    if let Some(v) = env::var_os("KRAIT_RUN_BIN") {
+        let p = PathBuf::from(v);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sib = dir.join("krait-run");
+            if sib.is_file() {
+                return Some(sib);
+            }
+        }
+    }
+    let dev = PathBuf::from("target/debug/krait-run");
+    if dev.is_file() {
+        return Some(dev);
+    }
+    let rel = PathBuf::from("target/release/krait-run");
+    if rel.is_file() {
+        return Some(rel);
+    }
+    None
+}
+
+pub fn find_download_script() -> Option<PathBuf> {
+    let local = PathBuf::from("scripts/download_game.sh");
+    if local.is_file() {
+        return Some(local);
+    }
+    if let Ok(exe) = env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            let cand = anc.join("scripts/download_game.sh");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn xodus_supports_xsts(bin: &Path) -> bool {
+    Command::new(bin)
+        .args(["xsts", "--help"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn probe_account(data_dir: &Path) -> AccountState {
+    let xodus = find_xodus_binary();
+    let xodus_available = xodus.is_some();
+    let xodus_has_xsts = xodus.as_deref().is_some_and(xodus_supports_xsts);
+    if let Some(sess) = load_xodus_session(data_dir) {
+        let expired = sess.is_expired(unix_now());
+        AccountState {
+            signed_in: !expired,
+            gamertag: sess.gamertag,
+            xuid: sess.xuid,
+            token_expires_epoch: sess.not_after_epoch,
+            xodus_available,
+            xodus_has_xsts,
+            last_error: expired
+                .then(|| "Saved XSTS token expired; refresh to reconnect".to_owned()),
+            syncing: false,
+        }
+    } else {
+        AccountState {
+            signed_in: false,
+            gamertag: "KraitPlayer".to_owned(),
+            xuid: 0,
+            token_expires_epoch: None,
+            xodus_available,
+            xodus_has_xsts,
+            last_error: None,
+            syncing: false,
+        }
+    }
+}
+
+pub fn fetch_xsts_for_party(relying_party: &str) -> Result<XodusSession, String> {
+    let xodus =
+        find_xodus_binary().ok_or("xodus-cli not found (run scripts/build_xodus.sh --cli-only)")?;
+    if !xodus_supports_xsts(&xodus) {
+        return Err("installed xodus-cli lacks 'xsts' subcommand; rebuild with scripts/build_xodus.sh --cli-only".to_owned());
+    }
+    let out = Command::new(&xodus)
+        .args(["xsts", "--relying-party", relying_party, "--json"])
+        .output()
+        .map_err(|e| format!("failed to run xodus-cli xsts: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            "xodus-cli xsts failed (sign in first)".to_owned()
+        } else {
+            err
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_xodus_xsts_json(&text)
+}
+
+pub fn run_xodus_login(data_dir: &Path) -> Result<XodusSession, String> {
+    let xodus =
+        find_xodus_binary().ok_or("xodus-cli not found (run scripts/build_xodus.sh --cli-only)")?;
+    let status = Command::new(&xodus)
+        .arg("login")
+        .status()
+        .map_err(|e| format!("failed to launch xodus-cli login: {e}"))?;
+    if !status.success() {
+        return Err("Xbox sign-in was cancelled or failed".to_owned());
+    }
+    let sess = fetch_xsts_for_party("http://xboxlive.com")?;
+    let _ = save_xodus_session(data_dir, &sess);
+    Ok(sess)
+}
+
+pub fn refresh_account_session(data_dir: &Path) -> Result<XodusSession, String> {
+    let sess = fetch_xsts_for_party("http://xboxlive.com")?;
+    save_xodus_session(data_dir, &sess)
+        .map_err(|e| format!("failed to save refreshed session: {e}"))?;
+    Ok(sess)
+}
+
+pub fn run_xodus_logout(data_dir: &Path) -> Result<(), String> {
+    if let Some(xodus) = find_xodus_binary() {
+        let _ = Command::new(&xodus).arg("logout").status();
+    }
+    let sess_file = data_dir
+        .join("profiles")
+        .join("default")
+        .join("xodus_session.json");
+    let _ = fs::remove_file(sess_file);
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadProgress {
+    pub percent: Option<f32>,
+    pub speed_text: Option<String>,
+    pub eta_text: Option<String>,
+    pub extracting: bool,
+}
+
+pub fn parse_axel_progress(line: &str) -> DownloadProgress {
+    let mut p = DownloadProgress {
+        percent: None,
+        speed_text: None,
+        eta_text: None,
+        extracting: line.contains("Extracting package") || line.contains("extracting"),
+    };
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((pct_raw, _)) = rest.split_once('%') {
+            if let Ok(v) = pct_raw.trim().parse::<f32>() {
+                p.percent = Some(v.clamp(0.0, 100.0));
+            }
+        }
+    }
+    let mut brackets = Vec::new();
+    let mut rest = trimmed;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find(']') {
+            brackets.push(after[..close].trim());
+            rest = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+    for b in brackets {
+        if b.ends_with("/s") {
+            p.speed_text = Some(b.to_owned());
+        } else if b.contains(':') && b.len() <= 8 {
+            p.eta_text = Some(b.to_owned());
+        }
+    }
+    p
+}
+
+pub fn spawn_download(
+    product_id: &str,
+    market: &str,
+    games_dir: &Path,
+    threads: u32,
+) -> Result<Child, String> {
+    let script = find_download_script().ok_or("scripts/download_game.sh not found")?;
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script)
+        .arg(product_id)
+        .arg(market)
+        .arg("--threads")
+        .arg(threads.clamp(1, 32).to_string())
+        .arg("--out")
+        .arg(games_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    cmd.spawn()
+        .map_err(|e| format!("failed to start download for {product_id}: {e}"))
+}
+
+pub fn kill_process_group(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        let _ = libc::kill(-(pid as i32), libc::SIGTERM);
+        let _ = libc::kill(pid as i32, libc::SIGTERM);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    unsafe {
+        let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+        let _ = libc::kill(pid as i32, libc::SIGKILL);
+    }
+}
+
+pub fn build_launch_args(
+    entry: &GameEntry,
+    per_cfg: &PerGameConfig,
+    global_cfg: &GlobalSettings,
+) -> Result<Vec<String>, String> {
+    let install_dir = entry
+        .install_dir
+        .as_ref()
+        .ok_or("game is not installed locally")?;
+    let mut args = vec![
+        install_dir.to_string_lossy().into_owned(),
+        format!("--runtime={}", per_cfg.runtime),
+        format!("--profile={}", per_cfg.profile),
+        format!("--overlay={}", per_cfg.overlay),
+        "--data-dir".to_owned(),
+        global_cfg.data_dir.to_string_lossy().into_owned(),
+    ];
+    if per_cfg.offline {
+        args.push("--offline".to_owned());
+    } else {
+        args.push("--online".to_owned());
+    }
+    if per_cfg.cloud_sync {
+        args.push("--cloud-sync".to_owned());
+        if !per_cfg.cloud_remote.trim().is_empty() {
+            args.push("--cloud-remote".to_owned());
+            args.push(per_cfg.cloud_remote.trim().to_owned());
+        }
+        args.push(format!("--sync-conflict={}", per_cfg.sync_conflict));
+    }
+    if per_cfg.override_bundled {
+        args.push("--override-bundled".to_owned());
+    }
+    if per_cfg.no_media_codec {
+        args.push("--no-media-codec".to_owned());
+    }
+    if per_cfg.no_notifications {
+        args.push("--no-notifications".to_owned());
+    }
+    let pdir = if !per_cfg.proton_dir.trim().is_empty() {
+        per_cfg.proton_dir.trim()
+    } else {
+        global_cfg.proton_dir.trim()
+    };
+    if !pdir.is_empty() {
+        args.push("--proton-dir".to_owned());
+        args.push(pdir.to_owned());
+    }
+    for tok in per_cfg.extra_args.split_whitespace() {
+        args.push(tok.to_owned());
+    }
+    Ok(args)
+}
+
+pub fn spawn_game(
+    entry: &GameEntry,
+    per_cfg: &PerGameConfig,
+    global_cfg: &GlobalSettings,
+) -> Result<Child, String> {
+    let bin = find_krait_run_bin().ok_or("krait-run binary not found")?;
+    let args = build_launch_args(entry, per_cfg, global_cfg)?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    for pair in per_cfg.env_vars.split_whitespace() {
+        if let Some((k, v)) = pair.split_once('=') {
+            if !k.is_empty() {
+                cmd.env(k, v);
+            }
+        }
+    }
+    cmd.spawn()
+        .map_err(|e| format!("failed to spawn krait-run: {e}"))
+}
+
+pub fn stop_game(pid: u32, title_id: &str, data_dir: &Path, runtime: &str, proton_dir: &str) {
+    kill_process_group(pid);
+    let prefix_dir = data_dir.join("prefixes").join(title_id);
+    if runtime == "proton" && prefix_dir.is_dir() {
+        let explicit = (!proton_dir.trim().is_empty()).then(|| Path::new(proton_dir.trim()));
+        if let Some(pdir) = find_proton_dir(explicit) {
+            let ws = pdir.join("files/bin/wineserver");
+            if ws.is_file() {
+                let _ = Command::new(&ws)
+                    .arg("-k")
+                    .env("WINEPREFIX", prefix_dir.join("pfx"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    } else if runtime == "wine" && prefix_dir.is_dir() {
+        let _ = Command::new("wineserver")
+            .arg("-k")
+            .env("WINEPREFIX", &prefix_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    cleanup_stale_mem_overlays();
+}
+
+pub fn cleanup_stale_mem_overlays() {
+    let mut bases = Vec::new();
+    if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR") {
+        bases.push(PathBuf::from(xdg));
+    }
+    bases.push(PathBuf::from("/dev/shm"));
+    for base in bases {
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("krait-mem-") {
+                continue;
+            }
+            let parts: Vec<&str> = name.split('-').collect();
+            if parts.len() >= 4 {
+                if let Ok(pid) = parts[parts.len() - 2].parse::<i32>() {
+                    if unsafe { libc::kill(pid, 0) != 0 } {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_krait_subcommand(args: &[String]) -> Result<String, String> {
+    let bin = find_krait_run_bin().ok_or("krait-run binary not found")?;
+    let out = Command::new(&bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run krait-run: {e}"))?;
+    let mut text = String::new();
+    text.push_str(&String::from_utf8_lossy(&out.stdout));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(format!("command exited with {}: {text}", out.status))
+    }
+}
+
+pub fn verify_game_files(install_dir: &Path) -> Result<String, String> {
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut has_manifest = false;
+    let mut exe_count = 0usize;
+
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        files: &mut usize,
+        bytes: &mut u64,
+        manifest: &mut bool,
+        exes: &mut usize,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&p, depth - 1, files, bytes, manifest, exes);
+            } else if meta.is_file() {
+                *files += 1;
+                *bytes = bytes.saturating_add(meta.len());
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name == "microsoftgame.config" {
+                    *manifest = true;
+                }
+                if name.ends_with(".exe") {
+                    *exes += 1;
+                }
+            }
+        }
+    }
+
+    walk(
+        install_dir,
+        5,
+        &mut file_count,
+        &mut total_bytes,
+        &mut has_manifest,
+        &mut exe_count,
+    );
+    Ok(format!(
+        "Verified {}\nFiles: {file_count}\nExecutables: {exe_count}\nSize: {}\nMicrosoftGame.config: {}",
+        install_dir.display(),
+        crate::models::format_bytes(total_bytes),
+        if has_manifest { "OK" } else { "MISSING" }
+    ))
+}
+
+pub fn clear_game_prefix(title_id: &str, data_dir: &Path) -> Result<String, String> {
+    let pdir = data_dir.join("prefixes").join(title_id);
+    if !pdir.exists() {
+        return Ok(format!("No prefix directory for {title_id}."));
+    }
+    fs::remove_dir_all(&pdir)
+        .map_err(|e| format!("failed to clear prefix {}: {e}", pdir.display()))?;
+    Ok(format!("Cleared prefix for {title_id}."))
+}
+
+pub fn uninstall_game(
+    install_dir: &Path,
+    title_id: &str,
+    data_dir: &Path,
+    keep_saves: bool,
+) -> Result<String, String> {
+    if !install_dir.exists() {
+        return Err(format!(
+            "install directory not found: {}",
+            install_dir.display()
+        ));
+    }
+    fs::remove_dir_all(install_dir)
+        .map_err(|e| format!("failed to remove {}: {e}", install_dir.display()))?;
+    let pdir = data_dir.join("prefixes").join(title_id);
+    if pdir.exists() {
+        let _ = fs::remove_dir_all(&pdir);
+    }
+    if !keep_saves {
+        let sdir = data_dir.join("saves").join(title_id);
+        if sdir.exists() {
+            let _ = fs::remove_dir_all(&sdir);
+        }
+    }
+    Ok(if keep_saves {
+        format!("Uninstalled {title_id} (saves preserved).")
+    } else {
+        format!("Uninstalled {title_id} and removed local saves.")
+    })
+}
+
+pub fn list_checkpoints(title_id: &str, data_dir: &Path) -> Vec<CheckpointInfo> {
+    let dir = data_dir.join("checkpoints").join(title_id);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() || path.is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            out.push(CheckpointInfo { name, size_bytes });
+        }
+    }
+    out.sort_by(|a, b| b.name.cmp(&a.name));
+    out
+}
+
+pub fn load_local_achievements(title_id: &str, data_dir: &Path) -> Vec<AchievementView> {
+    let path = data_dir
+        .join("achievements")
+        .join(title_id)
+        .join("achievements.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val
+        .get("records")
+        .or_else(|| val.get("achievements"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|a| AchievementView {
+            id: a
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            name: a
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Achievement")
+                .to_owned(),
+            description: a
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            unlocked: a
+                .get("unlocked")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_else(|| {
+                    a.get("state").and_then(serde_json::Value::as_str) == Some("Unlocked")
+                }),
+            gamerscore: a
+                .get("gamerscore")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32,
+            progress_pct: a
+                .get("progress_percent")
+                .or_else(|| a.get("progress"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                .min(100) as u32,
+        })
+        .collect()
+}
+
+pub fn open_path_in_file_manager(path: &Path) -> Result<(), String> {
+    Command::new("xdg-open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parses_axel_progress_lines() {
+        let p = parse_axel_progress(
+            "[ 84%] [......345V67I.9A..BC.G.EF.0H..J.K.LR.NO.PQ1.S8T.U.] [   4.6MB/s] [19:05]",
+        );
+        assert_eq!(p.percent, Some(84.0));
+        assert_eq!(p.speed_text.as_deref(), Some("4.6MB/s"));
+        assert_eq!(p.eta_text.as_deref(), Some("19:05"));
+        assert!(!p.extracting);
+
+        let ex = parse_axel_progress("Extracting package 1/1 -> /path/to/game");
+        assert!(ex.extracting);
+    }
+
+    #[test]
+    fn builds_launch_args_and_verifies_uninstall() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_gui_lc_{nanos}"));
+        let install = root.join("SampleTitle");
+        let data = root.join("data");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(data.join("prefixes/12345678")).unwrap();
+        fs::create_dir_all(data.join("saves/12345678")).unwrap();
+        fs::write(install.join("MicrosoftGame.config"), b"<Game/>").unwrap();
+        fs::write(install.join("SampleGame.exe"), b"MZ").unwrap();
+
+        let entry = GameEntry {
+            id: "12345678".to_owned(),
+            title: "SampleTitle".to_owned(),
+            title_id: "12345678".to_owned(),
+            install_dir: Some(install.clone()),
+            ..Default::default()
+        };
+        let cfg = PerGameConfig {
+            offline: false,
+            cloud_sync: true,
+            cloud_remote: "xbox".to_owned(),
+            extra_args: "--proton-log".to_owned(),
+            ..Default::default()
+        };
+        let globals = GlobalSettings {
+            data_dir: data.clone(),
+            ..Default::default()
+        };
+        let args = build_launch_args(&entry, &cfg, &globals).unwrap();
+        assert!(args.contains(&"--online".to_owned()));
+        assert!(args.contains(&"--cloud-sync".to_owned()));
+        assert!(args.contains(&"--proton-log".to_owned()));
+
+        let v = verify_game_files(&install).unwrap();
+        assert!(v.contains("Files: 2"));
+        assert!(v.contains("MicrosoftGame.config: OK"));
+
+        uninstall_game(&install, "12345678", &data, true).unwrap();
+        assert!(!install.exists());
+        assert!(!data.join("prefixes/12345678").exists());
+        assert!(data.join("saves/12345678").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

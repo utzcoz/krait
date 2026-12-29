@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GameSource {
+    #[default]
+    Local,
+    XboxAccount,
+    StoreCatalog,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GameStatus {
+    #[default]
+    NotInstalled,
+    Queued,
+    Downloading,
+    Extracting,
+    Installed,
+    Running,
+}
+
+impl GameStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "Not Installed",
+            Self::Queued => "Queued",
+            Self::Downloading => "Downloading",
+            Self::Extracting => "Extracting",
+            Self::Installed => "Installed",
+            Self::Running => "Running",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GameEntry {
+    pub id: String,
+    pub title: String,
+    pub title_id: String,
+    pub product_id: Option<String>,
+    pub publisher: Option<String>,
+    pub description: Option<String>,
+    pub install_dir: Option<PathBuf>,
+    pub exe_name: Option<String>,
+    pub cover_path: Option<PathBuf>,
+    pub cover_url: Option<String>,
+    pub source: GameSource,
+    pub status: GameStatus,
+    pub disk_size_bytes: u64,
+    pub playtime_secs: u64,
+    pub last_played_epoch: Option<u64>,
+    pub favorite: bool,
+    pub achievements_unlocked: u32,
+    pub achievements_total: u32,
+    pub gamerscore: u32,
+    pub is_encrypted_msixvc: bool,
+    pub devices: Vec<String>,
+}
+
+impl GameEntry {
+    pub fn is_installed(&self) -> bool {
+        matches!(self.status, GameStatus::Installed | GameStatus::Running)
+            && self.install_dir.is_some()
+    }
+
+    pub fn format_size(&self) -> String {
+        format_bytes(self.disk_size_bytes)
+    }
+
+    pub fn format_playtime(&self) -> String {
+        format_duration_secs(self.playtime_secs)
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if bytes == 0 {
+        "—".to_owned()
+    } else if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_duration_secs(secs: u64) -> String {
+    if secs == 0 {
+        return "Never played".to_owned();
+    }
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerGameConfig {
+    pub runtime: String,
+    pub profile: String,
+    pub overlay: String,
+    pub offline: bool,
+    pub cloud_sync: bool,
+    pub cloud_remote: String,
+    pub sync_conflict: String,
+    pub override_bundled: bool,
+    pub no_media_codec: bool,
+    pub no_notifications: bool,
+    pub proton_dir: String,
+    pub extra_args: String,
+    pub env_vars: String,
+}
+
+impl Default for PerGameConfig {
+    fn default() -> Self {
+        Self {
+            runtime: "proton".to_owned(),
+            profile: "series-x".to_owned(),
+            overlay: "auto".to_owned(),
+            offline: true,
+            cloud_sync: false,
+            cloud_remote: String::new(),
+            sync_conflict: "newer".to_owned(),
+            override_bundled: false,
+            no_media_codec: false,
+            no_notifications: false,
+            proton_dir: String::new(),
+            extra_args: String::new(),
+            env_vars: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalSettings {
+    pub games_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub default_runtime: String,
+    pub default_profile: String,
+    pub proton_dir: String,
+    pub download_threads: u32,
+    pub default_market: String,
+    pub extra_scan_dirs: Vec<PathBuf>,
+}
+
+impl Default for GlobalSettings {
+    fn default() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let xdg_data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"));
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 32) as u32)
+            .unwrap_or(4);
+        Self {
+            games_dir: xdg_data.join("krait-games"),
+            data_dir: xdg_data.join("krait"),
+            default_runtime: "proton".to_owned(),
+            default_profile: "series-x".to_owned(),
+            proton_dir: String::new(),
+            download_threads: threads,
+            default_market: "US".to_owned(),
+            extra_scan_dirs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AccountState {
+    pub signed_in: bool,
+    pub gamertag: String,
+    pub xuid: u64,
+    pub token_expires_epoch: Option<u64>,
+    pub xodus_available: bool,
+    pub xodus_has_xsts: bool,
+    pub last_error: Option<String>,
+    pub syncing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadState {
+    Queued,
+    Resolving,
+    Downloading,
+    Extracting,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl DownloadState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Resolving => "Resolving URL",
+            Self::Downloading => "Downloading",
+            Self::Extracting => "Extracting",
+            Self::Paused => "Paused",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Resolving | Self::Downloading | Self::Extracting
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadJob {
+    pub id: String,
+    pub product_id: String,
+    pub title: String,
+    pub market: String,
+    pub dest_dir: PathBuf,
+    pub threads: u32,
+    pub state: DownloadState,
+    pub percent: f32,
+    pub speed_text: String,
+    pub eta_text: String,
+    pub pid: Option<u32>,
+    pub logs: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavTab {
+    Library,
+    Store,
+    Downloads,
+    Accounts,
+    Settings,
+    Logs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailTab {
+    Overview,
+    Settings,
+    Saves,
+    Achievements,
+    Audit,
+    Logs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterMode {
+    All,
+    Installed,
+    Owned,
+    Favorites,
+    Running,
+}
+
+impl FilterMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Installed => "Installed",
+            Self::Owned => "Owned",
+            Self::Favorites => "Favorites",
+            Self::Running => "Running",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortMode {
+    TitleAsc,
+    RecentlyPlayed,
+    DiskSize,
+}
+
+impl SortMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TitleAsc => "Title A–Z",
+            Self::RecentlyPlayed => "Recent",
+            Self::DiskSize => "Size",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::TitleAsc => Self::RecentlyPlayed,
+            Self::RecentlyPlayed => Self::DiskSize,
+            Self::DiskSize => Self::TitleAsc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Grid,
+    List,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PlaytimeRecord {
+    pub total_secs: u64,
+    pub last_played_epoch: u64,
+}
+
+pub type PlaytimeMap = HashMap<String, PlaytimeRecord>;
+
+#[derive(Debug, Clone)]
+pub struct CheckpointInfo {
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AchievementView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub unlocked: bool,
+    pub gamerscore: u32,
+    pub progress_pct: u32,
+}

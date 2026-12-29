@@ -1,0 +1,3096 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use crate::library::{
+    discover_partial_archives, filter_and_sort, merge_libraries, scan_local_games,
+};
+use crate::lifecycle::{
+    clear_game_prefix, list_checkpoints, load_local_achievements, open_path_in_file_manager,
+    parse_axel_progress, probe_account, refresh_account_session, run_krait_subcommand,
+    run_xodus_login, run_xodus_logout, spawn_download, spawn_game, stop_game, uninstall_game,
+    unix_now, verify_game_files,
+};
+use crate::models::{
+    format_bytes, AccountState, AchievementView, CheckpointInfo, DetailTab, DownloadJob,
+    DownloadState, FilterMode, GameEntry, GameSource, GameStatus, GlobalSettings, NavTab,
+    PerGameConfig, PlaytimeMap, PlaytimeRecord, SortMode, ViewMode,
+};
+use crate::storage::{
+    load_favorites, load_game_config, load_library_cache, load_playtime, load_settings,
+    save_favorites, save_game_config, save_library_cache, save_playtime, save_settings, GuiPaths,
+};
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::theme::{self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIGO, ACCENT_RED};
+use crate::xbox_api::{
+    download_cover_art, fetch_display_catalog, fetch_store_entitlements, fetch_titlehub_library,
+};
+use gpui::{div, img, prelude::*, px, rgb, rgba, Context, Entity, ObjectFit, SharedString, Window};
+use krait_run::proton::find_proton_dir;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+enum BgEvent {
+    Toast(String),
+    AccountUpdated(AccountState),
+    RemoteLibraryLoaded(Result<Vec<GameEntry>, String>),
+    CoverDownloaded {
+        game_id: String,
+        path: PathBuf,
+    },
+    CatalogLookup(Result<Vec<GameEntry>, String>),
+    DownloadSpawned {
+        job_id: String,
+        pid: u32,
+    },
+    DownloadLine {
+        job_id: String,
+        line: String,
+    },
+    DownloadFinished {
+        job_id: String,
+        ok: bool,
+        error: Option<String>,
+    },
+    GameLine {
+        game_id: String,
+        line: String,
+    },
+    GameExited {
+        game_id: String,
+        elapsed_secs: u64,
+        exit_desc: String,
+    },
+    ToolOutput {
+        game_id: String,
+        kind: ToolKind,
+        output: Result<String, String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ToolKind {
+    Audit,
+    Verify,
+    CloudSync,
+    Checkpoint,
+    Bake,
+    ClearPrefix,
+    Uninstall,
+    Runner,
+}
+
+struct RunningGame {
+    game_id: String,
+    title_id: String,
+    runtime: String,
+    proton_dir: String,
+    pid: u32,
+}
+
+pub struct KraitGuiApp {
+    paths: GuiPaths,
+    settings: GlobalSettings,
+    favorites: HashSet<String>,
+    playtime: PlaytimeMap,
+    local_games: Vec<GameEntry>,
+    remote_games: Vec<GameEntry>,
+    games: Vec<GameEntry>,
+    account: AccountState,
+    downloads: Vec<DownloadJob>,
+    logs: Vec<String>,
+    game_logs: HashMap<String, Vec<String>>,
+    audit_outputs: HashMap<String, String>,
+    checkpoints_cache: HashMap<String, Vec<CheckpointInfo>>,
+    achievements_cache: HashMap<String, Vec<AchievementView>>,
+    game_configs: HashMap<String, PerGameConfig>,
+    catalog_results: Vec<GameEntry>,
+    nav_tab: NavTab,
+    detail_tab: DetailTab,
+    selected_game_id: Option<String>,
+    filter_mode: FilterMode,
+    sort_mode: SortMode,
+    view_mode: ViewMode,
+    search_query: String,
+    search_input: Entity<TextInput>,
+    product_id_input: Entity<TextInput>,
+    local_path_input: Entity<TextInput>,
+    games_dir_input: Entity<TextInput>,
+    extra_args_input: Entity<TextInput>,
+    cloud_remote_input: Entity<TextInput>,
+    show_add_modal: bool,
+    confirm_uninstall_id: Option<String>,
+    toast: Option<String>,
+    proton_detected: Option<PathBuf>,
+    running_game: Option<RunningGame>,
+    next_job_seq: u64,
+    tx: Sender<BgEvent>,
+    rx: Receiver<BgEvent>,
+    _poller: Option<gpui::Task<()>>,
+}
+
+impl KraitGuiApp {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let paths = GuiPaths::from_env();
+        let settings = load_settings(&paths);
+        let favorites = load_favorites(&paths);
+        let playtime = load_playtime(&paths);
+        let remote_games = load_library_cache(&paths);
+        let account = probe_account(&settings.data_dir);
+        let proton_detected = find_proton_dir(
+            (!settings.proton_dir.trim().is_empty())
+                .then(|| PathBuf::from(settings.proton_dir.trim()))
+                .as_deref(),
+        );
+        let (tx, rx) = mpsc::channel();
+
+        let search_input = cx.new(|cx| TextInput::new("search-input", "Search library...", "", cx));
+        cx.subscribe(&search_input, |this, _, ev: &TextInputEvent, cx| {
+            let (TextInputEvent::Changed(v) | TextInputEvent::Submit(v)) = ev;
+            this.search_query = v.clone();
+            cx.notify();
+        })
+        .detach();
+
+        let product_id_input = cx.new(|cx| {
+            TextInput::new(
+                "product-id-input",
+                "Store Product ID (e.g. 9SAMPLE00001)",
+                "",
+                cx,
+            )
+        });
+        cx.subscribe(&product_id_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Submit(v) = ev {
+                this.lookup_catalog_product(v.clone(), cx);
+            }
+        })
+        .detach();
+
+        let local_path_input =
+            cx.new(|cx| TextInput::new("local-path-input", "/path/to/unpacked-game-dir", "", cx));
+
+        let games_dir_default = settings.games_dir.to_string_lossy().into_owned();
+        let games_dir_input = cx.new(|cx| {
+            TextInput::new(
+                "games-dir-input",
+                "Default games directory",
+                games_dir_default,
+                cx,
+            )
+        });
+
+        let extra_args_input = cx.new(|cx| {
+            TextInput::new(
+                "extra-args-input",
+                "Extra krait-run flags (e.g. --proton-log)",
+                "",
+                cx,
+            )
+        });
+
+        let cloud_remote_input = cx.new(|cx| {
+            TextInput::new(
+                "cloud-remote-input",
+                "Cloud remote (xbox, file:///..., https://...)",
+                "",
+                cx,
+            )
+        });
+
+        let mut app = Self {
+            paths,
+            settings,
+            favorites,
+            playtime,
+            local_games: Vec::new(),
+            remote_games,
+            games: Vec::new(),
+            account,
+            downloads: Vec::new(),
+            logs: vec!["Krait Launcher initialized.".to_owned()],
+            game_logs: HashMap::new(),
+            audit_outputs: HashMap::new(),
+            checkpoints_cache: HashMap::new(),
+            achievements_cache: HashMap::new(),
+            game_configs: HashMap::new(),
+            catalog_results: Vec::new(),
+            nav_tab: NavTab::Library,
+            detail_tab: DetailTab::Overview,
+            selected_game_id: None,
+            filter_mode: FilterMode::All,
+            sort_mode: SortMode::TitleAsc,
+            view_mode: ViewMode::Grid,
+            search_query: String::new(),
+            search_input,
+            product_id_input,
+            local_path_input,
+            games_dir_input,
+            extra_args_input,
+            cloud_remote_input,
+            show_add_modal: false,
+            confirm_uninstall_id: None,
+            toast: None,
+            proton_detected,
+            running_game: None,
+            next_job_seq: 1,
+            tx,
+            rx,
+            _poller: None,
+        };
+
+        app.refresh_local_library();
+        app.seed_partial_downloads();
+
+        let poller = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let alive = this
+                .update(cx, |app, cx| {
+                    if app.drain_events() {
+                        cx.notify();
+                    }
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        });
+        app._poller = Some(poller);
+        app
+    }
+
+    fn push_log(&mut self, line: impl Into<String>) {
+        self.logs.push(line.into());
+        if self.logs.len() > 400 {
+            let drop = self.logs.len() - 400;
+            self.logs.drain(0..drop);
+        }
+    }
+
+    fn scan_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.settings.games_dir.clone()];
+        dirs.extend(self.settings.extra_scan_dirs.iter().cloned());
+        dirs
+    }
+
+    fn rebuild_merged(&mut self) {
+        let running_id = self.running_game.as_ref().map(|r| r.game_id.as_str());
+        self.games = merge_libraries(
+            self.local_games.clone(),
+            self.remote_games.clone(),
+            &self.favorites,
+            &self.playtime,
+            running_id,
+        );
+        // Apply active download state badges.
+        for job in &self.downloads {
+            if let Some(g) = self.games.iter_mut().find(|g| {
+                g.product_id
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&job.product_id))
+                    || g.id.eq_ignore_ascii_case(&job.product_id)
+            }) {
+                match job.state {
+                    DownloadState::Queued | DownloadState::Resolving => {
+                        g.status = GameStatus::Queued;
+                    }
+                    DownloadState::Downloading => g.status = GameStatus::Downloading,
+                    DownloadState::Extracting => g.status = GameStatus::Extracting,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn refresh_local_library(&mut self) {
+        let dirs = self.scan_dirs();
+        self.local_games = scan_local_games(&dirs);
+        self.rebuild_merged();
+        self.push_log(format!(
+            "Scanned {} local title(s) in {}.",
+            self.local_games.len(),
+            self.settings.games_dir.display()
+        ));
+    }
+
+    fn seed_partial_downloads(&mut self) {
+        for (pid, size) in discover_partial_archives(&self.settings.games_dir) {
+            if self
+                .local_games
+                .iter()
+                .any(|g| g.product_id.as_deref() == Some(pid.as_str()))
+            {
+                continue;
+            }
+            if self
+                .downloads
+                .iter()
+                .any(|d| d.product_id.eq_ignore_ascii_case(&pid))
+            {
+                continue;
+            }
+            let job_id = format!("job-{}", self.next_job_seq);
+            self.next_job_seq += 1;
+            self.downloads.push(DownloadJob {
+                id: job_id,
+                product_id: pid.clone(),
+                title: format!("Partial Archive ({pid})"),
+                market: self.settings.default_market.clone(),
+                dest_dir: self.settings.games_dir.join(&pid),
+                threads: self.settings.download_threads,
+                state: DownloadState::Paused,
+                percent: 0.0,
+                speed_text: String::new(),
+                eta_text: format_bytes(size),
+                pid: None,
+                logs: vec!["Resumable .msixvc.st state file detected.".to_owned()],
+                error: None,
+            });
+        }
+    }
+
+    fn drain_events(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.rx.try_recv() {
+            changed = true;
+            match ev {
+                BgEvent::Toast(msg) => {
+                    self.push_log(msg.clone());
+                    self.toast = Some(msg);
+                }
+                BgEvent::AccountUpdated(acc) => {
+                    self.account = acc;
+                }
+                BgEvent::RemoteLibraryLoaded(res) => {
+                    self.account.syncing = false;
+                    match res {
+                        Ok(entries) => {
+                            let count = entries.len();
+                            self.remote_games = entries;
+                            let _ = save_library_cache(&self.paths, &self.remote_games);
+                            self.rebuild_merged();
+                            self.toast = Some(format!("Synced {count} Xbox account title(s)."));
+                            self.push_log(format!("Synced {count} Xbox account title(s)."));
+                            self.spawn_missing_cover_fetches();
+                        }
+                        Err(e) => {
+                            self.account.last_error = Some(e.clone());
+                            self.toast = Some(format!("Library sync failed: {e}"));
+                            self.push_log(format!("Library sync failed: {e}"));
+                        }
+                    }
+                }
+                BgEvent::CoverDownloaded { game_id, path } => {
+                    for g in &mut self.remote_games {
+                        if g.id == game_id {
+                            g.cover_path = Some(path.clone());
+                        }
+                    }
+                    let _ = save_library_cache(&self.paths, &self.remote_games);
+                    self.rebuild_merged();
+                }
+                BgEvent::CatalogLookup(res) => match res {
+                    Ok(entries) => {
+                        self.toast = Some(format!("Found {} store product(s).", entries.len()));
+                        self.catalog_results = entries;
+                    }
+                    Err(e) => {
+                        self.toast = Some(format!("Catalog lookup failed: {e}"));
+                        self.push_log(format!("Catalog lookup failed: {e}"));
+                    }
+                },
+                BgEvent::DownloadSpawned { job_id, pid } => {
+                    if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
+                        job.pid = Some(pid);
+                        if job.state == DownloadState::Queued {
+                            job.state = DownloadState::Resolving;
+                        }
+                    }
+                    self.rebuild_merged();
+                }
+                BgEvent::DownloadLine { job_id, line } => {
+                    if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
+                        let p = parse_axel_progress(&line);
+                        if let Some(pct) = p.percent {
+                            job.percent = pct;
+                            job.state = DownloadState::Downloading;
+                        }
+                        if let Some(sp) = p.speed_text {
+                            job.speed_text = sp;
+                        }
+                        if let Some(eta) = p.eta_text {
+                            job.eta_text = eta;
+                        }
+                        if p.extracting {
+                            job.state = DownloadState::Extracting;
+                        }
+                        if !line.trim().is_empty() && !line.trim().starts_with('[') {
+                            job.logs.push(line);
+                            if job.logs.len() > 200 {
+                                let d = job.logs.len() - 200;
+                                job.logs.drain(0..d);
+                            }
+                        }
+                    }
+                    self.rebuild_merged();
+                }
+                BgEvent::DownloadFinished { job_id, ok, error } => {
+                    if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
+                        job.pid = None;
+                        if job.state == DownloadState::Paused {
+                            // Kept paused by user.
+                        } else if ok {
+                            job.state = DownloadState::Completed;
+                            job.percent = 100.0;
+                            job.speed_text.clear();
+                            job.eta_text = "Done".to_owned();
+                            self.toast = Some(format!("Installed {}", job.title));
+                        } else {
+                            job.state = DownloadState::Failed;
+                            job.error = error.clone();
+                            self.toast = Some(format!(
+                                "Download failed for {}: {}",
+                                job.product_id,
+                                error.unwrap_or_default()
+                            ));
+                        }
+                    }
+                    self.refresh_local_library();
+                }
+                BgEvent::GameLine { game_id, line } => {
+                    self.push_log(format!("[{game_id}] {line}"));
+                    let list = self.game_logs.entry(game_id).or_default();
+                    list.push(line);
+                    if list.len() > 300 {
+                        let d = list.len() - 300;
+                        list.drain(0..d);
+                    }
+                }
+                BgEvent::GameExited {
+                    game_id,
+                    elapsed_secs,
+                    exit_desc,
+                } => {
+                    if self
+                        .running_game
+                        .as_ref()
+                        .is_some_and(|r| r.game_id == game_id)
+                    {
+                        self.running_game = None;
+                    }
+                    let rec = self
+                        .playtime
+                        .entry(game_id.clone())
+                        .or_insert(PlaytimeRecord {
+                            total_secs: 0,
+                            last_played_epoch: 0,
+                        });
+                    rec.total_secs = rec.total_secs.saturating_add(elapsed_secs);
+                    rec.last_played_epoch = unix_now();
+                    let _ = save_playtime(&self.paths, &self.playtime);
+                    self.push_log(format!(
+                        "Game {game_id} exited ({exit_desc}, played {elapsed_secs}s)."
+                    ));
+                    self.toast = Some(format!("Game exited ({exit_desc})."));
+                    self.rebuild_merged();
+                }
+                BgEvent::ToolOutput {
+                    game_id,
+                    kind,
+                    output,
+                } => match output {
+                    Ok(text) => {
+                        self.push_log(text.clone());
+                        match kind {
+                            ToolKind::Audit | ToolKind::Verify | ToolKind::Bake => {
+                                self.audit_outputs.insert(game_id, text);
+                                self.detail_tab = DetailTab::Audit;
+                            }
+                            ToolKind::CloudSync | ToolKind::Checkpoint => {
+                                self.toast = Some(format!("{kind:?} completed."));
+                                if let Some(g) = self.games.iter().find(|g| g.id == game_id) {
+                                    let cps =
+                                        list_checkpoints(&g.title_id, &self.settings.data_dir);
+                                    self.checkpoints_cache.insert(game_id, cps);
+                                }
+                            }
+                            ToolKind::ClearPrefix => {
+                                self.toast = Some(text);
+                            }
+                            ToolKind::Uninstall => {
+                                self.toast = Some(text);
+                                self.selected_game_id = None;
+                                self.confirm_uninstall_id = None;
+                                self.refresh_local_library();
+                            }
+                            ToolKind::Runner => {
+                                self.toast = Some("Runner integration installed.".to_owned());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.push_log(format!("{kind:?} error: {e}"));
+                        self.toast = Some(format!("{kind:?} failed: {e}"));
+                        if matches!(kind, ToolKind::Audit | ToolKind::Verify | ToolKind::Bake) {
+                            self.audit_outputs.insert(game_id, format!("ERROR:\n{e}"));
+                        }
+                    }
+                },
+            }
+        }
+        changed
+    }
+
+    fn spawn_missing_cover_fetches(&self) {
+        let covers_dir = self.paths.covers_dir.clone();
+        for g in &self.remote_games {
+            if g.cover_path.is_none() {
+                if let Some(ref url) = g.cover_url {
+                    let url_c = url.clone();
+                    let dir_c = covers_dir.clone();
+                    let gid = g.id.clone();
+                    let tx = self.tx.clone();
+                    thread::spawn(move || {
+                        if let Ok(path) = download_cover_art(&url_c, &dir_c, &gid) {
+                            let _ = tx.send(BgEvent::CoverDownloaded { game_id: gid, path });
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    fn selected_game(&self) -> Option<&GameEntry> {
+        let id = self.selected_game_id.as_deref()?;
+        self.games.iter().find(|g| g.id == id)
+    }
+
+    fn ensure_game_config(&mut self, game_id: &str) -> PerGameConfig {
+        if let Some(cfg) = self.game_configs.get(game_id) {
+            return cfg.clone();
+        }
+        let cfg = load_game_config(&self.paths, game_id, &self.settings);
+        self.game_configs.insert(game_id.to_owned(), cfg.clone());
+        cfg
+    }
+
+    fn open_game_detail(&mut self, game_id: String, cx: &mut Context<Self>) {
+        let cfg = self.ensure_game_config(&game_id);
+        self.extra_args_input
+            .update(cx, |i, cx| i.set_value(cfg.extra_args.clone(), cx));
+        self.cloud_remote_input
+            .update(cx, |i, cx| i.set_value(cfg.cloud_remote.clone(), cx));
+        if let Some(g) = self.games.iter().find(|g| g.id == game_id) {
+            let tid = g.title_id.clone();
+            let cps = list_checkpoints(&tid, &self.settings.data_dir);
+            let achs = load_local_achievements(&tid, &self.settings.data_dir);
+            self.checkpoints_cache.insert(game_id.clone(), cps);
+            self.achievements_cache.insert(game_id.clone(), achs);
+        }
+        self.selected_game_id = Some(game_id);
+        self.detail_tab = DetailTab::Overview;
+        self.confirm_uninstall_id = None;
+        cx.notify();
+    }
+
+    fn toggle_favorite(&mut self, game_id: &str, cx: &mut Context<Self>) {
+        if self.favorites.contains(game_id) {
+            self.favorites.remove(game_id);
+        } else {
+            self.favorites.insert(game_id.to_owned());
+        }
+        let _ = save_favorites(&self.paths, &self.favorites);
+        self.rebuild_merged();
+        cx.notify();
+    }
+
+    fn start_login(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.settings.data_dir.clone();
+        let tx = self.tx.clone();
+        self.toast = Some("Opening Xbox sign-in via xodus-cli...".to_owned());
+        self.push_log("Launching xodus-cli login...");
+        thread::spawn(move || match run_xodus_login(&data_dir) {
+            Ok(sess) => {
+                let _ = tx.send(BgEvent::Toast(format!("Signed in as {}", sess.gamertag)));
+                let _ = tx.send(BgEvent::AccountUpdated(probe_account(&data_dir)));
+            }
+            Err(e) => {
+                let _ = tx.send(BgEvent::Toast(format!("Sign-in failed: {e}")));
+                let mut st = probe_account(&data_dir);
+                st.last_error = Some(e);
+                let _ = tx.send(BgEvent::AccountUpdated(st));
+            }
+        });
+        cx.notify();
+    }
+
+    fn refresh_token(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.settings.data_dir.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || match refresh_account_session(&data_dir) {
+            Ok(sess) => {
+                let _ = tx.send(BgEvent::Toast(format!(
+                    "Refreshed Xbox token for {}.",
+                    sess.gamertag
+                )));
+                let _ = tx.send(BgEvent::AccountUpdated(probe_account(&data_dir)));
+            }
+            Err(e) => {
+                let _ = tx.send(BgEvent::Toast(format!("Token refresh failed: {e}")));
+            }
+        });
+        cx.notify();
+    }
+
+    fn logout_account(&mut self, cx: &mut Context<Self>) {
+        let _ = run_xodus_logout(&self.settings.data_dir);
+        self.account = probe_account(&self.settings.data_dir);
+        self.remote_games.clear();
+        let _ = save_library_cache(&self.paths, &self.remote_games);
+        self.rebuild_merged();
+        self.toast = Some("Signed out of Xbox account.".to_owned());
+        cx.notify();
+    }
+
+    fn sync_account_library(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.settings.data_dir.clone();
+        let market = self.settings.default_market.clone();
+        let tx = self.tx.clone();
+        self.account.syncing = true;
+        self.push_log("Syncing Xbox account game library...");
+        thread::spawn(move || {
+            let xbl = match refresh_account_session(&data_dir) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(BgEvent::RemoteLibraryLoaded(Err(e)));
+                    return;
+                }
+            };
+            let _ = tx.send(BgEvent::AccountUpdated(probe_account(&data_dir)));
+            let mut combined = match fetch_titlehub_library(xbl.xuid, &xbl.token) {
+                Ok(list) => list,
+                Err(e) => {
+                    let _ = tx.send(BgEvent::RemoteLibraryLoaded(Err(e)));
+                    return;
+                }
+            };
+            // Best-effort licensing inventory lookup to include unplayed owned PC/Store titles.
+            if let Ok(lic) = crate::lifecycle::fetch_xsts_for_party("http://licensing.xboxlive.com")
+            {
+                if let Ok(pids) = fetch_store_entitlements(&lic.token) {
+                    let missing: Vec<String> = pids
+                        .into_iter()
+                        .filter(|p| {
+                            !combined
+                                .iter()
+                                .any(|g| g.product_id.as_deref() == Some(p.as_str()))
+                        })
+                        .collect();
+                    if let Ok(extra) = fetch_display_catalog(&missing, &market) {
+                        for mut e in extra {
+                            e.source = GameSource::XboxAccount;
+                            combined.push(e);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(BgEvent::RemoteLibraryLoaded(Ok(combined)));
+        });
+        cx.notify();
+    }
+
+    fn lookup_catalog_product(&mut self, raw_id: String, cx: &mut Context<Self>) {
+        let pid = raw_id.trim().to_ascii_uppercase();
+        if pid.is_empty() {
+            return;
+        }
+        let market = self.settings.default_market.clone();
+        let tx = self.tx.clone();
+        self.toast = Some(format!("Looking up {pid} ({market})..."));
+        thread::spawn(move || {
+            let res = fetch_display_catalog(&[pid], &market);
+            let _ = tx.send(BgEvent::CatalogLookup(res));
+        });
+        cx.notify();
+    }
+
+    fn start_download(&mut self, product_id: String, title: String, cx: &mut Context<Self>) {
+        let pid = product_id.trim().to_ascii_uppercase();
+        if pid.is_empty() {
+            return;
+        }
+        let market = self.settings.default_market.clone();
+        let games_dir = self.settings.games_dir.clone();
+        let threads = self.settings.download_threads;
+
+        let job_id = if let Some(existing) = self
+            .downloads
+            .iter_mut()
+            .find(|d| d.product_id.eq_ignore_ascii_case(&pid) && !d.state.is_active())
+        {
+            existing.state = DownloadState::Resolving;
+            existing.error = None;
+            existing.id.clone()
+        } else {
+            let id = format!("job-{}", self.next_job_seq);
+            self.next_job_seq += 1;
+            self.downloads.push(DownloadJob {
+                id: id.clone(),
+                product_id: pid.clone(),
+                title: title.clone(),
+                market: market.clone(),
+                dest_dir: games_dir.join(&pid),
+                threads,
+                state: DownloadState::Resolving,
+                percent: 0.0,
+                speed_text: String::new(),
+                eta_text: String::new(),
+                pid: None,
+                logs: vec![format!("Starting download for {pid} ({market})...")],
+                error: None,
+            });
+            id
+        };
+
+        self.nav_tab = NavTab::Downloads;
+        self.rebuild_merged();
+
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut child = match spawn_download(&pid, &market, &games_dir, threads) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(BgEvent::DownloadFinished {
+                        job_id,
+                        ok: false,
+                        error: Some(e),
+                    });
+                    return;
+                }
+            };
+            let child_pid = child.id();
+            let _ = tx.send(BgEvent::DownloadSpawned {
+                job_id: job_id.clone(),
+                pid: child_pid,
+            });
+            if let Some(stdout) = child.stdout.take() {
+                let tx_o = tx.clone();
+                let jid = job_id.clone();
+                thread::spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let _ = tx_o.send(BgEvent::DownloadLine {
+                            job_id: jid.clone(),
+                            line,
+                        });
+                    }
+                });
+            }
+            if let Some(stderr) = child.stderr.take() {
+                let tx_e = tx.clone();
+                let jid = job_id.clone();
+                thread::spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let _ = tx_e.send(BgEvent::DownloadLine {
+                            job_id: jid.clone(),
+                            line,
+                        });
+                    }
+                });
+            }
+            match child.wait() {
+                Ok(st) if st.success() => {
+                    let _ = tx.send(BgEvent::DownloadFinished {
+                        job_id,
+                        ok: true,
+                        error: None,
+                    });
+                }
+                Ok(st) => {
+                    let _ = tx.send(BgEvent::DownloadFinished {
+                        job_id,
+                        ok: false,
+                        error: Some(format!("exited with {st}")),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::DownloadFinished {
+                        job_id,
+                        ok: false,
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn pause_download(&mut self, job_id: &str, cx: &mut Context<Self>) {
+        if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
+            if let Some(pid) = job.pid.take() {
+                job.state = DownloadState::Paused;
+                job.speed_text.clear();
+                job.logs
+                    .push("Paused (partial .msixvc.st preserved for resume).".to_owned());
+                thread::spawn(move || {
+                    crate::lifecycle::kill_process_group(pid);
+                });
+            }
+        }
+        self.rebuild_merged();
+        cx.notify();
+    }
+
+    fn remove_download(&mut self, job_id: &str, cx: &mut Context<Self>) {
+        if let Some(idx) = self.downloads.iter().position(|j| j.id == job_id) {
+            let job = self.downloads.remove(idx);
+            if let Some(pid) = job.pid {
+                thread::spawn(move || {
+                    crate::lifecycle::kill_process_group(pid);
+                });
+            }
+        }
+        self.rebuild_merged();
+        cx.notify();
+    }
+
+    fn launch_selected(&mut self, game_id: String, cx: &mut Context<Self>) {
+        if self.running_game.is_some() {
+            self.toast = Some("Another game session is already running.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(entry) = self.games.iter().find(|g| g.id == game_id).cloned() else {
+            return;
+        };
+        let cfg = self.ensure_game_config(&game_id);
+        let globals = self.settings.clone();
+        let tx = self.tx.clone();
+        self.game_logs.insert(game_id.clone(), Vec::new());
+
+        match spawn_game(&entry, &cfg, &globals) {
+            Ok(mut child) => {
+                let pid = child.id();
+                let started = unix_now();
+                let pdir = if !cfg.proton_dir.trim().is_empty() {
+                    cfg.proton_dir.clone()
+                } else {
+                    globals.proton_dir.clone()
+                };
+                self.running_game = Some(RunningGame {
+                    game_id: game_id.clone(),
+                    title_id: entry.title_id.clone(),
+                    runtime: cfg.runtime.clone(),
+                    proton_dir: pdir,
+                    pid,
+                });
+                self.toast = Some(format!("Launched {}", entry.title));
+                self.rebuild_merged();
+
+                if let Some(stdout) = child.stdout.take() {
+                    let t = tx.clone();
+                    let gid = game_id.clone();
+                    thread::spawn(move || {
+                        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                            let _ = t.send(BgEvent::GameLine {
+                                game_id: gid.clone(),
+                                line,
+                            });
+                        }
+                    });
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    let t = tx.clone();
+                    let gid = game_id.clone();
+                    thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                            let _ = t.send(BgEvent::GameLine {
+                                game_id: gid.clone(),
+                                line,
+                            });
+                        }
+                    });
+                }
+                thread::spawn(move || {
+                    let desc = match child.wait() {
+                        Ok(st) => st.to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    let elapsed = unix_now().saturating_sub(started);
+                    let _ = tx.send(BgEvent::GameExited {
+                        game_id,
+                        elapsed_secs: elapsed,
+                        exit_desc: desc,
+                    });
+                });
+            }
+            Err(e) => {
+                self.toast = Some(format!("Launch failed: {e}"));
+                self.push_log(format!("Launch failed for {}: {e}", entry.title));
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_running(&mut self, cx: &mut Context<Self>) {
+        if let Some(rg) = self.running_game.take() {
+            let data_dir = self.settings.data_dir.clone();
+            self.toast = Some(format!("Stopping {}...", rg.title_id));
+            thread::spawn(move || {
+                stop_game(rg.pid, &rg.title_id, &data_dir, &rg.runtime, &rg.proton_dir);
+            });
+            self.rebuild_merged();
+        }
+        cx.notify();
+    }
+
+    fn run_game_tool(&mut self, game_id: String, kind: ToolKind, cx: &mut Context<Self>) {
+        let Some(entry) = self.games.iter().find(|g| g.id == game_id).cloned() else {
+            return;
+        };
+        let cfg = self.ensure_game_config(&game_id);
+        let data_dir = self.settings.data_dir.clone();
+        let tx = self.tx.clone();
+        self.toast = Some(format!("Running {kind:?}..."));
+
+        thread::spawn(move || {
+            let output = match kind {
+                ToolKind::Audit => match entry.install_dir {
+                    Some(ref d) => run_krait_subcommand(&[
+                        "audit".to_owned(),
+                        d.to_string_lossy().into_owned(),
+                    ]),
+                    None => Err("game not installed".to_owned()),
+                },
+                ToolKind::Verify => match entry.install_dir {
+                    Some(ref d) => verify_game_files(d),
+                    None => Err("game not installed".to_owned()),
+                },
+                ToolKind::Bake => match entry.install_dir {
+                    Some(ref d) => run_krait_subcommand(&[
+                        "bake".to_owned(),
+                        d.to_string_lossy().into_owned(),
+                        "--data-dir".to_owned(),
+                        data_dir.to_string_lossy().into_owned(),
+                    ]),
+                    None => Err("game not installed".to_owned()),
+                },
+                ToolKind::CloudSync => {
+                    let target = entry
+                        .install_dir
+                        .as_ref()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| entry.title_id.clone());
+                    let mut args = vec![
+                        "sync".to_owned(),
+                        target,
+                        "--data-dir".to_owned(),
+                        data_dir.to_string_lossy().into_owned(),
+                    ];
+                    if !cfg.cloud_remote.trim().is_empty() {
+                        args.push("--remote".to_owned());
+                        args.push(cfg.cloud_remote.trim().to_owned());
+                    }
+                    run_krait_subcommand(&args)
+                }
+                ToolKind::Checkpoint => {
+                    let snap = format!("snap_{}", unix_now());
+                    run_krait_subcommand(&[
+                        "checkpoint".to_owned(),
+                        "create".to_owned(),
+                        entry.title_id.clone(),
+                        snap,
+                        "--data-dir".to_owned(),
+                        data_dir.to_string_lossy().into_owned(),
+                    ])
+                }
+                ToolKind::ClearPrefix => clear_game_prefix(&entry.title_id, &data_dir),
+                ToolKind::Uninstall => match entry.install_dir {
+                    Some(ref d) => uninstall_game(d, &entry.title_id, &data_dir, true),
+                    None => Err("game not installed".to_owned()),
+                },
+                ToolKind::Runner => Err("use Settings -> Runner Integrations".to_owned()),
+            };
+            let _ = tx.send(BgEvent::ToolOutput {
+                game_id,
+                kind,
+                output,
+            });
+        });
+        cx.notify();
+    }
+
+    fn install_runner(&mut self, which: &'static str, cx: &mut Context<Self>) {
+        let tx = self.tx.clone();
+        self.toast = Some(format!("Installing {which} integration..."));
+        thread::spawn(move || {
+            let output = run_krait_subcommand(&[which.to_owned()]);
+            let _ = tx.send(BgEvent::ToolOutput {
+                game_id: String::new(),
+                kind: ToolKind::Runner,
+                output,
+            });
+        });
+        cx.notify();
+    }
+
+    fn save_current_game_cfg(&mut self, game_id: &str, cx: &mut Context<Self>) {
+        let extra = self.extra_args_input.read(cx).value().to_owned();
+        let cloud = self.cloud_remote_input.read(cx).value().to_owned();
+        let cfg = self.game_configs.entry(game_id.to_owned()).or_default();
+        cfg.extra_args = extra;
+        cfg.cloud_remote = cloud;
+        let _ = save_game_config(&self.paths, game_id, cfg);
+        self.toast = Some("Saved game settings.".to_owned());
+        cx.notify();
+    }
+
+    fn add_local_dir(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let p = PathBuf::from(trimmed);
+        if !p.is_dir() {
+            self.toast = Some(format!("Directory does not exist: {trimmed}"));
+            cx.notify();
+            return;
+        }
+        let parent = if p.join("MicrosoftGame.config").is_file()
+            || p.join("MicrosoftGame.Config").is_file()
+        {
+            p.parent().map(PathBuf::from).unwrap_or(p)
+        } else {
+            p
+        };
+        if !self.settings.extra_scan_dirs.contains(&parent) && parent != self.settings.games_dir {
+            self.settings.extra_scan_dirs.push(parent);
+            let _ = save_settings(&self.paths, &self.settings);
+        }
+        self.show_add_modal = false;
+        self.refresh_local_library();
+        cx.notify();
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_dl = self
+            .downloads
+            .iter()
+            .filter(|d| d.state.is_active())
+            .count();
+        let nav_item =
+            |tab: NavTab, id: &'static str, label: &'static str, badge: Option<String>| {
+                let active = self.nav_tab == tab && self.selected_game_id.is_none();
+                let el = div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .px_3()
+                    .py(px(9.0))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.nav_tab = tab;
+                        this.selected_game_id = None;
+                        cx.notify();
+                    }));
+                let styled = if active {
+                    el.bg(rgba((ACCENT_EMERALD << 8) | 0x24))
+                        .border_1()
+                        .border_color(rgba((ACCENT_EMERALD << 8) | 0x66))
+                        .text_color(rgb(ACCENT_EMERALD))
+                } else {
+                    el.hover(|s| s.bg(theme::bg_card()))
+                        .text_color(theme::text_secondary())
+                };
+                styled
+                    .child(label)
+                    .when_some(badge, |d, b| d.child(theme::badge_pill(b, ACCENT_CYAN)))
+            };
+
+        let icon_bytes = include_bytes!("../../assets/krait-icon.png");
+        let icon_img = std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            icon_bytes.to_vec(),
+        ));
+
+        div()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .w(px(224.0))
+            .h_full()
+            .p_3()
+            .bg(theme::bg_sidebar())
+            .border_r_1()
+            .border_color(theme::border_color())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_2()
+                            .py_3()
+                            .child(
+                                img(icon_img)
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .rounded_md()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .text_color(theme::text_primary())
+                                            .child("Krait"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Xbox / GDK Launcher"),
+                                    ),
+                            ),
+                    )
+                    .child(nav_item(NavTab::Library, "nav-library", "Library", None))
+                    .child(nav_item(NavTab::Store, "nav-store", "Store & Owned", None))
+                    .child(nav_item(
+                        NavTab::Downloads,
+                        "nav-downloads",
+                        "Downloads",
+                        (active_dl > 0).then(|| active_dl.to_string()),
+                    ))
+                    .child(nav_item(NavTab::Accounts, "nav-accounts", "Accounts", None))
+                    .child(nav_item(NavTab::Settings, "nav-settings", "Settings", None))
+                    .child(nav_item(NavTab::Logs, "nav-logs", "Logs", None)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_color())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_primary())
+                                    .child(self.account.gamertag.clone()),
+                            )
+                            .child(theme::badge_pill(
+                                if self.account.signed_in {
+                                    "Online"
+                                } else {
+                                    "Offline"
+                                },
+                                if self.account.signed_in {
+                                    ACCENT_EMERALD
+                                } else {
+                                    ACCENT_AMBER
+                                },
+                            )),
+                    )
+                    .when_some(self.running_game.as_ref(), |el, rg| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(ACCENT_EMERALD))
+                                        .child(format!("Running: {}", rg.title_id)),
+                                )
+                                .child(
+                                    div()
+                                        .id("sidebar-stop")
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_sm()
+                                        .bg(rgb(ACCENT_RED))
+                                        .text_xs()
+                                        .text_color(rgb(0xffffff))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.stop_running(cx);
+                                        }))
+                                        .child("Stop"),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    fn render_cover(entry: &GameEntry, height: f32) -> impl IntoElement {
+        if let Some(ref p) = entry.cover_path {
+            if p.is_file() {
+                return div()
+                    .w_full()
+                    .h(px(height))
+                    .rounded_t_lg()
+                    .overflow_hidden()
+                    .bg(rgb(0x101520))
+                    .child(img(p.clone()).size_full().object_fit(ObjectFit::Cover));
+            }
+        }
+        let initials: String = entry
+            .title
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .h(px(height))
+            .rounded_t_lg()
+            .bg(rgb(0x1b2436))
+            .border_b_1()
+            .border_color(theme::border_color())
+            .text_2xl()
+            .text_color(rgb(ACCENT_CYAN))
+            .child(if initials.is_empty() {
+                "K".to_owned()
+            } else {
+                initials
+            })
+    }
+
+    fn status_color(status: GameStatus) -> u32 {
+        match status {
+            GameStatus::Running => ACCENT_EMERALD,
+            GameStatus::Installed => ACCENT_CYAN,
+            GameStatus::Downloading | GameStatus::Extracting | GameStatus::Queued => ACCENT_AMBER,
+            GameStatus::NotInstalled => ACCENT_INDIGO,
+        }
+    }
+
+    fn render_library_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let filtered: Vec<GameEntry> = filter_and_sort(
+            &self.games,
+            &self.search_query,
+            self.filter_mode,
+            self.sort_mode,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+
+        let filters = [
+            FilterMode::All,
+            FilterMode::Installed,
+            FilterMode::Owned,
+            FilterMode::Favorites,
+            FilterMode::Running,
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .size_full()
+            .p_5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .text_color(theme::text_primary())
+                                    .child(format!("Library ({})", filtered.len())),
+                            )
+                            .child(div().w(px(280.0)).child(self.search_input.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                theme::secondary_button("btn-sort", format!("Sort: {}", self.sort_mode.label()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sort_mode = this.sort_mode.next();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                theme::secondary_button(
+                                    "btn-view-mode",
+                                    match self.view_mode {
+                                        ViewMode::Grid => "List",
+                                        ViewMode::List => "Grid",
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.view_mode = match this.view_mode {
+                                        ViewMode::Grid => ViewMode::List,
+                                        ViewMode::List => ViewMode::Grid,
+                                    };
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                theme::secondary_button("btn-refresh", "Refresh").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.refresh_local_library();
+                                        this.seed_partial_downloads();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                theme::primary_button("btn-add-game", "+ Add Game").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_add_modal = !this.show_add_modal;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+            .child(
+                div().flex().items_center().gap_2().children(
+                    filters.into_iter().map(|fm| {
+                        let id: SharedString = format!("filter-{:?}", fm).into();
+                        theme::toggle_pill(id, fm.label(), self.filter_mode == fm).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.filter_mode = fm;
+                                cx.notify();
+                            }),
+                        )
+                    }),
+                ),
+            )
+            .when(self.show_add_modal, |el| {
+                el.child(
+                    theme::section_card()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("Add Game by Store Product ID or Local Directory"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(self.product_id_input.clone())
+                                .child(
+                                    theme::primary_button("modal-dl-pid", "Download ID").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            let pid =
+                                                this.product_id_input.read(cx).value().to_owned();
+                                            this.show_add_modal = false;
+                                            this.start_download(pid.clone(), pid, cx);
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(self.local_path_input.clone())
+                                .child(
+                                    theme::secondary_button("modal-add-dir", "Add Folder")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let p =
+                                                this.local_path_input.read(cx).value().to_owned();
+                                            this.add_local_dir(p, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("library-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(if filtered.is_empty() {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .h(px(260.0))
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .text_color(theme::text_secondary())
+                                    .child("No matching games found"),
+                            )
+                            .child(
+                                div().text_xs().text_color(theme::text_muted()).child(
+                                    "Click '+ Add Game' or sign in under Accounts to sync owned titles.",
+                                ),
+                            )
+                    } else if self.view_mode == ViewMode::Grid {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_4()
+                            .children(filtered.into_iter().map(|entry| {
+                                let gid = entry.id.clone();
+                                let gid_fav = entry.id.clone();
+                                let gid_act = entry.id.clone();
+                                let pid_dl = entry.product_id.clone().unwrap_or_else(|| entry.id.clone());
+                                let title_dl = entry.title.clone();
+                                let card_id: SharedString = format!("card-{}", entry.id).into();
+                                let fav_id: SharedString = format!("fav-{}", entry.id).into();
+                                let act_id: SharedString = format!("act-{}", entry.id).into();
+                                let is_running = entry.status == GameStatus::Running;
+                                let is_inst = entry.is_installed();
+                                let status_hex = Self::status_color(entry.status);
+
+                                div()
+                                    .id(card_id)
+                                    .flex()
+                                    .flex_col()
+                                    .w(px(240.0))
+                                    .rounded_lg()
+                                    .bg(theme::bg_card())
+                                    .hover(|s| s.bg(theme::bg_card_hover()))
+                                    .border_1()
+                                    .border_color(theme::border_color())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_game_detail(gid.clone(), cx);
+                                    }))
+                                    .child(Self::render_cover(&entry, 136.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .p_3()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .overflow_hidden()
+                                                            .text_sm()
+                                                            .text_color(theme::text_primary())
+                                                            .child(entry.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(fav_id)
+                                                            .text_sm()
+                                                            .text_color(if entry.favorite {
+                                                                rgb(ACCENT_AMBER)
+                                                            } else {
+                                                                theme::text_muted()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.toggle_favorite(
+                                                                        &gid_fav, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(if entry.favorite {
+                                                                "★"
+                                                            } else {
+                                                                "☆"
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(theme::badge_pill(
+                                                        entry.status.label(),
+                                                        status_hex,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::text_muted())
+                                                            .child(entry.format_size()),
+                                                    ),
+                                            )
+                                            .child(if is_running {
+                                                theme::danger_button(act_id, "Stop").on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.stop_running(cx);
+                                                    }),
+                                                )
+                                            } else if is_inst {
+                                                theme::primary_button(act_id, "Play").on_click(
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.launch_selected(gid_act.clone(), cx);
+                                                    }),
+                                                )
+                                            } else {
+                                                theme::secondary_button(act_id, "Download")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.start_download(
+                                                                pid_dl.clone(),
+                                                                title_dl.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            }),
+                                    )
+                            }))
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(filtered.into_iter().map(|entry| {
+                                let gid = entry.id.clone();
+                                let gid_act = entry.id.clone();
+                                let pid_dl = entry.product_id.clone().unwrap_or_else(|| entry.id.clone());
+                                let title_dl = entry.title.clone();
+                                let row_id: SharedString = format!("row-{}", entry.id).into();
+                                let act_id: SharedString = format!("ract-{}", entry.id).into();
+                                let status_hex = Self::status_color(entry.status);
+                                div()
+                                    .id(row_id)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .bg(theme::bg_card())
+                                    .hover(|s| s.bg(theme::bg_card_hover()))
+                                    .border_1()
+                                    .border_color(theme::border_color())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_game_detail(gid.clone(), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme::text_primary())
+                                                    .child(entry.title.clone()),
+                                            )
+                                            .child(theme::badge_pill(
+                                                entry.status.label(),
+                                                status_hex,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child(entry.format_size()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child(entry.format_playtime()),
+                                            )
+                                            .child(if entry.status == GameStatus::Running {
+                                                theme::danger_button(act_id, "Stop").on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.stop_running(cx);
+                                                    }),
+                                                )
+                                            } else if entry.is_installed() {
+                                                theme::primary_button(act_id, "Play").on_click(
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.launch_selected(gid_act.clone(), cx);
+                                                    }),
+                                                )
+                                            } else {
+                                                theme::secondary_button(act_id, "Download")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.start_download(
+                                                                pid_dl.clone(),
+                                                                title_dl.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            }),
+                                    )
+                            }))
+                    }),
+            )
+    }
+
+    fn render_detail_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(entry) = self.selected_game().cloned() else {
+            return div()
+                .id("detail-scroll-empty")
+                .p_5()
+                .child("Game not found.");
+        };
+        let cfg = self.ensure_game_config(&entry.id);
+        let gid = entry.id.clone();
+        let pid_dl = entry.product_id.clone().unwrap_or_else(|| entry.id.clone());
+        let title_dl = entry.title.clone();
+        let install_dir_opt = entry.install_dir.clone();
+        let checkpoints = self
+            .checkpoints_cache
+            .get(&entry.id)
+            .cloned()
+            .unwrap_or_default();
+        let achievements = self
+            .achievements_cache
+            .get(&entry.id)
+            .cloned()
+            .unwrap_or_default();
+        let audit_text = self
+            .audit_outputs
+            .get(&entry.id)
+            .cloned()
+            .unwrap_or_else(|| "No audit or verify output yet.".to_owned());
+        let game_log_lines = self.game_logs.get(&entry.id).cloned().unwrap_or_default();
+
+        let tabs = [
+            (DetailTab::Overview, "Overview"),
+            (DetailTab::Settings, "Game Settings"),
+            (DetailTab::Saves, "Saves & Checkpoints"),
+            (DetailTab::Achievements, "Achievements"),
+            (DetailTab::Audit, "Audit & Verify"),
+            (DetailTab::Logs, "Live Log"),
+        ];
+
+        div()
+            .id("detail-scroll")
+            .flex()
+            .flex_col()
+            .gap_4()
+            .size_full()
+            .p_5()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        theme::secondary_button("detail-back", "<- Back to Library").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.selected_game_id = None;
+                                this.confirm_uninstall_id = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(theme::badge_pill(
+                        entry.status.label(),
+                        Self::status_color(entry.status),
+                    )),
+            )
+            .child(
+                theme::section_card()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_5()
+                            .items_center()
+                            .child(div().w(px(260.0)).child(Self::render_cover(&entry, 150.0)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .text_color(theme::text_primary())
+                                            .child(entry.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme::text_secondary())
+                                            .child(
+                                                entry
+                                                    .publisher
+                                                    .clone()
+                                                    .unwrap_or_else(|| "Unknown Publisher".to_owned()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(theme::badge_pill(
+                                                format!("TitleId: {}", entry.title_id),
+                                                ACCENT_CYAN,
+                                            ))
+                                            .when_some(entry.product_id.clone(), |d, pid| {
+                                                d.child(theme::badge_pill(
+                                                    format!("Product: {pid}"),
+                                                    ACCENT_INDIGO,
+                                                ))
+                                            })
+                                            .child(theme::badge_pill(
+                                                format!("Size: {}", entry.format_size()),
+                                                ACCENT_EMERALD,
+                                            ))
+                                            .child(theme::badge_pill(
+                                                entry.format_playtime(),
+                                                ACCENT_AMBER,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .pt_2()
+                                            .child(if entry.status == GameStatus::Running {
+                                                theme::danger_button("dt-stop", "Stop Game")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.stop_running(cx);
+                                                    }))
+                                            } else if entry.is_installed() {
+                                                let g1 = gid.clone();
+                                                theme::primary_button("dt-play", "Play Game")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.launch_selected(g1.clone(), cx);
+                                                    }))
+                                            } else {
+                                                let p = pid_dl.clone();
+                                                let t = title_dl.clone();
+                                                theme::primary_button("dt-dl", "Download")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.start_download(
+                                                            p.clone(),
+                                                            t.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                            })
+                                            .when(entry.is_installed(), |d| {
+                                                let g_aud = gid.clone();
+                                                let g_ver = gid.clone();
+                                                let g_syn = gid.clone();
+                                                let g_ck = gid.clone();
+                                                let g_bk = gid.clone();
+                                                let g_clr = gid.clone();
+                                                let g_uni = gid.clone();
+                                                let open_dir = install_dir_opt.clone();
+                                                d.child(
+                                                    theme::secondary_button("dt-sync", "Cloud Sync")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.run_game_tool(
+                                                                    g_syn.clone(),
+                                                                    ToolKind::CloudSync,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    theme::secondary_button(
+                                                        "dt-ckpt",
+                                                        "Checkpoint",
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.run_game_tool(
+                                                                g_ck.clone(),
+                                                                ToolKind::Checkpoint,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    theme::secondary_button("dt-audit", "Audit")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.run_game_tool(
+                                                                    g_aud.clone(),
+                                                                    ToolKind::Audit,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    theme::secondary_button("dt-verify", "Verify")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.run_game_tool(
+                                                                    g_ver.clone(),
+                                                                    ToolKind::Verify,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    theme::secondary_button("dt-bake", "Bake Shaders")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.run_game_tool(
+                                                                    g_bk.clone(),
+                                                                    ToolKind::Bake,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .when_some(open_dir, |el, dir| {
+                                                    el.child(
+                                                        theme::secondary_button(
+                                                            "dt-open",
+                                                            "Open Folder",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Err(e) =
+                                                                    open_path_in_file_manager(&dir)
+                                                                {
+                                                                    this.toast = Some(e);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .child(
+                                                    theme::secondary_button(
+                                                        "dt-clr-pfx",
+                                                        "Clear Prefix",
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.run_game_tool(
+                                                                g_clr.clone(),
+                                                                ToolKind::ClearPrefix,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    if self.confirm_uninstall_id.as_deref()
+                                                        == Some(gid.as_str())
+                                                    {
+                                                        theme::danger_button(
+                                                            "dt-uninst-confirm",
+                                                            "Confirm Uninstall",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.run_game_tool(
+                                                                    g_uni.clone(),
+                                                                    ToolKind::Uninstall,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                    } else {
+                                                        let g_arm = gid.clone();
+                                                        theme::secondary_button(
+                                                            "dt-uninst",
+                                                            "Uninstall",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.confirm_uninstall_id =
+                                                                    Some(g_arm.clone());
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                    },
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(tabs.into_iter().map(|(tab, label)| {
+                        let id: SharedString = format!("dtab-{:?}", tab).into();
+                        theme::toggle_pill(id, label, self.detail_tab == tab).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.detail_tab = tab;
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
+            .child(match self.detail_tab {
+                DetailTab::Overview => theme::section_card()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_primary())
+                            .child("Title Summary"),
+                    )
+                    .child(div().text_sm().text_color(theme::text_secondary()).child(
+                        entry.description.clone().unwrap_or_else(|| {
+                            "No store description cached yet. Sync your Xbox account library or look up this Product ID under Store & Owned."
+                                .to_owned()
+                        }),
+                    ))
+                    .when_some(entry.install_dir.clone(), |d, p| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(format!("Install Path: {}", p.display())),
+                        )
+                    })
+                    .when_some(entry.exe_name.clone(), |d, exe| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(format!("Executable: {exe}")),
+                        )
+                    }),
+                DetailTab::Settings => {
+                    let g_save = gid.clone();
+                    let g_rt = gid.clone();
+                    let g_pr = gid.clone();
+                    let g_ov = gid.clone();
+                    let g_off = gid.clone();
+                    let g_cs = gid.clone();
+                    let g_ob = gid.clone();
+                    let g_nm = gid.clone();
+
+                    theme::section_card()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(140.0))
+                                        .text_sm()
+                                        .text_color(theme::text_secondary())
+                                        .child("Runtime Backend"),
+                                )
+                                .children(["proton", "wine", "native"].into_iter().map(|rt| {
+                                    let active = cfg.runtime == rt;
+                                    let g = g_rt.clone();
+                                    let id: SharedString = format!("cfg-rt-{rt}").into();
+                                    theme::toggle_pill(id, rt, active).on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.game_configs
+                                                .entry(g.clone())
+                                                .or_default()
+                                                .runtime = rt.to_owned();
+                                            cx.notify();
+                                        },
+                                    ))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(140.0))
+                                        .text_sm()
+                                        .text_color(theme::text_secondary())
+                                        .child("Hardware Profile"),
+                                )
+                                .children(
+                                    ["series-x", "series-s", "pc-gdk"].into_iter().map(|pf| {
+                                        let active = cfg.profile == pf;
+                                        let g = g_pr.clone();
+                                        let id: SharedString = format!("cfg-pf-{pf}").into();
+                                        theme::toggle_pill(id, pf, active).on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.game_configs
+                                                    .entry(g.clone())
+                                                    .or_default()
+                                                    .profile = pf.to_owned();
+                                                cx.notify();
+                                            },
+                                        ))
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(140.0))
+                                        .text_sm()
+                                        .text_color(theme::text_secondary())
+                                        .child("Overlay Mode"),
+                                )
+                                .children(["auto", "fuse", "symlink", "none"].into_iter().map(
+                                    |ov| {
+                                        let active = cfg.overlay == ov;
+                                        let g = g_ov.clone();
+                                        let id: SharedString = format!("cfg-ov-{ov}").into();
+                                        theme::toggle_pill(id, ov, active).on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.game_configs
+                                                    .entry(g.clone())
+                                                    .or_default()
+                                                    .overlay = ov.to_owned();
+                                                cx.notify();
+                                            },
+                                        ))
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    theme::toggle_pill("cfg-offline", "Offline Mode", cfg.offline)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let c =
+                                                this.game_configs.entry(g_off.clone()).or_default();
+                                            c.offline = !c.offline;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    theme::toggle_pill("cfg-cs", "Cloud Sync", cfg.cloud_sync)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let c =
+                                                this.game_configs.entry(g_cs.clone()).or_default();
+                                            c.cloud_sync = !c.cloud_sync;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    theme::toggle_pill(
+                                        "cfg-ob",
+                                        "Override Bundled DLLs",
+                                        cfg.override_bundled,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let c = this.game_configs.entry(g_ob.clone()).or_default();
+                                        c.override_bundled = !c.override_bundled;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    theme::toggle_pill(
+                                        "cfg-nm",
+                                        "Disable Host Video Codec",
+                                        cfg.no_media_codec,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let c = this.game_configs.entry(g_nm.clone()).or_default();
+                                        c.no_media_codec = !c.no_media_codec;
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(140.0))
+                                        .text_sm()
+                                        .text_color(theme::text_secondary())
+                                        .child("Cloud Remote"),
+                                )
+                                .child(self.cloud_remote_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(140.0))
+                                        .text_sm()
+                                        .text_color(theme::text_secondary())
+                                        .child("Extra Args"),
+                                )
+                                .child(self.extra_args_input.clone()),
+                        )
+                        .child(
+                            div().flex().justify_end().child(
+                                theme::primary_button("cfg-save", "Save Settings").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.save_current_game_cfg(&g_save, cx);
+                                    }),
+                                ),
+                            ),
+                        )
+                }
+                DetailTab::Saves => theme::section_card()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_primary())
+                            .child(format!("Checkpoints ({})", checkpoints.len())),
+                    )
+                    .child(if checkpoints.is_empty() {
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("No checkpoints created yet. Click 'Checkpoint' above to snapshot saves, achievements, and profile.")
+                    } else {
+                        div().flex().flex_col().gap_2().children(
+                            checkpoints.into_iter().map(|cp| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme::bg_card())
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme::text_primary())
+                                            .child(cp.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(format_bytes(cp.size_bytes)),
+                                    )
+                            }),
+                        )
+                    }),
+                DetailTab::Achievements => theme::section_card()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_primary())
+                            .child(format!(
+                                "Achievements ({} / {}, {} G)",
+                                entry.achievements_unlocked,
+                                entry.achievements_total,
+                                entry.gamerscore
+                            )),
+                    )
+                    .child(if achievements.is_empty() {
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("No local achievement records stored for this title yet.")
+                    } else {
+                        div().flex().flex_col().gap_2().children(
+                            achievements.into_iter().map(|a| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme::bg_card())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme::text_primary())
+                                                    .child(a.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child(a.description),
+                                            ),
+                                    )
+                                    .child(theme::badge_pill(
+                                        if a.unlocked {
+                                            format!("Unlocked {}G", a.gamerscore)
+                                        } else {
+                                            format!("{}%", a.progress_pct)
+                                        },
+                                        if a.unlocked {
+                                            ACCENT_EMERALD
+                                        } else {
+                                            ACCENT_INDIGO
+                                        },
+                                    ))
+                            }),
+                        )
+                    }),
+                DetailTab::Audit => theme::section_card()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_primary())
+                            .child("Audit / Verify / Shader Bake Output"),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(theme::BG_INPUT))
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(audit_text),
+                    ),
+                DetailTab::Logs => theme::section_card()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_primary())
+                            .child("Runtime Log"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(theme::BG_INPUT))
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .children(if game_log_lines.is_empty() {
+                                vec![div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("No runtime output captured yet.")]
+                            } else {
+                                game_log_lines
+                                    .into_iter()
+                                    .rev()
+                                    .take(40)
+                                    .rev()
+                                    .map(|l| {
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(l)
+                                    })
+                                    .collect()
+                            }),
+                    ),
+            })
+    }
+
+    fn render_store_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let owned: Vec<GameEntry> = self
+            .games
+            .iter()
+            .filter(|g| g.source == GameSource::XboxAccount)
+            .cloned()
+            .collect();
+
+        div()
+            .id("store-scroll")
+            .flex()
+            .flex_col()
+            .gap_4()
+            .size_full()
+            .p_5()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xl()
+                            .text_color(theme::text_primary())
+                            .child("Xbox Store & Owned Library"),
+                    )
+                    .child(
+                        theme::primary_button(
+                            "store-sync",
+                            if self.account.syncing {
+                                "Syncing..."
+                            } else {
+                                "Sync Account Library"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.account.syncing {
+                                this.sync_account_library(cx);
+                            }
+                        })),
+                    ),
+            )
+            .child(
+                theme::section_card()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_primary())
+                            .child("Lookup & Download by Microsoft Store Product ID"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.product_id_input.clone())
+                            .child(
+                                theme::secondary_button("store-lookup", "Lookup").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let v =
+                                            this.product_id_input.read(cx).value().to_owned();
+                                        this.lookup_catalog_product(v, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                theme::primary_button("store-dl-now", "Download").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let v =
+                                            this.product_id_input.read(cx).value().to_owned();
+                                        this.start_download(v.clone(), v, cx);
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+            .when(!self.catalog_results.is_empty(), |el| {
+                el.child(
+                    div().flex().flex_col().gap_2().children(
+                        self.catalog_results.iter().cloned().map(|c| {
+                            let pid = c.product_id.clone().unwrap_or_else(|| c.id.clone());
+                            let title = c.title.clone();
+                            let btn_id: SharedString = format!("cat-dl-{pid}").into();
+                            theme::section_card().child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .text_color(theme::text_primary())
+                                                    .child(c.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child(format!(
+                                                        "{} | {}",
+                                                        pid,
+                                                        c.publisher.unwrap_or_default()
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        theme::primary_button(btn_id, "Download").on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.start_download(
+                                                    pid.clone(),
+                                                    title.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        }),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme::text_secondary())
+                    .child(format!("Account Titles ({})", owned.len())),
+            )
+            .child(if owned.is_empty() {
+                theme::section_card().child(
+                    div().text_xs().text_color(theme::text_muted()).child(
+                        "Sign in on the Accounts tab and click 'Sync Account Library' to display your Xbox games here.",
+                    ),
+                )
+            } else {
+                div().flex().flex_wrap().gap_3().children(owned.into_iter().map(|g| {
+                    let pid = g.product_id.clone().unwrap_or_else(|| g.id.clone());
+                    let title = g.title.clone();
+                    let btn_id: SharedString = format!("own-dl-{}", g.id).into();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap_2()
+                        .w(px(260.0))
+                        .p_3()
+                        .rounded_lg()
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_color())
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child(g.title.clone()),
+                        )
+                        .child(theme::badge_pill(
+                            g.status.label(),
+                            Self::status_color(g.status),
+                        ))
+                        .child(if g.is_installed() {
+                            let gid = g.id.clone();
+                            theme::primary_button(btn_id, "Play").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.launch_selected(gid.clone(), cx);
+                                },
+                            ))
+                        } else {
+                            theme::secondary_button(btn_id, "Download").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.start_download(pid.clone(), title.clone(), cx);
+                                },
+                            ))
+                        })
+                }))
+            })
+    }
+
+    fn render_downloads_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("downloads-scroll")
+            .flex()
+            .flex_col()
+            .gap_4()
+            .size_full()
+            .p_5()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_xl()
+                    .text_color(theme::text_primary())
+                    .child(format!("Downloads ({})", self.downloads.len())),
+            )
+            .child(if self.downloads.is_empty() {
+                theme::section_card().child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("No active or queued downloads."),
+                )
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .children(self.downloads.iter().map(|job| {
+                        let jid_pause = job.id.clone();
+                        let jid_rm = job.id.clone();
+                        let pid_retry = job.product_id.clone();
+                        let title_retry = job.title.clone();
+                        let color = match job.state {
+                            DownloadState::Completed => ACCENT_EMERALD,
+                            DownloadState::Failed => ACCENT_RED,
+                            DownloadState::Paused => ACCENT_AMBER,
+                            _ => ACCENT_CYAN,
+                        };
+                        let id_p: SharedString = format!("dl-pause-{}", job.id).into();
+                        let id_r: SharedString = format!("dl-resume-{}", job.id).into();
+                        let id_x: SharedString = format!("dl-rm-{}", job.id).into();
+
+                        theme::section_card()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .text_color(theme::text_primary())
+                                                    .child(job.title.clone()),
+                                            )
+                                            .child(theme::badge_pill(job.state.label(), color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when(job.state.is_active(), |d| {
+                                                d.child(
+                                                    theme::secondary_button(id_p, "Pause")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.pause_download(&jid_pause, cx);
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .when(
+                                                matches!(
+                                                    job.state,
+                                                    DownloadState::Paused | DownloadState::Failed
+                                                ),
+                                                |d| {
+                                                    d.child(
+                                                        theme::primary_button(
+                                                            id_r,
+                                                            if job.state == DownloadState::Paused {
+                                                                "Resume"
+                                                            } else {
+                                                                "Retry"
+                                                            },
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.start_download(
+                                                                    pid_retry.clone(),
+                                                                    title_retry.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                },
+                                            )
+                                            .child(
+                                                theme::secondary_button(id_x, "Remove").on_click(
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.remove_download(&jid_rm, cx);
+                                                    }),
+                                                ),
+                                            ),
+                                    ),
+                            )
+                            .child(theme::progress_bar(job.percent, color))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!(
+                                        "{:.1}%  {}  {}",
+                                        job.percent, job.speed_text, job.eta_text
+                                    ))
+                                    .child(format!("{} | {} threads", job.market, job.threads)),
+                            )
+                            .when_some(job.logs.last().cloned(), |d, last| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(last),
+                                )
+                            })
+                    }))
+            })
+    }
+
+    fn render_accounts_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .size_full()
+            .p_5()
+            .child(
+                div()
+                    .text_xl()
+                    .text_color(theme::text_primary())
+                    .child("Accounts"),
+            )
+            .child(
+                theme::section_card()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .text_color(theme::text_primary())
+                                            .child(self.account.gamertag.clone()),
+                                    )
+                                    .child(div().text_xs().text_color(theme::text_muted()).child(
+                                        if self.account.xuid != 0 {
+                                            format!("XUID: {}", self.account.xuid)
+                                        } else {
+                                            "Local offline profile".to_owned()
+                                        },
+                                    )),
+                            )
+                            .child(theme::badge_pill(
+                                if self.account.signed_in {
+                                    "Signed In"
+                                } else {
+                                    "Not Signed In"
+                                },
+                                if self.account.signed_in {
+                                    ACCENT_EMERALD
+                                } else {
+                                    ACCENT_AMBER
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(theme::badge_pill(
+                                if self.account.xodus_available {
+                                    "xodus-cli: ready"
+                                } else {
+                                    "xodus-cli: missing"
+                                },
+                                if self.account.xodus_available {
+                                    ACCENT_EMERALD
+                                } else {
+                                    ACCENT_RED
+                                },
+                            ))
+                            .child(theme::badge_pill(
+                                if self.account.xodus_has_xsts {
+                                    "xsts token: ready"
+                                } else {
+                                    "xsts token: rebuild xodus-cli"
+                                },
+                                if self.account.xodus_has_xsts {
+                                    ACCENT_CYAN
+                                } else {
+                                    ACCENT_AMBER
+                                },
+                            )),
+                    )
+                    .when_some(self.account.last_error.clone(), |d, err| {
+                        d.child(div().text_xs().text_color(rgb(ACCENT_RED)).child(err))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .pt_2()
+                            .child(
+                                theme::primary_button("acc-login", "Sign In with Xbox").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.start_login(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                theme::secondary_button("acc-refresh", "Refresh Token").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.refresh_token(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                theme::secondary_button("acc-sync", "Sync Library").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.sync_account_library(cx);
+                                    }),
+                                ),
+                            )
+                            .child(theme::danger_button("acc-logout", "Sign Out").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.logout_account(cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
+
+    fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("settings-scroll")
+            .flex()
+            .flex_col()
+            .gap_4()
+            .size_full()
+            .p_5()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_xl()
+                    .text_color(theme::text_primary())
+                    .child("Settings"),
+            )
+            .child(
+                theme::section_card()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(170.0))
+                                    .text_sm()
+                                    .text_color(theme::text_secondary())
+                                    .child("Default Games Dir"),
+                            )
+                            .child(self.games_dir_input.clone())
+                            .child(theme::primary_button("set-save-dir", "Save").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    let v = this.games_dir_input.read(cx).value().to_owned();
+                                    this.settings.games_dir = PathBuf::from(v.trim());
+                                    let _ = save_settings(&this.paths, &this.settings);
+                                    this.refresh_local_library();
+                                    this.toast = Some("Saved games directory.".to_owned());
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(170.0))
+                                    .text_sm()
+                                    .text_color(theme::text_secondary())
+                                    .child("Default Runtime"),
+                            )
+                            .children(["proton", "wine", "native"].into_iter().map(|rt| {
+                                let id: SharedString = format!("gs-rt-{rt}").into();
+                                theme::toggle_pill(id, rt, self.settings.default_runtime == rt)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.default_runtime = rt.to_owned();
+                                        let _ = save_settings(&this.paths, &this.settings);
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(170.0))
+                                    .text_sm()
+                                    .text_color(theme::text_secondary())
+                                    .child("Hardware Profile"),
+                            )
+                            .children(["series-x", "series-s", "pc-gdk"].into_iter().map(|pf| {
+                                let id: SharedString = format!("gs-pf-{pf}").into();
+                                theme::toggle_pill(id, pf, self.settings.default_profile == pf)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.default_profile = pf.to_owned();
+                                        let _ = save_settings(&this.paths, &this.settings);
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(170.0))
+                                    .text_sm()
+                                    .text_color(theme::text_secondary())
+                                    .child("Download Threads"),
+                            )
+                            .child(
+                                theme::secondary_button("thr-dec", "-").on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.settings.download_threads =
+                                            this.settings.download_threads.saturating_sub(4).max(1);
+                                        let _ = save_settings(&this.paths, &this.settings);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .w(px(40.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .child(self.settings.download_threads.to_string()),
+                            )
+                            .child(
+                                theme::secondary_button("thr-inc", "+").on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.settings.download_threads =
+                                            (this.settings.download_threads + 4).min(32);
+                                        let _ = save_settings(&this.paths, &this.settings);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(170.0))
+                                    .text_sm()
+                                    .text_color(theme::text_secondary())
+                                    .child("Store Market"),
+                            )
+                            .children(["US", "GB", "JP", "DE", "CN"].into_iter().map(|mkt| {
+                                let id: SharedString = format!("gs-mkt-{mkt}").into();
+                                theme::toggle_pill(id, mkt, self.settings.default_market == mkt)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.default_market = mkt.to_owned();
+                                        let _ = save_settings(&this.paths, &this.settings);
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(div().text_xs().text_color(theme::text_muted()).child(
+                        match &self.proton_detected {
+                            Some(p) => format!("Detected Proton: {}", p.display()),
+                            None => "Detected Proton: none found".to_owned(),
+                        },
+                    )),
+            )
+            .child(
+                theme::section_card()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_primary())
+                            .child("External Runner Integrations"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                theme::secondary_button("inst-steam", "Install Steam Compat Tool")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.install_runner("install-steam", cx);
+                                    })),
+                            )
+                            .child(
+                                theme::secondary_button("inst-heroic", "Install Heroic Tool")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.install_runner("install-heroic", cx);
+                                    })),
+                            )
+                            .child(
+                                theme::secondary_button("inst-lutris", "Install Lutris Runner")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.install_runner("install-lutris", cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_logs_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .size_full()
+            .p_5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xl()
+                            .text_color(theme::text_primary())
+                            .child("Activity & Runtime Logs"),
+                    )
+                    .child(
+                        theme::secondary_button("logs-clear", "Clear").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.logs.clear();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("logs-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(theme::BG_INPUT))
+                    .border_1()
+                    .border_color(theme::border_color())
+                    .overflow_y_scroll()
+                    .children(
+                        self.logs
+                            .iter()
+                            .cloned()
+                            .map(|l| div().text_xs().text_color(theme::text_secondary()).child(l)),
+                    ),
+            )
+    }
+}
+
+impl Render for KraitGuiApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = if self.selected_game_id.is_some() {
+            self.render_detail_view(cx).into_any_element()
+        } else {
+            match self.nav_tab {
+                NavTab::Library => self.render_library_view(cx).into_any_element(),
+                NavTab::Store => self.render_store_view(cx).into_any_element(),
+                NavTab::Downloads => self.render_downloads_view(cx).into_any_element(),
+                NavTab::Accounts => self.render_accounts_view(cx).into_any_element(),
+                NavTab::Settings => self.render_settings_view(cx).into_any_element(),
+                NavTab::Logs => self.render_logs_view(cx).into_any_element(),
+            }
+        };
+
+        let toast_opt = self.toast.clone();
+
+        div()
+            .flex()
+            .size_full()
+            .bg(theme::bg_base())
+            .text_color(theme::text_primary())
+            .child(self.render_sidebar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .when_some(toast_opt, |el, msg| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_5()
+                                .py_2()
+                                .bg(rgba((ACCENT_CYAN << 8) | 0x1e))
+                                .border_b_1()
+                                .border_color(rgba((ACCENT_CYAN << 8) | 0x55))
+                                .child(div().text_xs().text_color(rgb(ACCENT_CYAN)).child(msg))
+                                .child(
+                                    div()
+                                        .id("toast-dismiss")
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toast = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Dismiss"),
+                                ),
+                        )
+                    })
+                    .child(div().flex_1().overflow_hidden().child(content)),
+            )
+    }
+}

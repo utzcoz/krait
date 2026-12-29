@@ -7,13 +7,13 @@
 
 ## 1. Automated Test Suites
 
-### 1.1 Rust Workspace (`208` Tests Across 20 Workspace Crates)
+### 1.1 Rust Workspace (`213` Tests Across 21 Workspace Crates)
 Executed on both host Vulkan and headless Mesa `lavapipe` (`VK_ICD_FILENAMES` + `VK_DRIVER_FILES`):
 - Core ABI, memory & topology: `krait-abi`, `krait-xmem`, `krait-kernelx`, `krait-telemetry`
 - GDK, input, networking & live: `krait-xgameruntime` (incl. nested slash-delimited `XGameSave` containers, PLM state machine & deferrals), `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi` (incl. RealTimeActivity callbacks, event injection, and loopback WebSocket handshake), `krait-xal`
 - PlayFab, platform & cloud: `krait-playfab` (incl. Party & GameChat2 loopback message/frame delivery), `krait-gamingservices`, `krait-cloud` (Xbox Connected Storage, local dir, WebDAV, Achievements v2, spool, notifications)
 - Graphics, ML & console OS: `krait-xg`, `krait-d3d12`, `krait-directml` (26 ops + Vulkan 1.3 compute parity on host & `lavapipe`), `krait-console-os` (incl. expanded `d3d11_x`, `acp`, `combase_x`, `ws2_32_x`, `toolhelpx`, `dbghelpx`, `dxcompiler_xs`)
-- Tooling & launcher: `krait-inspect` (incl. `<ExtendedAttribute Name="Scid" ... />`), `krait-play` (`KPG1` virtual gamepad, Win32 bridge protocol, PNG & `P6` PPM capture/downscaling, playbook & policy tests), `krait-run` (incl. `checkpoint` CLI, recursive bundled-DLL preservation, offline `libHttpClient` staging, and Proton GStreamer/Media Foundation handler patching)
+- Tooling & launcher: `krait-inspect` (incl. `<ExtendedAttribute Name="Scid" ... />`), `krait-play` (`KPG1` virtual gamepad, Win32 bridge protocol, PNG & `P6` PPM capture/downscaling, playbook & policy tests), `krait-run` (incl. `checkpoint` CLI, recursive bundled-DLL preservation, offline `libHttpClient` staging, and Proton GStreamer/Media Foundation handler patching), `krait-gui` (XDG persistence, local scanner/merge/filter, Xbox API JSON parsing, `axel` progress parsing, launch args & uninstall checks)
 
 ### 1.2 CMake / CTest Suite (`15` Tests)
 

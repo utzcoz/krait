@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use crate::models::{GameEntry, GlobalSettings, PerGameConfig, PlaytimeMap};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct GuiPaths {
+    pub config_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub covers_dir: PathBuf,
+}
+
+impl GuiPaths {
+    pub fn from_env() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let config_base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let cache_base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".cache"));
+        let config_dir = config_base.join("krait-gui");
+        let cache_dir = cache_base.join("krait-gui");
+        let covers_dir = cache_dir.join("covers");
+        Self {
+            config_dir,
+            cache_dir,
+            covers_dir,
+        }
+    }
+
+    pub fn from_root(root: &Path) -> Self {
+        Self {
+            config_dir: root.join("config"),
+            cache_dir: root.join("cache"),
+            covers_dir: root.join("cache").join("covers"),
+        }
+    }
+
+    pub fn settings_file(&self) -> PathBuf {
+        self.config_dir.join("settings.json")
+    }
+
+    pub fn favorites_file(&self) -> PathBuf {
+        self.config_dir.join("favorites.json")
+    }
+
+    pub fn playtime_file(&self) -> PathBuf {
+        self.config_dir.join("playtime.json")
+    }
+
+    pub fn library_cache_file(&self) -> PathBuf {
+        self.cache_dir.join("library_cache.json")
+    }
+
+    pub fn game_config_file(&self, game_id: &str) -> PathBuf {
+        let safe: String = game_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let name = if safe.is_empty() {
+            "default".to_owned()
+        } else {
+            safe
+        };
+        self.config_dir.join("games").join(format!("{name}.json"))
+    }
+}
+
+fn write_json_file<T: serde::Serialize>(path: &Path, val: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn load_settings(paths: &GuiPaths) -> GlobalSettings {
+    read_json_file(&paths.settings_file()).unwrap_or_default()
+}
+
+pub fn save_settings(paths: &GuiPaths, settings: &GlobalSettings) -> Result<(), String> {
+    write_json_file(&paths.settings_file(), settings)
+}
+
+pub fn load_game_config(
+    paths: &GuiPaths,
+    game_id: &str,
+    globals: &GlobalSettings,
+) -> PerGameConfig {
+    read_json_file(&paths.game_config_file(game_id)).unwrap_or_else(|| PerGameConfig {
+        runtime: globals.default_runtime.clone(),
+        profile: globals.default_profile.clone(),
+        proton_dir: globals.proton_dir.clone(),
+        ..Default::default()
+    })
+}
+
+pub fn save_game_config(
+    paths: &GuiPaths,
+    game_id: &str,
+    cfg: &PerGameConfig,
+) -> Result<(), String> {
+    write_json_file(&paths.game_config_file(game_id), cfg)
+}
+
+pub fn load_favorites(paths: &GuiPaths) -> HashSet<String> {
+    read_json_file::<Vec<String>>(&paths.favorites_file())
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+pub fn save_favorites(paths: &GuiPaths, favs: &HashSet<String>) -> Result<(), String> {
+    let mut list: Vec<String> = favs.iter().cloned().collect();
+    list.sort();
+    write_json_file(&paths.favorites_file(), &list)
+}
+
+pub fn load_playtime(paths: &GuiPaths) -> PlaytimeMap {
+    read_json_file(&paths.playtime_file()).unwrap_or_default()
+}
+
+pub fn save_playtime(paths: &GuiPaths, map: &PlaytimeMap) -> Result<(), String> {
+    write_json_file(&paths.playtime_file(), map)
+}
+
+pub fn load_library_cache(paths: &GuiPaths) -> Vec<GameEntry> {
+    read_json_file(&paths.library_cache_file()).unwrap_or_default()
+}
+
+pub fn save_library_cache(paths: &GuiPaths, entries: &[GameEntry]) -> Result<(), String> {
+    write_json_file(&paths.library_cache_file(), &entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{GameSource, GameStatus, PlaytimeRecord};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_paths(tag: &str) -> GuiPaths {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_gui_store_{tag}_{nanos}"));
+        GuiPaths::from_root(&root)
+    }
+
+    #[test]
+    fn roundtrips_settings_favorites_playtime_and_game_cfg() {
+        let paths = tmp_paths("rt");
+        let globals = GlobalSettings {
+            games_dir: PathBuf::from("/tmp/sample-games"),
+            data_dir: PathBuf::from("/tmp/sample-data"),
+            default_runtime: "proton".to_owned(),
+            default_profile: "series-s".to_owned(),
+            proton_dir: String::new(),
+            download_threads: 8,
+            default_market: "US".to_owned(),
+            extra_scan_dirs: vec![],
+        };
+        save_settings(&paths, &globals).unwrap();
+        let loaded = load_settings(&paths);
+        assert_eq!(loaded.download_threads, 8);
+        assert_eq!(loaded.default_profile, "series-s");
+
+        let mut favs = HashSet::new();
+        favs.insert("12345678".to_owned());
+        save_favorites(&paths, &favs).unwrap();
+        assert!(load_favorites(&paths).contains("12345678"));
+
+        let mut pt = PlaytimeMap::new();
+        pt.insert(
+            "12345678".to_owned(),
+            PlaytimeRecord {
+                total_secs: 3665,
+                last_played_epoch: 1700000000,
+            },
+        );
+        save_playtime(&paths, &pt).unwrap();
+        assert_eq!(load_playtime(&paths)["12345678"].total_secs, 3665);
+
+        let gcfg = PerGameConfig {
+            offline: false,
+            cloud_sync: true,
+            ..Default::default()
+        };
+        save_game_config(&paths, "12345678", &gcfg).unwrap();
+        let loaded_g = load_game_config(&paths, "12345678", &globals);
+        assert!(!loaded_g.offline);
+        assert!(loaded_g.cloud_sync);
+
+        let sample = vec![GameEntry {
+            id: "12345678".to_owned(),
+            title: "SampleTitle".to_owned(),
+            title_id: "12345678".to_owned(),
+            product_id: Some("9SAMPLE00001".to_owned()),
+            source: GameSource::XboxAccount,
+            status: GameStatus::NotInstalled,
+            ..Default::default()
+        }];
+        save_library_cache(&paths, &sample).unwrap();
+        let cached = load_library_cache(&paths);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].title, "SampleTitle");
+
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+}

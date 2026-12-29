@@ -21,5 +21,6 @@ members = [
     "tools/krait-inspect",
     "tools/krait-play",
     "launcher",
+    "gui",
 ]
 resolver = "2"

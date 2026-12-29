@@ -53,12 +53,15 @@ Krait operates strictly within clean-room boundaries: it contains **zero** Micro
 - **Launcher & Prefix Isolation (`launcher/`):** Parses `MicrosoftGame.config` (case-insensitively on Linux), isolates writes via `fuse-overlayfs` or symlink overlays (`G:\`, `T:\`, `D:\`), transparently bridges Xodus-encrypted MSIXVC executables through RAM-only ephemeral overlays (`$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*`, cleaned up on exit), recursively scans the game directory to preserve nested game-bundled plugin DLLs in both the game root and Wine/Proton `system32` (removing stale prefix copies and omitting them from `WINEDLLOVERRIDES`; always updating `xgameruntime.dll`, plus `libHttpClient.GDK.dll`/`libHttpClient.dll` in offline mode so bundled Xbox Live thunks never block on unreachable endpoints; opt into replacing bundled DLLs with `--override-bundled` / `KRAIT_OVERRIDE_BUNDLED=1`), injects the host-FFmpeg GStreamer video decoder plugin (`runtime/gst_codec/libgstkraitavdec.so`) into Proton sessions via `GST_PLUGIN_PATH_1_0` and routes MP4-family Media Foundation byte streams through Wine's `Generic Decodebin Byte Stream Handler` when Proton uses `mediaconv` placeholders (opt out with `--no-media-codec` / `KRAIT_NO_MEDIA_CODEC=1`), snapshots/restores saves, achievements, and profiles via `krait-run checkpoint`, inspects `.xvd`/`.msixvc` headers, audits unpacked directories (`krait-run audit`) including override readiness on bundled GDK DLLs, and generates drop-in **Steam** (`Proton-Krait`), **Heroic**, and **Lutris** runners with `--gamescope`, `--hdr`, and `--mangohud` presets.
 - **Static Inspection (`tools/krait-inspect/`):** Pure-Rust PE32/PE32+ analyzer, case-insensitive `MicrosoftGame.config` parser, recursive directory export auditor (`--audit`), JSON export diffing, and C++20 tracing stub generator.
 - **Zero-Permission Gameplay Automation (`tools/krait-play/`):** File-backed virtual XInput, `Windows.Gaming.Input`, and GameInput shims (`build/pe_play_dlls/xinput{1_4,1_3,9_1_0}.dll`, `build/pe_play_dlls/windows.gaming.input.dll`) and an in-prefix Win32 input bridge (`krait-input-bridge.exe`) driven over a local `0600` Unix socket without opening any host input device nodes. Supports active-window screenshots, fast uncompressed `P6` PPM capture with downscaling (`--format=ppm --max-width`), normalized coordinate grid overlays (`--grid`), JSON playbooks, and closed-loop auto-play policies (`arena-kite`, `story-advance`, `policy-exec`); see [docs/06-gameplay-automation.md](./docs/06-gameplay-automation.md).
+- **Native Desktop Launcher (`gui/`):** Pure-Rust **GPUI `0.3.0`** desktop application (`krait-gui`, Wayland default with optional `--features x11`, zero webviews) featuring a dark sidebar UI, local and synced Xbox account libraries, DisplayCatalog Store lookup, parallel downloads (`scripts/download_game.sh` with Pause/Resume/Retry), `xodus-cli` login/refresh/`xsts` management, per-game settings, cloud sync, checkpoints, achievements, audit/verify/bake/uninstall lifecycle controls, and Steam/Heroic/Lutris runner installation; see [docs/07-gpui-launcher.md](./docs/07-gpui-launcher.md).
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    User["User / Steam / Heroic / Lutris"] --> Launcher["krait-run (Config, Overlays, Checkpoints, Cloud Sync, Bake)"]
+    User["User / Steam / Heroic / Lutris"] --> GUI["krait-gui (Native GPUI Launcher, Library, Accounts, Downloads)"]
+    GUI --> Launcher["krait-run (Config, Overlays, Checkpoints, Cloud Sync, Bake)"]
+    User --> Launcher
     Play["krait-play (Zero-Permission Automation, WGI/XInput, PNG/PPM)"] --> Launcher
     Launcher --> Loader["PE32+ Loader / Proton (SUBSYSTEM_XBOX 14 & 63 PE Shims)"]
     Loader --> Media["runtime/gst_codec (10-Codec FFmpeg GStreamer Plugin)"]
@@ -91,6 +94,7 @@ sudo apt-get install -y \
   cmake ninja-build python3 \
   clang llvm lld clang-format pkg-config \
   libvulkan-dev spirv-tools glslang-tools libssl-dev \
+  libwayland-dev libxkbcommon-dev libfontconfig-dev libfreetype-dev libxcb1-dev \
   zlib1g-dev libavcodec-dev libavutil-dev libopus-dev \
   mesa-vulkan-drivers
 ```
@@ -192,6 +196,17 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 
 > **Privacy & Isolation Notes:** `krait-run` scrubs `XODUS_LOG` before invoking `xodus-cli` (unless `KRAIT_ALLOW_XODUS_LOG=1`), refuses to extract packages inside the repository root (`~/.local/share/krait-games/` is recommended), and prefers `xodus-streaming` so `.cik` keys are not written to disk. On initial device provisioning, `xodus-cli` may show a `pkexec` prompt to read SMBIOS data for Microsoft's device registration; cancelling it falls back to zeroed SMBIOS fields.
 
+### Desktop GUI Launcher (`krait-gui`)
+
+```bash
+# Build and launch the native GPUI desktop client (Wayland default)
+cargo build -p krait-gui
+./target/debug/krait-gui
+
+# Optional X11 backend build
+cargo build -p krait-gui --features x11
+```
+
 ### Automated Playtesting & Capture (`krait-play`)
 
 ```bash
@@ -290,6 +305,7 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 | `tools/krait-inspect/` | Pure-Rust PE32/PE32+ analyzer, manifest parser, export diffing, and stub generator |
 | `tools/krait-play/` | Zero-device-permission gameplay automation CLI, daemon, PNG/`P6` PPM capture and downscaling, and playbook runner |
 | `launcher/` | `krait-run` CLI, overlay prefix manager, `MSIXVC` inspector, and Steam/Heroic/Lutris installers |
+| `gui/` | Native GPUI `0.3.0` desktop launcher (`krait-gui`) with library, Xbox account sync, downloads, and lifecycle management |
 | `runtime/pe_loader/` | Native PE32+ host loader (`krait-host`) and chained `SIGSEGV`/`SIGBUS` crash handler |
 | `runtime/gst_codec/` | GStreamer 1.x video decoder plugin (`libgstkraitavdec.so`) backed by host FFmpeg libraries (`H.264`, `HEVC`, `MPEG-1/2/4`, `WMV/VC-1`, `VP8`, `VP9`, `Theora`, `AV1`, `MJPEG`) |
 | `dlls/` | Compatibility modules: `kernelx`, `xmem`, `d3d12_xs`, `xg_xs`, `dstorage_xs`, `xaudio2_x`, `xgameruntime`, `xcurl`, `gameinput_x`, `etwplus`, `pixevt`, and freestanding PE32+ overrides in `pe_shims/` |

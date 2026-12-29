@@ -1,0 +1,64 @@
+# 07 — Native GPUI Desktop Launcher (`krait-gui`)
+
+> **Back to:** [Design Index](./README.md)
+> **Modules:** `gui/` (`krait-gui`)
+
+---
+
+## 1. Architecture
+
+**`krait-gui`** is a pure-Rust native desktop launcher built directly on **GPUI `0.3.0`** with zero webviews, Electron, Tauri, HTML, or JavaScript.
+
+- **Display Backends:** Defaults to **Wayland** (`default = ["wayland"]`), with optional X11 support via `--features x11`.
+- **Rendering:** Hardware-accelerated GPUI renderer (`gpui_platform` + `font-kit`) with embedded Krait project icon (`assets/krait-icon.png`), dark theme tokens (`gui/src/theme.rs`), and native focusable text inputs (`gui/src/text_input.rs`).
+- **Concurrency:** Network sync, cover downloads, `xodus-cli` authentication, package downloads, game launches, and lifecycle tools run on background threads communicating with the UI over an `std::sync::mpsc` channel polled every 250 ms.
+
+---
+
+## 2. Backend Modules
+
+The non-UI backend has zero GPUI dependency and is covered by standalone unit tests:
+
+| Module | Responsibility |
+| :--- | :--- |
+| `gui/src/models.rs` | Core data types (`GameEntry`, `PerGameConfig`, `GlobalSettings`, `AccountState`, `DownloadJob`, `DownloadState`, `NavTab`, `DetailTab`, `FilterMode`, `SortMode`, `ViewMode`, `PlaytimeRecord`, `CheckpointInfo`, `AchievementView`) and formatting helpers |
+| `gui/src/storage.rs` | XDG JSON persistence under `~/.config/krait-gui/` (`settings.json`, `favorites.json`, `playtime.json`, `library_cache.json`, `games/<id>.json`) and cover cache path under `~/.cache/krait-gui/covers/` |
+| `gui/src/library.rs` | Local unpacked package scanner (`MicrosoftGame.config` parsing via `krait-inspect`, executable selection via `krait-run`, cover discovery, disk usage, partial `.msixvc.st` detection), account library merge, filtering, and sorting |
+| `gui/src/xbox_api.rs` | Pure-Rust HTTPS client backed by `krait_cloud::http::send` for TitleHub history, Store Inventory, DisplayCatalog metadata lookups, and cached cover artwork downloads |
+| `gui/src/lifecycle.rs` | `xodus-cli` account probing, `xsts` token acquisition, login/refresh/logout, parallel download spawning (`scripts/download_game.sh`) with `axel` progress parsing, process-group pause/kill, `krait-run` launch arg assembly, stale RAM overlay cleanup, audit/verify/bake/prefix/uninstall actions, checkpoint listing, local achievement loading, and file-manager launch |
+
+---
+
+## 3. Views & Workflows
+
+| View | Capabilities |
+| :--- | :--- |
+| **Library** | Grid/List toggle, live search, filter chips (`All`, `Installed`, `Owned`, `Favorites`, `Running`), sort modes (`Title A–Z`, `Recently Played`, `Disk Size`), favorite toggles, quick `Play`/`Stop`/`Download`, manual `+ Add Game` modal, and refresh |
+| **Game Detail** | Hero artwork banner, action bar (`Play`/`Stop`/`Download`, favorite, open folder), tabs for `Overview`, `Settings` (per-game runtime, profile, target family, offline mode, cloud sync, extra args), `Saves` (cloud sync + checkpoints), `Achievements`, `Audit` (`krait-run audit`, verify files, shader bake, clear prefix), and `Live Log`, plus uninstall confirmation |
+| **Store & Owned** | Sync owned Xbox account titles (using XSTS tokens from `xodus-cli xsts`), look up Store Product IDs via DisplayCatalog, and queue downloads directly |
+| **Downloads** | Parallel download queue backed by `scripts/download_game.sh` with real-time progress bars, speed/ETA parsing, `Pause`/`Resume`/`Retry`/`Remove`, and per-job log lines |
+| **Accounts** | Displays `xodus-cli` and `xsts` availability badges, active profile/gamertag/XUID status, and `Sign In`, `Refresh`, `Sync Library`, and `Sign Out` actions |
+| **Settings** | Global games directory, data/profile directory, default runtime (`proton`/`wine`/`native`), hardware profile, download thread count, store market, Proton auto-detection, and drop-in **Steam**, **Heroic**, and **Lutris** runner installers |
+| **Logs** | Rolling application log viewer for account sync, downloads, launched titles, and lifecycle operations |
+
+---
+
+## 4. Building & Running
+
+Install the Wayland, font, and XCB development packages (in addition to core Krait prerequisites):
+
+```bash
+sudo apt-get install -y \
+  libwayland-dev libxkbcommon-dev libfontconfig-dev libfreetype-dev libxcb1-dev pkg-config
+```
+
+Build, test, and run:
+
+```bash
+cargo test -p krait-gui --lib
+cargo build -p krait-gui
+./target/debug/krait-gui
+
+# Optional X11 backend
+cargo build -p krait-gui --features x11
+```
