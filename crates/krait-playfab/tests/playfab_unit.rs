@@ -858,3 +858,345 @@ fn test_party_and_gamechat2_loopback_delivery() {
         assert_eq!(GameChat2Cleanup(), KRAIT_STATUS_SUCCESS);
     }
 }
+
+unsafe extern "win64" fn test_gc_alloc(_size: usize, _ty: u32) -> *mut c_void {
+    ptr::null_mut()
+}
+
+unsafe extern "win64" fn test_gc_free(_ptr: *mut c_void, _ty: u32) {}
+
+#[test]
+fn gamechat2_full_72_export_surface_and_edge_cases() {
+    unsafe {
+        assert_eq!(ChatManagerInitialize(16, 0.8, 0, 1, 0, 1), 0);
+        let mut mode = 0u32;
+        assert_eq!(ChatManagerGetAudioManipulationMode(&mut mode), 0);
+        assert_eq!(mode, 1);
+
+        assert_eq!(ChatManagerSetAudioEncodingBitrate(48_000), 0);
+        let mut br = 0u32;
+        assert_eq!(ChatManagerGetAudioEncodingBitrate(&mut br), 0);
+        assert_eq!(br, 48_000);
+
+        assert_eq!(ChatManagerSetDebugMemoryMode(2), 0);
+        let mut dbg = 0u32;
+        assert_eq!(ChatManagerGetDebugMemoryMode(&mut dbg), 0);
+        assert_eq!(dbg, 2);
+        assert_eq!(ChatManagerSetLegacyUwpEraCompatModeEnabled(1), 0);
+
+        assert_eq!(
+            ChatManagerSetMemFunctions(Some(test_gc_alloc), Some(test_gc_free)),
+            0
+        );
+        let mut ga: Option<GameChatMemAllocFunc> = None;
+        let mut gf: Option<GameChatMemFreeFunc> = None;
+        assert_eq!(ChatManagerGetMemFunctions(&mut ga, &mut gf), 0);
+        assert!(ga.is_some() && gf.is_some());
+
+        assert_eq!(ChatManagerSetThreadProcessor(0, 3), 0);
+        let mut proc_idx = 0u32;
+        assert_eq!(ChatManagerGetThreadProcessor(0, &mut proc_idx), 0);
+        assert_eq!(proc_idx, 3);
+        assert_eq!(ChatManagerSetThreadAffinityMask(0, 0x0F), 0);
+        let mut aff = 0u64;
+        assert_eq!(ChatManagerGetThreadAffinityMask(0, &mut aff), 0);
+        assert_eq!(aff, 0x0F);
+
+        let local_xuid: Vec<u16> = "2533276054864201\0".encode_utf16().collect();
+        let remote_xuid: Vec<u16> = "2533276054864202\0".encode_utf16().collect();
+        let mut local_user: *mut c_void = ptr::null_mut();
+        let mut remote_user: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            ChatManagerAddLocalUser(local_xuid.as_ptr(), &mut local_user),
+            0
+        );
+        assert_eq!(
+            ChatManagerAddRemoteUser(
+                remote_xuid.as_ptr(),
+                0x55usize as *mut c_void,
+                &mut remote_user
+            ),
+            0
+        );
+        assert!(!local_user.is_null() && !remote_user.is_null());
+
+        let mut ucnt = 4u32;
+        let mut users = [ptr::null_mut(); 4];
+        assert_eq!(ChatManagerGetChatUsers(&mut ucnt, users.as_mut_ptr()), 0);
+        assert_eq!(ucnt, 2);
+
+        let mut out_xuid: *const u16 = ptr::null();
+        assert_eq!(ChatUserGetXboxUserId(local_user, &mut out_xuid), 0);
+        assert_eq!(*out_xuid, '2' as u16);
+        let mut is_local = 0u8;
+        assert_eq!(ChatUserGetIsLocal(local_user, &mut is_local), 0);
+        assert_eq!(is_local, 1);
+        assert_eq!(ChatUserGetIsLocal(remote_user, &mut is_local), 0);
+        assert_eq!(is_local, 0);
+
+        assert_eq!(
+            ChatUserSetCustomUserContext(local_user, 0xABCDusize as *mut c_void),
+            0
+        );
+        let mut uctx: *mut c_void = ptr::null_mut();
+        assert_eq!(ChatUserGetCustomUserContext(local_user, &mut uctx), 0);
+        assert_eq!(uctx as usize, 0xABCD);
+
+        // Volume clamps to [0.0, 1.0].
+        assert_eq!(
+            ChatUserSetAudioRenderVolume(remote_user, local_user, 2.5),
+            0
+        );
+        let mut vol = 0.0f32;
+        assert_eq!(
+            ChatUserGetAudioRenderVolume(remote_user, local_user, &mut vol),
+            0
+        );
+        assert!((vol - 1.0).abs() < f32::EPSILON);
+        assert_eq!(
+            ChatUserSetAudioRenderVolume(remote_user, local_user, -0.5),
+            0
+        );
+        assert_eq!(
+            ChatUserGetAudioRenderVolume(remote_user, local_user, &mut vol),
+            0
+        );
+        assert!(vol.abs() < f32::EPSILON);
+
+        // Mute state drives chat indicator.
+        assert_eq!(ChatUserSetMicrophoneMuted(local_user, 1), 0);
+        let mut muted = 0u8;
+        assert_eq!(ChatUserGetMicrophoneMuted(local_user, &mut muted), 0);
+        assert_eq!(muted, 1);
+        let mut ind = 0u32;
+        assert_eq!(ChatUserGetChatIndicator(local_user, &mut ind), 0);
+        assert_eq!(ind, GAME_CHAT_INDICATOR_LOCAL_MICROPHONE_MUTED);
+        assert_eq!(ChatUserSetRemoteUserMuted(local_user, remote_user, 1), 0);
+        assert_eq!(
+            ChatUserGetRemoteUserMuted(local_user, remote_user, &mut muted),
+            0
+        );
+        assert_eq!(muted, 1);
+
+        // Communication relationship + STT/TTS preferences.
+        assert_eq!(
+            ChatUserSetCommunicationRelationship(local_user, remote_user, 0x7),
+            0
+        );
+        let mut rel = 0u32;
+        let mut adj = 9u32;
+        assert_eq!(
+            ChatUserGetEffectiveCommunicationRelationship(
+                local_user,
+                remote_user,
+                &mut rel,
+                &mut adj
+            ),
+            0
+        );
+        assert_eq!(rel, 0x7);
+        assert_eq!(adj, 0);
+        let mut pref = 1u8;
+        assert_eq!(
+            ChatUserGetSpeechToTextConversionPreferenceEnabled(local_user, &mut pref),
+            0
+        );
+        assert_eq!(
+            ChatUserGetTextToSpeechConversionPreferenceEnabled(local_user, &mut pref),
+            0
+        );
+
+        // Text chat, TTS, and incoming packet batches.
+        let hello: Vec<u16> = "hi\0".encode_utf16().collect();
+        assert_eq!(ChatUserSendChatText(local_user, hello.as_ptr()), 0);
+        assert_eq!(
+            ChatUserSynthesizeTextToSpeech(local_user, hello.as_ptr()),
+            0
+        );
+        let mut sc_cnt = 0u32;
+        let mut sc_arr: *const *const c_void = ptr::null();
+        assert_eq!(
+            ChatManagerStartProcessingStateChanges(&mut sc_cnt, &mut sc_arr),
+            0
+        );
+        assert_eq!(sc_cnt, 2);
+        assert_eq!(ChatManagerFinishProcessingStateChanges(sc_cnt, sc_arr), 0);
+
+        let pkt = [1u8, 2, 3, 4];
+        assert_eq!(
+            ChatManagerProcessIncomingPacket(
+                0x55usize as *mut c_void,
+                pkt.len() as u32,
+                pkt.as_ptr()
+            ),
+            0
+        );
+        let mut df_cnt = 0u32;
+        let mut df_arr: *const *const c_void = ptr::null();
+        assert_eq!(
+            ChatManagerStartProcessingDataFrames(&mut df_cnt, &mut df_arr),
+            0
+        );
+        assert_eq!(df_cnt, 1);
+        assert_eq!(ChatManagerFinishProcessingDataFrames(df_cnt, df_arr), 0);
+
+        // Stream state changes and all 3 audio stream families.
+        let mut ss_cnt = 0u32;
+        let mut ss_arr: *const *const c_void = ptr::null();
+        assert_eq!(
+            ChatManagerStartProcessingStreamStateChanges(&mut ss_cnt, &mut ss_arr),
+            0
+        );
+        assert_eq!(ss_cnt, 3);
+        assert_eq!(
+            ChatManagerFinishProcessingStreamStateChanges(ss_cnt, ss_arr),
+            0
+        );
+
+        let mut pre_h = ptr::null_mut();
+        let mut src_h = ptr::null_mut();
+        let mut sink_h = ptr::null_mut();
+        let mut n = 1u32;
+        assert_eq!(ChatManagerGetPreEncodeAudioStreams(&mut n, &mut pre_h), 0);
+        assert_eq!(n, 1);
+        n = 1;
+        assert_eq!(
+            ChatManagerGetPostDecodeAudioSourceStreams(&mut n, &mut src_h),
+            0
+        );
+        assert_eq!(n, 1);
+        n = 1;
+        assert_eq!(
+            ChatManagerGetPostDecodeAudioSinkStreams(&mut n, &mut sink_h),
+            0
+        );
+        assert_eq!(n, 1);
+
+        let mut is_open = 0u8;
+        let mut fmt = GameChatAudioFormat::default();
+        let mut sctx = ptr::null_mut();
+        let mut su = ptr::null_mut();
+        let mut avail = 0u32;
+        let mut blen = 0u32;
+        let mut bptr: *const u8 = ptr::null();
+        let pcm = [0u8; 64];
+
+        // PreEncode
+        assert_eq!(PreEncodeAudioStreamIsOpen(pre_h, &mut is_open), 0);
+        assert_eq!(is_open, 1);
+        assert_eq!(
+            PreEncodeAudioStreamGetPreprocessedFormat(pre_h, &mut fmt),
+            0
+        );
+        assert_eq!(fmt.sample_rate, 48_000);
+        assert_eq!(PreEncodeAudioStreamSetProcessedFormat(pre_h, &fmt), 0);
+        assert_eq!(
+            PreEncodeAudioStreamSetCustomStreamContext(pre_h, 0x11usize as *mut c_void),
+            0
+        );
+        assert_eq!(
+            PreEncodeAudioStreamGetCustomStreamContext(pre_h, &mut sctx),
+            0
+        );
+        assert_eq!(sctx as usize, 0x11);
+        n = 1;
+        assert_eq!(PreEncodeAudioStreamGetUsers(pre_h, &mut n, &mut su), 0);
+        assert_eq!(n, 1);
+        assert_eq!(
+            PreEncodeAudioStreamSubmitBuffer(pre_h, pcm.len() as u32, pcm.as_ptr()),
+            0
+        );
+        assert_eq!(
+            PreEncodeAudioStreamGetAvailableBufferCount(pre_h, &mut avail),
+            0
+        );
+        assert_eq!(avail, 1);
+        assert_eq!(
+            PreEncodeAudioStreamGetNextBuffer(pre_h, &mut blen, &mut bptr),
+            0
+        );
+        assert_eq!(blen, 64);
+        assert_eq!(PreEncodeAudioStreamReturnBuffer(pre_h, bptr), 0);
+
+        // PostDecodeSource
+        assert_eq!(PostDecodeAudioSourceStreamIsOpen(src_h, &mut is_open), 0);
+        assert_eq!(is_open, 1);
+        assert_eq!(
+            PostDecodeAudioSourceStreamGetPreprocessedFormat(src_h, &mut fmt),
+            0
+        );
+        assert_eq!(
+            PostDecodeAudioSourceStreamSetCustomStreamContext(src_h, 0x22usize as *mut c_void),
+            0
+        );
+        assert_eq!(
+            PostDecodeAudioSourceStreamGetCustomStreamContext(src_h, &mut sctx),
+            0
+        );
+        assert_eq!(sctx as usize, 0x22);
+        n = 1;
+        assert_eq!(
+            PostDecodeAudioSourceStreamGetUsers(src_h, &mut n, &mut su),
+            0
+        );
+        assert_eq!(n, 1);
+        assert_eq!(
+            PostDecodeAudioSourceStreamGetAvailableBufferCount(src_h, &mut avail),
+            0
+        );
+        assert_eq!(
+            PostDecodeAudioSourceStreamGetNextBuffer(src_h, &mut blen, &mut bptr),
+            0
+        );
+        assert_eq!(blen, 0);
+        assert_eq!(
+            PostDecodeAudioSourceStreamReturnBuffer(src_h, ptr::null()),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        // PostDecodeSink
+        assert_eq!(PostDecodeAudioSinkStreamIsOpen(sink_h, &mut is_open), 0);
+        assert_eq!(is_open, 1);
+        let mut dev_id: *const u16 = ptr::null();
+        assert_eq!(PostDecodeAudioSinkStreamGetDeviceId(sink_h, &mut dev_id), 0);
+        assert!(!dev_id.is_null());
+        assert_eq!(
+            PostDecodeAudioSinkStreamSetCustomStreamContext(sink_h, 0x33usize as *mut c_void),
+            0
+        );
+        assert_eq!(
+            PostDecodeAudioSinkStreamGetCustomStreamContext(sink_h, &mut sctx),
+            0
+        );
+        assert_eq!(sctx as usize, 0x33);
+        n = 1;
+        assert_eq!(
+            PostDecodeAudioSinkStreamGetUsers(sink_h, &mut n, &mut su),
+            0
+        );
+        assert_eq!(n, 1);
+        let mut can_recv = 0u8;
+        let mut recv_vol = 0.0f32;
+        assert_eq!(
+            PostDecodeAudioSinkStreamCanReceiveAudioFromSourceStream(
+                sink_h,
+                src_h,
+                &mut can_recv,
+                &mut recv_vol
+            ),
+            0
+        );
+        assert_eq!(can_recv, 1);
+        assert_eq!(PostDecodeAudioSinkStreamSetProcessedFormat(sink_h, &fmt), 0);
+        assert_eq!(
+            PostDecodeAudioSinkStreamSubmitMixedBuffer(sink_h, pcm.len() as u32, pcm.as_ptr()),
+            0
+        );
+
+        let fail_msg = CString::new("diagnostic").unwrap();
+        GameChatFailFastWithInform(fail_msg.as_ptr(), -1);
+        assert_eq!(ChatManagerRemoveUser(remote_user), 0);
+        assert_eq!(ChatManagerRemoveUser(local_user), 0);
+        assert_eq!(ChatManagerCleanup(), 0);
+    }
+}

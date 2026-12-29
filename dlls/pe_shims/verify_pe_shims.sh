@@ -44,7 +44,7 @@ for spec in \
     "PlayFabMultiplayerGDK.dll:PFMultiplayerInitialize:PFMultiplayerCreateAndJoinLobby:PFMultiplayerGetErrorMessage" \
     "PartyWin.dll:PartyInitialize:PartyCleanup:PartyCreateLocalUser:PartyCreateNewNetwork" \
     "PartyXboxLiveWin.dll:PartyXblInitialize:PartyXblCleanup:PartyXblLoginToPlayFab" \
-    "GameChat2.dll:GameChat2Initialize:GameChat2Cleanup:GameChat2AddLocalUser:GameChat2AddRemoteUser" \
+    "GameChat2.dll:ChatManagerInitialize:ChatManagerAddLocalUser:ChatUserGetXboxUserId:PreEncodeAudioStreamGetNextBuffer:PostDecodeAudioSinkStreamSubmitMixedBuffer:GameChatFailFastWithInform:GameChat2Initialize:GameChat2Cleanup:GameChat2AddLocalUser:GameChat2AddRemoteUser" \
     "dstorage.dll:DStorageGetFactory:DStorageSetConfiguration:DStorageSetConfiguration1:DStorageCreateCompressionCodec" \
     "dstoragecore.dll:DStorageGetFactory:DStorageSetConfiguration:DStorageSetConfiguration1:DStorageCreateCompressionCodec" \
     "dstorage_xs.dll:DStorageGetFactory:DStorageSetConfiguration:DStorageSetConfiguration1:DStorageCreateCompressionCodec" \
@@ -102,7 +102,7 @@ min_counts = {
     "PlayFabMultiplayerGDK.dll": 49,
     "PartyWin.dll": 43,
     "PartyXboxLiveWin.dll": 14,
-    "GameChat2.dll": 22,
+    "GameChat2.dll": 94,
     "kernelx.dll": 41,
     "xmem.dll": 12,
     "d3d12_xs.dll": 38,
