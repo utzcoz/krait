@@ -55,6 +55,9 @@ extern void XAsyncComplete(KraitAsyncBlock* async, int32_t result, size_t result
 extern void krait_append_event_spool(const char* line);
 extern int32_t XUserAddResult(KraitAsyncBlock* async, void** new_user);
 extern int32_t XGameSaveGetRemainingQuota(void* provider, int64_t* remaining);
+extern int64_t krait_gs_remaining_quota_bytes(void);
+extern int32_t XTaskQueueSubmitCallback(void* queue, uint32_t port, void* context,
+                                        void (*callback)(void* context, uint8_t canceled));
 extern void XStoreCloseContext(void* context);
 extern int32_t XGameGetXboxTitleId(uint32_t* title_id);
 
@@ -497,36 +500,122 @@ int32_t XGameEventWrite(void* user, const char* name, const char* dimensions, co
     return kExtHrOk;
 }
 
-int32_t XGameInviteRegisterForEvent(void* queue, void* ctx, void* cb, uint64_t* token) {
-    (void)queue;
-    (void)ctx;
-    (void)cb;
+typedef void (*KraitInviteEventCb)(void* context, const char* invite_uri);
+typedef void (*KraitProtocolActivationCb)(void* context, const char* protocol_uri);
+
+typedef struct KraitCallbackEntry {
+    uint64_t token;
+    void* queue;
+    void* ctx;
+    void* cb;
+    char uri[512];
+} KraitCallbackEntry;
+
+#define kExtMaxCbEntries 16u
+static KraitCallbackEntry g_invite_cbs[kExtMaxCbEntries];
+static KraitCallbackEntry g_invite_pending_cbs[kExtMaxCbEntries];
+static KraitCallbackEntry g_protocol_cbs[kExtMaxCbEntries];
+
+static void ext_fire_invite_trampoline(void* context, uint8_t canceled) {
+    KraitCallbackEntry* e = (KraitCallbackEntry*)context;
+    KraitInviteEventCb cb;
+    if (canceled || !e || e->token == 0u || !e->cb) {
+        return;
+    }
+    cb = (KraitInviteEventCb)(uintptr_t)e->cb;
+    cb(e->ctx, e->uri);
+}
+
+static void ext_fire_protocol_trampoline(void* context, uint8_t canceled) {
+    KraitCallbackEntry* e = (KraitCallbackEntry*)context;
+    KraitProtocolActivationCb cb;
+    if (canceled || !e || e->token == 0u || !e->cb) {
+        return;
+    }
+    cb = (KraitProtocolActivationCb)(uintptr_t)e->cb;
+    cb(e->ctx, e->uri);
+}
+
+static int32_t ext_register_uri_cb(KraitCallbackEntry* table, const char* env_name, void* queue, void* ctx, void* cb,
+                                   uint64_t* token, void (*trampoline)(void*, uint8_t)) {
+    uint32_t i;
+    char uri_buf[512];
+    uint32_t uri_len;
     if (!token) {
         return kExtHrInvalidArg;
     }
-    *token = ext_alloc_token();
-    return kExtHrOk;
+    for (i = 0u; i < kExtMaxCbEntries; ++i) {
+        if (table[i].token == 0u) {
+            uint64_t tok = ext_alloc_token();
+            table[i].token = tok;
+            table[i].queue = queue;
+            table[i].ctx = ctx;
+            table[i].cb = cb;
+            table[i].uri[0] = '\0';
+            *token = tok;
+            uri_len = cb ? GetEnvironmentVariableA(env_name, uri_buf, (uint32_t)sizeof(uri_buf)) : 0u;
+            if (uri_len > 0u && uri_len < (uint32_t)sizeof(uri_buf)) {
+                size_t k;
+                for (k = 0u; k <= (size_t)uri_len && k + 1u < sizeof(table[i].uri); ++k) {
+                    table[i].uri[k] = uri_buf[k];
+                }
+                table[i].uri[sizeof(table[i].uri) - 1u] = '\0';
+                if (queue) {
+                    (void)XTaskQueueSubmitCallback(queue, 1u /* Completion */, &table[i], trampoline);
+                } else {
+                    trampoline(&table[i], 0u);
+                }
+            }
+            return kExtHrOk;
+        }
+    }
+    return kExtHrOutOfMemory;
+}
+
+static uint8_t ext_unregister_uri_cb(KraitCallbackEntry* table, uint64_t token) {
+    uint32_t i;
+    if (token == 0u) {
+        return 0u;
+    }
+    for (i = 0u; i < kExtMaxCbEntries; ++i) {
+        if (table[i].token == token) {
+            table[i].token = 0u;
+            table[i].queue = 0;
+            table[i].ctx = 0;
+            table[i].cb = 0;
+            table[i].uri[0] = '\0';
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+int32_t XGameInviteRegisterForEvent(void* queue, void* ctx, void* cb, uint64_t* token) {
+    return ext_register_uri_cb(g_invite_cbs, "KRAIT_INVITE_URI", queue, ctx, cb, token, ext_fire_invite_trampoline);
 }
 
 uint8_t XGameInviteUnregisterForEvent(uint64_t token, uint8_t wait) {
     (void)wait;
-    return token != 0u ? 1u : 0u;
+    return ext_unregister_uri_cb(g_invite_cbs, token);
+}
+
+int32_t XGameInviteRegisterForPendingEvent(void* queue, void* ctx, void* cb, uint64_t* token) {
+    return ext_register_uri_cb(g_invite_pending_cbs, "KRAIT_INVITE_URI", queue, ctx, cb, token,
+                               ext_fire_invite_trampoline);
+}
+
+uint8_t XGameInviteUnregisterForPendingEvent(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return ext_unregister_uri_cb(g_invite_pending_cbs, token);
 }
 
 int32_t XGameProtocolRegisterForActivation(void* queue, void* ctx, void* cb, uint64_t* token) {
-    (void)queue;
-    (void)ctx;
-    (void)cb;
-    if (!token) {
-        return kExtHrInvalidArg;
-    }
-    *token = ext_alloc_token();
-    return kExtHrOk;
+    return ext_register_uri_cb(g_protocol_cbs, "KRAIT_LAUNCH_URI", queue, ctx, cb, token, ext_fire_protocol_trampoline);
 }
 
 uint8_t XGameProtocolUnregisterForActivation(uint64_t token, uint8_t wait) {
     (void)wait;
-    return token != 0u ? 1u : 0u;
+    return ext_unregister_uri_cb(g_protocol_cbs, token);
 }
 
 uint8_t XGameRuntimeIsFeatureAvailable(uint32_t feature) {
@@ -563,7 +652,7 @@ int32_t XGameSaveFilesGetRemainingQuota(void* user, const char* scid, int64_t* r
     if (!remaining_bytes) {
         return kExtHrInvalidArg;
     }
-    *remaining_bytes = 256LL * 1024LL * 1024LL;
+    *remaining_bytes = krait_gs_remaining_quota_bytes();
     return kExtHrOk;
 }
 

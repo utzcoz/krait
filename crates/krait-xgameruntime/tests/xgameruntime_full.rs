@@ -2266,3 +2266,217 @@ fn test_task_queue_dispatch_returns_immediately_after_terminate() {
         });
     }
 }
+
+unsafe extern "win64" fn test_uri_cb(ctx: *mut c_void, uri: *const c_char) {
+    if ctx.is_null() || uri.is_null() {
+        return;
+    }
+    let out = &mut *ctx.cast::<String>();
+    *out = CStr::from_ptr(uri).to_string_lossy().into_owned();
+}
+
+#[test]
+fn test_gamesave_atomic_abort_commit_delete_and_quota() {
+    unsafe {
+        with_init("gs_atomic_quota", || {
+            let mut prov: KraitGameSaveProviderHandle = ptr::null_mut();
+            let mut cont: KraitGameSaveContainerHandle = ptr::null_mut();
+            let scid = CString::new("00000000-0000-0000-0000-000000000001").unwrap();
+            let cname = CString::new("WorldSlot1").unwrap();
+            let bname = CString::new("chunk.bin").unwrap();
+            assert_eq!(
+                XGameSaveInitializeProvider(ptr::null_mut(), scid.as_ptr(), 0, &mut prov),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XGameSaveCreateContainer(prov, cname.as_ptr(), &mut cont),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            let mut quota_initial = 0i64;
+            assert_eq!(
+                XGameSaveGetRemainingQuota(prov, &mut quota_initial),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            // Abort: write into update and close without calling submit.
+            let mut upd_abort: KraitGameSaveUpdateHandle = ptr::null_mut();
+            let payload = vec![0xA5u8; 4096];
+            assert_eq!(
+                XGameSaveCreateUpdate(cont, ptr::null(), &mut upd_abort),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XGameSaveSubmitBlobWrite(
+                    upd_abort,
+                    bname.as_ptr(),
+                    payload.as_ptr(),
+                    payload.len() as u64
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            XGameSaveCloseUpdate(upd_abort);
+
+            let mut read_buf = vec![0u8; 4096];
+            let mut out_read = 0u64;
+            assert_eq!(
+                XGameSaveReadBlobData(
+                    cont,
+                    bname.as_ptr(),
+                    read_buf.as_mut_ptr(),
+                    read_buf.len() as u64,
+                    &mut out_read
+                ),
+                KRAIT_STATUS_NOT_FOUND
+            );
+            let mut quota_after_abort = 0i64;
+            assert_eq!(
+                XGameSaveGetRemainingQuota(prov, &mut quota_after_abort),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(quota_after_abort, quota_initial);
+
+            // Commit: write + submit persists and reduces remaining quota.
+            let mut upd_commit: KraitGameSaveUpdateHandle = ptr::null_mut();
+            assert_eq!(
+                XGameSaveCreateUpdate(cont, ptr::null(), &mut upd_commit),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XGameSaveSubmitBlobWrite(
+                    upd_commit,
+                    bname.as_ptr(),
+                    payload.as_ptr(),
+                    payload.len() as u64
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(XGameSaveSubmitUpdate(upd_commit), KRAIT_STATUS_SUCCESS);
+            XGameSaveCloseUpdate(upd_commit);
+
+            assert_eq!(
+                XGameSaveReadBlobData(
+                    cont,
+                    bname.as_ptr(),
+                    read_buf.as_mut_ptr(),
+                    read_buf.len() as u64,
+                    &mut out_read
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(out_read as usize, payload.len());
+            assert_eq!(read_buf, payload);
+
+            let mut quota_after_write = 0i64;
+            assert_eq!(
+                XGameSaveGetRemainingQuota(prov, &mut quota_after_write),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert!(quota_after_write <= quota_initial - payload.len() as i64);
+
+            // Delete: staged delete removes file only on submit and recovers quota.
+            let mut upd_del: KraitGameSaveUpdateHandle = ptr::null_mut();
+            assert_eq!(
+                XGameSaveCreateUpdate(cont, ptr::null(), &mut upd_del),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XGameSaveSubmitBlobDelete(upd_del, bname.as_ptr()),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XGameSaveReadBlobData(
+                    cont,
+                    bname.as_ptr(),
+                    read_buf.as_mut_ptr(),
+                    read_buf.len() as u64,
+                    &mut out_read
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(XGameSaveSubmitUpdate(upd_del), KRAIT_STATUS_SUCCESS);
+            XGameSaveCloseUpdate(upd_del);
+
+            let mut quota_after_del = 0i64;
+            assert_eq!(
+                XGameSaveGetRemainingQuota(prov, &mut quota_after_del),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(quota_after_del, quota_initial);
+
+            XGameSaveCloseContainer(cont);
+            XGameSaveCloseProvider(prov);
+        });
+    }
+}
+
+#[test]
+fn test_invite_and_protocol_uri_dispatch_and_unregister() {
+    unsafe {
+        with_init("invite_protocol_uri", || {
+            let mut q: KraitTaskQueueHandle = ptr::null_mut();
+            assert_eq!(
+                XTaskQueueCreate(
+                    KRAIT_TASK_QUEUE_DISPATCH_MANUAL,
+                    KRAIT_TASK_QUEUE_DISPATCH_MANUAL,
+                    &mut q
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            std::env::set_var("KRAIT_INVITE_URI", "ms-xbl-12345678://invite?id=1");
+            std::env::set_var("KRAIT_LAUNCH_URI", "ms-xbl-12345678://launch?mode=coop");
+
+            let mut invite_out = String::new();
+            let mut pending_out = String::new();
+            let mut proto_out = String::new();
+            let mut t_inv = 0u64;
+            let mut t_pend = 0u64;
+            let mut t_proto = 0u64;
+
+            assert_eq!(
+                XGameInviteRegisterForEvent(
+                    q,
+                    (&mut invite_out as *mut String).cast(),
+                    test_uri_cb as *mut c_void,
+                    &mut t_inv
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XGameInviteRegisterForPendingEvent(
+                    q,
+                    (&mut pending_out as *mut String).cast(),
+                    test_uri_cb as *mut c_void,
+                    &mut t_pend
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XGameProtocolRegisterForActivation(
+                    q,
+                    (&mut proto_out as *mut String).cast(),
+                    test_uri_cb as *mut c_void,
+                    &mut t_proto
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            while XTaskQueueDispatch(q, KRAIT_TASK_QUEUE_PORT_COMPLETION, 10) != 0 {}
+
+            std::env::remove_var("KRAIT_INVITE_URI");
+            std::env::remove_var("KRAIT_LAUNCH_URI");
+
+            assert_eq!(invite_out, "ms-xbl-12345678://invite?id=1");
+            assert_eq!(pending_out, "ms-xbl-12345678://invite?id=1");
+            assert_eq!(proto_out, "ms-xbl-12345678://launch?mode=coop");
+
+            assert_eq!(XGameInviteUnregisterForEvent(t_inv, 1), 1);
+            assert_eq!(XGameInviteUnregisterForEvent(t_inv, 1), 0);
+            assert_eq!(XGameInviteUnregisterForPendingEvent(t_pend, 1), 1);
+            assert_eq!(XGameInviteUnregisterForPendingEvent(t_pend, 1), 0);
+            assert_eq!(XGameProtocolUnregisterForActivation(t_proto, 1), 1);
+            assert_eq!(XGameProtocolUnregisterForActivation(t_proto, 1), 0);
+            XTaskQueueCloseHandle(q);
+        });
+    }
+}

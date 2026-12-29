@@ -10,6 +10,7 @@ EXPORTS
     ReadFile
     WriteFile
     DeleteFileA
+    MoveFileExA
     GetFileSizeEx
     FindFirstFileA
     FindNextFileA

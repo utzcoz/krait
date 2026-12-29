@@ -266,6 +266,8 @@ cargo build -p krait-gui --features x11
 | `KRAIT_STORE_ID` | *(optional)* | Store product ID propagated from `MicrosoftGame.config` |
 | `KRAIT_MSA_APP_ID` | *(optional)* | Microsoft account app ID propagated from `MicrosoftGame.config` |
 | `KRAIT_GDK_TRACE` | `0` (default) / `1` | Enable verbose `OutputDebugStringA` tracing inside the PE32+ `xgameruntime.dll` shim |
+| `KRAIT_INVITE_URI` | *(optional)* | Invite URI delivered to registered `XGameInvite` event and pending-event callbacks |
+| `KRAIT_LAUNCH_URI` | *(optional)* | Protocol activation URI delivered to registered `XGameProtocol` activation callbacks |
 | `KRAIT_XODUS_TOKEN` | *(optional)* | Online session token supplied by `xodus` when running with `--online` |
 | `KRAIT_XODUS_BIN` | *(optional)* | Explicit path to `xodus-cli` (otherwise searches `PATH`, `~/.local/bin/xodus-cli`, and `third_party/xodus/target/`) |
 | `KRAIT_ALLOW_XODUS_LOG` | `0` (default) / `1` | Preserve `XODUS_LOG` when invoking `xodus-cli` (stripped by default to avoid leaking tokens in trace logs) |

@@ -13,6 +13,7 @@ extern void* CreateFileA(const char* filename, uint32_t access, uint32_t share, 
 extern int32_t ReadFile(void* file, void* buf, uint32_t to_read, uint32_t* read_bytes, void* overlapped);
 extern int32_t WriteFile(void* file, const void* buf, uint32_t to_write, uint32_t* written, void* overlapped);
 extern int32_t DeleteFileA(const char* filename);
+extern int32_t MoveFileExA(const char* existing_name, const char* new_name, uint32_t flags);
 extern int32_t GetFileSizeEx(void* file, int64_t* file_size);
 extern void* FindFirstFileA(const char* pattern, void* find_data);
 extern int32_t FindNextFileA(void* find_handle, void* find_data);
@@ -69,6 +70,7 @@ static const uint32_t kOpenExisting = 3u;
 static const uint32_t kOpenAlways = 4u;
 static const uint32_t kFileAttrNormal = 0x00000080u;
 static const uint32_t kFileAttrDirectory = 0x00000010u;
+static const uint32_t kMoveFileReplaceExisting = 0x00000001u;
 static const uint32_t kWaitObject0 = 0x00000000u;
 static const uint32_t kWaitInfinite = 0xFFFFFFFFu;
 static const uint32_t kInlineTrampolineLimit = 8u;
@@ -117,9 +119,19 @@ typedef struct KraitSaveContainer {
     char dir[520];
 } KraitSaveContainer;
 
+typedef struct KraitSaveOp {
+    uint8_t is_delete;
+    char blob_name[260];
+    uint8_t* data;
+    size_t size;
+    struct KraitSaveOp* next;
+} KraitSaveOp;
+
 typedef struct KraitSaveUpdate {
     uint32_t magic;
     KraitSaveContainer* container;
+    KraitSaveOp* ops_head;
+    KraitSaveOp* ops_tail;
 } KraitSaveUpdate;
 
 typedef struct KraitGameSaveContainerInfo {
@@ -262,6 +274,7 @@ typedef struct KraitStoreLicense {
 typedef struct KraitSaveReadAsyncCtx {
     KraitSaveContainer* container;
     uint32_t count;
+    int32_t status;
     const char* names[1];
 } KraitSaveReadAsyncCtx;
 
@@ -2812,6 +2825,103 @@ int32_t XGameSaveEnumerateBlobInfo(void* container, void* ctx, KraitSaveBlobInfo
     return XGameSaveEnumerateBlobInfoByName(container, 0, ctx, cb);
 }
 
+static void k_hex_u32(char* out, uint32_t v);
+static void k_append_str(char* dst, size_t cap, size_t* pos, const char* s);
+
+static void k_gs_free_ops(KraitSaveUpdate* u) {
+    KraitSaveOp* cur = u->ops_head;
+    u->ops_head = 0;
+    u->ops_tail = 0;
+    while (cur) {
+        KraitSaveOp* next = cur->next;
+        if (cur->data) {
+            k_free(cur->data);
+        }
+        k_free(cur);
+        cur = next;
+    }
+}
+
+static int32_t k_gs_write_all(void* fh, const uint8_t* data, size_t size) {
+    static const size_t kChunkMax = 0x01000000u; /* 16 MiB */
+    size_t offset = 0u;
+    while (offset < size) {
+        size_t rem = size - offset;
+        uint32_t chunk = (rem > kChunkMax) ? (uint32_t)kChunkMax : (uint32_t)rem;
+        uint32_t written = 0u;
+        if (!WriteFile(fh, data + offset, chunk, &written, 0) || written == 0u) {
+            return kHrOutOfMemory;
+        }
+        offset += (size_t)written;
+    }
+    return kHrOk;
+}
+
+static int32_t k_gs_read_all(void* fh, uint8_t* dst, size_t size) {
+    static const size_t kChunkMax = 0x01000000u; /* 16 MiB */
+    size_t offset = 0u;
+    while (offset < size) {
+        size_t rem = size - offset;
+        uint32_t chunk = (rem > kChunkMax) ? (uint32_t)kChunkMax : (uint32_t)rem;
+        uint32_t read_bytes = 0u;
+        if (!ReadFile(fh, dst + offset, chunk, &read_bytes, 0) || read_bytes == 0u) {
+            return kHrGsBlobNotFound;
+        }
+        offset += (size_t)read_bytes;
+    }
+    return kHrOk;
+}
+
+static uint64_t k_gs_dir_bytes(const char* dir, uint32_t depth) {
+    char pattern[560];
+    KraitWin32FindDataA fd;
+    void* h;
+    uint64_t total = 0u;
+    if (!dir || dir[0] == '\0' || depth > 8u) {
+        return 0u;
+    }
+    k_path_join(pattern, sizeof(pattern), dir, "*");
+    h = FindFirstFileA(pattern, &fd);
+    if (h == kInvalidHandle) {
+        return 0u;
+    }
+    do {
+        if (k_streq(fd.file_name, ".") || k_streq(fd.file_name, "..")) {
+            continue;
+        }
+        if ((fd.attributes & kFileAttrDirectory) != 0u) {
+            char child[560];
+            k_path_join(child, sizeof(child), dir, fd.file_name);
+            total += k_gs_dir_bytes(child, depth + 1u);
+        } else {
+            total += ((uint64_t)fd.file_size_high << 32) | (uint64_t)fd.file_size_low;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return total;
+}
+
+int64_t krait_gs_remaining_quota_bytes(void) {
+    static const uint64_t kTotalQuota = 268435456ULL; /* 256 MiB */
+    uint64_t used;
+    k_ensure_save_root();
+    used = k_gs_dir_bytes(g_save_root, 0u);
+    if (used >= kTotalQuota) {
+        return 0LL;
+    }
+    return (int64_t)(kTotalQuota - used);
+}
+
+static void k_gs_append_op(KraitSaveUpdate* u, KraitSaveOp* op) {
+    op->next = 0;
+    if (u->ops_tail) {
+        u->ops_tail->next = op;
+    } else {
+        u->ops_head = op;
+    }
+    u->ops_tail = op;
+}
+
 int32_t XGameSaveCreateUpdate(void* container, const char* display_name, void** update) {
     KraitSaveContainer* c = (KraitSaveContainer*)container;
     KraitSaveUpdate* u;
@@ -2825,56 +2935,120 @@ int32_t XGameSaveCreateUpdate(void* container, const char* display_name, void** 
     }
     u->magic = kMagicUpdate;
     u->container = c;
+    u->ops_head = 0;
+    u->ops_tail = 0;
     *update = u;
     return kHrOk;
 }
 
 int32_t XGameSaveSubmitBlobWrite(void* update, const char* blob_name, const uint8_t* data, size_t size) {
     KraitSaveUpdate* u = (KraitSaveUpdate*)update;
-    char path[560];
-    void* fh;
-    uint32_t written = 0u;
-    if (!u || u->magic != kMagicUpdate || !blob_name) {
+    KraitSaveOp* op;
+    if (!u || u->magic != kMagicUpdate || !blob_name || blob_name[0] == '\0') {
         return kHrInvalidArg;
     }
-    k_mkdir_recursive(u->container->dir);
-    k_path_join(path, sizeof(path), u->container->dir, blob_name);
-    k_mkdir_parent(path);
-    fh = CreateFileA(path, kGenericWrite, 0u, 0, kCreateAlways, kFileAttrNormal, 0);
-    if (fh == kInvalidHandle) {
-        return kHrNotFound;
+    if (size > 0u && !data) {
+        return kHrInvalidArg;
     }
-    if (data && size > 0u) {
-        WriteFile(fh, data, (uint32_t)size, &written, 0);
+    op = (KraitSaveOp*)k_alloc(sizeof(KraitSaveOp));
+    if (!op) {
+        return kHrOutOfMemory;
     }
-    CloseHandle(fh);
+    op->is_delete = 0u;
+    k_strcpy(op->blob_name, sizeof(op->blob_name), blob_name);
+    op->size = size;
+    if (size > 0u) {
+        op->data = (uint8_t*)k_alloc(size);
+        if (!op->data) {
+            k_free(op);
+            return kHrOutOfMemory;
+        }
+        k_copy(op->data, data, size);
+    } else {
+        op->data = 0;
+    }
+    k_gs_append_op(u, op);
     return kHrOk;
 }
 
 int32_t XGameSaveSubmitBlobDelete(void* update, const char* blob_name) {
     KraitSaveUpdate* u = (KraitSaveUpdate*)update;
-    char path[520];
-    if (!u || u->magic != kMagicUpdate || !blob_name) {
+    KraitSaveOp* op;
+    if (!u || u->magic != kMagicUpdate || !blob_name || blob_name[0] == '\0') {
         return kHrInvalidArg;
     }
-    k_path_join(path, sizeof(path), u->container->dir, blob_name);
-    return DeleteFileA(path) ? kHrOk : kHrGsBlobNotFound;
+    op = (KraitSaveOp*)k_alloc(sizeof(KraitSaveOp));
+    if (!op) {
+        return kHrOutOfMemory;
+    }
+    op->is_delete = 1u;
+    k_strcpy(op->blob_name, sizeof(op->blob_name), blob_name);
+    op->data = 0;
+    op->size = 0u;
+    k_gs_append_op(u, op);
+    return kHrOk;
 }
 
 int32_t XGameSaveSubmitUpdate(void* update) {
     KraitSaveUpdate* u = (KraitSaveUpdate*)update;
-    if (u && u->magic == kMagicUpdate && u->container) {
+    KraitSaveOp* op;
+    int32_t hr = kHrOk;
+    int dirty = 0;
+    if (!u || u->magic != kMagicUpdate || !u->container) {
+        return kHrInvalidArg;
+    }
+    k_mkdir_recursive(u->container->dir);
+    for (op = u->ops_head; op; op = op->next) {
+        char dst[560];
+        k_path_join(dst, sizeof(dst), u->container->dir, op->blob_name);
+        if (op->is_delete) {
+            if (DeleteFileA(dst)) {
+                dirty = 1;
+            }
+            continue;
+        }
+        {
+            char tmp[580];
+            size_t pos = 0u;
+            void* fh;
+            int32_t whr;
+            k_append_str(tmp, sizeof(tmp), &pos, dst);
+            k_append_str(tmp, sizeof(tmp), &pos, ".krait.tmp");
+            k_mkdir_parent(dst);
+            fh = CreateFileA(tmp, kGenericWrite, 0u, 0, kCreateAlways, kFileAttrNormal, 0);
+            if (fh == kInvalidHandle) {
+                hr = kHrNotFound;
+                break;
+            }
+            whr = (op->data && op->size > 0u) ? k_gs_write_all(fh, op->data, op->size) : kHrOk;
+            CloseHandle(fh);
+            if (whr < 0) {
+                DeleteFileA(tmp);
+                hr = whr;
+                break;
+            }
+            if (!MoveFileExA(tmp, dst, kMoveFileReplaceExisting)) {
+                DeleteFileA(tmp);
+                hr = kHrOutOfMemory;
+                break;
+            }
+            dirty = 1;
+        }
+    }
+    k_gs_free_ops(u);
+    if (hr == kHrOk && dirty) {
         k_emit_save_dirty(u->container->name);
     }
-    return kHrOk;
+    return hr;
 }
 
 int32_t XGameSaveSubmitUpdateAsync(void* update, KraitAsyncBlock* async) {
+    int32_t hr;
     if (!async) {
         return kHrInvalidArg;
     }
-    (void)XGameSaveSubmitUpdate(update);
-    k_complete_async(async, kHrOk, 0u);
+    hr = XGameSaveSubmitUpdate(update);
+    k_complete_async(async, hr, 0u);
     return kHrOk;
 }
 
@@ -2885,6 +3059,7 @@ int32_t XGameSaveSubmitUpdateResult(KraitAsyncBlock* async) {
 void XGameSaveCloseUpdate(void* update) {
     KraitSaveUpdate* u = (KraitSaveUpdate*)update;
     if (u && u->magic == kMagicUpdate) {
+        k_gs_free_ops(u);
         u->magic = 0u;
         k_free(u);
     }
@@ -2922,7 +3097,6 @@ static int32_t k_gs_read_blobs_internal(KraitSaveContainer* c, const char* const
         size_t name_len;
         char* name_dst;
         uint8_t* data_dst;
-        uint32_t read_bytes = 0u;
         if (!bname) {
             continue;
         }
@@ -2950,7 +3124,11 @@ static int32_t k_gs_read_blobs_internal(KraitSaveContainer* c, const char* const
         }
         data_dst = pool + cursor;
         if (fsz > 0) {
-            ReadFile(fh, data_dst, (uint32_t)fsz, &read_bytes, 0);
+            int32_t rhr = k_gs_read_all(fh, data_dst, (size_t)fsz);
+            if (rhr < 0) {
+                CloseHandle(fh);
+                return rhr;
+            }
         }
         CloseHandle(fh);
         cursor += (size_t)fsz;
@@ -3010,6 +3188,7 @@ int32_t XGameSaveReadBlobDataAsync(void* container, const char** blob_names, uin
         rctx = (KraitSaveReadAsyncCtx*)st->context;
         rctx->container = c;
         rctx->count = blob_count;
+        rctx->status = kHrOk;
         str_cursor = (char*)rctx + extra_bytes;
         for (i = 0u; i < blob_count; ++i) {
             size_t len = k_strlen(blob_names[i]) + 1u;
@@ -3036,6 +3215,7 @@ int32_t XGameSaveReadBlobDataResult(KraitAsyncBlock* async, size_t blobs_size, v
     }
     rctx = (KraitSaveReadAsyncCtx*)st->context;
     hr = k_gs_read_blobs_internal(rctx->container, rctx->names, rctx->count, blobs_size, blobs_data, count);
+    rctx->status = hr;
     k_async_release(st);
     return hr;
 }
@@ -3045,7 +3225,7 @@ int32_t XGameSaveGetRemainingQuota(void* provider, int64_t* remaining) {
     if (!remaining) {
         return kHrInvalidArg;
     }
-    *remaining = 268435456LL; /* 256 MiB */
+    *remaining = krait_gs_remaining_quota_bytes();
     return kHrOk;
 }
 
@@ -3407,15 +3587,6 @@ static uint8_t k_stub_bool_false(void* this_) {
     return 0u;
 }
 
-static int32_t k_stub_async_arg1(void* this_, KraitAsyncBlock* async) {
-    k_trace_hex2("[krait:xgameruntime] STUB async_arg1", (uint64_t)(uintptr_t)this_, (uint64_t)(uintptr_t)async);
-    if (!async) {
-        return kHrInvalidArg;
-    }
-    k_complete_async(async, kHrOk, 0u);
-    return kHrOk;
-}
-
 static int32_t k_stub_async_ok3(void* this_, void* a1, KraitAsyncBlock* async) {
     (void)a1;
     k_trace_hex2("[krait:xgameruntime] STUB async_ok3", (uint64_t)(uintptr_t)this_, (uint64_t)(uintptr_t)async);
@@ -3437,77 +3608,6 @@ static int32_t k_stub_async_ok4(void* this_, void* a1, void* a2, KraitAsyncBlock
     return kHrOk;
 }
 
-static int32_t k_stub_async_ok5(void* this_, void* a1, void* a2, void* a3, KraitAsyncBlock* async) {
-    (void)a1;
-    (void)a2;
-    (void)a3;
-    k_trace_hex2("[krait:xgameruntime] STUB async_ok5", (uint64_t)(uintptr_t)this_, (uint64_t)(uintptr_t)async);
-    if (!async) {
-        return kHrInvalidArg;
-    }
-    k_complete_async(async, kHrOk, 0u);
-    return kHrOk;
-}
-
-static int32_t k_stub_async_ok6(void* this_, void* a1, void* a2, void* a3, void* a4, KraitAsyncBlock* async) {
-    (void)a1;
-    (void)a2;
-    (void)a3;
-    (void)a4;
-    k_trace_hex2("[krait:xgameruntime] STUB async_ok6", (uint64_t)(uintptr_t)this_, (uint64_t)(uintptr_t)async);
-    if (!async) {
-        return kHrInvalidArg;
-    }
-    k_complete_async(async, kHrOk, 0u);
-    return kHrOk;
-}
-
-static int32_t k_stub_async_ok7(void* this_, void* a1, void* a2, void* a3, void* a4, void* a5, KraitAsyncBlock* async) {
-    (void)a1;
-    (void)a2;
-    (void)a3;
-    (void)a4;
-    (void)a5;
-    k_trace_hex2("[krait:xgameruntime] STUB async_ok7", (uint64_t)(uintptr_t)this_, (uint64_t)(uintptr_t)async);
-    if (!async) {
-        return kHrInvalidArg;
-    }
-    k_complete_async(async, kHrOk, 0u);
-    return kHrOk;
-}
-
-static int32_t k_stub_async_ok8(void* this_, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6,
-                                KraitAsyncBlock* async) {
-    (void)a1;
-    (void)a2;
-    (void)a3;
-    (void)a4;
-    (void)a5;
-    (void)a6;
-    k_trace_hex2("[krait:xgameruntime] STUB async_ok8", (uint64_t)(uintptr_t)this_, (uint64_t)(uintptr_t)async);
-    if (!async) {
-        return kHrInvalidArg;
-    }
-    k_complete_async(async, kHrOk, 0u);
-    return kHrOk;
-}
-
-static int32_t k_stub_result_size_zero(void* this_, KraitAsyncBlock* async, size_t* size) {
-    k_trace_hex2("[krait:xgameruntime] STUB result_size_zero", (uint64_t)(uintptr_t)this_, (uint64_t)(uintptr_t)async);
-    if (size) {
-        *size = 0u;
-    }
-    return kHrOk;
-}
-
-static int32_t k_stub_result_count_zero(void* this_, KraitAsyncBlock* async, uint32_t* count) {
-    k_trace_hex2("[krait:xgameruntime] STUB result_count_zero", (uint64_t)(uintptr_t)this_, (uint64_t)(uintptr_t)async);
-    if (count) {
-        *count = 0u;
-    }
-    return kHrOk;
-}
-
 static int32_t k_stub_reg_token4(void* this_, void* a1, void* a2, void* a3, uint64_t* token) {
     (void)this_;
     (void)a1;
@@ -3519,17 +3619,204 @@ static int32_t k_stub_reg_token4(void* this_, void* a1, void* a2, void* a3, uint
     return kHrOk;
 }
 
-static int32_t k_stub_reg_token5(void* this_, void* a1, void* a2, void* a3, void* a4, uint64_t* token) {
-    (void)this_;
-    (void)a1;
-    (void)a2;
-    (void)a3;
-    (void)a4;
-    if (token) {
-        *token = 1u;
+static void k_stub_log_slot(const char* iface, uint32_t slot, const char* kind, uint64_t arg) {
+    char msg[192];
+    char harg[17];
+    char num[12];
+    size_t pos = 0u;
+    size_t ni = 0u;
+    uint32_t v = slot;
+    if (!k_trace_on()) {
+        return;
     }
-    return kHrOk;
+    if (v == 0u) {
+        num[ni++] = '0';
+    } else {
+        char rev[12];
+        size_t ri = 0u;
+        while (v > 0u) {
+            rev[ri++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+        while (ri > 0u) {
+            num[ni++] = rev[--ri];
+        }
+    }
+    num[ni] = '\0';
+    k_hex_u32(harg, (uint32_t)(arg >> 32));
+    k_hex_u32(harg + 8, (uint32_t)(arg & 0xFFFFFFFFu));
+    harg[16] = '\0';
+    k_append_str(msg, sizeof(msg), &pos, "[krait:xgameruntime] STUB ");
+    k_append_str(msg, sizeof(msg), &pos, iface);
+    k_append_str(msg, sizeof(msg), &pos, " slot=");
+    k_append_str(msg, sizeof(msg), &pos, num);
+    k_append_str(msg, sizeof(msg), &pos, " (");
+    k_append_str(msg, sizeof(msg), &pos, kind);
+    k_append_str(msg, sizeof(msg), &pos, ") arg=0x");
+    k_append_str(msg, sizeof(msg), &pos, harg);
+    k_append_str(msg, sizeof(msg), &pos, "\n");
+    OutputDebugStringA(msg);
 }
+
+#define K_DEF_SLOT_HR_OK(pfx, iface, slot)                                                                             \
+    static int32_t k_slot_##pfx##_##slot(void* this_, void* a1) {                                                      \
+        (void)this_;                                                                                                   \
+        k_stub_log_slot(iface, slot, "hr_ok", (uint64_t)(uintptr_t)a1);                                                \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_BOOL_TRUE(pfx, iface, slot)                                                                         \
+    static uint8_t k_slot_##pfx##_##slot(void* this_, void* a1) {                                                      \
+        (void)this_;                                                                                                   \
+        k_stub_log_slot(iface, slot, "bool_true", (uint64_t)(uintptr_t)a1);                                            \
+        return 1u;                                                                                                     \
+    }
+
+#define K_DEF_SLOT_BOOL_FALSE(pfx, iface, slot)                                                                        \
+    static uint8_t k_slot_##pfx##_##slot(void* this_, void* a1) {                                                      \
+        (void)this_;                                                                                                   \
+        k_stub_log_slot(iface, slot, "bool_false", (uint64_t)(uintptr_t)a1);                                           \
+        return 0u;                                                                                                     \
+    }
+
+#define K_DEF_SLOT_ASYNC1(pfx, iface, slot)                                                                            \
+    static int32_t k_slot_##pfx##_##slot(void* this_, KraitAsyncBlock* a) {                                            \
+        (void)this_;                                                                                                   \
+        k_stub_log_slot(iface, slot, "async1", (uint64_t)(uintptr_t)a);                                                \
+        if (!a) {                                                                                                      \
+            return kHrInvalidArg;                                                                                      \
+        }                                                                                                              \
+        k_complete_async(a, kHrOk, 0u);                                                                                \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_ASYNC3(pfx, iface, slot)                                                                            \
+    static int32_t k_slot_##pfx##_##slot(void* this_, void* a1, KraitAsyncBlock* a) {                                  \
+        (void)this_;                                                                                                   \
+        k_stub_log_slot(iface, slot, "async3", (uint64_t)(uintptr_t)a1);                                               \
+        if (!a) {                                                                                                      \
+            return kHrInvalidArg;                                                                                      \
+        }                                                                                                              \
+        k_complete_async(a, kHrOk, 0u);                                                                                \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_ASYNC4(pfx, iface, slot)                                                                            \
+    static int32_t k_slot_##pfx##_##slot(void* this_, void* a1, void* a2, KraitAsyncBlock* a) {                        \
+        (void)this_;                                                                                                   \
+        (void)a2;                                                                                                      \
+        k_stub_log_slot(iface, slot, "async4", (uint64_t)(uintptr_t)a1);                                               \
+        if (!a) {                                                                                                      \
+            return kHrInvalidArg;                                                                                      \
+        }                                                                                                              \
+        k_complete_async(a, kHrOk, 0u);                                                                                \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_ASYNC5(pfx, iface, slot)                                                                            \
+    static int32_t k_slot_##pfx##_##slot(void* this_, void* a1, void* a2, void* a3, KraitAsyncBlock* a) {              \
+        (void)this_;                                                                                                   \
+        (void)a2;                                                                                                      \
+        (void)a3;                                                                                                      \
+        k_stub_log_slot(iface, slot, "async5", (uint64_t)(uintptr_t)a1);                                               \
+        if (!a) {                                                                                                      \
+            return kHrInvalidArg;                                                                                      \
+        }                                                                                                              \
+        k_complete_async(a, kHrOk, 0u);                                                                                \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_ASYNC6(pfx, iface, slot)                                                                            \
+    static int32_t k_slot_##pfx##_##slot(void* this_, void* a1, void* a2, void* a3, void* a4, KraitAsyncBlock* a) {    \
+        (void)this_;                                                                                                   \
+        (void)a2;                                                                                                      \
+        (void)a3;                                                                                                      \
+        (void)a4;                                                                                                      \
+        k_stub_log_slot(iface, slot, "async6", (uint64_t)(uintptr_t)a1);                                               \
+        if (!a) {                                                                                                      \
+            return kHrInvalidArg;                                                                                      \
+        }                                                                                                              \
+        k_complete_async(a, kHrOk, 0u);                                                                                \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_ASYNC7(pfx, iface, slot)                                                                            \
+    static int32_t k_slot_##pfx##_##slot(void* this_, void* a1, void* a2, void* a3, void* a4, void* a5,                \
+                                         KraitAsyncBlock* a) {                                                         \
+        (void)this_;                                                                                                   \
+        (void)a2;                                                                                                      \
+        (void)a3;                                                                                                      \
+        (void)a4;                                                                                                      \
+        (void)a5;                                                                                                      \
+        k_stub_log_slot(iface, slot, "async7", (uint64_t)(uintptr_t)a1);                                               \
+        if (!a) {                                                                                                      \
+            return kHrInvalidArg;                                                                                      \
+        }                                                                                                              \
+        k_complete_async(a, kHrOk, 0u);                                                                                \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_ASYNC8(pfx, iface, slot)                                                                            \
+    static int32_t k_slot_##pfx##_##slot(void* this_, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6,      \
+                                         KraitAsyncBlock* a) {                                                         \
+        (void)this_;                                                                                                   \
+        (void)a2;                                                                                                      \
+        (void)a3;                                                                                                      \
+        (void)a4;                                                                                                      \
+        (void)a5;                                                                                                      \
+        (void)a6;                                                                                                      \
+        k_stub_log_slot(iface, slot, "async8", (uint64_t)(uintptr_t)a1);                                               \
+        if (!a) {                                                                                                      \
+            return kHrInvalidArg;                                                                                      \
+        }                                                                                                              \
+        k_complete_async(a, kHrOk, 0u);                                                                                \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_SIZE0(pfx, iface, slot)                                                                             \
+    static int32_t k_slot_##pfx##_##slot(void* this_, KraitAsyncBlock* a, size_t* sz) {                                \
+        (void)this_;                                                                                                   \
+        k_stub_log_slot(iface, slot, "size0", (uint64_t)(uintptr_t)a);                                                 \
+        if (sz) {                                                                                                      \
+            *sz = 0u;                                                                                                  \
+        }                                                                                                              \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_COUNT0(pfx, iface, slot)                                                                            \
+    static int32_t k_slot_##pfx##_##slot(void* this_, KraitAsyncBlock* a, uint32_t* cnt) {                             \
+        (void)this_;                                                                                                   \
+        k_stub_log_slot(iface, slot, "count0", (uint64_t)(uintptr_t)a);                                                \
+        if (cnt) {                                                                                                     \
+            *cnt = 0u;                                                                                                 \
+        }                                                                                                              \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_REG4(pfx, iface, slot)                                                                              \
+    static int32_t k_slot_##pfx##_##slot(void* this_, void* a1, void* a2, void* a3, uint64_t* token) {                 \
+        (void)this_;                                                                                                   \
+        (void)a2;                                                                                                      \
+        (void)a3;                                                                                                      \
+        k_stub_log_slot(iface, slot, "reg4", (uint64_t)(uintptr_t)a1);                                                 \
+        if (token) {                                                                                                   \
+            *token = 1u;                                                                                               \
+        }                                                                                                              \
+        return kHrOk;                                                                                                  \
+    }
+
+#define K_DEF_SLOT_REG5(pfx, iface, slot)                                                                              \
+    static int32_t k_slot_##pfx##_##slot(void* this_, void* a1, void* a2, void* a3, void* a4, uint64_t* tok) {         \
+        (void)this_;                                                                                                   \
+        (void)a2;                                                                                                      \
+        (void)a3;                                                                                                      \
+        (void)a4;                                                                                                      \
+        k_stub_log_slot(iface, slot, "reg5", (uint64_t)(uintptr_t)a1);                                                 \
+        if (tok) {                                                                                                     \
+            *tok = 1u;                                                                                                 \
+        }                                                                                                              \
+        return kHrOk;                                                                                                  \
+    }
 
 /* All documented xgameruntime COM class and interface GUIDs. */
 static const KraitGuid kIidUnknown = {
@@ -4226,6 +4513,27 @@ static void k_u_close_deferral(void* this_, void* handle) {
     (void)handle;
 }
 
+K_DEF_SLOT_HR_OK(user, "user", 15)
+K_DEF_SLOT_ASYNC4(user, "user", 21)
+K_DEF_SLOT_HR_OK(user, "user", 22)
+K_DEF_SLOT_ASYNC4(user, "user", 29)
+K_DEF_SLOT_HR_OK(user, "user", 30)
+K_DEF_SLOT_ASYNC4(user, "user", 31)
+K_DEF_SLOT_HR_OK(user, "user", 32)
+K_DEF_SLOT_ASYNC3(user, "user", 37)
+K_DEF_SLOT_HR_OK(user, "user", 38)
+K_DEF_SLOT_ASYNC5(user, "user", 39)
+K_DEF_SLOT_HR_OK(user, "user", 40)
+K_DEF_SLOT_SIZE0(user, "user", 41)
+K_DEF_SLOT_BOOL_TRUE(user, "user", 42)
+K_DEF_SLOT_HR_OK(user, "user", 43)
+K_DEF_SLOT_HR_OK(user, "user", 44)
+K_DEF_SLOT_HR_OK(user, "user", 45)
+K_DEF_SLOT_HR_OK(user, "user", 46)
+K_DEF_SLOT_BOOL_FALSE(user, "user", 47)
+K_DEF_SLOT_ASYNC3(user, "user", 48)
+K_DEF_SLOT_HR_OK(user, "user", 49)
+
 static const void* const kUserVtbl[50] = {
     (const void*)(uintptr_t)k_user_qi,
     (const void*)(uintptr_t)k_com_addref,
@@ -4242,41 +4550,41 @@ static const void* const kUserVtbl[50] = {
     (const void*)(uintptr_t)k_u_find_by_id,
     (const void*)(uintptr_t)k_u_get_is_guest,
     (const void*)(uintptr_t)k_u_get_state,
-    (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_slot_user_15,
     (const void*)(uintptr_t)k_u_get_gamerpic_async,
     (const void*)(uintptr_t)k_u_get_gamerpic_sz,
     (const void*)(uintptr_t)k_u_get_gamerpic_res,
     (const void*)(uintptr_t)k_u_get_age_group,
     (const void*)(uintptr_t)k_u_check_priv,
-    (const void*)(uintptr_t)k_stub_async_ok4,
-    (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_slot_user_21,
+    (const void*)(uintptr_t)k_slot_user_22,
     (const void*)(uintptr_t)k_u_get_tok_async,
     (const void*)(uintptr_t)k_u_get_tok_sz,
     (const void*)(uintptr_t)k_u_get_tok_res,
     (const void*)(uintptr_t)k_u_get_tok16_async,
     (const void*)(uintptr_t)k_u_get_tok16_sz,
     (const void*)(uintptr_t)k_u_get_tok16_res,
-    (const void*)(uintptr_t)k_stub_async_ok4,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok4,
-    (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_slot_user_29,
+    (const void*)(uintptr_t)k_slot_user_30,
+    (const void*)(uintptr_t)k_slot_user_31,
+    (const void*)(uintptr_t)k_slot_user_32,
     (const void*)(uintptr_t)k_u_reg_change,
     (const void*)(uintptr_t)k_u_unreg_change,
     (const void*)(uintptr_t)k_u_get_deferral,
     (const void*)(uintptr_t)k_u_close_deferral,
-    (const void*)(uintptr_t)k_stub_async_ok3,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok5,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_result_size_zero,
-    (const void*)(uintptr_t)k_stub_bool_true,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_bool_false,
-    (const void*)(uintptr_t)k_stub_async_ok3,
-    (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_slot_user_37,
+    (const void*)(uintptr_t)k_slot_user_38,
+    (const void*)(uintptr_t)k_slot_user_39,
+    (const void*)(uintptr_t)k_slot_user_40,
+    (const void*)(uintptr_t)k_slot_user_41,
+    (const void*)(uintptr_t)k_slot_user_42,
+    (const void*)(uintptr_t)k_slot_user_43,
+    (const void*)(uintptr_t)k_slot_user_44,
+    (const void*)(uintptr_t)k_slot_user_45,
+    (const void*)(uintptr_t)k_slot_user_46,
+    (const void*)(uintptr_t)k_slot_user_47,
+    (const void*)(uintptr_t)k_slot_user_48,
+    (const void*)(uintptr_t)k_slot_user_49,
 };
 static KraitComObject g_user_obj = {kUserVtbl};
 
@@ -4439,7 +4747,7 @@ static int32_t k_gs_files_quota(void* this_, void* user, const char* scid, int64
     if (!remaining) {
         return kHrInvalidArg;
     }
-    *remaining = 268435456LL;
+    *remaining = krait_gs_remaining_quota_bytes();
     return kHrOk;
 }
 
@@ -4587,91 +4895,149 @@ static int32_t k_st_query_handle_res(void* this_, KraitAsyncBlock* async, void**
     k_trace("[krait:xgameruntime] k_st_query_handle_res\n");
     return XStoreQueryProductsResult(async, query_handle);
 }
+K_DEF_SLOT_ASYNC5(store, "store", 5)
+K_DEF_SLOT_ASYNC8(store, "store", 7)
+K_DEF_SLOT_ASYNC5(store, "store", 9)
+K_DEF_SLOT_ASYNC3(store, "store", 11)
+K_DEF_SLOT_ASYNC5(store, "store", 13)
+K_DEF_SLOT_ASYNC3(store, "store", 17)
+K_DEF_SLOT_ASYNC4(store, "store", 24)
+K_DEF_SLOT_HR_OK(store, "store", 25)
+K_DEF_SLOT_ASYNC4(store, "store", 26)
+K_DEF_SLOT_HR_OK(store, "store", 27)
+K_DEF_SLOT_ASYNC4(store, "store", 33)
+K_DEF_SLOT_HR_OK(store, "store", 34)
+K_DEF_SLOT_ASYNC6(store, "store", 35)
+K_DEF_SLOT_HR_OK(store, "store", 36)
+K_DEF_SLOT_ASYNC5(store, "store", 37)
+K_DEF_SLOT_SIZE0(store, "store", 38)
+K_DEF_SLOT_HR_OK(store, "store", 39)
+K_DEF_SLOT_ASYNC5(store, "store", 40)
+K_DEF_SLOT_SIZE0(store, "store", 41)
+K_DEF_SLOT_HR_OK(store, "store", 42)
+K_DEF_SLOT_ASYNC6(store, "store", 43)
+K_DEF_SLOT_SIZE0(store, "store", 44)
+K_DEF_SLOT_HR_OK(store, "store", 45)
+K_DEF_SLOT_HR_OK(store, "store", 46)
+K_DEF_SLOT_HR_OK(store, "store", 47)
+K_DEF_SLOT_HR_OK(store, "store", 48)
+K_DEF_SLOT_ASYNC6(store, "store", 49)
+K_DEF_SLOT_HR_OK(store, "store", 50)
+K_DEF_SLOT_ASYNC3(store, "store", 51)
+K_DEF_SLOT_HR_OK(store, "store", 52)
+K_DEF_SLOT_ASYNC7(store, "store", 53)
+K_DEF_SLOT_HR_OK(store, "store", 54)
+K_DEF_SLOT_ASYNC5(store, "store", 58)
+K_DEF_SLOT_HR_OK(store, "store", 59)
+K_DEF_SLOT_ASYNC5(store, "store", 60)
+K_DEF_SLOT_HR_OK(store, "store", 61)
+K_DEF_SLOT_ASYNC5(store, "store", 62)
+K_DEF_SLOT_COUNT0(store, "store", 63)
+K_DEF_SLOT_HR_OK(store, "store", 64)
+K_DEF_SLOT_HR_OK(store, "store", 65)
+K_DEF_SLOT_REG5(store, "store", 66)
+K_DEF_SLOT_BOOL_TRUE(store, "store", 67)
+K_DEF_SLOT_REG5(store, "store", 68)
+K_DEF_SLOT_BOOL_TRUE(store, "store", 69)
+K_DEF_SLOT_BOOL_FALSE(store, "store", 70)
+K_DEF_SLOT_ASYNC4(store, "store", 71)
+K_DEF_SLOT_HR_OK(store, "store", 72)
+K_DEF_SLOT_ASYNC5(store, "store", 73)
+K_DEF_SLOT_HR_OK(store, "store", 74)
+K_DEF_SLOT_ASYNC4(store, "store", 75)
+K_DEF_SLOT_HR_OK(store, "store", 76)
+K_DEF_SLOT_ASYNC6(store, "store", 77)
+K_DEF_SLOT_ASYNC5(store, "store", 79)
+K_DEF_SLOT_COUNT0(store, "store", 80)
+K_DEF_SLOT_HR_OK(store, "store", 81)
+K_DEF_SLOT_ASYNC6(store, "store", 82)
+K_DEF_SLOT_HR_OK(store, "store", 83)
+
 static const void* const kStoreVtbl[84] = {
     (const void*)(uintptr_t)k_store_qi,
     (const void*)(uintptr_t)k_com_addref,
     (const void*)(uintptr_t)k_com_release,
     (const void*)(uintptr_t)k_st_create,
     (const void*)(uintptr_t)k_st_close,
-    (const void*)(uintptr_t)k_stub_async_ok5,
+    (const void*)(uintptr_t)k_slot_store_5,
     (const void*)(uintptr_t)k_st_query_handle_res,
-    (const void*)(uintptr_t)k_stub_async_ok8,
+    (const void*)(uintptr_t)k_slot_store_7,
     (const void*)(uintptr_t)k_st_query_handle_res,
-    (const void*)(uintptr_t)k_stub_async_ok5,
+    (const void*)(uintptr_t)k_slot_store_9,
     (const void*)(uintptr_t)k_st_query_handle_res,
-    (const void*)(uintptr_t)k_stub_async_ok3,
+    (const void*)(uintptr_t)k_slot_store_11,
     (const void*)(uintptr_t)k_st_query_handle_res,
-    (const void*)(uintptr_t)k_stub_async_ok5,
+    (const void*)(uintptr_t)k_slot_store_13,
     (const void*)(uintptr_t)k_st_query_handle_res,
     (const void*)(uintptr_t)k_st_enum_products,
     (const void*)(uintptr_t)k_st_has_more_pages,
-    (const void*)(uintptr_t)k_stub_async_ok3,
+    (const void*)(uintptr_t)k_slot_store_17,
     (const void*)(uintptr_t)k_st_query_handle_res,
     (const void*)(uintptr_t)k_st_close_products_query,
     (const void*)(uintptr_t)k_st_acq_pkg_async,
     (const void*)(uintptr_t)k_st_acq_pkg_res,
     (const void*)(uintptr_t)k_st_is_lic_valid,
     (const void*)(uintptr_t)k_st_close_lic,
-    (const void*)(uintptr_t)k_stub_async_ok4,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok4,
-    (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_slot_store_24,
+    (const void*)(uintptr_t)k_slot_store_25,
+    (const void*)(uintptr_t)k_slot_store_26,
+    (const void*)(uintptr_t)k_slot_store_27,
     (const void*)(uintptr_t)k_st_q_game_lic_async,
     (const void*)(uintptr_t)k_st_q_game_lic_res,
     (const void*)(uintptr_t)k_st_q_addon_async,
     (const void*)(uintptr_t)k_st_q_addon_count,
     (const void*)(uintptr_t)k_st_q_addon_res,
-    (const void*)(uintptr_t)k_stub_async_ok4,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok6,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok5,
-    (const void*)(uintptr_t)k_stub_result_size_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok5,
-    (const void*)(uintptr_t)k_stub_result_size_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok6,
-    (const void*)(uintptr_t)k_stub_result_size_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok6,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok3,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok7,
-    (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_slot_store_33,
+    (const void*)(uintptr_t)k_slot_store_34,
+    (const void*)(uintptr_t)k_slot_store_35,
+    (const void*)(uintptr_t)k_slot_store_36,
+    (const void*)(uintptr_t)k_slot_store_37,
+    (const void*)(uintptr_t)k_slot_store_38,
+    (const void*)(uintptr_t)k_slot_store_39,
+    (const void*)(uintptr_t)k_slot_store_40,
+    (const void*)(uintptr_t)k_slot_store_41,
+    (const void*)(uintptr_t)k_slot_store_42,
+    (const void*)(uintptr_t)k_slot_store_43,
+    (const void*)(uintptr_t)k_slot_store_44,
+    (const void*)(uintptr_t)k_slot_store_45,
+    (const void*)(uintptr_t)k_slot_store_46,
+    (const void*)(uintptr_t)k_slot_store_47,
+    (const void*)(uintptr_t)k_slot_store_48,
+    (const void*)(uintptr_t)k_slot_store_49,
+    (const void*)(uintptr_t)k_slot_store_50,
+    (const void*)(uintptr_t)k_slot_store_51,
+    (const void*)(uintptr_t)k_slot_store_52,
+    (const void*)(uintptr_t)k_slot_store_53,
+    (const void*)(uintptr_t)k_slot_store_54,
     (const void*)(uintptr_t)k_st_q_updates_async,
     (const void*)(uintptr_t)k_st_q_updates_count,
     (const void*)(uintptr_t)k_st_q_updates_res,
-    (const void*)(uintptr_t)k_stub_async_ok5,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok5,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok5,
-    (const void*)(uintptr_t)k_stub_result_count_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_reg_token5,
-    (const void*)(uintptr_t)k_stub_bool_true,
-    (const void*)(uintptr_t)k_stub_reg_token5,
-    (const void*)(uintptr_t)k_stub_bool_true,
-    (const void*)(uintptr_t)k_stub_bool_false,
-    (const void*)(uintptr_t)k_stub_async_ok4,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok5,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok4,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok6,
+    (const void*)(uintptr_t)k_slot_store_58,
+    (const void*)(uintptr_t)k_slot_store_59,
+    (const void*)(uintptr_t)k_slot_store_60,
+    (const void*)(uintptr_t)k_slot_store_61,
+    (const void*)(uintptr_t)k_slot_store_62,
+    (const void*)(uintptr_t)k_slot_store_63,
+    (const void*)(uintptr_t)k_slot_store_64,
+    (const void*)(uintptr_t)k_slot_store_65,
+    (const void*)(uintptr_t)k_slot_store_66,
+    (const void*)(uintptr_t)k_slot_store_67,
+    (const void*)(uintptr_t)k_slot_store_68,
+    (const void*)(uintptr_t)k_slot_store_69,
+    (const void*)(uintptr_t)k_slot_store_70,
+    (const void*)(uintptr_t)k_slot_store_71,
+    (const void*)(uintptr_t)k_slot_store_72,
+    (const void*)(uintptr_t)k_slot_store_73,
+    (const void*)(uintptr_t)k_slot_store_74,
+    (const void*)(uintptr_t)k_slot_store_75,
+    (const void*)(uintptr_t)k_slot_store_76,
+    (const void*)(uintptr_t)k_slot_store_77,
     (const void*)(uintptr_t)k_st_query_handle_res,
-    (const void*)(uintptr_t)k_stub_async_ok5,
-    (const void*)(uintptr_t)k_stub_result_count_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok6,
-    (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_slot_store_79,
+    (const void*)(uintptr_t)k_slot_store_80,
+    (const void*)(uintptr_t)k_slot_store_81,
+    (const void*)(uintptr_t)k_slot_store_82,
+    (const void*)(uintptr_t)k_slot_store_83,
 };
 static KraitComObject g_store_obj = {kStoreVtbl};
 
@@ -4780,28 +5146,65 @@ static int32_t k_pkg_get_user_locale(void* this_, size_t buf_size, char* buf) {
     (void)this_;
     return XUserGetLocale(buf_size, buf);
 }
+K_DEF_SLOT_HR_OK(pkg, "pkg", 5)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 6)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 7)
+K_DEF_SLOT_BOOL_FALSE(pkg, "pkg", 8)
+K_DEF_SLOT_REG4(pkg, "pkg", 9)
+K_DEF_SLOT_BOOL_TRUE(pkg, "pkg", 10)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 12)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 13)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 14)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 15)
+K_DEF_SLOT_ASYNC6(pkg, "pkg", 16)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 17)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 18)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 19)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 20)
+K_DEF_SLOT_REG4(pkg, "pkg", 21)
+K_DEF_SLOT_BOOL_TRUE(pkg, "pkg", 22)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 23)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 24)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 25)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 26)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 27)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 28)
+K_DEF_SLOT_REG4(pkg, "pkg", 29)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 30)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 31)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 32)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 33)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 34)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 35)
+K_DEF_SLOT_REG4(pkg, "pkg", 36)
+K_DEF_SLOT_ASYNC4(pkg, "pkg", 37)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 38)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 39)
+K_DEF_SLOT_REG4(pkg, "pkg", 40)
+K_DEF_SLOT_HR_OK(pkg, "pkg", 41)
+
 static const void* const kPackageVtbl[42] = {
     (const void*)(uintptr_t)k_pkg_qi,          (const void*)(uintptr_t)k_com_addref,
     (const void*)(uintptr_t)k_com_release,     (const void*)(uintptr_t)k_pkg_get_current_id,
-    (const void*)(uintptr_t)k_pkg_is_packaged, (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_bool_false, (const void*)(uintptr_t)k_stub_reg_token4,
-    (const void*)(uintptr_t)k_stub_bool_true,  (const void*)(uintptr_t)k_pkg_get_user_locale,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok6,  (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_reg_token4,
-    (const void*)(uintptr_t)k_stub_bool_true,  (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_reg_token4,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_reg_token4, (const void*)(uintptr_t)k_stub_async_ok4,
-    (const void*)(uintptr_t)k_stub_hr_ok,      (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_reg_token4, (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_pkg_is_packaged, (const void*)(uintptr_t)k_slot_pkg_5,
+    (const void*)(uintptr_t)k_slot_pkg_6,      (const void*)(uintptr_t)k_slot_pkg_7,
+    (const void*)(uintptr_t)k_slot_pkg_8,      (const void*)(uintptr_t)k_slot_pkg_9,
+    (const void*)(uintptr_t)k_slot_pkg_10,     (const void*)(uintptr_t)k_pkg_get_user_locale,
+    (const void*)(uintptr_t)k_slot_pkg_12,     (const void*)(uintptr_t)k_slot_pkg_13,
+    (const void*)(uintptr_t)k_slot_pkg_14,     (const void*)(uintptr_t)k_slot_pkg_15,
+    (const void*)(uintptr_t)k_slot_pkg_16,     (const void*)(uintptr_t)k_slot_pkg_17,
+    (const void*)(uintptr_t)k_slot_pkg_18,     (const void*)(uintptr_t)k_slot_pkg_19,
+    (const void*)(uintptr_t)k_slot_pkg_20,     (const void*)(uintptr_t)k_slot_pkg_21,
+    (const void*)(uintptr_t)k_slot_pkg_22,     (const void*)(uintptr_t)k_slot_pkg_23,
+    (const void*)(uintptr_t)k_slot_pkg_24,     (const void*)(uintptr_t)k_slot_pkg_25,
+    (const void*)(uintptr_t)k_slot_pkg_26,     (const void*)(uintptr_t)k_slot_pkg_27,
+    (const void*)(uintptr_t)k_slot_pkg_28,     (const void*)(uintptr_t)k_slot_pkg_29,
+    (const void*)(uintptr_t)k_slot_pkg_30,     (const void*)(uintptr_t)k_slot_pkg_31,
+    (const void*)(uintptr_t)k_slot_pkg_32,     (const void*)(uintptr_t)k_slot_pkg_33,
+    (const void*)(uintptr_t)k_slot_pkg_34,     (const void*)(uintptr_t)k_slot_pkg_35,
+    (const void*)(uintptr_t)k_slot_pkg_36,     (const void*)(uintptr_t)k_slot_pkg_37,
+    (const void*)(uintptr_t)k_slot_pkg_38,     (const void*)(uintptr_t)k_slot_pkg_39,
+    (const void*)(uintptr_t)k_slot_pkg_40,     (const void*)(uintptr_t)k_slot_pkg_41,
 };
 static KraitComObject g_package_obj = {kPackageVtbl};
 
@@ -4852,58 +5255,106 @@ static int32_t k_ui_msg_dialog_res(void* this_, KraitAsyncBlock* async, uint32_t
     }
     return kHrOk;
 }
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 3)
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 5)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 6)
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 7)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 8)
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 9)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 10)
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 11)
+K_DEF_SLOT_COUNT0(gameui, "gameui", 12)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 13)
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 14)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 15)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 16)
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 17)
+K_DEF_SLOT_SIZE0(gameui, "gameui", 18)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 19)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 20)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 21)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 22)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 23)
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 24)
+K_DEF_SLOT_SIZE0(gameui, "gameui", 25)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 26)
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 27)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 28)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 29)
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 30)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 31)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 32)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 33)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 34)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 35)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 36)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 37)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 38)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 39)
+K_DEF_SLOT_ASYNC1(gameui, "gameui", 40)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 41)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 42)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 43)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 44)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 45)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 46)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 47)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 48)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 49)
+K_DEF_SLOT_HR_OK(gameui, "gameui", 50)
+
 static const void* const kGameUiVtbl[51] = {
     (const void*)(uintptr_t)k_ui_qi,
     (const void*)(uintptr_t)k_com_addref,
     (const void*)(uintptr_t)k_com_release,
-    (const void*)(uintptr_t)k_stub_async_arg1,
+    (const void*)(uintptr_t)k_slot_gameui_3,
     (const void*)(uintptr_t)k_ui_msg_dialog_res,
-    (const void*)(uintptr_t)k_stub_async_arg1,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_arg1,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_arg1,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_arg1,
-    (const void*)(uintptr_t)k_stub_result_count_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_arg1,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_arg1,
-    (const void*)(uintptr_t)k_stub_result_size_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_arg1,
-    (const void*)(uintptr_t)k_stub_result_size_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_arg1,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_arg1,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_arg1,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_slot_gameui_5,
+    (const void*)(uintptr_t)k_slot_gameui_6,
+    (const void*)(uintptr_t)k_slot_gameui_7,
+    (const void*)(uintptr_t)k_slot_gameui_8,
+    (const void*)(uintptr_t)k_slot_gameui_9,
+    (const void*)(uintptr_t)k_slot_gameui_10,
+    (const void*)(uintptr_t)k_slot_gameui_11,
+    (const void*)(uintptr_t)k_slot_gameui_12,
+    (const void*)(uintptr_t)k_slot_gameui_13,
+    (const void*)(uintptr_t)k_slot_gameui_14,
+    (const void*)(uintptr_t)k_slot_gameui_15,
+    (const void*)(uintptr_t)k_slot_gameui_16,
+    (const void*)(uintptr_t)k_slot_gameui_17,
+    (const void*)(uintptr_t)k_slot_gameui_18,
+    (const void*)(uintptr_t)k_slot_gameui_19,
+    (const void*)(uintptr_t)k_slot_gameui_20,
+    (const void*)(uintptr_t)k_slot_gameui_21,
+    (const void*)(uintptr_t)k_slot_gameui_22,
+    (const void*)(uintptr_t)k_slot_gameui_23,
+    (const void*)(uintptr_t)k_slot_gameui_24,
+    (const void*)(uintptr_t)k_slot_gameui_25,
+    (const void*)(uintptr_t)k_slot_gameui_26,
+    (const void*)(uintptr_t)k_slot_gameui_27,
+    (const void*)(uintptr_t)k_slot_gameui_28,
+    (const void*)(uintptr_t)k_slot_gameui_29,
+    (const void*)(uintptr_t)k_slot_gameui_30,
+    (const void*)(uintptr_t)k_slot_gameui_31,
+    (const void*)(uintptr_t)k_slot_gameui_32,
+    (const void*)(uintptr_t)k_slot_gameui_33,
+    (const void*)(uintptr_t)k_slot_gameui_34,
+    (const void*)(uintptr_t)k_slot_gameui_35,
+    (const void*)(uintptr_t)k_slot_gameui_36,
+    (const void*)(uintptr_t)k_slot_gameui_37,
+    (const void*)(uintptr_t)k_slot_gameui_38,
+    (const void*)(uintptr_t)k_slot_gameui_39,
+    (const void*)(uintptr_t)k_slot_gameui_40,
+    (const void*)(uintptr_t)k_slot_gameui_41,
+    (const void*)(uintptr_t)k_slot_gameui_42,
+    (const void*)(uintptr_t)k_slot_gameui_43,
+    (const void*)(uintptr_t)k_slot_gameui_44,
+    (const void*)(uintptr_t)k_slot_gameui_45,
+    (const void*)(uintptr_t)k_slot_gameui_46,
+    (const void*)(uintptr_t)k_slot_gameui_47,
+    (const void*)(uintptr_t)k_slot_gameui_48,
+    (const void*)(uintptr_t)k_slot_gameui_49,
+    (const void*)(uintptr_t)k_slot_gameui_50,
 };
 static KraitComObject g_gameui_obj = {kGameUiVtbl};
 
@@ -4979,10 +5430,24 @@ static int32_t k_proto_qi(void* this_, const KraitGuid* iid, void** out) {
     *out = 0;
     return kHrNoInterface;
 }
+extern int32_t XGameProtocolRegisterForActivation(void* queue, void* ctx, void* cb, uint64_t* token);
+extern uint8_t XGameProtocolUnregisterForActivation(uint64_t token, uint8_t wait);
+extern int32_t XGameInviteRegisterForEvent(void* queue, void* ctx, void* cb, uint64_t* token);
+extern uint8_t XGameInviteUnregisterForEvent(uint64_t token, uint8_t wait);
+extern int32_t XGameInviteRegisterForPendingEvent(void* queue, void* ctx, void* cb, uint64_t* token);
+extern uint8_t XGameInviteUnregisterForPendingEvent(uint64_t token, uint8_t wait);
+
+static int32_t k_proto_reg(void* this_, void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)this_;
+    return XGameProtocolRegisterForActivation(queue, ctx, cb, token);
+}
+static uint8_t k_proto_unreg(void* this_, uint64_t token, uint8_t wait) {
+    (void)this_;
+    return XGameProtocolUnregisterForActivation(token, wait);
+}
 static const void* const kProtocolVtbl[5] = {
-    (const void*)(uintptr_t)k_proto_qi,       (const void*)(uintptr_t)k_com_addref,
-    (const void*)(uintptr_t)k_com_release,    (const void*)(uintptr_t)k_stub_reg_token4,
-    (const void*)(uintptr_t)k_stub_bool_true,
+    (const void*)(uintptr_t)k_proto_qi,  (const void*)(uintptr_t)k_com_addref,  (const void*)(uintptr_t)k_com_release,
+    (const void*)(uintptr_t)k_proto_reg, (const void*)(uintptr_t)k_proto_unreg,
 };
 static KraitComObject g_protocol_obj = {kProtocolVtbl};
 
@@ -5082,11 +5547,31 @@ static int32_t k_inv_qi(void* this_, const KraitGuid* iid, void** out) {
     *out = 0;
     return kHrNoInterface;
 }
+static int32_t k_inv_reg(void* this_, void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)this_;
+    return XGameInviteRegisterForEvent(queue, ctx, cb, token);
+}
+static uint8_t k_inv_unreg(void* this_, uint64_t token, uint8_t wait) {
+    (void)this_;
+    return XGameInviteUnregisterForEvent(token, wait);
+}
+static int32_t k_inv_reg_pending(void* this_, void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)this_;
+    return XGameInviteRegisterForPendingEvent(queue, ctx, cb, token);
+}
+static uint8_t k_inv_unreg_pending(void* this_, uint64_t token, uint8_t wait) {
+    (void)this_;
+    return XGameInviteUnregisterForPendingEvent(token, wait);
+}
 static const void* const kInviteVtbl[8] = {
-    (const void*)(uintptr_t)k_inv_qi,         (const void*)(uintptr_t)k_com_addref,
-    (const void*)(uintptr_t)k_com_release,    (const void*)(uintptr_t)k_stub_reg_token4,
-    (const void*)(uintptr_t)k_stub_bool_true, (const void*)(uintptr_t)k_stub_reg_token4,
-    (const void*)(uintptr_t)k_stub_bool_true, (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_inv_qi,
+    (const void*)(uintptr_t)k_com_addref,
+    (const void*)(uintptr_t)k_com_release,
+    (const void*)(uintptr_t)k_inv_reg,
+    (const void*)(uintptr_t)k_inv_unreg,
+    (const void*)(uintptr_t)k_inv_reg_pending,
+    (const void*)(uintptr_t)k_inv_unreg_pending,
+    (const void*)(uintptr_t)k_stub_hr_ok,
 };
 static KraitComObject g_invite_obj = {kInviteVtbl};
 

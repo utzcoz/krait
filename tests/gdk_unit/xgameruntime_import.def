@@ -11,3 +11,14 @@ EXPORTS
     XUserAddResult
     XUserGetId
     XUserCloseHandle
+    XGameSaveInitializeProvider
+    XGameSaveCloseProvider
+    XGameSaveCreateContainer
+    XGameSaveCloseContainer
+    XGameSaveCreateUpdate
+    XGameSaveSubmitBlobWrite
+    XGameSaveSubmitBlobDelete
+    XGameSaveSubmitUpdate
+    XGameSaveCloseUpdate
+    XGameSaveReadBlobData
+    XGameSaveGetRemainingQuota
