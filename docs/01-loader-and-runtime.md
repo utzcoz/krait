@@ -115,7 +115,7 @@ PE DLLs invoke native Linux subsystems (Vulkan, `io_uring`, FFmpeg, `libopus`, D
 | `krait-libhttpclient` | 112 exports: HTTP calls, mock engine, and RFC 6455 loopback WebSockets |
 | `krait-xsapi` | 397 exports matching `Microsoft.Xbox.Services.GDK.C.Thunks.dll`; integrated with `krait-cloud` for achievements, Gamerscore profiles, event rules, and `XblRealTimeActivity` callbacks, event injection, and optional WebSocket upgrade (`KRAIT_XBL_RTA_URL`) |
 | `krait-xal` | 42 XAL exports |
-| `krait-playfab` | 231 exports across PlayFab Core, Services, GameSave, Multiplayer, Party, PartyXboxLive, and GameChat2, with in-process message and data-frame loopback delivery |
+| `krait-playfab` | 303 exports across PlayFab Core, Services, GameSave, Multiplayer, Party, PartyXboxLive, and the full 72-export WinGDK GameChat2 C ABI plus 22 legacy aliases, with in-process message, stream, and data-frame loopback delivery |
 | `krait-gamingservices` | `GamingServicesProxy`, `GamingServices`, `GamingServicesNet`, `GamingTcuiHelpers`, `XStore`, `XGamePlatform`, `Windows.Gaming.XboxLive.Storage`, `XboxLiveInProc`, `EraAdapter`, and `Microsoft.Gaming.XboxGameBar` |
 | `krait-directml` | DirectML `IDMLDevice`/`IDMLCommandRecorder` with Vulkan 1.3 SPIR-V compute backend (`ash`), CPU fallback, 26 operators, and WinML runtime |
 | `krait-console-os` | `acp.dll`, `combase_x.dll`, `ws2_32_x.dll`, `toolhelpx.dll`, `dbghelpx.dll`, `dxcompiler_xs.dll`/`dxc_xs.dll`, and expanded `d3d11_x.dll` |

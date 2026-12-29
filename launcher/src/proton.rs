@@ -490,6 +490,20 @@ pub fn find_xodus_service_binary() -> Option<PathBuf> {
     None
 }
 
+pub const NVAPI_ENV_VARS: &[(&str, &str)] = &[
+    ("PROTON_ENABLE_NVAPI", "1"),
+    ("DXVK_ENABLE_NVAPI", "1"),
+    ("PROTON_HIDE_NVIDIA_GPU", "0"),
+];
+
+pub fn apply_nvapi_env(cmd: &mut std::process::Command, enabled: bool) {
+    if enabled {
+        for &(k, v) in NVAPI_ENV_VARS {
+            cmd.env(k, v);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,5 +805,27 @@ mod tests {
         invalidate_stale_gst_registry(&root, &plugin);
         assert!(fresh_reg.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nvapi_env_sets_expected_vars_only_when_enabled() {
+        let mut cmd_off = std::process::Command::new("true");
+        apply_nvapi_env(&mut cmd_off, false);
+        assert!(cmd_off.get_envs().next().is_none());
+
+        let mut cmd_on = std::process::Command::new("true");
+        apply_nvapi_env(&mut cmd_on, true);
+        let envs: Vec<(String, Option<String>)> = cmd_on
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("PROTON_ENABLE_NVAPI".to_owned(), Some("1".to_owned()))));
+        assert!(envs.contains(&("DXVK_ENABLE_NVAPI".to_owned(), Some("1".to_owned()))));
+        assert!(envs.contains(&("PROTON_HIDE_NVIDIA_GPU".to_owned(), Some("0".to_owned()))));
     }
 }

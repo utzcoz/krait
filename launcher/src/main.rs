@@ -23,10 +23,11 @@ use krait_run::overlay::{
     cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_options, OverlayMode,
 };
 use krait_run::proton::{
-    collect_bundled_dll_names_recursive, find_gst_plugins_dir, find_pe_shims_dir, find_proton_dir,
-    find_steam_client_dir, find_xodus_service_binary, invalidate_stale_gst_registry,
-    merge_colon_path, merge_winedlloverrides, patch_proton_mf_bytestream_handlers,
-    proton_uses_mediaconv, remove_skipped_shims, stage_pe_shims_with_skip, wait_proton_wineserver,
+    apply_nvapi_env, collect_bundled_dll_names_recursive, find_gst_plugins_dir, find_pe_shims_dir,
+    find_proton_dir, find_steam_client_dir, find_xodus_service_binary,
+    invalidate_stale_gst_registry, merge_colon_path, merge_winedlloverrides,
+    patch_proton_mf_bytestream_handlers, proton_uses_mediaconv, remove_skipped_shims,
+    stage_pe_shims_with_skip, wait_proton_wineserver,
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
@@ -41,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--pe-shims-dir <path>] [--extra-pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--gst-plugins-dir <path>] [--no-media-codec] [--start-xodus-service] [--cloud-sync] [--cloud-remote <spec>] [--sync-conflict=newest|local|remote|both] [--scid <uuid>] [--no-notifications] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run sync <game-dir-or-title-id> [--pull|--push|--status] [--remote <spec>] [--scid <uuid>] [--conflict=newest|local|remote|both] [--data-dir <path>] [--json]\n  krait-run achievements <game-dir-or-title-id> [--list] [--unlocked] [--sync] [--remote <spec>] [--unlock <id> [--name <n>] [--description <d>] [--gamerscore <g>]] [--progress <id> <pct>] [--reset] [--scid <uuid>] [--data-dir <path>] [--no-notifications] [--json]\n  krait-run checkpoint <game-dir-or-title-id> [--save|--restore|--list] [--name <label>] [--data-dir <path>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-token [--relying-party <url>] [--data-dir <path>]\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--nvapi] [--pe-shims-dir <path>] [--extra-pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--gst-plugins-dir <path>] [--no-media-codec] [--start-xodus-service] [--cloud-sync] [--cloud-remote <spec>] [--sync-conflict=newest|local|remote|both] [--scid <uuid>] [--no-notifications] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run sync <game-dir-or-title-id> [--pull|--push|--status] [--remote <spec>] [--scid <uuid>] [--conflict=newest|local|remote|both] [--data-dir <path>] [--json]\n  krait-run achievements <game-dir-or-title-id> [--list] [--unlocked] [--sync] [--remote <spec>] [--unlock <id> [--name <n>] [--description <d>] [--gamerscore <g>]] [--progress <id> <pct>] [--reset] [--scid <uuid>] [--data-dir <path>] [--no-notifications] [--json]\n  krait-run checkpoint <game-dir-or-title-id> [--save|--restore|--list] [--name <label>] [--data-dir <path>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-token [--relying-party <url>] [--data-dir <path>]\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
 }
 
 fn find_inspect_bin() -> Option<PathBuf> {
@@ -629,6 +630,9 @@ fn run() -> Result<i32, String> {
         .filter(|p| p.is_dir());
     let mut gst_plugins_dir: Option<PathBuf> = None;
     let mut proton_log = false;
+    let mut enable_nvapi = env::var("KRAIT_ENABLE_NVAPI")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut no_pe_shims = false;
     let mut no_media_codec = env::var("KRAIT_NO_MEDIA_CODEC")
         .ok()
@@ -717,6 +721,8 @@ fn run() -> Result<i32, String> {
             gst_plugins_dir = Some(PathBuf::from(val));
         } else if arg == "--proton-log" {
             proton_log = true;
+        } else if arg == "--nvapi" {
+            enable_nvapi = true;
         } else if arg == "--no-pe-shims" {
             no_pe_shims = true;
         } else if arg == "--no-media-codec" {
@@ -1330,6 +1336,7 @@ fn run() -> Result<i32, String> {
                 cmd.env("PROTON_LOG", "1")
                     .env("PROTON_LOG_DIR", &layout.log_dir);
             }
+            apply_nvapi_env(&mut cmd, enable_nvapi);
             if let Some(ref sid) = store_id {
                 cmd.env("KRAIT_STORE_ID", sid);
             }
