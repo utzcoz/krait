@@ -21,6 +21,7 @@ extern int32_t CloseHandle(void* handle);
 extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
 extern void OutputDebugStringA(const char* msg);
 extern uint64_t GetTickCount64(void);
+extern uint32_t GetCurrentThreadId(void);
 extern void Sleep(uint32_t ms);
 
 typedef struct KraitCriticalSection {
@@ -137,6 +138,23 @@ typedef struct KraitGameSaveBlob {
     uint8_t* data;
 } KraitGameSaveBlob;
 
+typedef struct KraitXVersion {
+    uint16_t major;
+    uint16_t minor;
+    uint16_t build;
+    uint16_t revision;
+} KraitXVersion;
+
+typedef struct KraitXSystemAnalyticsInfo {
+    KraitXVersion os_version;
+    KraitXVersion hosting_os_version;
+    char family[64];
+    char form[64];
+} KraitXSystemAnalyticsInfo;
+
+_Static_assert(sizeof(KraitXVersion) == 8, "KraitXVersion must be 8 bytes");
+_Static_assert(sizeof(KraitXSystemAnalyticsInfo) == 144, "KraitXSystemAnalyticsInfo must be 144 bytes");
+
 typedef uint8_t (*KraitSaveContainerInfoCb)(const KraitGameSaveContainerInfo* container, void* context);
 typedef uint8_t (*KraitSaveBlobInfoCb)(const KraitGameSaveBlobInfo* info, void* context);
 
@@ -149,6 +167,7 @@ typedef struct KraitUserObject {
 typedef struct KraitTaskNode {
     void* context;
     KraitTaskQueueCallback cb;
+    struct KraitQueueObject* owner_q;
     uint64_t due_ms;
     struct KraitTaskNode* next;
 } KraitTaskNode;
@@ -174,6 +193,7 @@ typedef struct KraitPortObject {
     uint8_t worker_alive;
     uint16_t pad;
     uint32_t inline_depth;
+    uint32_t active_tid;
     KraitCriticalSection cs;
     void* wake_event;
     void* worker_thread;
@@ -185,6 +205,7 @@ typedef struct KraitQueueObject {
     uint32_t magic;
     int32_t refs;
     uint8_t terminated;
+    int32_t in_flight;
     KraitPortObject* ports[2];
     KraitTaskQueueMonitorCallback monitor_cb;
     void* monitor_ctx;
@@ -218,7 +239,12 @@ typedef struct KraitAsyncState {
     int32_t status;
     size_t result_size;
     uint32_t completed;
+    uint32_t result_ready;
+    uint32_t callback_done;
+    uint32_t callback_tid;
     uint32_t canceled;
+    KraitAsyncBlock* async;
+    void (*callback)(KraitAsyncBlock* async);
 } KraitAsyncState;
 
 typedef struct KraitStoreLicense {
@@ -623,41 +649,92 @@ static KraitAsyncState* k_async_get_state(KraitAsyncBlock* async) {
 }
 
 static void k_async_completion_thunk(void* context, uint8_t canceled) {
-    KraitAsyncBlock* async = (KraitAsyncBlock*)context;
+    KraitAsyncState* st = (KraitAsyncState*)context;
+    void (*cb)(KraitAsyncBlock* async);
+    KraitAsyncBlock* async;
+    void* ev;
     (void)canceled;
-    if (async && async->callback) {
-        async->callback(async);
+    if (!st || st->magic != kMagicAsyncState) {
+        return;
+    }
+    cb = st->callback;
+    async = st->async;
+    ev = st->complete_event;
+    __atomic_store_n(&st->callback_tid, GetCurrentThreadId(), __ATOMIC_RELEASE);
+    if (cb && async) {
+        cb(async);
+    }
+    __atomic_store_n(&st->callback_tid, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->callback_done, 1u, __ATOMIC_RELEASE);
+    if (ev) {
+        SetEvent(ev);
     }
 }
 
 int32_t XTaskQueueSubmitCallback(void* queue, uint32_t port, void* context, KraitTaskQueueCallback cb);
+void XTaskQueueCloseHandle(void* queue);
 
 static void k_complete_async(KraitAsyncBlock* async, int32_t status, size_t result_size) {
     KraitAsyncState* st;
     KraitQueueObject* q;
-    if (!async) {
+    if (!async || status == kHrPending) {
         return;
     }
     st = k_async_get_state(async);
-    if (st) {
+    if (st && st->provider != 0) {
+        if (__atomic_exchange_n(&st->completed, 1u, __ATOMIC_ACQ_REL) != 0u) {
+            return;
+        }
+    } else if (!st || __atomic_load_n(&st->completed, __ATOMIC_ACQUIRE) != 0u) {
+        uint32_t tag = kMagicAsyncState;
+        k_zero(async->internal, sizeof(async->internal));
+        st = (KraitAsyncState*)k_alloc(sizeof(KraitAsyncState));
+        if (!st) {
+            k_copy(&async->internal[0], &status, sizeof(status));
+            k_copy(&async->internal[8], &result_size, sizeof(result_size));
+            __atomic_store_n(&async->internal[16], 1u, __ATOMIC_RELEASE);
+            if (async->callback) {
+                async->callback(async);
+            }
+            return;
+        }
+        st->magic = kMagicAsyncState;
+        st->context = 0;
+        st->identity = 0;
+        st->provider = 0;
+        st->complete_event = CreateEventA(0, 1 /* manual reset */, 0, 0);
         st->status = status;
         st->result_size = result_size;
-        __atomic_store_n(&st->completed, 1u, __ATOMIC_RELEASE);
+        st->completed = 0u;
+        st->result_ready = 0u;
+        st->callback_done = 0u;
+        st->callback_tid = 0u;
+        st->canceled = 0u;
+        st->async = async;
+        st->callback = async->callback;
+        k_copy(&async->internal[0], &st, sizeof(st));
+        k_copy(&async->internal[24], &tag, sizeof(tag));
+    }
+    st->status = status;
+    st->result_size = result_size;
+    st->async = async;
+    st->callback = async->callback;
+    __atomic_store_n(&st->completed, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->result_ready, 1u, __ATOMIC_RELEASE);
+    if (!st->callback) {
+        __atomic_store_n(&st->callback_done, 1u, __ATOMIC_RELEASE);
         if (st->complete_event) {
             SetEvent(st->complete_event);
         }
-    } else {
-        k_copy(&async->internal[0], &status, sizeof(status));
-        k_copy(&async->internal[8], &result_size, sizeof(result_size));
-        __atomic_store_n(&async->internal[16], 1u, __ATOMIC_RELEASE);
+        return;
     }
-    if (async->callback) {
-        q = (KraitQueueObject*)async->queue;
-        if (q && q->magic == kMagicQueue && q->ports[1]) {
-            XTaskQueueSubmitCallback(q, 1u /* Completion */, async, k_async_completion_thunk);
-        } else {
-            async->callback(async);
+    q = (KraitQueueObject*)async->queue;
+    if (q && q->magic == kMagicQueue && q->ports[1]) {
+        if (XTaskQueueSubmitCallback(q, 1u /* Completion */, st, k_async_completion_thunk) < 0) {
+            k_async_completion_thunk(st, 1u);
         }
+    } else {
+        k_async_completion_thunk(st, 0u);
     }
 }
 
@@ -665,6 +742,9 @@ static void k_tq_drain_port(KraitTaskNode** head, KraitTaskNode** tail) {
     KraitTaskNode* cur = *head;
     while (cur) {
         KraitTaskNode* next = cur->next;
+        if (cur->owner_q) {
+            XTaskQueueCloseHandle(cur->owner_q);
+        }
         k_free(cur);
         cur = next;
     }
@@ -683,7 +763,8 @@ static void k_port_destroy_final(KraitPortObject* p) {
     k_free(p);
 }
 
-static int k_port_pop_ready(KraitPortObject* p, void** ctx_out, KraitTaskQueueCallback* cb_out, uint32_t* wait_ms_out) {
+static int k_port_pop_ready(KraitPortObject* p, void** ctx_out, KraitTaskQueueCallback* cb_out,
+                            KraitQueueObject** owner_q_out, uint32_t* wait_ms_out) {
     uint64_t now = GetTickCount64();
     KraitTaskNode* prev = 0;
     KraitTaskNode* cur = p->head;
@@ -701,6 +782,9 @@ static int k_port_pop_ready(KraitPortObject* p, void** ctx_out, KraitTaskQueueCa
             }
             *ctx_out = cur->context;
             *cb_out = cur->cb;
+            if (owner_q_out) {
+                *owner_q_out = cur->owner_q;
+            }
             k_free(cur);
             return 1;
         }
@@ -721,9 +805,11 @@ static int k_port_pop_ready(KraitPortObject* p, void** ctx_out, KraitTaskQueueCa
 
 static uint32_t k_port_worker_proc(void* param) {
     KraitPortObject* p = (KraitPortObject*)param;
+    uint32_t tid = GetCurrentThreadId();
     for (;;) {
         void* ctx = 0;
         KraitTaskQueueCallback cb = 0;
+        KraitQueueObject* owner_q = 0;
         uint32_t wait_ms = 100u;
         int got = 0;
         void* ev = 0;
@@ -733,13 +819,25 @@ static uint32_t k_port_worker_proc(void* param) {
             LeaveCriticalSection(&p->cs);
             break;
         }
-        got = k_port_pop_ready(p, &ctx, &cb, &wait_ms);
+        got = k_port_pop_ready(p, &ctx, &cb, &owner_q, &wait_ms);
         ev = p->wake_event;
+        if (got && owner_q && owner_q->magic == kMagicQueue) {
+            __atomic_add_fetch(&owner_q->in_flight, 1, __ATOMIC_ACQ_REL);
+        } else {
+            owner_q = 0;
+        }
         LeaveCriticalSection(&p->cs);
 
         if (got) {
+            uint8_t canceled = (owner_q && __atomic_load_n(&owner_q->terminated, __ATOMIC_ACQUIRE)) ? 1u : 0u;
+            __atomic_store_n(&p->active_tid, tid, __ATOMIC_RELEASE);
             if (cb) {
-                cb(ctx, 0u);
+                cb(ctx, canceled);
+            }
+            __atomic_store_n(&p->active_tid, 0u, __ATOMIC_RELEASE);
+            if (owner_q) {
+                __atomic_sub_fetch(&owner_q->in_flight, 1, __ATOMIC_ACQ_REL);
+                XTaskQueueCloseHandle(owner_q);
             }
             continue;
         }
@@ -765,16 +863,12 @@ static KraitPortObject* k_port_create(uint32_t mode) {
     p->terminated = 0u;
     p->worker_alive = 0u;
     p->inline_depth = 0u;
+    p->active_tid = 0u;
     InitializeCriticalSection(&p->cs);
     p->wake_event = CreateEventA(0, 0, 0, 0);
     p->worker_thread = 0;
     p->head = 0;
     p->tail = 0;
-    /* Spawn worker for ThreadPool (0), SerializedThreadPool (1), and Immediate (3) for delayed/re-entrant work. */
-    if (mode == 0u || mode == 1u || mode == 3u) {
-        p->worker_thread = CreateThread(0, 0u, k_port_worker_proc, p, 0u, 0);
-        p->worker_alive = p->worker_thread ? 1u : 0u;
-    }
     return p;
 }
 
@@ -830,9 +924,9 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
     }
 
     EnterCriticalSection(&p->cs);
-    if (p->terminated) {
+    if (p->terminated || (q && __atomic_load_n(&q->terminated, __ATOMIC_ACQUIRE))) {
         LeaveCriticalSection(&p->cs);
-        return kHrOk;
+        return (int32_t)0x80004004u; /* E_ABORT */
     }
     if (p->mode == 3u /* Immediate */ && delay_ms == 0u) {
         if (p->inline_depth == 0u) {
@@ -841,13 +935,20 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
             /* Hold a temporary reference across inline execution in case the callback closes its queue. */
             p->refs += 1;
             p->inline_depth = 1u;
+            if (q && q->magic == kMagicQueue) {
+                __atomic_add_fetch(&q->in_flight, 1, __ATOMIC_ACQ_REL);
+            }
             LeaveCriticalSection(&p->cs);
 
             cb(ctx, 0u);
+            if (q && q->magic == kMagicQueue) {
+                __atomic_sub_fetch(&q->in_flight, 1, __ATOMIC_ACQ_REL);
+            }
 
             while (iters < kInlineTrampolineLimit) {
                 void* next_ctx = 0;
                 KraitTaskQueueCallback next_cb = 0;
+                KraitQueueObject* next_q = 0;
                 int got = 0;
                 EnterCriticalSection(&p->cs);
                 if (!p->terminated && p->head && p->head->due_ms == 0u) {
@@ -858,15 +959,26 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
                     }
                     next_ctx = n->context;
                     next_cb = n->cb;
+                    next_q = n->owner_q;
                     k_free(n);
                     got = 1;
+                    if (next_q && next_q->magic == kMagicQueue) {
+                        __atomic_add_fetch(&next_q->in_flight, 1, __ATOMIC_ACQ_REL);
+                    } else {
+                        next_q = 0;
+                    }
                 }
                 LeaveCriticalSection(&p->cs);
                 if (!got) {
                     break;
                 }
                 if (next_cb) {
-                    next_cb(next_ctx, 0u);
+                    uint8_t canceled = (next_q && __atomic_load_n(&next_q->terminated, __ATOMIC_ACQUIRE)) ? 1u : 0u;
+                    next_cb(next_ctx, canceled);
+                }
+                if (next_q) {
+                    __atomic_sub_fetch(&next_q->in_flight, 1, __ATOMIC_ACQ_REL);
+                    XTaskQueueCloseHandle(next_q);
                 }
                 iters += 1u;
             }
@@ -874,8 +986,14 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
             EnterCriticalSection(&p->cs);
             p->inline_depth = 0u;
             has_more = (!p->terminated && p->head != 0);
-            if (has_more && p->wake_event) {
-                SetEvent(p->wake_event);
+            if (has_more) {
+                if (!p->worker_alive) {
+                    p->worker_thread = CreateThread(0, 0u, k_port_worker_proc, p, 0u, 0);
+                    p->worker_alive = p->worker_thread ? 1u : 0u;
+                }
+                if (p->wake_event) {
+                    SetEvent(p->wake_event);
+                }
             }
             LeaveCriticalSection(&p->cs);
             k_port_unref(p);
@@ -889,6 +1007,12 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
         }
         node->context = ctx;
         node->cb = cb;
+        if (q && q->magic == kMagicQueue) {
+            __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
+            node->owner_q = q;
+        } else {
+            node->owner_q = 0;
+        }
         node->due_ms = GetTickCount64() + 1u;
         node->next = 0;
         if (p->tail) {
@@ -897,6 +1021,10 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
             p->head = node;
         }
         p->tail = node;
+        if (!p->worker_alive) {
+            p->worker_thread = CreateThread(0, 0u, k_port_worker_proc, p, 0u, 0);
+            p->worker_alive = p->worker_thread ? 1u : 0u;
+        }
         if (p->wake_event) {
             SetEvent(p->wake_event);
         }
@@ -914,6 +1042,12 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
     }
     node->context = ctx;
     node->cb = cb;
+    if (q && q->magic == kMagicQueue) {
+        __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
+        node->owner_q = q;
+    } else {
+        node->owner_q = 0;
+    }
     node->due_ms = delay_ms ? (GetTickCount64() + (uint64_t)delay_ms) : 0u;
     node->next = 0;
     if (p->tail) {
@@ -922,6 +1056,10 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
         p->head = node;
     }
     p->tail = node;
+    if (p->mode != 2u /* Manual */ && !p->worker_alive) {
+        p->worker_thread = CreateThread(0, 0u, k_port_worker_proc, p, 0u, 0);
+        p->worker_alive = p->worker_thread ? 1u : 0u;
+    }
     if (p->wake_event) {
         SetEvent(p->wake_event);
     }
@@ -989,6 +1127,7 @@ static int32_t k_tq_create_with_ports(KraitPortObject* work_port, KraitPortObjec
     q->magic = kMagicQueue;
     q->refs = 1;
     q->terminated = 0u;
+    q->in_flight = 0;
     q->ports[0] = work_port;
     q->ports[1] = comp_port;
     q->monitor_cb = 0;
@@ -1021,7 +1160,12 @@ static int32_t k_async_begin_internal(KraitAsyncBlock* async, void* context, con
     st->status = kHrPending;
     st->result_size = 0u;
     st->completed = 0u;
+    st->result_ready = 0u;
+    st->callback_done = 0u;
+    st->callback_tid = 0u;
     st->canceled = 0u;
+    st->async = async;
+    st->callback = async->callback;
     k_copy(&async->internal[0], &st, sizeof(st));
     k_copy(&async->internal[24], &tag, sizeof(tag));
 
@@ -1184,6 +1328,7 @@ uint8_t XTaskQueueDispatch(void* queue, uint32_t port, uint32_t timeout_ms) {
     KraitPortObject* p;
     void* ctx = 0;
     KraitTaskQueueCallback cb = 0;
+    KraitQueueObject* owner_q = 0;
     uint32_t wait_ms = 0u;
     void* ev = 0;
     int got = 0;
@@ -1198,17 +1343,32 @@ uint8_t XTaskQueueDispatch(void* queue, uint32_t port, uint32_t timeout_ms) {
 
     EnterCriticalSection(&p->cs);
     p->refs += 1;
-    got = k_port_pop_ready(p, &ctx, &cb, &wait_ms);
+    got = k_port_pop_ready(p, &ctx, &cb, &owner_q, &wait_ms);
     ev = p->wake_event;
+    if (got && owner_q && owner_q->magic == kMagicQueue) {
+        __atomic_add_fetch(&owner_q->in_flight, 1, __ATOMIC_ACQ_REL);
+    } else {
+        owner_q = 0;
+    }
     LeaveCriticalSection(&p->cs);
     if (!got && timeout_ms > 0u && ev) {
         WaitForSingleObject(ev, timeout_ms);
         EnterCriticalSection(&p->cs);
-        got = k_port_pop_ready(p, &ctx, &cb, 0);
+        got = k_port_pop_ready(p, &ctx, &cb, &owner_q, 0);
+        if (got && owner_q && owner_q->magic == kMagicQueue) {
+            __atomic_add_fetch(&owner_q->in_flight, 1, __ATOMIC_ACQ_REL);
+        } else {
+            owner_q = 0;
+        }
         LeaveCriticalSection(&p->cs);
     }
     if (got && cb) {
-        cb(ctx, 0u);
+        uint8_t canceled = (owner_q && __atomic_load_n(&owner_q->terminated, __ATOMIC_ACQUIRE)) ? 1u : 0u;
+        cb(ctx, canceled);
+    }
+    if (owner_q) {
+        __atomic_sub_fetch(&owner_q->in_flight, 1, __ATOMIC_ACQ_REL);
+        XTaskQueueCloseHandle(owner_q);
     }
     k_port_unref(p);
     return got ? 1u : 0u;
@@ -1216,15 +1376,19 @@ uint8_t XTaskQueueDispatch(void* queue, uint32_t port, uint32_t timeout_ms) {
 
 int32_t XTaskQueueTerminate(void* queue, uint8_t wait, void* context, void (*cb)(void*)) {
     KraitQueueObject* q = (KraitQueueObject*)queue;
-    (void)wait;
     if (q && q->magic == kMagicQueue) {
         uint32_t i;
-        q->terminated = 1u;
+        uint32_t self_tid = GetCurrentThreadId();
+        int on_own_worker = 0;
+        __atomic_store_n(&q->terminated, 1u, __ATOMIC_RELEASE);
         k_queue_cleanup_waiters(q);
         for (i = 0u; i < 2u; ++i) {
             KraitPortObject* p = q->ports[i];
             if (!p || p->magic != kMagicPort) {
                 continue;
+            }
+            if (__atomic_load_n(&p->active_tid, __ATOMIC_ACQUIRE) == self_tid) {
+                on_own_worker = 1;
             }
             EnterCriticalSection(&p->cs);
             if (p->refs <= 1) {
@@ -1234,6 +1398,13 @@ int32_t XTaskQueueTerminate(void* queue, uint8_t wait, void* context, void (*cb)
                 SetEvent(p->wake_event);
             }
             LeaveCriticalSection(&p->cs);
+        }
+        if (wait && !on_own_worker) {
+            uint32_t spins = 0u;
+            while (__atomic_load_n(&q->in_flight, __ATOMIC_ACQUIRE) > 0 && spins < 2000u) {
+                Sleep(1u);
+                spins += 1u;
+            }
         }
     }
     if (cb) {
@@ -1359,6 +1530,17 @@ void XTaskQueueSetCurrentProcessTaskQueue(void* queue) {
     g_process_queue = (KraitQueueObject*)queue;
 }
 
+static int k_async_is_ready(const KraitAsyncState* st) {
+    if (__atomic_load_n(&st->callback_done, __ATOMIC_ACQUIRE) != 0u) {
+        return 1;
+    }
+    if (__atomic_load_n(&st->result_ready, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&st->callback_tid, __ATOMIC_ACQUIRE) == GetCurrentThreadId()) {
+        return 1;
+    }
+    return 0;
+}
+
 int32_t XAsyncGetStatus(KraitAsyncBlock* async, uint8_t wait) {
     KraitAsyncState* st;
     int32_t status = kHrOk;
@@ -1367,10 +1549,10 @@ int32_t XAsyncGetStatus(KraitAsyncBlock* async, uint8_t wait) {
     }
     st = k_async_get_state(async);
     if (st) {
-        if (!__atomic_load_n(&st->completed, __ATOMIC_ACQUIRE) && wait && st->complete_event) {
+        if (!k_async_is_ready(st) && wait && st->complete_event) {
             WaitForSingleObject(st->complete_event, kWaitInfinite);
         }
-        return __atomic_load_n(&st->completed, __ATOMIC_ACQUIRE) ? st->status : kHrPending;
+        return k_async_is_ready(st) ? st->status : kHrPending;
     }
     if (__atomic_load_n(&async->internal[16], __ATOMIC_ACQUIRE) == 0u) {
         return kHrPending;
@@ -1388,7 +1570,7 @@ int32_t XAsyncGetResultSize(KraitAsyncBlock* async, size_t* size) {
     st = k_async_get_state(async);
     if (st) {
         *size = st->result_size;
-        return __atomic_load_n(&st->completed, __ATOMIC_ACQUIRE) ? st->status : kHrPending;
+        return __atomic_load_n(&st->result_ready, __ATOMIC_ACQUIRE) ? st->status : kHrPending;
     }
     k_copy(&sz, &async->internal[8], sizeof(sz));
     *size = sz;
@@ -1423,13 +1605,25 @@ void XAsyncComplete(KraitAsyncBlock* async, int32_t result, size_t result_size) 
 }
 
 static void k_async_dowork_thunk(void* context, uint8_t canceled) {
-    KraitAsyncBlock* async = (KraitAsyncBlock*)context;
-    KraitAsyncState* st = k_async_get_state(async);
-    (void)canceled;
+    KraitAsyncState* st = (KraitAsyncState*)context;
+    KraitAsyncBlock* async;
+    if (!st) {
+        return;
+    }
+    if (st->magic != kMagicAsyncState) {
+        async = (KraitAsyncBlock*)context;
+        k_complete_async(async, canceled ? (int32_t)0x80004004u : kHrOk, 0u);
+        return;
+    }
+    async = st->async;
     if (!async) {
         return;
     }
-    if (st && st->provider) {
+    if (canceled) {
+        k_complete_async(async, (int32_t)0x80004004u, 0u);
+        return;
+    }
+    if (st->provider) {
         KraitAsyncProviderData pdata;
         int32_t hr;
         pdata.async = async;
@@ -1437,7 +1631,7 @@ static void k_async_dowork_thunk(void* context, uint8_t canceled) {
         pdata.buffer = 0;
         pdata.context = st->context;
         hr = st->provider(KraitAsyncOp_DoWork, &pdata);
-        if (hr != kHrPending && !__atomic_load_n(&st->completed, __ATOMIC_ACQUIRE)) {
+        if (hr < 0 && hr != kHrPending && !__atomic_load_n(&st->completed, __ATOMIC_ACQUIRE)) {
             XAsyncComplete(async, hr, 0u);
         }
         return;
@@ -1447,9 +1641,13 @@ static void k_async_dowork_thunk(void* context, uint8_t canceled) {
 
 int32_t XAsyncSchedule(KraitAsyncBlock* async, uint32_t delay_ms) {
     KraitQueueObject* q;
+    KraitAsyncState* st;
+    void* cb_ctx;
     if (!async) {
         return kHrInvalidArg;
     }
+    st = k_async_get_state(async);
+    cb_ctx = st ? (void*)st : (void*)async;
     q = (KraitQueueObject*)async->queue;
     if (!q || q->magic != kMagicQueue) {
         if (!g_process_queue) {
@@ -1461,16 +1659,18 @@ int32_t XAsyncSchedule(KraitAsyncBlock* async, uint32_t delay_ms) {
         q = g_process_queue;
     }
     if (!q || q->magic != kMagicQueue || !q->ports[0]) {
-        k_async_dowork_thunk(async, 0u);
+        k_async_dowork_thunk(cb_ctx, 0u);
         return kHrOk;
     }
-    return XTaskQueueSubmitDelayedCallback(q, 0u /* Work */, delay_ms, async, k_async_dowork_thunk);
+    return XTaskQueueSubmitDelayedCallback(q, 0u /* Work */, delay_ms, cb_ctx, k_async_dowork_thunk);
 }
 
 static int32_t k_async_run_provider(KraitAsyncOp op, const KraitAsyncProviderData* data) {
     if (op == KraitAsyncOp_DoWork && data && data->context) {
         KraitAsyncWorkCallback work = (KraitAsyncWorkCallback)(uintptr_t)data->context;
-        return work(data->async);
+        int32_t hr = work(data->async);
+        XAsyncComplete(data->async, hr, 0u);
+        return hr;
     }
     return kHrOk;
 }
@@ -1498,7 +1698,7 @@ int32_t XAsyncGetResult(KraitAsyncBlock* async, const void* identity, size_t buf
     }
     st = k_async_get_state(async);
     if (st) {
-        if (!__atomic_load_n(&st->completed, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_load_n(&st->result_ready, __ATOMIC_ACQUIRE)) {
             return kHrPending;
         }
         if (st->status < 0) {
@@ -2468,12 +2668,25 @@ uint8_t XNetworkingUnregisterConnectivityHintChanged(uint64_t token, uint8_t wai
     return 1u;
 }
 
-int32_t XSystemGetAnalyticsInfo(void* info_out) {
-    if (!info_out) {
-        return kHrInvalidArg;
+static void k_fill_analytics_info(KraitXSystemAnalyticsInfo* out) {
+    static const char kFamily[] = "Windows.Desktop";
+    static const char kForm[] = "Unknown";
+    if (!out) {
+        return;
     }
-    k_zero(info_out, 32u);
-    return kHrOk;
+    k_zero(out, sizeof(*out));
+    out->os_version.major = 10u;
+    out->os_version.minor = 0u;
+    out->os_version.build = 22621u;
+    out->os_version.revision = 0u;
+    out->hosting_os_version = out->os_version;
+    k_copy(out->family, kFamily, sizeof(kFamily));
+    k_copy(out->form, kForm, sizeof(kForm));
+}
+
+KraitXSystemAnalyticsInfo* XSystemGetAnalyticsInfo(KraitXSystemAnalyticsInfo* info_out) {
+    k_fill_analytics_info(info_out);
+    return info_out;
 }
 
 uint32_t XSystemGetDeviceType(void) {
@@ -3223,6 +3436,60 @@ static int32_t k_net_query_stats(void* this_, uint32_t type, void* stats_out) {
     }
     return kHrOk;
 }
+extern int32_t XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged(void* queue, void* ctx, void* cb,
+                                                                          uint64_t* token);
+extern uint8_t XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged(uint64_t token, uint8_t wait);
+extern int32_t XNetworkingQuerySecurityInformationForUrlAsync(const char* url, KraitAsyncBlock* async);
+extern int32_t XNetworkingQuerySecurityInformationForUrlAsyncResultSize(KraitAsyncBlock* async, size_t* size);
+extern int32_t XNetworkingQuerySecurityInformationForUrlAsyncResult(KraitAsyncBlock* async, size_t buf_size,
+                                                                    size_t* used, uint8_t* buf, void** info);
+extern int32_t XNetworkingQuerySecurityInformationForUrlUtf16Async(const uint16_t* url, KraitAsyncBlock* async);
+extern int32_t XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize(KraitAsyncBlock* async, size_t* size);
+extern int32_t XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(KraitAsyncBlock* async, size_t buf_size,
+                                                                         size_t* used, uint8_t* buf, void** info);
+extern int32_t XNetworkingVerifyServerCertificate(void* sec_info, uint32_t cert_count, const void* certs);
+extern int32_t XUserGetGamerPictureAsync(void* user, uint32_t picture_size, KraitAsyncBlock* async);
+extern int32_t XUserGetGamerPictureResultSize(KraitAsyncBlock* async, size_t* size);
+extern int32_t XUserGetGamerPictureResult(KraitAsyncBlock* async, size_t buffer_size, uint8_t* buffer, size_t* used);
+
+static int32_t k_net_reg_udp_port(void* this_, void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)this_;
+    return XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged(queue, ctx, cb, token);
+}
+static uint8_t k_net_unreg_udp_port(void* this_, uint64_t token, uint8_t wait) {
+    (void)this_;
+    return XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged(token, wait);
+}
+static int32_t k_net_sec_info_async(void* this_, const char* url, KraitAsyncBlock* async) {
+    (void)this_;
+    return XNetworkingQuerySecurityInformationForUrlAsync(url, async);
+}
+static int32_t k_net_sec_info_result_size(void* this_, KraitAsyncBlock* async, size_t* size) {
+    (void)this_;
+    return XNetworkingQuerySecurityInformationForUrlAsyncResultSize(async, size);
+}
+static int32_t k_net_sec_info_result(void* this_, KraitAsyncBlock* async, size_t buf_size, size_t* used, uint8_t* buf,
+                                     void** info) {
+    (void)this_;
+    return XNetworkingQuerySecurityInformationForUrlAsyncResult(async, buf_size, used, buf, info);
+}
+static int32_t k_net_sec_info_utf16_async(void* this_, const uint16_t* url, KraitAsyncBlock* async) {
+    (void)this_;
+    return XNetworkingQuerySecurityInformationForUrlUtf16Async(url, async);
+}
+static int32_t k_net_sec_info_utf16_result_size(void* this_, KraitAsyncBlock* async, size_t* size) {
+    (void)this_;
+    return XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize(async, size);
+}
+static int32_t k_net_sec_info_utf16_result(void* this_, KraitAsyncBlock* async, size_t buf_size, size_t* used,
+                                           uint8_t* buf, void** info) {
+    (void)this_;
+    return XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(async, buf_size, used, buf, info);
+}
+static int32_t k_net_verify_cert(void* this_, void* sec_info, uint32_t cert_count, const void* certs) {
+    (void)this_;
+    return XNetworkingVerifyServerCertificate(sec_info, cert_count, certs);
+}
 static const void* const kNetworkingVtbl[21] = {
     (const void*)(uintptr_t)k_net_qi,
     (const void*)(uintptr_t)k_com_addref,
@@ -3230,15 +3497,15 @@ static const void* const kNetworkingVtbl[21] = {
     (const void*)(uintptr_t)k_net_query_udp_port,
     (const void*)(uintptr_t)k_net_query_udp_port_async,
     (const void*)(uintptr_t)k_net_query_udp_port_result,
-    (const void*)(uintptr_t)k_stub_reg_token4,
-    (const void*)(uintptr_t)k_stub_bool_true,
-    (const void*)(uintptr_t)k_stub_async_ok3,
-    (const void*)(uintptr_t)k_stub_result_size_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok3,
-    (const void*)(uintptr_t)k_stub_result_size_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_net_reg_udp_port,
+    (const void*)(uintptr_t)k_net_unreg_udp_port,
+    (const void*)(uintptr_t)k_net_sec_info_async,
+    (const void*)(uintptr_t)k_net_sec_info_result_size,
+    (const void*)(uintptr_t)k_net_sec_info_result,
+    (const void*)(uintptr_t)k_net_sec_info_utf16_async,
+    (const void*)(uintptr_t)k_net_sec_info_utf16_result_size,
+    (const void*)(uintptr_t)k_net_sec_info_utf16_result,
+    (const void*)(uintptr_t)k_net_verify_cert,
     (const void*)(uintptr_t)k_net_get_connectivity_hint,
     (const void*)(uintptr_t)k_net_reg_conn,
     (const void*)(uintptr_t)k_net_unreg_conn,
@@ -3306,6 +3573,19 @@ static int32_t k_u_compare(void* this_, void* u1, void* u2, int32_t* out) {
         *out = 0;
     }
     return kHrOk;
+}
+static int32_t k_u_get_gamerpic_async(void* this_, void* user, uint32_t picture_size, KraitAsyncBlock* async) {
+    (void)this_;
+    return XUserGetGamerPictureAsync(user, picture_size, async);
+}
+static int32_t k_u_get_gamerpic_sz(void* this_, KraitAsyncBlock* async, size_t* size) {
+    (void)this_;
+    return XUserGetGamerPictureResultSize(async, size);
+}
+static int32_t k_u_get_gamerpic_res(void* this_, KraitAsyncBlock* async, size_t buffer_size, uint8_t* buffer,
+                                    size_t* used) {
+    (void)this_;
+    return XUserGetGamerPictureResult(async, buffer_size, buffer, used);
 }
 static int32_t k_u_get_max_users(void* this_, uint32_t* max_users) {
     (void)this_;
@@ -3420,9 +3700,9 @@ static const void* const kUserVtbl[50] = {
     (const void*)(uintptr_t)k_u_get_is_guest,
     (const void*)(uintptr_t)k_u_get_state,
     (const void*)(uintptr_t)k_stub_hr_ok,
-    (const void*)(uintptr_t)k_stub_async_ok4,
-    (const void*)(uintptr_t)k_stub_result_size_zero,
-    (const void*)(uintptr_t)k_stub_hr_ok,
+    (const void*)(uintptr_t)k_u_get_gamerpic_async,
+    (const void*)(uintptr_t)k_u_get_gamerpic_sz,
+    (const void*)(uintptr_t)k_u_get_gamerpic_res,
     (const void*)(uintptr_t)k_u_get_age_group,
     (const void*)(uintptr_t)k_u_check_priv,
     (const void*)(uintptr_t)k_stub_async_ok4,
@@ -3876,9 +4156,10 @@ static int32_t k_sysa_qi(void* this_, const KraitGuid* iid, void** out) {
     *out = 0;
     return kHrNoInterface;
 }
-static int32_t k_sysa_get_info(void* this_, void* info_out) {
+static KraitXSystemAnalyticsInfo* k_sysa_get_info(void* this_, KraitXSystemAnalyticsInfo* info_out) {
     (void)this_;
-    return XSystemGetAnalyticsInfo(info_out);
+    k_fill_analytics_info(info_out);
+    return info_out;
 }
 static const void* const kSystemAnalyticsVtbl[4] = {
     (const void*)(uintptr_t)k_sysa_qi,

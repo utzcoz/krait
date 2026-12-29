@@ -325,7 +325,7 @@ pub unsafe extern "win64" fn XAsyncComplete(
     result: i32,
     result_size: usize,
 ) {
-    if async_blk.is_null() {
+    if async_blk.is_null() || result == 0x8000_000A_u32 as i32 {
         return;
     }
     async_meta_table()

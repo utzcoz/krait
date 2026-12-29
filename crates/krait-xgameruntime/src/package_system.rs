@@ -9,6 +9,52 @@ use std::ptr;
 const DEFAULT_PKG_ID: &str = "Krait.LocalPackage_1.0.0.0_x64__krait";
 const DEFAULT_SANDBOX: &str = "RETAIL";
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XVersion {
+    pub major: u16,
+    pub minor: u16,
+    pub build: u16,
+    pub revision: u16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XSystemAnalyticsInfo {
+    pub os_version: XVersion,
+    pub hosting_os_version: XVersion,
+    pub family: [c_char; 64],
+    pub form: [c_char; 64],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XSystemRuntimeInfo {
+    pub runtime_version: XVersion,
+    pub available_version: XVersion,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XPackageInstallationProgress {
+    pub total_bytes: u64,
+    pub installed_bytes: u64,
+    pub launch_bytes: u64,
+    pub launchable: u8,
+    pub completed: u8,
+    pub reserved: [u8; 6],
+}
+
+fn copy_fixed_cstr<const N: usize>(src: &str) -> [c_char; N] {
+    let mut out = [0 as c_char; N];
+    let bytes = src.as_bytes();
+    let count = bytes.len().min(N.saturating_sub(1));
+    for (dst, b) in out.iter_mut().take(count).zip(bytes.iter().take(count)) {
+        *dst = *b as c_char;
+    }
+    out
+}
+
 struct MountObj {
     path: String,
 }
@@ -138,10 +184,18 @@ pub unsafe extern "win64" fn XPackageGetCurrentProcessPackageIdentifier(
 #[no_mangle]
 pub unsafe extern "win64" fn XPackageGetInstallationProgress(
     monitor: *mut c_void,
-    out_completed: *mut u8,
+    out_progress: *mut XPackageInstallationProgress,
 ) {
-    if !monitor.is_null() && !out_completed.is_null() {
-        *out_completed = u8::from((*monitor.cast::<MonitorObj>()).completed);
+    if !monitor.is_null() && !out_progress.is_null() {
+        let completed = u8::from((*monitor.cast::<MonitorObj>()).completed);
+        *out_progress = XPackageInstallationProgress {
+            total_bytes: 1_048_576,
+            installed_bytes: 1_048_576,
+            launch_bytes: 1_048_576,
+            launchable: 1,
+            completed,
+            reserved: [0; 6],
+        };
     }
 }
 
@@ -337,12 +391,19 @@ pub unsafe extern "win64" fn XPackageUpdateInstallationMonitor(monitor: *mut c_v
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn XSystemGetAnalyticsInfo(out_info: *mut u8) -> i32 {
-    if out_info.is_null() {
-        return KRAIT_STATUS_INVALID_PARAMETER;
+pub unsafe extern "win64" fn XSystemGetAnalyticsInfo() -> XSystemAnalyticsInfo {
+    let os_version = XVersion {
+        major: 10,
+        minor: 0,
+        build: 22621,
+        revision: 0,
+    };
+    XSystemAnalyticsInfo {
+        os_version,
+        hosting_os_version: os_version,
+        family: copy_fixed_cstr("Windows.Desktop"),
+        form: copy_fixed_cstr("Unknown"),
     }
-    ptr::write_bytes(out_info, 0, 64);
-    KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
@@ -369,15 +430,17 @@ pub unsafe extern "win64" fn XSystemGetDeviceType() -> u32 {
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn XSystemGetRuntimeInfo(out_info: *mut u16) {
-    if out_info.is_null() {
-        return;
+pub unsafe extern "win64" fn XSystemGetRuntimeInfo() -> XSystemRuntimeInfo {
+    let version = XVersion {
+        major: 10,
+        minor: 0,
+        build: 22621,
+        revision: 0,
+    };
+    XSystemRuntimeInfo {
+        runtime_version: version,
+        available_version: version,
     }
-    ptr::write_bytes(out_info, 0, 8);
-    *out_info = 10;
-    *out_info.add(1) = 0;
-    *out_info.add(2) = 22621;
-    *out_info.add(3) = 0;
 }
 
 #[no_mangle]

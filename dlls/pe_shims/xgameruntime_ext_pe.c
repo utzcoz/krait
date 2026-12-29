@@ -17,6 +17,40 @@ typedef struct KraitAsyncBlock {
     uint8_t internal[32];
 } KraitAsyncBlock;
 
+typedef struct KraitXVersionExt {
+    uint16_t major;
+    uint16_t minor;
+    uint16_t build;
+    uint16_t revision;
+} KraitXVersionExt;
+
+typedef struct KraitXSystemRuntimeInfo {
+    KraitXVersionExt runtime_version;
+    KraitXVersionExt available_version;
+} KraitXSystemRuntimeInfo;
+
+typedef struct KraitXPackageInstallationProgress {
+    uint64_t total_bytes;
+    uint64_t installed_bytes;
+    uint64_t launch_bytes;
+    uint8_t launchable;
+    uint8_t completed;
+    uint8_t reserved[6];
+} KraitXPackageInstallationProgress;
+
+typedef struct KraitXNetworkingSecurityInformation {
+    uint32_t enabled_http_security_protocol_flags;
+    uint32_t pad;
+    size_t thumbprint_count;
+    void* thumbprints;
+} KraitXNetworkingSecurityInformation;
+
+_Static_assert(sizeof(KraitXVersionExt) == 8, "KraitXVersionExt must be 8 bytes");
+_Static_assert(sizeof(KraitXSystemRuntimeInfo) == 16, "KraitXSystemRuntimeInfo must be 16 bytes");
+_Static_assert(sizeof(KraitXPackageInstallationProgress) == 32, "KraitXPackageInstallationProgress must be 32 bytes");
+_Static_assert(sizeof(KraitXNetworkingSecurityInformation) == 24,
+               "KraitXNetworkingSecurityInformation must be 24 bytes");
+
 extern void XAsyncComplete(KraitAsyncBlock* async, int32_t result, size_t result_size);
 extern void krait_append_event_spool(const char* line);
 extern int32_t XUserAddResult(KraitAsyncBlock* async, void** new_user);
@@ -1119,7 +1153,7 @@ int32_t XNetworkingQuerySecurityInformationForUrlAsync(const char* url, KraitAsy
     if (!async) {
         return kExtHrInvalidArg;
     }
-    XAsyncComplete(async, kExtHrOk, 32u);
+    XAsyncComplete(async, kExtHrOk, sizeof(KraitXNetworkingSecurityInformation));
     return kExtHrOk;
 }
 
@@ -1128,20 +1162,25 @@ int32_t XNetworkingQuerySecurityInformationForUrlAsyncResultSize(KraitAsyncBlock
     if (!size) {
         return kExtHrInvalidArg;
     }
-    *size = 32u;
+    *size = sizeof(KraitXNetworkingSecurityInformation);
     return kExtHrOk;
 }
 
-int32_t XNetworkingQuerySecurityInformationForUrlAsyncResult(KraitAsyncBlock* async, size_t buf_size, uint8_t* buf,
-                                                             size_t* used, void** info) {
+int32_t XNetworkingQuerySecurityInformationForUrlAsyncResult(KraitAsyncBlock* async, size_t buf_size, size_t* used,
+                                                             uint8_t* buf, void** info) {
+    KraitXNetworkingSecurityInformation* sec;
     (void)async;
     if (used) {
-        *used = 32u;
+        *used = sizeof(KraitXNetworkingSecurityInformation);
     }
-    if (!buf || buf_size < 32u) {
+    if (!buf || buf_size < sizeof(KraitXNetworkingSecurityInformation)) {
         return kExtHrInsufficientBuffer;
     }
-    ext_zero(buf, 32u);
+    ext_zero(buf, sizeof(KraitXNetworkingSecurityInformation));
+    sec = (KraitXNetworkingSecurityInformation*)buf;
+    sec->enabled_http_security_protocol_flags = 0x00000800u; /* WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 */
+    sec->thumbprint_count = 0u;
+    sec->thumbprints = 0;
     if (info) {
         *info = buf;
     }
@@ -1153,7 +1192,7 @@ int32_t XNetworkingQuerySecurityInformationForUrlUtf16Async(const uint16_t* url,
     if (!async) {
         return kExtHrInvalidArg;
     }
-    XAsyncComplete(async, kExtHrOk, 32u);
+    XAsyncComplete(async, kExtHrOk, sizeof(KraitXNetworkingSecurityInformation));
     return kExtHrOk;
 }
 
@@ -1161,9 +1200,9 @@ int32_t XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize(KraitAsync
     return XNetworkingQuerySecurityInformationForUrlAsyncResultSize(async, size);
 }
 
-int32_t XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(KraitAsyncBlock* async, size_t buf_size, uint8_t* buf,
-                                                                  size_t* used, void** info) {
-    return XNetworkingQuerySecurityInformationForUrlAsyncResult(async, buf_size, buf, used, info);
+int32_t XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(KraitAsyncBlock* async, size_t buf_size, size_t* used,
+                                                                  uint8_t* buf, void** info) {
+    return XNetworkingQuerySecurityInformationForUrlAsyncResult(async, buf_size, used, buf, info);
 }
 
 int32_t XNetworkingQueryStatistics(uint32_t stat_type, void* value) {
@@ -1311,11 +1350,15 @@ int32_t XPackageGetCurrentProcessPackageIdentifier(size_t buf_size, char* buf) {
     return ext_copy_str(buf, buf_size, "Krait.LocalPackage_1.0.0.0_x64__krait", 0);
 }
 
-void XPackageGetInstallationProgress(void* monitor, uint32_t* installed_bytes_low) {
+void XPackageGetInstallationProgress(void* monitor, KraitXPackageInstallationProgress* progress) {
     (void)monitor;
-    if (installed_bytes_low) {
-        ext_zero(installed_bytes_low, 32u);
-        installed_bytes_low[6] = 1u; /* completed = true at typical offset */
+    if (progress) {
+        ext_zero(progress, sizeof(*progress));
+        progress->total_bytes = 1048576u;
+        progress->installed_bytes = 1048576u;
+        progress->launch_bytes = 1048576u;
+        progress->launchable = 1u;
+        progress->completed = 1u;
     }
 }
 
@@ -2125,16 +2168,17 @@ int32_t XSystemGetConsoleId(size_t size, char* buf, size_t* used) {
     return ext_copy_str(buf, size, "KRAIT-CONSOLE-0001", used);
 }
 
-void XSystemGetRuntimeInfo(void* info) {
-    uint16_t* v = (uint16_t*)info;
-    if (!info) {
-        return;
+KraitXSystemRuntimeInfo* XSystemGetRuntimeInfo(KraitXSystemRuntimeInfo* info_out) {
+    if (!info_out) {
+        return 0;
     }
-    ext_zero(info, 16u);
-    v[0] = 10u;
-    v[1] = 0u;
-    v[2] = 22621u;
-    v[3] = 0u;
+    ext_zero(info_out, sizeof(*info_out));
+    info_out->runtime_version.major = 10u;
+    info_out->runtime_version.minor = 0u;
+    info_out->runtime_version.build = 22621u;
+    info_out->runtime_version.revision = 0u;
+    info_out->available_version = info_out->runtime_version;
+    return info_out;
 }
 
 int32_t XSystemHandleTrack(void* track_fn, void* ctx, uint64_t* token) {

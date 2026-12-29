@@ -83,6 +83,15 @@ pub unsafe extern "win64" fn XNetworkingQueryPreferredLocalUdpMultiplayerPortAsy
     XNetworkingQueryPreferredLocalUdpMultiplayerPort(out_port)
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XNetworkingSecurityInformation {
+    pub enabled_http_security_protocol_flags: u32,
+    pub pad: u32,
+    pub thumbprint_count: usize,
+    pub thumbprints: *mut c_void,
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlAsync(
     _url: *const c_char,
@@ -103,7 +112,7 @@ pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlAsyncResul
     if out_size.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_size = 32;
+    *out_size = std::mem::size_of::<XNetworkingSecurityInformation>();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -111,17 +120,22 @@ pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlAsyncResul
 pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlAsyncResult(
     _async_blk: *mut KraitAsyncBlock,
     buf_size: usize,
-    buf: *mut u8,
     out_used: *mut usize,
+    buf: *mut u8,
     out_info: *mut *mut c_void,
 ) -> i32 {
+    let needed = std::mem::size_of::<XNetworkingSecurityInformation>();
     if !out_used.is_null() {
-        *out_used = 32;
+        *out_used = needed;
     }
-    if buf.is_null() || buf_size < 32 {
+    if buf.is_null() || buf_size < needed {
         return KRAIT_STATUS_NO_MEMORY;
     }
-    ptr::write_bytes(buf, 0, 32);
+    ptr::write_bytes(buf, 0, needed);
+    let sec = buf.cast::<XNetworkingSecurityInformation>();
+    (*sec).enabled_http_security_protocol_flags = 0x0000_0800; // TLS 1.2
+    (*sec).thumbprint_count = 0;
+    (*sec).thumbprints = ptr::null_mut();
     if !out_info.is_null() {
         *out_info = buf.cast();
     }
@@ -148,12 +162,12 @@ pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlUtf16Async
 pub unsafe extern "win64" fn XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(
     async_blk: *mut KraitAsyncBlock,
     buf_size: usize,
-    buf: *mut u8,
     out_used: *mut usize,
+    buf: *mut u8,
     out_info: *mut *mut c_void,
 ) -> i32 {
     XNetworkingQuerySecurityInformationForUrlAsyncResult(
-        async_blk, buf_size, buf, out_used, out_info,
+        async_blk, buf_size, out_used, buf, out_info,
     )
 }
 

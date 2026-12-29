@@ -280,6 +280,9 @@ fn test_async_provider_run_cancel_and_result_size() {
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(sz, 32);
+            XAsyncComplete(&mut blk2, 0x8000_000A_u32 as i32, 0);
+            assert_ne!(XAsyncGetStatus(&mut blk2, 0), KRAIT_STATUS_SUCCESS);
+            assert_eq!(blk2.completed, 0);
             XAsyncComplete(&mut blk2, KRAIT_STATUS_SUCCESS, 16);
             assert_eq!(
                 XAsyncGetResultSize(&mut blk2, &mut sz),
@@ -1155,9 +1158,21 @@ fn test_package_mount_chunks_monitor_and_enumeration() {
                 ),
                 KRAIT_STATUS_SUCCESS
             );
-            let mut done = 0u8;
-            XPackageGetInstallationProgress(mon, &mut done);
-            assert_eq!(done, 1);
+            let mut progress = XPackageInstallationProgress {
+                total_bytes: 0,
+                installed_bytes: 0,
+                launch_bytes: 0,
+                launchable: 0,
+                completed: 0,
+                reserved: [0; 6],
+            };
+            assert_eq!(std::mem::size_of::<XPackageInstallationProgress>(), 32);
+            XPackageGetInstallationProgress(mon, &mut progress);
+            assert_eq!(progress.total_bytes, 1_048_576);
+            assert_eq!(progress.installed_bytes, 1_048_576);
+            assert_eq!(progress.launch_bytes, 1_048_576);
+            assert_eq!(progress.launchable, 1);
+            assert_eq!(progress.completed, 1);
             assert_eq!(XPackageUpdateInstallationMonitor(mon), 1);
             let mut tok = 0u64;
             assert_eq!(
@@ -1258,10 +1273,31 @@ fn test_package_mount_chunks_monitor_and_enumeration() {
 fn test_system_info_handles_title_id_launch_and_display() {
     unsafe {
         with_init("sys", || {
-            let mut info = [0u8; 64];
+            assert_eq!(std::mem::size_of::<XVersion>(), 8);
+            assert_eq!(std::mem::size_of::<XSystemAnalyticsInfo>(), 144);
+            assert_eq!(std::mem::size_of::<XSystemRuntimeInfo>(), 16);
             assert_eq!(
-                XSystemGetAnalyticsInfo(info.as_mut_ptr()),
-                KRAIT_STATUS_SUCCESS
+                std::mem::offset_of!(XSystemAnalyticsInfo, hosting_os_version),
+                8
+            );
+            assert_eq!(std::mem::offset_of!(XSystemAnalyticsInfo, family), 16);
+            assert_eq!(std::mem::offset_of!(XSystemAnalyticsInfo, form), 80);
+
+            let info = XSystemGetAnalyticsInfo();
+            assert_eq!(info.os_version.major, 10);
+            assert_eq!(info.os_version.build, 22621);
+            assert_eq!(info.hosting_os_version, info.os_version);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(info.family.as_ptr())
+                    .to_str()
+                    .unwrap(),
+                "Windows.Desktop"
+            );
+            assert_eq!(
+                std::ffi::CStr::from_ptr(info.form.as_ptr())
+                    .to_str()
+                    .unwrap(),
+                "Unknown"
             );
             let mut buf = [0 as c_char; 64];
             let mut used = 0usize;
@@ -1278,9 +1314,10 @@ fn test_system_info_handles_title_id_launch_and_display() {
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(XSystemGetDeviceType(), 1);
-            let mut rinfo = [0u16; 8];
-            XSystemGetRuntimeInfo(rinfo.as_mut_ptr());
-            assert_eq!(rinfo[0], 10);
+            let rinfo = XSystemGetRuntimeInfo();
+            assert_eq!(rinfo.runtime_version.major, 10);
+            assert_eq!(rinfo.runtime_version.build, 22621);
+            assert_eq!(rinfo.available_version, rinfo.runtime_version);
             assert_eq!(XSystemIsRemoteConnectEnabled(), 0);
             let mut tok = 0u64;
             assert_eq!(
@@ -1345,6 +1382,7 @@ fn test_networking_ports_security_stats_and_callbacks() {
                 KRAIT_STATUS_SUCCESS
             );
 
+            assert_eq!(std::mem::size_of::<XNetworkingSecurityInformation>(), 24);
             let mut sz = 0usize;
             assert_eq!(
                 XNetworkingQuerySecurityInformationForUrlAsync(ptr::null(), &mut ablk),
@@ -1354,6 +1392,7 @@ fn test_networking_ports_security_stats_and_callbacks() {
                 XNetworkingQuerySecurityInformationForUrlAsyncResultSize(&mut ablk, &mut sz),
                 KRAIT_STATUS_SUCCESS
             );
+            assert_eq!(sz, 24);
             let mut buf = vec![0u8; sz];
             let mut used = 0usize;
             let mut ptr_out: *mut c_void = ptr::null_mut();
@@ -1361,12 +1400,17 @@ fn test_networking_ports_security_stats_and_callbacks() {
                 XNetworkingQuerySecurityInformationForUrlAsyncResult(
                     &mut ablk,
                     sz,
-                    buf.as_mut_ptr(),
                     &mut used,
+                    buf.as_mut_ptr(),
                     &mut ptr_out
                 ),
                 KRAIT_STATUS_SUCCESS
             );
+            assert_eq!(used, 24);
+            assert_eq!(ptr_out, buf.as_mut_ptr().cast());
+            let sec = &*(ptr_out.cast::<XNetworkingSecurityInformation>());
+            assert_eq!(sec.enabled_http_security_protocol_flags, 0x0000_0800);
+            assert_eq!(sec.thumbprint_count, 0);
             assert_eq!(
                 XNetworkingQuerySecurityInformationForUrlUtf16Async(ptr::null(), &mut ablk),
                 KRAIT_STATUS_SUCCESS
@@ -1379,8 +1423,8 @@ fn test_networking_ports_security_stats_and_callbacks() {
                 XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(
                     &mut ablk,
                     sz,
-                    buf.as_mut_ptr(),
                     &mut used,
+                    buf.as_mut_ptr(),
                     &mut ptr_out
                 ),
                 KRAIT_STATUS_SUCCESS
