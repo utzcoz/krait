@@ -246,7 +246,16 @@ pub unsafe extern "win64" fn XTaskQueueGetCurrentProcessTaskQueue(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XTaskQueueSetCurrentProcessTaskQueue(queue: KraitTaskQueueHandle) {
-    *process_queue_slot().lock().unwrap() = queue as usize;
+    if !queue.is_null() {
+        Arc::increment_strong_count(queue.cast::<TaskQueueObj>());
+    }
+    let old = {
+        let mut slot = process_queue_slot().lock().unwrap();
+        std::mem::replace(&mut *slot, queue as usize)
+    };
+    if old != 0 {
+        crate::XTaskQueueCloseHandle(old as KraitTaskQueueHandle);
+    }
 }
 
 #[no_mangle]
@@ -303,13 +312,12 @@ pub unsafe extern "win64" fn XAsyncBegin(
 #[no_mangle]
 pub unsafe extern "win64" fn XAsyncBeginAlloc(
     async_blk: *mut KraitAsyncBlock,
-    context: *mut c_void,
     identity: *const c_void,
     name: *const c_char,
     provider: *mut c_void,
     alloc_size: usize,
 ) -> i32 {
-    let hr = XAsyncBegin(async_blk, context, identity, name, provider);
+    let hr = XAsyncBegin(async_blk, ptr::null_mut(), identity, name, provider);
     if hr == KRAIT_STATUS_SUCCESS {
         let mut tbl = async_meta_table().lock().unwrap();
         let entry = tbl.entry(async_blk as usize).or_default();
@@ -328,12 +336,13 @@ pub unsafe extern "win64" fn XAsyncComplete(
     if async_blk.is_null() || result == 0x8000_000A_u32 as i32 {
         return;
     }
+    let effective_size = if result < 0 { 0 } else { result_size };
     async_meta_table()
         .lock()
         .unwrap()
         .entry(async_blk as usize)
         .or_default()
-        .result_size = result_size;
+        .result_size = effective_size;
     complete_async(async_blk, result, (*async_blk).result_ptr);
 }
 

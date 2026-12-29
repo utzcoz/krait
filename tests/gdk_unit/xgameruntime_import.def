@@ -3,6 +3,10 @@ LIBRARY xgameruntime.dll
 EXPORTS
     XGameRuntimeInitialize
     XGameRuntimeUninitialize
+    XTaskQueueCreate
+    XTaskQueueCloseHandle
+    XTaskQueueSubmitCallback
+    XTaskQueueDispatch
     XUserAddAsync
     XUserAddResult
     XUserGetId

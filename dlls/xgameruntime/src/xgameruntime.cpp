@@ -121,7 +121,7 @@ void WorkerLoop(TaskPort* port) {
 
 void StartPortWorker(TaskPort& port, uint32_t mode) {
     port.mode = mode;
-    if (mode == KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL) {
+    if (mode == KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL || mode == KRAIT_TASK_QUEUE_DISPATCH_SERIALIZED_THREADPOOL) {
         port.worker = std::thread(WorkerLoop, &port);
     }
 }

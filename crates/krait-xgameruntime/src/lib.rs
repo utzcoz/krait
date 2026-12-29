@@ -38,9 +38,10 @@ pub type KraitGameSaveContainerHandle = *mut c_void;
 pub type KraitGameSaveUpdateHandle = *mut c_void;
 pub type KraitStoreContextHandle = *mut c_void;
 
-pub const KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL: u32 = 0;
-pub const KRAIT_TASK_QUEUE_DISPATCH_MANUAL: u32 = 1;
-pub const KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE: u32 = 2;
+pub const KRAIT_TASK_QUEUE_DISPATCH_MANUAL: u32 = 0;
+pub const KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL: u32 = 1;
+pub const KRAIT_TASK_QUEUE_DISPATCH_SERIALIZED_THREADPOOL: u32 = 2;
+pub const KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE: u32 = 3;
 
 pub const KRAIT_TASK_QUEUE_PORT_WORK: u32 = 0;
 pub const KRAIT_TASK_QUEUE_PORT_COMPLETION: u32 = 1;
@@ -474,7 +475,9 @@ pub(crate) fn start_port(mode: u32) -> Arc<Mutex<TaskPort>> {
         }),
         Condvar::new(),
     ));
-    let worker = if mode == KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL {
+    let worker = if mode == KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL
+        || mode == KRAIT_TASK_QUEUE_DISPATCH_SERIALIZED_THREADPOOL
+    {
         let shared_w = Arc::clone(&shared);
         Some(thread::spawn(move || loop {
             let item = {
@@ -705,16 +708,16 @@ pub unsafe extern "win64" fn XTaskQueueDispatch(
         let (lock, cv) = &*shared;
         let mut inner = lock.lock().unwrap();
         if inner.items.is_empty() {
-            if timeout_ms == 0 {
+            if timeout_ms == 0 || inner.terminated {
                 return 0;
             }
             let (guard, timeout) = cv
                 .wait_timeout_while(inner, Duration::from_millis(u64::from(timeout_ms)), |st| {
-                    !st.stopping && st.items.is_empty()
+                    !st.stopping && !st.terminated && st.items.is_empty()
                 })
                 .unwrap();
             inner = guard;
-            if timeout.timed_out() && inner.items.is_empty() {
+            if (timeout.timed_out() || inner.terminated) && inner.items.is_empty() {
                 return 0;
             }
         }

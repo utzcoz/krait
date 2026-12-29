@@ -264,14 +264,7 @@ fn test_async_provider_run_cancel_and_result_size() {
 
             let mut blk2 = KraitAsyncBlock::default();
             assert_eq!(
-                XAsyncBeginAlloc(
-                    &mut blk2,
-                    ptr::null_mut(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                    32
-                ),
+                XAsyncBeginAlloc(&mut blk2, ptr::null(), ptr::null(), ptr::null_mut(), 32),
                 KRAIT_STATUS_SUCCESS
             );
             let mut sz = 0usize;
@@ -303,6 +296,28 @@ fn test_async_provider_run_cancel_and_result_size() {
             );
             assert_eq!(used, 32);
             XAsyncCancel(&mut blk2);
+            let mut blk_fail = KraitAsyncBlock::default();
+            assert_eq!(
+                XAsyncBeginAlloc(&mut blk_fail, ptr::null(), ptr::null(), ptr::null_mut(), 16),
+                KRAIT_STATUS_SUCCESS
+            );
+            XAsyncComplete(&mut blk_fail, 0x8923_5007_u32 as i32, 16);
+            let mut fail_sz = 99usize;
+            assert_eq!(
+                XAsyncGetResultSize(&mut blk_fail, &mut fail_sz),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(fail_sz, 0);
+            assert_eq!(
+                XAsyncGetResult(
+                    &mut blk_fail,
+                    ptr::null(),
+                    out.len(),
+                    out.as_mut_ptr().cast(),
+                    &mut used
+                ),
+                0x8923_5007_u32 as i32
+            );
             let mut blk3 = KraitAsyncBlock::default();
             assert_eq!(XAsyncSchedule(&mut blk3, 0), KRAIT_STATUS_SUCCESS);
             assert_eq!(blk3.completed, 1);
@@ -2143,6 +2158,111 @@ fn test_gamesave_nested_slash_delimited_containers() {
                 KRAIT_STATUS_SUCCESS
             );
             XGameSaveCloseProvider(prov);
+        });
+    }
+}
+
+#[test]
+fn test_task_queue_dispatch_mode_abi_and_process_queue_refcount() {
+    assert_eq!(KRAIT_TASK_QUEUE_DISPATCH_MANUAL, 0);
+    assert_eq!(KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL, 1);
+    assert_eq!(KRAIT_TASK_QUEUE_DISPATCH_SERIALIZED_THREADPOOL, 2);
+    assert_eq!(KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE, 3);
+
+    unsafe {
+        with_init("tq_abi_modes", || {
+            let mut q: KraitTaskQueueHandle = ptr::null_mut();
+            assert_eq!(
+                XTaskQueueCreate(
+                    KRAIT_TASK_QUEUE_DISPATCH_MANUAL,
+                    KRAIT_TASK_QUEUE_DISPATCH_SERIALIZED_THREADPOOL,
+                    &mut q
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            let manual_hits = AtomicU32::new(0);
+            let serialized_hits = AtomicU32::new(0);
+            assert_eq!(
+                XTaskQueueSubmitCallback(
+                    q,
+                    KRAIT_TASK_QUEUE_PORT_WORK,
+                    (&manual_hits as *const AtomicU32).cast_mut().cast(),
+                    Some(count_task_cb)
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XTaskQueueSubmitCallback(
+                    q,
+                    KRAIT_TASK_QUEUE_PORT_COMPLETION,
+                    (&serialized_hits as *const AtomicU32).cast_mut().cast(),
+                    Some(count_task_cb)
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert_eq!(manual_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(serialized_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(XTaskQueueDispatch(q, KRAIT_TASK_QUEUE_PORT_WORK, 100), 1);
+            assert_eq!(manual_hits.load(Ordering::SeqCst), 1);
+
+            let mut q_imm: KraitTaskQueueHandle = ptr::null_mut();
+            assert_eq!(
+                XTaskQueueCreate(
+                    KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE,
+                    KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE,
+                    &mut q_imm
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            let imm_hits = AtomicU32::new(0);
+            assert_eq!(
+                XTaskQueueSubmitCallback(
+                    q_imm,
+                    KRAIT_TASK_QUEUE_PORT_WORK,
+                    (&imm_hits as *const AtomicU32).cast_mut().cast(),
+                    Some(count_task_cb)
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(imm_hits.load(Ordering::SeqCst), 1);
+            XTaskQueueCloseHandle(q_imm);
+
+            // Process queue must retain its own reference after caller closes the original handle.
+            XTaskQueueSetCurrentProcessTaskQueue(q);
+            XTaskQueueCloseHandle(q);
+            let mut got: KraitTaskQueueHandle = ptr::null_mut();
+            assert_eq!(XTaskQueueGetCurrentProcessTaskQueue(&mut got), 1);
+            assert_eq!(got, q);
+            XTaskQueueSetCurrentProcessTaskQueue(ptr::null_mut());
+            XTaskQueueCloseHandle(got);
+        });
+    }
+}
+
+#[test]
+fn test_task_queue_dispatch_returns_immediately_after_terminate() {
+    unsafe {
+        with_init("tq_term_dispatch", || {
+            let mut q: KraitTaskQueueHandle = ptr::null_mut();
+            assert_eq!(
+                XTaskQueueCreate(
+                    KRAIT_TASK_QUEUE_DISPATCH_MANUAL,
+                    KRAIT_TASK_QUEUE_DISPATCH_MANUAL,
+                    &mut q
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XTaskQueueTerminate(q, 0, ptr::null_mut(), None),
+                KRAIT_STATUS_SUCCESS
+            );
+            let start = std::time::Instant::now();
+            assert_eq!(XTaskQueueDispatch(q, KRAIT_TASK_QUEUE_PORT_WORK, 5000), 0);
+            assert!(start.elapsed() < std::time::Duration::from_millis(500));
+            XTaskQueueCloseHandle(q);
         });
     }
 }
