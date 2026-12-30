@@ -278,6 +278,17 @@ pub trait CloudSaveBackend {
         self.fetch_manifest(title_id, scid)
     }
     fn download_blob(&self, title_id: &str, scid: &str, rel_path: &str) -> Result<Vec<u8>, String>;
+    fn download_blobs_batch(
+        &self,
+        title_id: &str,
+        scid: &str,
+        rel_paths: &[String],
+    ) -> Vec<(String, Result<Vec<u8>, String>)> {
+        rel_paths
+            .iter()
+            .map(|rel| (rel.clone(), self.download_blob(title_id, scid, rel)))
+            .collect()
+    }
     fn upload_blob(
         &self,
         title_id: &str,
@@ -464,6 +475,49 @@ fn remove_local_blob(save_dir: &Path, rel_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn download_blobs_parallel<F>(
+    rel_paths: &[String],
+    fetch: F,
+) -> Vec<(String, Result<Vec<u8>, String>)>
+where
+    F: Fn(&str) -> Result<Vec<u8>, String> + Sync,
+{
+    if rel_paths.len() <= 1 {
+        return rel_paths
+            .iter()
+            .map(|rel| (rel.clone(), fetch(rel)))
+            .collect();
+    }
+    use std::sync::atomic::AtomicUsize;
+    type DownloadSlot = Option<Result<Vec<u8>, String>>;
+    let cursor = AtomicUsize::new(0);
+    let slots: Mutex<Vec<DownloadSlot>> = Mutex::new((0..rel_paths.len()).map(|_| None).collect());
+    let workers = rel_paths.len().min(8);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                if idx >= rel_paths.len() {
+                    break;
+                }
+                let res = fetch(&rel_paths[idx]);
+                slots.lock().unwrap()[idx] = Some(res);
+            });
+        }
+    });
+    rel_paths
+        .iter()
+        .cloned()
+        .zip(slots.into_inner().unwrap())
+        .map(|(rel, opt)| {
+            (
+                rel,
+                opt.unwrap_or_else(|| Err("missing parallel download response".to_owned())),
+            )
+        })
+        .collect()
+}
+
 fn create_pre_push_backup(
     save_dir: &Path,
     rel_paths: &[String],
@@ -584,6 +638,51 @@ fn sync_saves_locked(
         let _ = create_pre_push_backup(save_dir, &to_backup, now)?;
     }
 
+    let mut prefetched: HashMap<String, Vec<u8>> = HashMap::new();
+    if direction != SyncDirection::PushOnly {
+        let mut to_download = Vec::new();
+        for rel in &all_paths {
+            let b = baseline.get(rel);
+            let l = local.get(rel);
+            let r = remote_manifest.blobs.get(rel);
+            match classify_entry(b, l, r) {
+                SyncAction::Download => to_download.push(rel.clone()),
+                SyncAction::Conflict => {
+                    let effective_policy = match (direction, policy) {
+                        (SyncDirection::PullOnly, ConflictPolicy::Newest) => {
+                            ConflictPolicy::KeepRemote
+                        }
+                        (_, p) => p,
+                    };
+                    match (l, r) {
+                        (Some(lm), Some(rm)) => {
+                            let will_download = matches!(
+                                effective_policy,
+                                ConflictPolicy::KeepBoth | ConflictPolicy::KeepRemote
+                            ) || (effective_policy == ConflictPolicy::Newest
+                                && lm.mtime_secs < rm.mtime_secs);
+                            if will_download {
+                                to_download.push(rel.clone());
+                            }
+                        }
+                        (None, Some(_))
+                            if !matches!(effective_policy, ConflictPolicy::KeepLocal) =>
+                        {
+                            to_download.push(rel.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if to_download.len() > 1 {
+            for (rel, res) in backend.download_blobs_batch(title_id, scid, &to_download) {
+                prefetched.insert(rel, res?);
+            }
+        }
+    }
+
     for rel in all_paths {
         let b = baseline.get(&rel);
         let l = local.get(&rel);
@@ -625,7 +724,10 @@ fn sync_saves_locked(
                     }
                     continue;
                 }
-                let data = backend.download_blob(title_id, scid, &rel)?;
+                let data = match prefetched.remove(&rel) {
+                    Some(bytes) => bytes,
+                    None => backend.download_blob(title_id, scid, &rel)?,
+                };
                 let mut written = write_local_blob(save_dir, &rel, &data)?;
                 written.etag = r.and_then(|meta| meta.etag.clone());
                 new_baseline.insert(rel.clone(), written);
@@ -685,7 +787,10 @@ fn sync_saves_locked(
                             } else {
                                 new_baseline.insert(copy_rel, copy_meta);
                             }
-                            let remote_bytes = backend.download_blob(title_id, scid, &rel)?;
+                            let remote_bytes = match prefetched.remove(&rel) {
+                                Some(bytes) => bytes,
+                                None => backend.download_blob(title_id, scid, &rel)?,
+                            };
                             let mut written = write_local_blob(save_dir, &rel, &remote_bytes)?;
                             written.etag = rm_etag;
                             new_baseline.insert(rel.clone(), written);
@@ -710,7 +815,10 @@ fn sync_saves_locked(
                             remote_dirty = true;
                         } else {
                             let backup = backup_local_file(save_dir, &rel, now)?;
-                            let remote_bytes = backend.download_blob(title_id, scid, &rel)?;
+                            let remote_bytes = match prefetched.remove(&rel) {
+                                Some(bytes) => bytes,
+                                None => backend.download_blob(title_id, scid, &rel)?,
+                            };
                             let mut written = write_local_blob(save_dir, &rel, &remote_bytes)?;
                             written.etag = rm.etag.clone();
                             new_baseline.insert(rel.clone(), written);
@@ -751,7 +859,10 @@ fn sync_saves_locked(
                     (None, Some(rm)) => {
                         let keep_remote = !matches!(effective_policy, ConflictPolicy::KeepLocal);
                         if keep_remote && direction != SyncDirection::PushOnly {
-                            let remote_bytes = backend.download_blob(title_id, scid, &rel)?;
+                            let remote_bytes = match prefetched.remove(&rel) {
+                                Some(bytes) => bytes,
+                                None => backend.download_blob(title_id, scid, &rel)?,
+                            };
                             let mut written = write_local_blob(save_dir, &rel, &remote_bytes)?;
                             written.etag = rm.etag.clone();
                             new_baseline.insert(rel.clone(), written);
@@ -1010,6 +1121,15 @@ impl CloudSaveBackend for WebDavBackend {
             return Err(format!("WebDAV GET {url} returned HTTP {}", resp.status));
         }
         Ok(resp.body)
+    }
+
+    fn download_blobs_batch(
+        &self,
+        title_id: &str,
+        scid: &str,
+        rel_paths: &[String],
+    ) -> Vec<(String, Result<Vec<u8>, String>)> {
+        download_blobs_parallel(rel_paths, |rel| self.download_blob(title_id, scid, rel))
     }
 
     fn upload_blob(
@@ -1604,6 +1724,15 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
         let resp = send(&self.request_binary("GET", path))?;
         Self::check_status(&resp, "download blob")?;
         Ok(resp.body)
+    }
+
+    fn download_blobs_batch(
+        &self,
+        title_id: &str,
+        scid: &str,
+        rel_paths: &[String],
+    ) -> Vec<(String, Result<Vec<u8>, String>)> {
+        download_blobs_parallel(rel_paths, |rel| self.download_blob(title_id, scid, rel))
     }
 
     fn upload_blob(

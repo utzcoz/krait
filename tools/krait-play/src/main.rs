@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-play start <game-dir-or-exe> [--runtime=proton|wine|native] [--state-dir <path>] [--proton-dir <path>] [--play-shims-dir <path>] [--wait-ready <secs>] [--online] [--no-bridge] [-- <krait-run-args>...]\n  krait-play status [--state-dir <path>] [--json]\n  krait-play focus [--state-dir <path>]\n  krait-play capture [--name <label>] [--grid] [--mode=active|fullscreen] [--format=png|ppm] [--max-width <px>] [--state-dir <path>] [--json]\n  krait-play pad-tap <button> [--hold-ms <ms>] [--state-dir <path>]\n  krait-play pad-hold <button> [--state-dir <path>]\n  krait-play pad-release <button> [--state-dir <path>]\n  krait-play pad-stick <left|right> <x> <y> [--state-dir <path>]\n  krait-play pad-trigger <left|right|lt|rt> <value> [--state-dir <path>]\n  krait-play pad-reset [--state-dir <path>]\n  krait-play key-tap <key> [--hold-ms <ms>] [--state-dir <path>]\n  krait-play key-hold <key> [--state-dir <path>]\n  krait-play key-release <key> [--state-dir <path>]\n  krait-play mouse-move <x> <y> [--state-dir <path>]\n  krait-play mouse-click <x> <y> [--button=left|right|middle] [--hold-ms <ms>] [--state-dir <path>]\n  krait-play run-playbook <file.json> [--state-dir <path>]\n  krait-play auto-play --policy=<arena-kite|story-advance|policy-exec> [--duration <secs>] [--mode=active|fullscreen] [--exec <cmd>] [--state-dir <path>]\n  krait-play stop [--all] [--state-dir <path>] [--proton-dir <path>]\n  krait-play clean [--state-dir <path>] [--proton-dir <path>]"
+    "Usage:\n  krait-play start <game-dir-or-exe> [--runtime=proton|wine|native] [--state-dir <path>] [--proton-dir <path>] [--play-shims-dir <path>] [--wait-ready <secs>] [--offline|--online] [--no-bridge] [-- <krait-run-args>...]\n  krait-play status [--state-dir <path>] [--json]\n  krait-play focus [--state-dir <path>]\n  krait-play capture [--name <label>] [--grid] [--mode=active|fullscreen] [--format=png|ppm] [--max-width <px>] [--state-dir <path>] [--json]\n  krait-play pad-tap <button> [--hold-ms <ms>] [--state-dir <path>]\n  krait-play pad-hold <button> [--state-dir <path>]\n  krait-play pad-release <button> [--state-dir <path>]\n  krait-play pad-stick <left|right> <x> <y> [--state-dir <path>]\n  krait-play pad-trigger <left|right|lt|rt> <value> [--state-dir <path>]\n  krait-play pad-reset [--state-dir <path>]\n  krait-play key-tap <key> [--hold-ms <ms>] [--state-dir <path>]\n  krait-play key-hold <key> [--state-dir <path>]\n  krait-play key-release <key> [--state-dir <path>]\n  krait-play mouse-move <x> <y> [--state-dir <path>]\n  krait-play mouse-click <x> <y> [--button=left|right|middle] [--hold-ms <ms>] [--state-dir <path>]\n  krait-play run-playbook <file.json> [--state-dir <path>]\n  krait-play auto-play --policy=<arena-kite|story-advance|policy-exec> [--duration <secs>] [--mode=active|fullscreen] [--exec <cmd>] [--state-dir <path>]\n  krait-play stop [--all] [--state-dir <path>] [--proton-dir <path>]\n  krait-play clean [--state-dir <path>] [--proton-dir <path>]"
 }
 
 fn parse_start_config(args: &[String]) -> Result<StartConfig, String> {
@@ -62,6 +62,8 @@ fn parse_start_config(args: &[String]) -> Result<StartConfig, String> {
                 .map_err(|_| "invalid --wait-ready value")?;
         } else if let Some(v) = a.strip_prefix("--wait-ready=") {
             wait_ready_secs = v.parse().map_err(|_| "invalid --wait-ready value")?;
+        } else if a == "--offline" {
+            online = false;
         } else if a == "--online" {
             online = true;
         } else if a == "--no-bridge" {
@@ -575,5 +577,29 @@ fn main() -> ExitCode {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_start_config_offline_and_online_flags() {
+        let base = vec!["/path/to/SampleTitle".to_owned()];
+        assert!(!parse_start_config(&base).unwrap().online);
+
+        let online_args = vec!["/path/to/SampleTitle".to_owned(), "--online".to_owned()];
+        assert!(parse_start_config(&online_args).unwrap().online);
+
+        let offline_args = vec!["/path/to/SampleTitle".to_owned(), "--offline".to_owned()];
+        assert!(!parse_start_config(&offline_args).unwrap().online);
+
+        let override_args = vec![
+            "/path/to/SampleTitle".to_owned(),
+            "--online".to_owned(),
+            "--offline".to_owned(),
+        ];
+        assert!(!parse_start_config(&override_args).unwrap().online);
     }
 }

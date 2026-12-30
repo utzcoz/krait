@@ -875,6 +875,87 @@ fn xbox_connected_storage_opt_in_atom_push_commit_and_412_conflict() {
 }
 
 #[test]
+fn xbox_connected_storage_parallel_batch_pull_multi_container() {
+    let count = 12usize;
+    let (base_url, server) = spawn_mock_server(move |req| {
+        if req.method == "GET" && req.path.contains("/scids/scid-par?maxItems=100") {
+            let blobs: Vec<serde_json::Value> = (0..count)
+                .map(|i| {
+                    serde_json::json!({
+                        "fileName": format!("Slot{i:02},savedgame"),
+                        "displayName": format!("Slot{i:02}"),
+                        "etag": format!("\"e{i:02}\""),
+                        "clientFileTime": "2026-12-30T12:00:00Z",
+                        "size": 10
+                    })
+                })
+                .collect();
+            let body = serde_json::json!({
+                "blobs": blobs,
+                "pagingInfo": { "continuationToken": null }
+            });
+            return (200, vec![], serde_json::to_vec(&body).unwrap());
+        }
+        for i in 0..count {
+            let marker = format!("/Slot{i:02}%2Csavedgame?maxItems=100");
+            if req.method == "GET" && req.path.contains(&marker) {
+                let body = serde_json::json!({
+                    "atoms": { "Data": format!("00000000-0000-4000-8000-{i:012},binary") }
+                });
+                return (200, vec![], serde_json::to_vec(&body).unwrap());
+            }
+            let spec = format!("/scids/scid-par/00000000-0000-4000-8000-{i:012},binary");
+            if req.method == "GET" && req.path.ends_with(&spec) {
+                return (200, vec![], format!("payload-{i:02}").into_bytes());
+            }
+        }
+        (404, vec![], vec![])
+    });
+
+    let root = temp_dir("xbl_cs_par_pull");
+    let auth = XboxAuthContext {
+        xuid: "2533276054864201".to_owned(),
+        gamertag: "SamplePlayer".to_owned(),
+        authorization: "XBL3.0 x=uhs;devtok".to_owned(),
+        scid: "scid-par".to_owned(),
+        title_id: "12345678".to_owned(),
+        not_after_epoch: None,
+        pfn: Some("SamplePub.SampleTitle_abc123def4567".to_owned()),
+    };
+    let backend = XboxConnectedStorageBackend::new(auth, Some(base_url.clone()));
+
+    let r1 = sync_saves(
+        &root,
+        "12345678",
+        "scid-par",
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert_eq!(r1.downloaded.len(), count);
+    for i in 0..count {
+        let got = fs::read(root.join(format!("Slot{i:02}/Data"))).unwrap();
+        assert_eq!(got, format!("payload-{i:02}").into_bytes());
+    }
+
+    let r2 = sync_saves(
+        &root,
+        "12345678",
+        "scid-par",
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert!(r2.downloaded.is_empty());
+    assert_eq!(r2.unchanged, count);
+
+    stop_server(&base_url, server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn achievement_store_rules_and_cross_machine_sync() {
     let root = temp_dir("ach_store");
     let dir_a = root.join("a");
