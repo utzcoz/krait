@@ -480,7 +480,12 @@ bool HlslLifterCompiler::LiftToHlsl(const ParsedShaderContainer& container, cons
             ss << "    " << d << " = WaveReadLaneFirst(" << s0 << ");\n";
             break;
         case Gfx10Opcode::V_MBCNT_LO_U32_B32:
-            ss << "    " << d << " = countbits(" << s0 << " & ((1u << min(WaveGetLaneIndex(), 31u)) - 1u));\n";
+            ss << "    " << d << " = countbits(" << s0
+               << " & (WaveGetLaneIndex() >= 32u ? 0xFFFFFFFFu : ((1u << min(WaveGetLaneIndex(), 31u)) - 1u)))";
+            if (ins.src_count >= 2 && ins.src[1].kind != OperandKind::None) {
+                ss << " + " << s1;
+            }
+            ss << ";\n";
             break;
         case Gfx10Opcode::S_LOAD_DWORD:
             ss << "    " << d << " = srv_" << ins.imm << ".Load(" << s0 << ");\n";

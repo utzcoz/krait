@@ -73,6 +73,7 @@ enum SpvOp : uint32_t {
     OpINotEqual = 171,
     OpUGreaterThan = 172,
     OpSGreaterThan = 173,
+    OpUGreaterThanEqual = 174,
     OpULessThan = 176,
     OpSLessThan = 177,
     OpFOrdEqual = 180,
@@ -319,6 +320,11 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
     SpvBuilder::Emit(b.types_consts, OpConstant, {t_f32, cf0, 0x00000000u});
     const uint32_t cf1 = b.Id();
     SpvBuilder::Emit(b.types_consts, OpConstant, {t_f32, cf1, 0x3F800000u});
+    const uint32_t cf_two_pi = b.Id();
+    SpvBuilder::Emit(b.types_consts, OpConstant, {t_f32, cf_two_pi, 0x40C90FDBu});
+    const uint32_t c32 = const_u32(32u);
+    const uint32_t c_all_ones = const_u32(0xFFFFFFFFu);
+    const uint32_t c_lds_mask = const_u32(4095u);
 
     const uint32_t fn_id = b.Id();
     std::vector<uint32_t> iface_vars;
@@ -442,17 +448,17 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
     uint32_t var_gid = 0, var_sg_lid = 0, var_vid = 0, var_pos = 0;
     uint32_t var_param0_out = 0, var_param1_out = 0, var_param0_in = 0, var_param1_in = 0;
     uint32_t var_mrt0 = 0, var_mrt1 = 0, var_frag_depth = 0;
+    if (mod.uses_subgroup) {
+        var_sg_lid = b.Id();
+        SpvBuilder::Emit(b.types_consts, OpVariable, {pt_in_u32, var_sg_lid, SC_Input});
+        SpvBuilder::Emit(b.decorations, OpDecorate, {var_sg_lid, DecBuiltIn, BuiltInSubgroupLocalInvocationId});
+        iface_vars.push_back(var_sg_lid);
+    }
     if (mod.stage == ShaderStage::Compute) {
         var_gid = b.Id();
         SpvBuilder::Emit(b.types_consts, OpVariable, {pt_in_v3u, var_gid, SC_Input});
         SpvBuilder::Emit(b.decorations, OpDecorate, {var_gid, DecBuiltIn, BuiltInGlobalInvocationId});
         iface_vars.push_back(var_gid);
-        if (mod.uses_subgroup) {
-            var_sg_lid = b.Id();
-            SpvBuilder::Emit(b.types_consts, OpVariable, {pt_in_u32, var_sg_lid, SC_Input});
-            SpvBuilder::Emit(b.decorations, OpDecorate, {var_sg_lid, DecBuiltIn, BuiltInSubgroupLocalInvocationId});
-            iface_vars.push_back(var_sg_lid);
-        }
         b.SetEntryPoint(ExecModelGLCompute, fn_id, "main", iface_vars);
         SpvBuilder::Emit(
             b.exec_modes, OpExecutionMode,
@@ -677,6 +683,11 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
     std::map<uint32_t, std::vector<IrLoopRegion>> loops_by_header;
     for (const auto& lr : mod.loop_regions) {
         loops_by_header[lr.header_inst].push_back(lr);
+    }
+    for (auto& [hdr, list] : loops_by_header) {
+        (void)hdr;
+        std::sort(list.begin(), list.end(),
+                  [](const IrLoopRegion& a, const IrLoopRegion& b) { return a.latch_inst > b.latch_inst; });
     }
 
     for (size_t i = 0; i < mod.insts.size(); ++i) {
@@ -1103,14 +1114,18 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             break;
         }
         case Gfx10Opcode::V_SIN_F32: {
+            const uint32_t rad = b.Id();
+            SpvBuilder::Emit(b.body, OpFMul, {t_f32, rad, to_f32(load_op(ins.src[0])), cf_two_pi});
             const uint32_t f = b.Id();
-            SpvBuilder::Emit(b.body, OpExtInst, {t_f32, f, glsl, GlslSin, to_f32(load_op(ins.src[0]))});
+            SpvBuilder::Emit(b.body, OpExtInst, {t_f32, f, glsl, GlslSin, rad});
             store_op(ins.dst, to_u32(f));
             break;
         }
         case Gfx10Opcode::V_COS_F32: {
+            const uint32_t rad = b.Id();
+            SpvBuilder::Emit(b.body, OpFMul, {t_f32, rad, to_f32(load_op(ins.src[0])), cf_two_pi});
             const uint32_t f = b.Id();
-            SpvBuilder::Emit(b.body, OpExtInst, {t_f32, f, glsl, GlslCos, to_f32(load_op(ins.src[0]))});
+            SpvBuilder::Emit(b.body, OpExtInst, {t_f32, f, glsl, GlslCos, rad});
             store_op(ins.dst, to_u32(f));
             break;
         }
@@ -1496,13 +1511,23 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             SpvBuilder::Emit(b.body, OpExtInst, {t_u32, cl, glsl, GlslUMin, lid, c31});
             const uint32_t sh = b.Id();
             SpvBuilder::Emit(b.body, OpShiftLeftLogical, {t_u32, sh, c1, cl});
+            const uint32_t low_mask = b.Id();
+            SpvBuilder::Emit(b.body, OpISub, {t_u32, low_mask, sh, c1});
+            const uint32_t hi_half = b.Id();
+            SpvBuilder::Emit(b.body, OpUGreaterThanEqual, {t_bool, hi_half, lid, c32});
             const uint32_t mask = b.Id();
-            SpvBuilder::Emit(b.body, OpISub, {t_u32, mask, sh, c1});
+            SpvBuilder::Emit(b.body, OpSelect, {t_u32, mask, hi_half, c_all_ones, low_mask});
             const uint32_t masked = b.Id();
             SpvBuilder::Emit(b.body, OpBitwiseAnd, {t_u32, masked, load_op(ins.src[0]), mask});
             const uint32_t cnt = b.Id();
             SpvBuilder::Emit(b.body, OpBitCount, {t_u32, cnt, masked});
-            store_op(ins.dst, cnt);
+            if (ins.src_count >= 2 && ins.src[1].kind != OperandKind::None) {
+                const uint32_t sum = b.Id();
+                SpvBuilder::Emit(b.body, OpIAdd, {t_u32, sum, cnt, load_op(ins.src[1])});
+                store_op(ins.dst, sum);
+            } else {
+                store_op(ins.dst, cnt);
+            }
             break;
         }
         case Gfx10Opcode::S_BUFFER_LOAD_DWORD:
@@ -1536,16 +1561,20 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             break;
         }
         case Gfx10Opcode::DS_WRITE_B32: {
+            const uint32_t raw_idx = b.Id();
+            SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, raw_idx, load_op(ins.src[0]), c2});
             const uint32_t idx = b.Id();
-            SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, idx, load_op(ins.src[0]), c2});
+            SpvBuilder::Emit(b.body, OpBitwiseAnd, {t_u32, idx, raw_idx, c_lds_mask});
             const uint32_t ptr = b.Id();
             SpvBuilder::Emit(b.body, OpAccessChain, {pt_wg_u32, ptr, lds_var, idx});
             SpvBuilder::Emit(b.body, OpStore, {ptr, load_op(ins.src[1])});
             break;
         }
         case Gfx10Opcode::DS_READ_B32: {
+            const uint32_t raw_idx = b.Id();
+            SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, raw_idx, load_op(ins.src[0]), c2});
             const uint32_t idx = b.Id();
-            SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, idx, load_op(ins.src[0]), c2});
+            SpvBuilder::Emit(b.body, OpBitwiseAnd, {t_u32, idx, raw_idx, c_lds_mask});
             const uint32_t ptr = b.Id();
             SpvBuilder::Emit(b.body, OpAccessChain, {pt_wg_u32, ptr, lds_var, idx});
             const uint32_t val = b.Id();
@@ -1554,8 +1583,10 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             break;
         }
         case Gfx10Opcode::DS_ADD_U32: {
+            const uint32_t raw_idx = b.Id();
+            SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, raw_idx, load_op(ins.src[0]), c2});
             const uint32_t idx = b.Id();
-            SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, idx, load_op(ins.src[0]), c2});
+            SpvBuilder::Emit(b.body, OpBitwiseAnd, {t_u32, idx, raw_idx, c_lds_mask});
             const uint32_t ptr = b.Id();
             SpvBuilder::Emit(b.body, OpAccessChain, {pt_wg_u32, ptr, lds_var, idx});
             const uint32_t prev = b.Id();

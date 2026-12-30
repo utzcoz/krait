@@ -62,7 +62,8 @@ bool ParseSodbBundle(const uint8_t* data, size_t size, std::vector<ParsedShaderC
 bool ParseShaderContainer(const uint8_t* data, size_t size, ParsedShaderContainer& out, std::string& error);
 
 ShaderCacheKey ComputeShaderCacheKey(const std::vector<uint8_t>& isa_bytes, const std::vector<uint8_t>& root_sig_bytes,
-                                     ShaderStage stage, uint32_t recompiler_version, uint32_t backend_flags);
+                                     ShaderStage stage, uint32_t recompiler_version, uint32_t backend_flags,
+                                     const uint32_t workgroup_size[3] = nullptr, uint32_t wave_size = 32);
 
 const char* ShaderStageName(ShaderStage stage);
 

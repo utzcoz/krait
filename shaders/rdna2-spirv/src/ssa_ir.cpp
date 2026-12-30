@@ -162,11 +162,10 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
     std::vector<bool> keep(old_size, true);
 
     /* Pass 2: eliminate redundant S_NOP / S_WAITCNT instructions from the IR stream. */
-    bool has_backedge = false;
+    bool has_branch = false;
     for (size_t i = 0; i < old_size; ++i) {
-        if (IsBranchOpcode(mod.insts[i].opcode) && mod.insts[i].imm >= 0 &&
-            mod.insts[i].imm <= static_cast<int32_t>(i)) {
-            has_backedge = true;
+        if (IsBranchOpcode(mod.insts[i].opcode)) {
+            has_branch = true;
         }
         if (mod.insts[i].opcode == Gfx10Opcode::S_NOP || mod.insts[i].opcode == Gfx10Opcode::S_WAITCNT) {
             keep[i] = false;
@@ -179,6 +178,14 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
     bool vcc_live = false;
     for (int i = static_cast<int>(old_size) - 1; i >= 0; --i) {
         const auto& ins = mod.insts[static_cast<size_t>(i)];
+        for (uint8_t s = 0; s < ins.src_count && s < 4; ++s) {
+            if (ins.src[s].kind == OperandKind::Scc) {
+                scc_live = true;
+            }
+            if (ins.src[s].kind == OperandKind::Vcc) {
+                vcc_live = true;
+            }
+        }
         if (ins.opcode == Gfx10Opcode::S_CSELECT_B32 || ins.opcode == Gfx10Opcode::S_CBRANCH_SCC0 ||
             ins.opcode == Gfx10Opcode::S_CBRANCH_SCC1) {
             scc_live = true;
@@ -192,7 +199,7 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
             ins.opcode == Gfx10Opcode::S_CMPK_LT_I32) {
             if (!scc_live) {
                 mod.opt_stats.eliminated_flags += 1;
-                if (!has_backedge && keep[static_cast<size_t>(i)]) {
+                if (!has_branch && keep[static_cast<size_t>(i)]) {
                     keep[static_cast<size_t>(i)] = false;
                     mod.opt_stats.eliminated_dead_ops += 1;
                 }
@@ -202,7 +209,7 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
         if (ins.format == Gfx10Format::VOPC) {
             if (!vcc_live) {
                 mod.opt_stats.eliminated_flags += 1;
-                if (!has_backedge && keep[static_cast<size_t>(i)]) {
+                if (!has_branch && keep[static_cast<size_t>(i)]) {
                     keep[static_cast<size_t>(i)] = false;
                     mod.opt_stats.eliminated_dead_ops += 1;
                 }

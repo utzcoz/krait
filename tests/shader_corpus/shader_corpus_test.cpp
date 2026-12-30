@@ -733,6 +733,92 @@ int main(int argc, char** argv) {
         std::cout << "[OK] krait-run bake pre-translated 3 shaders across 2 worker threads\n";
     }
 
+    /* 5. Hardening regression tests: bounds, nesting depth, cache key, raw RDNA2, disk truncation. */
+    {
+        /* 5a. Oversized SODB entry count rejected without OOM. */
+        std::vector<uint8_t> bad_sodb(12, 0);
+        std::memcpy(bad_sodb.data(), "SODB", 4);
+        const uint32_t ver = 1u;
+        const uint32_t huge_cnt = 0x7FFFFFFFu;
+        std::memcpy(bad_sodb.data() + 4, &ver, 4);
+        std::memcpy(bad_sodb.data() + 8, &huge_cnt, 4);
+        std::vector<ParsedShaderContainer> sodb_out;
+        std::string serr;
+        KRAIT_CHECK(!ParseSodbBundle(bad_sodb.data(), bad_sodb.size(), sodb_out, serr));
+
+        /* 5b. Deeply nested SODB (> 8 levels) rejected cleanly. */
+        std::vector<uint8_t> nested = fma_krsh;
+        for (int depth = 0; depth < 10; ++depth) {
+            nested = SerializeSodbBundle({nested});
+        }
+        ParsedShaderContainer nested_out{};
+        KRAIT_CHECK(!ParseShaderContainer(nested.data(), nested.size(), nested_out, serr));
+
+        /* 5c. Oversized GFX1 instruction count rejected cleanly. */
+        std::vector<uint8_t> bad_gfx1(8, 0);
+        std::memcpy(bad_gfx1.data(), "GFX1", 4);
+        std::memcpy(bad_gfx1.data() + 4, &huge_cnt, 4);
+        std::vector<Gfx10Instruction> dec_bad;
+        KRAIT_CHECK(!Gfx10Decoder::Decode(bad_gfx1.data(), bad_gfx1.size(), dec_bad, serr));
+
+        /* 5d. ComputeShaderCacheKey distinguishes workgroup_size and wave_size. */
+        const std::vector<uint8_t> dummy_isa = {1, 2, 3, 4};
+        const std::vector<uint8_t> dummy_rs = {5, 6};
+        const uint32_t wg_a[3] = {8, 1, 1};
+        const uint32_t wg_b[3] = {16, 1, 1};
+        const auto k_base = ComputeShaderCacheKey(dummy_isa, dummy_rs, ShaderStage::Compute, 1u, 0u, wg_a, 32u);
+        const auto k_wg = ComputeShaderCacheKey(dummy_isa, dummy_rs, ShaderStage::Compute, 1u, 0u, wg_b, 32u);
+        const auto k_wave = ComputeShaderCacheKey(dummy_isa, dummy_rs, ShaderStage::Compute, 1u, 0u, wg_a, 64u);
+        KRAIT_CHECK(k_base != k_wg);
+        KRAIT_CHECK(k_base != k_wave);
+
+        /* 5e. Raw RDNA2 encode/decode roundtrip for VOP1 trig/sqrt/not and V_READLANE_B32 dst. */
+        Gfx10Assembler raw_a;
+        raw_a.Emit(Gfx10Opcode::V_SIN_F32, Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(0));
+        raw_a.Emit(Gfx10Opcode::V_SQRT_F32, Gfx10Operand::Vgpr(2), Gfx10Operand::Vgpr(1));
+        raw_a.Emit(Gfx10Opcode::V_NOT_B32, Gfx10Operand::Vgpr(3), Gfx10Operand::Vgpr(2));
+        raw_a.Emit(Gfx10Opcode::V_READLANE_B32, Gfx10Operand::Sgpr(4), Gfx10Operand::Vgpr(3), Gfx10Operand::Int(0));
+        raw_a.Emit(Gfx10Opcode::S_ENDPGM);
+        const auto raw_bytes = raw_a.EncodeRawRdna2();
+        std::vector<Gfx10Instruction> raw_dec;
+        KRAIT_CHECK(Gfx10Decoder::DecodeRawRdna2(raw_bytes.data(), raw_bytes.size(), raw_dec, serr));
+        KRAIT_CHECK(raw_dec.size() == 5);
+        KRAIT_CHECK(raw_dec[0].opcode == Gfx10Opcode::V_SIN_F32);
+        KRAIT_CHECK(raw_dec[1].opcode == Gfx10Opcode::V_SQRT_F32);
+        KRAIT_CHECK(raw_dec[2].opcode == Gfx10Opcode::V_NOT_B32);
+        KRAIT_CHECK(raw_dec[3].opcode == Gfx10Opcode::V_READLANE_B32);
+        KRAIT_CHECK(raw_dec[3].dst.kind == OperandKind::Sgpr && raw_dec[3].dst.value == 4);
+
+        /* 5f. ShaderDiskCache truncates partial trailing bytes so subsequent Store persists. */
+        const fs::path trunc_cache = tmp_dir / "trunc_cache.bin";
+        fs::copy_file(cache_file, trunc_cache, fs::copy_options::overwrite_existing);
+        const uintmax_t orig_size = fs::file_size(trunc_cache);
+        {
+            std::ofstream tail(trunc_cache, std::ios::binary | std::ios::app);
+            const char junk[5] = {0x11, 0x22, 0x33, 0x44, 0x55};
+            tail.write(junk, sizeof(junk));
+        }
+        KRAIT_CHECK(fs::file_size(trunc_cache) == orig_size + 5);
+        const std::vector<uint8_t> extra_bytes = {0x03, 0x02, 0x23, 0x07, 0x00, 0x06, 0x01, 0x00};
+        {
+            ShaderDiskCache dc;
+            KRAIT_CHECK(dc.Open(trunc_cache.string()));
+            KRAIT_CHECK(fs::file_size(trunc_cache) == orig_size);
+            KRAIT_CHECK(dc.Store(k_wave, ShaderStage::Compute, 1u, extra_bytes));
+        }
+        {
+            ShaderDiskCache dc2;
+            KRAIT_CHECK(dc2.Open(trunc_cache.string()));
+            ShaderCacheEntry got_orig{};
+            ShaderCacheEntry got_extra{};
+            KRAIT_CHECK(dc2.Lookup(fma_out.cache_key, got_orig));
+            KRAIT_CHECK(got_orig.bytes.size() == fma_out.spirv_words.size() * 4);
+            KRAIT_CHECK(dc2.Lookup(k_wave, got_extra));
+            KRAIT_CHECK(got_extra.bytes == extra_bytes);
+        }
+        std::cout << "[OK] Shader container/ISA bounds, cache key, raw RDNA2, and truncation regression tests\n";
+    }
+
     D3D12XRelease(dev_h);
     fs::remove_all(tmp_dir);
     return 0;

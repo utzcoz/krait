@@ -181,7 +181,17 @@ std::vector<uint8_t> SerializeSodbBundle(const std::vector<std::vector<uint8_t>>
     return out;
 }
 
-bool ParseSodbBundle(const uint8_t* data, size_t size, std::vector<ParsedShaderContainer>& out, std::string& error) {
+constexpr int kMaxSodbDepth = 8;
+
+bool ParseShaderContainerDepth(const uint8_t* data, size_t size, ParsedShaderContainer& out, std::string& error,
+                               int depth);
+
+bool ParseSodbBundleDepth(const uint8_t* data, size_t size, std::vector<ParsedShaderContainer>& out, std::string& error,
+                          int depth) {
+    if (depth > kMaxSodbDepth) {
+        error = "SODB nesting depth exceeded";
+        return false;
+    }
     if (!data || size < 12 || std::memcmp(data, "SODB", 4) != 0) {
         error = "invalid SODB magic";
         return false;
@@ -192,6 +202,10 @@ bool ParseSodbBundle(const uint8_t* data, size_t size, std::vector<ParsedShaderC
         return false;
     }
     const uint32_t count = ReadU32(data + 8);
+    if (count > (size - 12u) / 4u) {
+        error = "SODB entry count exceeds buffer bounds";
+        return false;
+    }
     size_t pos = 12;
     out.clear();
     out.reserve(count);
@@ -202,12 +216,12 @@ bool ParseSodbBundle(const uint8_t* data, size_t size, std::vector<ParsedShaderC
         }
         const uint32_t len = ReadU32(data + pos);
         pos += 4;
-        if (pos + len > size) {
+        if (static_cast<uint64_t>(pos) + static_cast<uint64_t>(len) > size) {
             error = "truncated SODB entry payload";
             return false;
         }
         ParsedShaderContainer parsed{};
-        if (!ParseShaderContainer(data + pos, len, parsed, error)) {
+        if (!ParseShaderContainerDepth(data + pos, len, parsed, error, depth + 1)) {
             return false;
         }
         out.push_back(std::move(parsed));
@@ -216,7 +230,16 @@ bool ParseSodbBundle(const uint8_t* data, size_t size, std::vector<ParsedShaderC
     return true;
 }
 
-bool ParseShaderContainer(const uint8_t* data, size_t size, ParsedShaderContainer& out, std::string& error) {
+bool ParseSodbBundle(const uint8_t* data, size_t size, std::vector<ParsedShaderContainer>& out, std::string& error) {
+    return ParseSodbBundleDepth(data, size, out, error, 0);
+}
+
+bool ParseShaderContainerDepth(const uint8_t* data, size_t size, ParsedShaderContainer& out, std::string& error,
+                               int depth) {
+    if (depth > kMaxSodbDepth) {
+        error = "shader container nesting depth exceeded";
+        return false;
+    }
     if (!data || size < 4) {
         error = "shader container too small";
         return false;
@@ -242,7 +265,7 @@ bool ParseShaderContainer(const uint8_t* data, size_t size, ParsedShaderContaine
         const uint32_t wz = ReadU32(data + 28);
         const uint32_t rs_len = ReadU32(data + 32);
         const uint32_t isa_len = ReadU32(data + 36);
-        if (40u + static_cast<size_t>(rs_len) + isa_len > size) {
+        if (40u + static_cast<uint64_t>(rs_len) + static_cast<uint64_t>(isa_len) > size) {
             error = "KRSH payload exceeds buffer bounds";
             return false;
         }
@@ -260,7 +283,7 @@ bool ParseShaderContainer(const uint8_t* data, size_t size, ParsedShaderContaine
     }
     if (std::memcmp(data, "SODB", 4) == 0) {
         std::vector<ParsedShaderContainer> entries;
-        if (!ParseSodbBundle(data, size, entries, error) || entries.empty()) {
+        if (!ParseSodbBundleDepth(data, size, entries, error, depth + 1) || entries.empty()) {
             if (error.empty())
                 error = "empty SODB bundle";
             return false;
@@ -272,16 +295,32 @@ bool ParseShaderContainer(const uint8_t* data, size_t size, ParsedShaderContaine
     return false;
 }
 
+bool ParseShaderContainer(const uint8_t* data, size_t size, ParsedShaderContainer& out, std::string& error) {
+    return ParseShaderContainerDepth(data, size, out, error, 0);
+}
+
 ShaderCacheKey ComputeShaderCacheKey(const std::vector<uint8_t>& isa_bytes, const std::vector<uint8_t>& root_sig_bytes,
-                                     ShaderStage stage, uint32_t recompiler_version, uint32_t backend_flags) {
+                                     ShaderStage stage, uint32_t recompiler_version, uint32_t backend_flags,
+                                     const uint32_t workgroup_size[3], uint32_t wave_size) {
     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
     EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
     const uint32_t stage_u32 = static_cast<uint32_t>(stage);
+    const uint64_t isa_len = static_cast<uint64_t>(isa_bytes.size());
+    const uint64_t rs_len = static_cast<uint64_t>(root_sig_bytes.size());
+    const uint32_t wg[3] = {
+        workgroup_size ? workgroup_size[0] : 1u,
+        workgroup_size ? workgroup_size[1] : 1u,
+        workgroup_size ? workgroup_size[2] : 1u,
+    };
+    EVP_DigestUpdate(ctx, &isa_len, sizeof(isa_len));
     EVP_DigestUpdate(ctx, isa_bytes.data(), isa_bytes.size());
+    EVP_DigestUpdate(ctx, &rs_len, sizeof(rs_len));
     EVP_DigestUpdate(ctx, root_sig_bytes.data(), root_sig_bytes.size());
     EVP_DigestUpdate(ctx, &stage_u32, sizeof(stage_u32));
     EVP_DigestUpdate(ctx, &recompiler_version, sizeof(recompiler_version));
     EVP_DigestUpdate(ctx, &backend_flags, sizeof(backend_flags));
+    EVP_DigestUpdate(ctx, wg, sizeof(wg));
+    EVP_DigestUpdate(ctx, &wave_size, sizeof(wave_size));
 
     ShaderCacheKey key{};
     unsigned int out_len = 0;

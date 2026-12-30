@@ -51,7 +51,7 @@ ShaderCompileOutput ShaderPipeline::TranslateParsed(const ParsedShaderContainer&
     const uint32_t backend_flags = static_cast<uint32_t>(preferred_backend_);
     out.backend_used = preferred_backend_;
     out.cache_key = ComputeShaderCacheKey(parsed.payload_bytes, parsed.root_sig_bytes, parsed.stage, kRecompilerVersion,
-                                          backend_flags);
+                                          backend_flags, parsed.workgroup_size, parsed.wave_size);
 
     if (cache_open_) {
         ShaderCacheEntry entry{};

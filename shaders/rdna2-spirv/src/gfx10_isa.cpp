@@ -213,6 +213,30 @@ uint32_t RawSubOp(Gfx10Opcode op) {
         return 0x01u;
     case Gfx10Opcode::V_READFIRSTLANE_B32:
         return 0x02u;
+    case Gfx10Opcode::V_CVT_F32_I32:
+        return 0x05u;
+    case Gfx10Opcode::V_CVT_F32_U32:
+        return 0x06u;
+    case Gfx10Opcode::V_CVT_U32_F32:
+        return 0x07u;
+    case Gfx10Opcode::V_CVT_I32_F32:
+        return 0x08u;
+    case Gfx10Opcode::V_FRACT_F32:
+        return 0x20u;
+    case Gfx10Opcode::V_FLOOR_F32:
+        return 0x24u;
+    case Gfx10Opcode::V_SIN_F32:
+        return 0x29u;
+    case Gfx10Opcode::V_COS_F32:
+        return 0x2Au;
+    case Gfx10Opcode::V_RCP_F32:
+        return 0x2Bu;
+    case Gfx10Opcode::V_RSQ_F32:
+        return 0x2Eu;
+    case Gfx10Opcode::V_SQRT_F32:
+        return 0x33u;
+    case Gfx10Opcode::V_NOT_B32:
+        return 0x37u;
     case Gfx10Opcode::V_CNDMASK_B32:
         return 0x01u;
     case Gfx10Opcode::V_ADD_F32:
@@ -367,6 +391,30 @@ Gfx10Opcode DecodeVop1Op(uint32_t op) {
         return Gfx10Opcode::V_MOV_B32;
     case 0x02u:
         return Gfx10Opcode::V_READFIRSTLANE_B32;
+    case 0x05u:
+        return Gfx10Opcode::V_CVT_F32_I32;
+    case 0x06u:
+        return Gfx10Opcode::V_CVT_F32_U32;
+    case 0x07u:
+        return Gfx10Opcode::V_CVT_U32_F32;
+    case 0x08u:
+        return Gfx10Opcode::V_CVT_I32_F32;
+    case 0x20u:
+        return Gfx10Opcode::V_FRACT_F32;
+    case 0x24u:
+        return Gfx10Opcode::V_FLOOR_F32;
+    case 0x29u:
+        return Gfx10Opcode::V_SIN_F32;
+    case 0x2Au:
+        return Gfx10Opcode::V_COS_F32;
+    case 0x2Bu:
+        return Gfx10Opcode::V_RCP_F32;
+    case 0x2Eu:
+        return Gfx10Opcode::V_RSQ_F32;
+    case 0x33u:
+        return Gfx10Opcode::V_SQRT_F32;
+    case 0x37u:
+        return Gfx10Opcode::V_NOT_B32;
     default:
         return Gfx10Opcode::V_MOV_B32;
     }
@@ -842,7 +890,7 @@ std::vector<uint8_t> Gfx10Assembler::EncodeRawRdna2() const {
                     ? static_cast<uint32_t>(ins.src[1].value & 0xFFu)
                     : (dst_raw & 0xFFu);
             const uint32_t dw0 = (0x38u << 26) | (op << 18) | (static_cast<uint32_t>(ins.imm) & 0xFFFu);
-            const uint32_t dw1 = vaddr | (vdata << 8) | ((dst_raw & 0x1Fu) << 24);
+            const uint32_t dw1 = vaddr | (vdata << 8) | ((dst_raw & 0xFFu) << 24);
             AppendU32(out, dw0);
             AppendU32(out, dw1);
             break;
@@ -920,6 +968,9 @@ bool Gfx10Decoder::DecodeRawRdna2(const uint8_t* data, size_t size, std::vector<
             } else {
                 ins.format = Gfx10Format::VOP3;
                 ins.opcode = DecodeVop3Op(vop3_op);
+                if (ins.opcode == Gfx10Opcode::V_READLANE_B32) {
+                    ins.dst = Gfx10Operand::Sgpr(dw0 & 0x7Fu);
+                }
                 ins.src[0] = DecodeRawSrc(dw1 & 0x1FFu, data, size, pos);
                 ins.src[1] = DecodeRawSrc((dw1 >> 9) & 0x1FFu, data, size, pos);
                 ins.src[2] = DecodeRawSrc((dw1 >> 18) & 0x1FFu, data, size, pos);
@@ -965,6 +1016,10 @@ bool Gfx10Decoder::Decode(const uint8_t* data, size_t size, std::vector<Gfx10Ins
         return DecodeRawRdna2(data, size, out, error);
     }
     const uint32_t count = ReadU32(data + 4);
+    if (count > (size - 8u) / 24u) {
+        error = "GFX10 instruction count exceeds buffer bounds";
+        return false;
+    }
     size_t pos = 8;
     out.clear();
     out.reserve(count);
@@ -984,7 +1039,7 @@ bool Gfx10Decoder::Decode(const uint8_t* data, size_t size, std::vector<Gfx10Ins
         Gfx10Instruction ins{};
         ins.pc_index = idx;
         ins.opcode = static_cast<Gfx10Opcode>(hdr & 0xFFFFu);
-        ins.format = static_cast<Gfx10Format>((hdr >> 16) & 0xFu);
+        ins.format = Gfx10Decoder::FormatOf(ins.opcode);
         ins.src_count = static_cast<uint8_t>((hdr >> 20) & 0x7u);
         if (ins.src_count > 4) {
             error = "invalid GFX10 source operand count";

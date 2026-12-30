@@ -107,6 +107,11 @@ bool ShaderDiskCache::LoadExistingLocked() {
         entries_[key] = std::move(entry);
         pos += payload_sz;
     }
+    in.close();
+    if (pos < buf.size()) {
+        std::error_code ec;
+        std::filesystem::resize_file(file_path_, pos, ec);
+    }
     stats_.entry_count = entries_.size();
     return true;
 }
