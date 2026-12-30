@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::thread::ThreadId;
 
 pub const ERROR_SUCCESS: u32 = 0;
 pub const ERROR_INVALID_HANDLE: u32 = 6;
@@ -107,6 +106,7 @@ fn state() -> &'static Mutex<TelemetryState> {
 static ETW_WRITES: AtomicU64 = AtomicU64::new(0);
 static NEXT_ETW_HANDLE: AtomicU64 = AtomicU64::new(1);
 static NEXT_TRACE_GUID_HANDLE: AtomicU64 = AtomicU64::new(1);
+const TRACE_GUID_HANDLE_TAG: u64 = 1u64 << 62;
 static NEXT_ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(1);
 static PIX_MARKERS: AtomicU64 = AtomicU64::new(0);
 static PIX_CAPTURE_STATE: AtomicU32 = AtomicU32::new(0);
@@ -116,20 +116,22 @@ static PIX_CALLBACK: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ETW_DEFAULT_ENABLED: AtomicBool = AtomicBool::new(false);
 static PIX_TIMING_CAPTURE_RESULT: AtomicI32 = AtomicI32::new(0);
 
-const PIX_BLOCK_WORDS: usize = 64;
+const PIX_BLOCK_WORDS: usize = 2048;
+const PIX_BIASED_LIMIT_WORDS: usize = 1024;
+const MAX_PIX_STACK_DEPTH: usize = 256;
 
 struct LocalPixBlock {
-    words: Box<[u64; PIX_BLOCK_WORDS]>,
+    words_ptr: *mut [u64; PIX_BLOCK_WORDS],
     info: PixEventsThreadInfo,
 }
 
 impl LocalPixBlock {
     fn new() -> Self {
-        let mut words = Box::new([0u64; PIX_BLOCK_WORDS]);
-        let start = words.as_mut_ptr();
-        let end = unsafe { start.add(PIX_BLOCK_WORDS) };
+        let words_ptr = Box::into_raw(Box::new([0u64; PIX_BLOCK_WORDS]));
+        let start = words_ptr.cast::<u64>();
+        let end = unsafe { start.add(PIX_BIASED_LIMIT_WORDS) };
         Self {
-            words,
+            words_ptr,
             info: PixEventsThreadInfo {
                 block: start,
                 end,
@@ -139,22 +141,30 @@ impl LocalPixBlock {
         }
     }
 
-    fn reset(&mut self) {
-        let start = self.words.as_mut_ptr();
-        self.info.block = start;
-        self.info.end = unsafe { start.add(PIX_BLOCK_WORDS) };
-        self.info.biased_event_memory = start;
+    unsafe fn reset_raw(this: *mut Self) {
+        let start = (*this).words_ptr.cast::<u64>();
+        (*this).info.block = start;
+        (*this).info.end = start.add(PIX_BIASED_LIMIT_WORDS);
+        (*this).info.biased_event_memory = start;
+        (*this).info.reserved = 0;
+    }
+}
+
+impl Drop for LocalPixBlock {
+    fn drop(&mut self) {
+        if !self.words_ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.words_ptr));
+            }
+            self.words_ptr = std::ptr::null_mut();
+        }
     }
 }
 
 thread_local! {
     static LOCAL_ACTIVITY_ID: RefCell<EtwGuid> = const { RefCell::new(EtwGuid::zero()) };
-    static LOCAL_PIX_BLOCK: RefCell<LocalPixBlock> = RefCell::new(LocalPixBlock::new());
-}
-
-fn pix_stacks() -> &'static Mutex<HashMap<ThreadId, Vec<String>>> {
-    static STACKS: OnceLock<Mutex<HashMap<ThreadId, Vec<String>>>> = OnceLock::new();
-    STACKS.get_or_init(|| Mutex::new(HashMap::new()))
+    static LOCAL_PIX_BLOCK: UnsafeCell<LocalPixBlock> = UnsafeCell::new(LocalPixBlock::new());
+    static LOCAL_PIX_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 fn generate_activity_id() -> EtwGuid {
@@ -204,12 +214,14 @@ fn load_pix_callback() -> Option<PixLabelCallback> {
 }
 
 pub fn pix_current_breadcrumb() -> String {
-    let guard = pix_stacks().lock().unwrap();
-    let tid = std::thread::current().id();
-    match guard.get(&tid) {
-        Some(stack) if !stack.is_empty() => stack.join(" / "),
-        _ => String::new(),
-    }
+    LOCAL_PIX_STACK.with(|stack| {
+        let s = stack.borrow();
+        if s.is_empty() {
+            String::new()
+        } else {
+            s.join(" / ")
+        }
+    })
 }
 
 pub fn pix_get_counter(name: &str) -> Option<f32> {
@@ -269,10 +281,7 @@ pub fn reset_telemetry_counters() {
     PIX_TIMING_CAPTURE_RESULT.store(0, Ordering::Relaxed);
     ETW_WRITES.store(0, Ordering::Relaxed);
     ETW_DEFAULT_ENABLED.store(false, Ordering::Relaxed);
-    {
-        let mut guard = pix_stacks().lock().unwrap();
-        guard.remove(&std::thread::current().id());
-    }
+    LOCAL_PIX_STACK.with(|s| s.borrow_mut().clear());
     {
         let mut st = state().lock().unwrap();
         st.pix_counters.clear();
@@ -292,7 +301,7 @@ pub fn pix_marker_count() -> u64 {
     PIX_MARKERS.load(Ordering::Relaxed)
 }
 
-fn emit_pix_begin(color: u32, format: *const c_char) {
+fn emit_pix_begin(color: u32, format: *const c_char, push_cpu_stack: bool) {
     let label = if format.is_null() {
         "<unnamed>".to_owned()
     } else {
@@ -300,12 +309,13 @@ fn emit_pix_begin(color: u32, format: *const c_char) {
             .to_string_lossy()
             .into_owned()
     };
-    {
-        let mut guard = pix_stacks().lock().unwrap();
-        guard
-            .entry(std::thread::current().id())
-            .or_default()
-            .push(label.clone());
+    if push_cpu_stack {
+        LOCAL_PIX_STACK.with(|s| {
+            let mut stack = s.borrow_mut();
+            if stack.len() < MAX_PIX_STACK_DEPTH {
+                stack.push(label.clone());
+            }
+        });
     }
     PIX_MARKERS.fetch_add(1, Ordering::Relaxed);
     if let Some(cb) = load_pix_callback() {
@@ -314,16 +324,11 @@ fn emit_pix_begin(color: u32, format: *const c_char) {
     }
 }
 
-fn emit_pix_end() {
-    {
-        let mut guard = pix_stacks().lock().unwrap();
-        let tid = std::thread::current().id();
-        if let Some(stack) = guard.get_mut(&tid) {
-            stack.pop();
-            if stack.is_empty() {
-                guard.remove(&tid);
-            }
-        }
+fn emit_pix_end(pop_cpu_stack: bool) {
+    if pop_cpu_stack {
+        LOCAL_PIX_STACK.with(|s| {
+            s.borrow_mut().pop();
+        });
     }
     if let Some(cb) = load_pix_callback() {
         cb(2, std::ptr::null(), 0);
@@ -567,7 +572,7 @@ unsafe fn register_trace_guids_impl(
     } else {
         *control_guid
     };
-    let h = NEXT_TRACE_GUID_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let h = NEXT_TRACE_GUID_HANDLE.fetch_add(1, Ordering::Relaxed) | TRACE_GUID_HANDLE_TAG;
     state()
         .lock()
         .unwrap()
@@ -629,11 +634,18 @@ pub unsafe extern "win64" fn EtwTraceMessage(
         return ERROR_INVALID_HANDLE;
     }
     let st = state().lock().unwrap();
-    let valid_provider = st.etw_providers.contains_key(&logger_handle);
-    let valid_trace = st.trace_guids.get(&logger_handle).is_some_and(|r| r.active);
-    let _provider_guid = st.etw_providers.get(&logger_handle).map(|p| p.provider_id);
-    let _trace_guid = st.trace_guids.get(&logger_handle).map(|r| r.guid);
-    if !valid_provider && !valid_trace {
+    let valid = if (logger_handle & TRACE_GUID_HANDLE_TAG) != 0 {
+        st.trace_guids.get(&logger_handle).is_some_and(|r| {
+            let _ = r.guid;
+            r.active
+        })
+    } else {
+        st.etw_providers.get(&logger_handle).is_some_and(|p| {
+            let _ = p.provider_id;
+            true
+        })
+    };
+    if !valid {
         return ERROR_INVALID_HANDLE;
     }
     drop(st);
@@ -647,12 +659,12 @@ pub unsafe extern "win64" fn PIXBeginEvent(
     color: u32,
     format: *const c_char,
 ) {
-    emit_pix_begin(color, format);
+    emit_pix_begin(color, format, true);
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn PIXEndEvent(_cmd_list: *mut c_void) {
-    emit_pix_end();
+    emit_pix_end(true);
 }
 
 #[no_mangle]
@@ -670,12 +682,12 @@ pub unsafe extern "win64" fn PIXBeginEventOnCommandList(
     color: u64,
     format: *const c_char,
 ) {
-    emit_pix_begin(color as u32, format);
+    emit_pix_begin(color as u32, format, true);
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn PIXEndEventOnCommandList(_cmd_list: *mut c_void) {
-    emit_pix_end();
+    emit_pix_end(true);
 }
 
 #[no_mangle]
@@ -693,12 +705,12 @@ pub unsafe extern "win64" fn PIXBeginEventOnCommandQueue(
     color: u64,
     format: *const c_char,
 ) {
-    emit_pix_begin(color as u32, format);
+    emit_pix_begin(color as u32, format, true);
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn PIXEndEventOnCommandQueue(_cmd_queue: *mut c_void) {
-    emit_pix_end();
+    emit_pix_end(true);
 }
 
 #[no_mangle]
@@ -727,7 +739,7 @@ pub unsafe extern "win64" fn PIXNotifyWakeFromFenceSignal(event_handle: *mut c_v
 
 #[no_mangle]
 pub unsafe extern "win64" fn PIXGetThreadInfo() -> *mut PixEventsThreadInfo {
-    LOCAL_PIX_BLOCK.with(|block| &raw mut block.borrow_mut().info)
+    LOCAL_PIX_BLOCK.with(|cell| &raw mut (*cell.get()).info)
 }
 
 #[no_mangle]
@@ -736,15 +748,16 @@ pub unsafe extern "win64" fn PIXEventsReplaceBlock(
     _get_earliest_time: u64,
 ) -> u64 {
     if !thread_info.is_null() {
-        LOCAL_PIX_BLOCK.with(|block| {
-            let mut b = block.borrow_mut();
-            b.reset();
-            *thread_info = PixEventsThreadInfo {
-                block: b.info.block,
-                end: b.info.end,
-                biased_event_memory: b.info.biased_event_memory,
-                reserved: 0,
-            };
+        LOCAL_PIX_BLOCK.with(|cell| {
+            let block_ptr = cell.get();
+            LocalPixBlock::reset_raw(block_ptr);
+            let info_ptr = &raw mut (*block_ptr).info;
+            if !std::ptr::eq(thread_info, info_ptr) {
+                (*thread_info).block = (*info_ptr).block;
+                (*thread_info).end = (*info_ptr).end;
+                (*thread_info).biased_event_memory = (*info_ptr).biased_event_memory;
+                (*thread_info).reserved = 0;
+            }
         });
     }
     0

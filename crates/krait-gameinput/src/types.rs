@@ -39,7 +39,7 @@ pub const IID_IGAMEINPUT_V1: Guid = Guid::new(
     0x40FF_B7E4,
     0x6150,
     0x407A,
-    [0xB4, 0x39, 0x13, 0x2B, 0xAD, 0xD0, 0x8D, 0x2D],
+    [0xB4, 0x39, 0x13, 0x2B, 0xAD, 0xC0, 0x8D, 0x2D],
 );
 pub const IID_IGAMEINPUT_V2: Guid = Guid::new(
     0xB036_61A3,
@@ -483,14 +483,16 @@ pub struct GameInputForceFeedbackEnvelope {
     pub time_to_attack: u64,
     pub time_to_sustain: u64,
     pub time_to_release: u64,
-    pub repeat_count: u32,
-    pub repeat_delay: u64,
     pub attack_gain: f32,
     pub sustain_gain: f32,
     pub release_gain: f32,
     pub play_count: u32,
-    pub repeat_delay_override: u64,
+    pub repeat_delay: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<GameInputForceFeedbackEnvelope>() == 48);
+const _: () = assert!(core::mem::offset_of!(GameInputForceFeedbackEnvelope, attack_gain) == 24);
+const _: () = assert!(core::mem::offset_of!(GameInputForceFeedbackEnvelope, repeat_delay) == 40);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -573,6 +575,23 @@ pub struct GameInputForceFeedbackParams {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GameInputRawDeviceReportItemInfo {
+    pub bit_offset: u32,
+    pub bit_size: u32,
+    pub logical_min: i64,
+    pub logical_max: i64,
+    pub physical_min: f64,
+    pub physical_max: f64,
+    pub flags: u32,
+    pub collection: u32,
+    pub item_id: u32,
+    pub item_string: *const c_void,
+}
+
+unsafe impl Sync for GameInputRawDeviceReportItemInfo {}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GameInputRawDeviceReportInfo {
     pub kind: u32,
@@ -593,8 +612,8 @@ pub struct GameInputDeviceInfo {
     pub collection_number: u8,
     pub usage_page: u16,
     pub usage_id: u16,
-    pub is_game_controller: u8,
-    pub _pad: [u8; 3],
+    pub hardware_version: GameInputVersion,
+    pub firmware_version: GameInputVersion,
     pub device_id: AppLocalDeviceId,
     pub device_root_id: AppLocalDeviceId,
     pub device_family: i32,
@@ -620,9 +639,11 @@ pub struct GameInputDeviceInfo {
     pub device_strings: *const GameInputString,
     pub device_descriptor_data: *const c_void,
     pub supported_system_buttons: u32,
-    pub hardware_version: GameInputVersion,
-    pub firmware_version: GameInputVersion,
 }
+
+const _: () = assert!(core::mem::offset_of!(GameInputDeviceInfo, hardware_version) == 16);
+const _: () = assert!(core::mem::offset_of!(GameInputDeviceInfo, firmware_version) == 24);
+const _: () = assert!(core::mem::offset_of!(GameInputDeviceInfo, device_id) == 32);
 
 impl Default for GameInputDeviceInfo {
     fn default() -> Self {
@@ -635,8 +656,8 @@ impl Default for GameInputDeviceInfo {
             collection_number: 0,
             usage_page: 0,
             usage_id: 0,
-            is_game_controller: 0,
-            _pad: [0; 3],
+            hardware_version: GameInputVersion::default(),
+            firmware_version: GameInputVersion::default(),
             device_id: AppLocalDeviceId::default(),
             device_root_id: AppLocalDeviceId::default(),
             device_family: GAMEINPUT_FAMILY_VIRTUAL,
@@ -662,8 +683,6 @@ impl Default for GameInputDeviceInfo {
             device_strings: std::ptr::null(),
             device_descriptor_data: std::ptr::null(),
             supported_system_buttons: GAMEINPUT_SYSTEM_BUTTON_NONE,
-            hardware_version: GameInputVersion::default(),
-            firmware_version: GameInputVersion::default(),
         }
     }
 }

@@ -486,3 +486,47 @@ fn pix_counters_thread_info_capture_and_window() {
         assert_eq!(pix_target_window(), 0);
     }
 }
+
+#[test]
+fn telemetry_hardening_regressions() {
+    let _g = test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        // 1. PIX thread info exposes >= 1024 qwords (8 KiB) before biased limit.
+        let info = PIXGetThreadInfo();
+        assert!(!info.is_null());
+        assert_eq!((*info).end.offset_from((*info).block), 1024);
+
+        // 2. ETW provider handles and trace GUID handles occupy disjoint namespaces.
+        let mut prov = 0u64;
+        let mut tguid = 0u64;
+        assert_eq!(
+            EtwEventRegister(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut prov
+            ),
+            ERROR_SUCCESS
+        );
+        assert_eq!(
+            EtwRegisterTraceGuidsA(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut tguid
+            ),
+            ERROR_SUCCESS
+        );
+        assert_ne!(prov, tguid);
+        assert_eq!(EtwUnregisterTraceGuids(tguid), ERROR_SUCCESS);
+        assert_eq!(
+            EtwTraceMessage(tguid, 0, std::ptr::null(), 0),
+            ERROR_INVALID_HANDLE
+        );
+        assert_eq!(EtwEventUnregister(prov), ERROR_SUCCESS);
+    }
+}

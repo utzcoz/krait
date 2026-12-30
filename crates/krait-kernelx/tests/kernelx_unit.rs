@@ -339,3 +339,80 @@ fn kernelx_unit_suite() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[test]
+fn kernelx_hardening_regressions() {
+    use krait_kernelx::{
+        KraitTlsAlloc, KraitTlsFree, KraitTlsGetValue, KraitTlsSetValue, KraitWakeByAddressAll,
+        KRAIT_TLS_OUT_OF_INDEXES,
+    };
+    use std::ptr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    unsafe {
+        // 1. Path traversal with ".." escaping drive root is rejected.
+        let tmp_dir = std::env::temp_dir().join(format!("krait_kx_sec_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        std::env::set_var("KRAIT_GAME_DIR", &tmp_dir);
+        let escape = CString::new("G:\\..\\..\\etc\\passwd").unwrap();
+        let mut out_buf = [0 as c_char; 512];
+        assert_eq!(
+            KraitResolveGamePath(escape.as_ptr(), out_buf.as_mut_ptr(), out_buf.len() as u64),
+            krait_abi::KRAIT_STATUS_INVALID_PARAMETER
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 2. Oversized fiber stack is rejected without aborting.
+        extern "win64" fn noop_fiber(_: *mut c_void) {}
+        assert!(KraitCreateFiber(256 * 1024 * 1024, Some(noop_fiber), ptr::null_mut()).is_null());
+
+        // 3. TLS slot reuse isolates stale values across threads via generation counter.
+        let slot = KraitTlsAlloc();
+        assert_ne!(slot, KRAIT_TLS_OUT_OF_INDEXES);
+        let stale_val = 0x1234usize;
+        let slot_bg = slot;
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let jh = std::thread::spawn(move || {
+            assert_eq!(KraitTlsSetValue(slot_bg, stale_val as *mut c_void), 1);
+            tx1.send(()).unwrap();
+            rx2.recv().unwrap();
+            assert!(KraitTlsGetValue(slot_bg).is_null());
+        });
+        rx1.recv().unwrap();
+        assert_eq!(KraitTlsFree(slot), 1);
+        let reused = KraitTlsAlloc();
+        assert_eq!(reused, slot);
+        tx2.send(()).unwrap();
+        jh.join().unwrap();
+        assert_eq!(KraitTlsFree(reused), 1);
+
+        // 4. 1-byte and 8-byte WaitOnAddress / WakeByAddress wake cleanly without EINVAL/hang.
+        let word = Arc::new(AtomicU64::new(0x0102_0304_0506_0708));
+        let word_bg = Arc::clone(&word);
+        let cmp = 0x0102_0304_0506_0708u64;
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            word_bg.store(0x0102_0304_0506_0709, Ordering::Release);
+            KraitWakeByAddressAll(word_bg.as_ptr().cast());
+        });
+        assert_eq!(
+            KraitWaitOnAddress(word.as_ptr().cast(), (&cmp as *const u64).cast(), 8, 500),
+            1
+        );
+        t.join().unwrap();
+        let mut b: [u8; 4] = [0x11, 0xFF, 0xFF, 0xFF];
+        let b_cmp = 0x12u8;
+        assert_eq!(
+            KraitWaitOnAddress(b.as_mut_ptr().cast(), (&b_cmp as *const u8).cast(), 1, 10),
+            1
+        );
+
+        // 5. JSON logger escapes ASCII control chars below 0x20.
+        let logger = KraitLogger::instance();
+        logger.configure("kernelx=info", true);
+        let line = logger.format_line(LogChannel::Kernelx, LogLevel::Info, "a\x07b");
+        assert!(line.contains("\\u0007"));
+    }
+}

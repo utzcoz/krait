@@ -177,7 +177,6 @@ fn test_device_discovery_and_info() {
         assert_eq!((*info).product_id, 0x0B12);
         assert_eq!((*info).device_id, app_id);
         assert_eq!((*info).device_family, GAMEINPUT_FAMILY_XBOX_ONE);
-        assert_eq!((*info).is_game_controller, 1);
         assert!(!(*info).display_name.is_null());
         let ds = &*(*info).display_name;
         let bytes = std::slice::from_raw_parts(ds.data, ds.size_in_bytes as usize);
@@ -836,7 +835,12 @@ fn test_raw_device_reports() {
         assert_eq!(info.kind, GAMEINPUT_RAW_DEVICE_REPORT_FEATURE);
         assert_eq!((rep_vtbl(rep).GetRawDataSize)(rep), 64);
 
-        let payload = [0xAAu8, 0x55, 0x11, 0x22];
+        let mut payload = [0u8; 64];
+        payload[..4].copy_from_slice(&[0xAAu8, 0x55, 0x11, 0x22]);
+        assert_eq!(
+            (rep_vtbl(rep).SetRawData)(rep, 4, payload.as_ptr().cast()),
+            0
+        );
         assert_eq!(
             (rep_vtbl(rep).SetRawData)(rep, payload.len(), payload.as_ptr().cast()),
             1
@@ -864,13 +868,13 @@ fn test_raw_device_reports() {
             (rep_vtbl(feat).GetRawData)(feat, 4, out_buf.as_mut_ptr().cast()),
             4
         );
-        assert_eq!(out_buf, payload);
+        assert_eq!(out_buf, payload[..4]);
         assert_eq!((rep_vtbl(feat).Release)(feat), 0);
 
         assert_eq!((dev_vtbl(dev).SendRawDeviceOutput)(dev, rep), S_OK);
         assert_eq!(
             &VirtualGamepad::last_raw_output(dev_id, 0x05).unwrap()[..4],
-            &payload
+            &payload[..4]
         );
         assert_eq!((rep_vtbl(rep).Release)(rep), 0);
 
@@ -1016,7 +1020,7 @@ fn test_reading_callbacks_and_dispatcher_wait_handle() {
         assert_eq!((gi_vtbl(gi).CreateDispatcher)(gi, &mut disp), S_OK);
         let mut wh: *mut c_void = ptr::null_mut();
         assert_eq!((disp_vtbl(disp).OpenWaitHandle)(disp, &mut wh), S_OK);
-        let fd = wh as isize as i32;
+        let fd = GameInputGetWaitHandleFd(wh);
         assert!(fd >= 0);
 
         let ctx = ReadCbCtx {
@@ -1031,7 +1035,6 @@ fn test_reading_callbacks_and_dispatcher_wait_handle() {
                 ptr::null_mut(),
                 GAMEINPUT_KIND_GAMEPAD,
                 0.0,
-                0,
                 (&ctx as *const ReadCbCtx).cast_mut().cast(),
                 Some(on_reading_event),
                 &mut token
@@ -1424,13 +1427,11 @@ fn test_gameinput_v3_and_mapper() {
         assert_eq!(qi_v3, gi_v3);
         assert_eq!((gi_vtbl(gi).Release)(gi), 1);
 
+        let app_id = VirtualGamepad::app_local_device_id(dev_id).expect("app local id");
+        let gi_v3_vtbl = &*((*gi).lp_vtbl.cast::<IGameInputV3Vtbl>());
         let mut dev: *mut IGameInputDeviceObj = ptr::null_mut();
         assert_eq!(
-            (gi_vtbl(gi).FindDeviceFromPlatformHandle)(
-                gi,
-                dev_id as usize as *mut c_void,
-                &mut dev
-            ),
+            (gi_v3_vtbl.v2.v1.FindDeviceFromId)(gi, &app_id, &mut dev),
             S_OK
         );
 
@@ -1508,6 +1509,68 @@ fn test_gameinput_v3_and_mapper() {
         assert_eq!(core::mem::size_of::<GameInputSwitchMapping>(), 8);
 
         assert_eq!((mvtbl.Release)(mapper), 0);
+        assert_eq!((dev_vtbl(dev).Release)(dev), 0);
+        assert_eq!((gi_vtbl(gi).Release)(gi), 0);
+    }
+    VirtualGamepad::detach(dev_id);
+}
+
+#[test]
+fn gameinput_hardening_regressions() {
+    let _g = lock_global();
+    let dev_id = VirtualGamepad::attach();
+    unsafe {
+        // 1. Exact Win64 ForceFeedbackEnvelope size and IID_IGAMEINPUT_V1 byte 0xC0.
+        assert_eq!(size_of::<GameInputForceFeedbackEnvelope>(), 48);
+        assert_eq!(IID_IGAMEINPUT_V1.data4[5], 0xC0);
+
+        // 2. GetDeviceInfo pointers remain stable across repeated calls on the same device.
+        let gi = create_gi();
+        let app_id = VirtualGamepad::app_local_device_id(dev_id).expect("app local id");
+        let mut dev: *mut IGameInputDeviceObj = ptr::null_mut();
+        assert_eq!((gi_vtbl(gi).FindDeviceFromId)(gi, &app_id, &mut dev), S_OK);
+        let p1 = (dev_vtbl(dev).GetDeviceInfo)(dev);
+        let p2 = (dev_vtbl(dev).GetDeviceInfo)(dev);
+        assert!(!p1.is_null() && !p2.is_null());
+        assert_eq!((*p1).vendor_id, 0x045E);
+        assert_eq!((*p2).vendor_id, 0x045E);
+        assert!(!(*p1).display_name.is_null());
+        assert!((*(*p1).display_name).size_in_bytes > 0);
+
+        // 3. StopCallback / UnregisterCallback purge queued dispatcher events.
+        let mut disp: *mut IGameInputDispatcherObj = ptr::null_mut();
+        assert_eq!((gi_vtbl(gi).CreateDispatcher)(gi, &mut disp), S_OK);
+        let ctx = ReadCbCtx {
+            count: AtomicU32::new(0),
+            retained: AtomicUsize::new(0),
+            sleep_us: 0,
+        };
+        let mut token = 0u64;
+        assert_eq!(
+            (gi_vtbl(gi).RegisterReadingCallback)(
+                gi,
+                dev,
+                GAMEINPUT_KIND_GAMEPAD,
+                0.0,
+                (&ctx as *const ReadCbCtx).cast_mut().cast(),
+                Some(on_reading_event),
+                &mut token
+            ),
+            S_OK
+        );
+        VirtualGamepad::inject_state(
+            dev_id,
+            KraitGamepadState {
+                buttons: KRAIT_BTN_X,
+                ..Default::default()
+            },
+        );
+        (gi_vtbl(gi).StopCallback)(gi, token);
+        assert_eq!((gi_vtbl(gi).UnregisterCallback)(gi, token, 1000), 1);
+        assert_eq!((disp_vtbl(disp).Dispatch)(disp, 0), 0);
+        assert_eq!(ctx.count.load(Ordering::SeqCst), 0);
+
+        assert_eq!((disp_vtbl(disp).Release)(disp), 0);
         assert_eq!((dev_vtbl(dev).Release)(dev), 0);
         assert_eq!((gi_vtbl(gi).Release)(gi), 0);
     }

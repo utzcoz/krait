@@ -4,15 +4,15 @@
 use crate::types::*;
 use crate::{
     c_char_slice_to_string, clamp_unit, copy_c_string, input_state, make_app_local_id,
-    monotonic_now_ns, monotonic_now_us, notify_device_status_change, ComDeviceCallbackEntry,
-    ComKeyboardLayoutCallbackEntry, ComReadingCallbackEntry, ComSystemButtonCallbackEntry,
-    DeviceRecord, DispatcherInner, KraitGameInputDeviceInfo, KraitRumbleParams, QueuedEvent,
-    ReadingSnapshot, READING_HISTORY_CAPACITY,
+    monotonic_now_ns, monotonic_now_us, notify_device_status_change, CallbackState,
+    ComDeviceCallbackEntry, ComKeyboardLayoutCallbackEntry, ComReadingCallbackEntry,
+    ComSystemButtonCallbackEntry, DeviceRecord, DispatcherInner, KraitGameInputDeviceInfo,
+    KraitRumbleParams, QueuedEvent, ReadingSnapshot, READING_HISTORY_CAPACITY,
 };
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 // ============================================================================
 // Vtable definitions (exact GameInput v0/v1/v2 COM slot counts)
@@ -56,7 +56,6 @@ pub struct IGameInputVtbl {
         *mut IGameInputDeviceObj,
         u32,
         f32,
-        u8,
         *mut c_void,
         Option<GameInputReadingCallback>,
         *mut u64,
@@ -307,7 +306,24 @@ pub struct IGameInputDeviceObj {
     ref_count: AtomicU32,
     device_id: u32,
     is_aggregate: bool,
-    backing: Mutex<Box<DeviceInfoBacking>>,
+    backing: Mutex<*mut DeviceInfoBacking>,
+    retained_backings: Mutex<Vec<*mut DeviceInfoBacking>>,
+}
+
+impl Drop for IGameInputDeviceObj {
+    fn drop(&mut self) {
+        unsafe {
+            let cur = *self.backing.get_mut().unwrap();
+            if !cur.is_null() {
+                drop(Box::from_raw(cur));
+            }
+            for p in self.retained_backings.get_mut().unwrap().drain(..) {
+                if !p.is_null() {
+                    drop(Box::from_raw(p));
+                }
+            }
+        }
+    }
 }
 
 #[repr(C)]
@@ -357,14 +373,26 @@ pub struct IGameInputRawDeviceReportObj {
 // Helpers for object creation, info backing, and refcounting
 // ============================================================================
 
-fn build_device_info_backing(rec: &DeviceRecord) -> Box<DeviceInfoBacking> {
+fn build_device_info_backing(rec: &DeviceRecord) -> *mut DeviceInfoBacking {
     let name_bytes = c_char_slice_to_string(&rec.info.display_name);
-    let mut backing = Box::new(DeviceInfoBacking {
+    let raw = Box::into_raw(Box::new(DeviceInfoBacking {
         name_str: GameInputString::default(),
         _name_bytes: name_bytes,
         info: GameInputDeviceInfo {
             vendor_id: rec.info.vendor_id,
             product_id: rec.info.product_id,
+            hardware_version: GameInputVersion {
+                major: 1,
+                minor: 0,
+                build: 0,
+                revision: 0,
+            },
+            firmware_version: GameInputVersion {
+                major: 1,
+                minor: 0,
+                build: 0,
+                revision: 0,
+            },
             device_id: rec.app_local_id,
             device_root_id: rec.app_local_id,
             device_family: rec.family,
@@ -382,35 +410,25 @@ fn build_device_info_backing(rec: &DeviceRecord) -> Box<DeviceInfoBacking> {
                 GAMEINPUT_FEEDBACK_MOTOR_COUNT as u32
             },
             supported_system_buttons: rec.supported_system_buttons,
-            is_game_controller: u8::from((rec.com_supported_input & GAMEINPUT_KIND_GAMEPAD) != 0),
-            hardware_version: GameInputVersion {
-                major: 1,
-                minor: 0,
-                build: 0,
-                revision: 0,
-            },
-            firmware_version: GameInputVersion {
-                major: 1,
-                minor: 0,
-                build: 0,
-                revision: 0,
-            },
             ..Default::default()
         },
-    });
-    backing.name_str = GameInputString {
-        size_in_bytes: backing._name_bytes.len() as u32,
-        code_points: backing._name_bytes.chars().count() as u32,
-        data: backing._name_bytes.as_ptr(),
-    };
-    backing.info.display_name = &backing.name_str as *const GameInputString;
-    backing
+    }));
+    unsafe {
+        let name_ref: &str = &(*raw)._name_bytes;
+        (*raw).name_str = GameInputString {
+            size_in_bytes: name_ref.len() as u32,
+            code_points: name_ref.chars().count() as u32,
+            data: name_ref.as_ptr(),
+        };
+        (*raw).info.display_name = &raw const (*raw).name_str;
+    }
+    raw
 }
 
-fn empty_device_info_backing(device_id: u32) -> Box<DeviceInfoBacking> {
+fn empty_device_info_backing(device_id: u32) -> *mut DeviceInfoBacking {
     let name_bytes = format!("Krait Device {device_id}");
     let app_id = make_app_local_id(device_id);
-    let mut backing = Box::new(DeviceInfoBacking {
+    let raw = Box::into_raw(Box::new(DeviceInfoBacking {
         name_str: GameInputString::default(),
         _name_bytes: name_bytes,
         info: GameInputDeviceInfo {
@@ -418,14 +436,17 @@ fn empty_device_info_backing(device_id: u32) -> Box<DeviceInfoBacking> {
             device_root_id: app_id,
             ..Default::default()
         },
-    });
-    backing.name_str = GameInputString {
-        size_in_bytes: backing._name_bytes.len() as u32,
-        code_points: backing._name_bytes.chars().count() as u32,
-        data: backing._name_bytes.as_ptr(),
-    };
-    backing.info.display_name = &backing.name_str as *const GameInputString;
-    backing
+    }));
+    unsafe {
+        let name_ref: &str = &(*raw)._name_bytes;
+        (*raw).name_str = GameInputString {
+            size_in_bytes: name_ref.len() as u32,
+            code_points: name_ref.chars().count() as u32,
+            data: name_ref.as_ptr(),
+        };
+        (*raw).info.display_name = &raw const (*raw).name_str;
+    }
+    raw
 }
 
 pub(crate) fn create_game_input_ptr() -> *mut IGameInputObj {
@@ -462,12 +483,13 @@ fn create_device_ptr(device_id: u32) -> *mut IGameInputDeviceObj {
         device_id,
         is_aggregate,
         backing: Mutex::new(backing),
+        retained_backings: Mutex::new(Vec::new()),
     }));
     input_state()
         .lock()
         .unwrap()
         .live_device_objects
-        .insert(ptr as usize);
+        .insert(ptr as usize, device_id);
     ptr
 }
 
@@ -546,6 +568,19 @@ fn create_report_ptr(
     data: Vec<u8>,
 ) -> *mut IGameInputRawDeviceReportObj {
     let size = data.len() as u32;
+    static DEFAULT_ITEMS: [GameInputRawDeviceReportItemInfo; 8] =
+        [GameInputRawDeviceReportItemInfo {
+            bit_offset: 0,
+            bit_size: 8,
+            logical_min: i64::MIN,
+            logical_max: i64::MAX,
+            physical_min: 0.0,
+            physical_max: 0.0,
+            flags: 0,
+            collection: 0,
+            item_id: 0,
+            item_string: std::ptr::null(),
+        }; 8];
     Box::into_raw(Box::new(IGameInputRawDeviceReportObj {
         lp_vtbl: &GAME_INPUT_RAW_DEVICE_REPORT_VTBL,
         ref_count: AtomicU32::new(1),
@@ -554,8 +589,8 @@ fn create_report_ptr(
             kind: report_kind,
             id: report_id,
             size,
-            item_count: 8,
-            items: std::ptr::null(),
+            item_count: DEFAULT_ITEMS.len() as u32,
+            items: DEFAULT_ITEMS.as_ptr().cast(),
         },
         state: Mutex::new(ReportState {
             data,
@@ -615,6 +650,9 @@ pub(crate) fn invoke_com_reading_callback(
     snapshot: ReadingSnapshot,
     has_overrun: bool,
 ) {
+    let Some(_guard) = entry.state.enter() else {
+        return;
+    };
     let reading_ptr = create_reading_ptr(snapshot);
     unsafe {
         (entry.cb)(
@@ -634,6 +672,9 @@ pub(crate) fn invoke_com_device_callback(
     current_status: u32,
     previous_status: u32,
 ) {
+    let Some(_guard) = entry.state.enter() else {
+        return;
+    };
     let device_ptr = create_device_ptr(device_id);
     unsafe {
         (entry.cb)(
@@ -655,6 +696,9 @@ pub(crate) fn invoke_com_system_button_callback(
     current_buttons: u32,
     previous_buttons: u32,
 ) {
+    let Some(_guard) = entry.state.enter() else {
+        return;
+    };
     let device_ptr = create_device_ptr(device_id);
     unsafe {
         (entry.cb)(
@@ -676,6 +720,9 @@ pub(crate) fn invoke_com_keyboard_layout_callback(
     current_layout: u32,
     previous_layout: u32,
 ) {
+    let Some(_guard) = entry.state.enter() else {
+        return;
+    };
     let device_ptr = create_device_ptr(device_id);
     unsafe {
         (entry.cb)(
@@ -705,6 +752,7 @@ pub(crate) unsafe fn dispatch_events_inner(
     loop {
         let ev = disp.inner.queue.lock().unwrap().pop_front();
         let Some(ev) = ev else {
+            disp.inner.drain_wait_fds_if_empty();
             return (dispatched, false);
         };
         match ev {
@@ -1060,7 +1108,6 @@ unsafe extern "win64" fn gi_register_reading_callback(
     device: *mut IGameInputDeviceObj,
     input_kind: u32,
     _analog_threshold: f32,
-    _max_coalesced_count: u8,
     context: *mut c_void,
     callback: Option<GameInputReadingCallback>,
     out_token: *mut u64,
@@ -1071,21 +1118,21 @@ unsafe extern "win64" fn gi_register_reading_callback(
     if this.is_null() || input_kind == 0 {
         return E_INVALIDARG;
     }
-    let device_filter = if device.is_null() || (*device).is_aggregate {
-        None
-    } else {
-        Some((*device).device_id)
-    };
+    let (device_filter, agg_mask) = device_filter_from_ptr(device);
+    let kind_mask = input_kind & agg_mask;
+    if kind_mask == 0 {
+        return E_INVALIDARG;
+    }
     let mut st = input_state().lock().unwrap();
     let token = st.next_token;
     st.next_token += 1;
     st.com_reading_callbacks.push(ComReadingCallbackEntry {
         token,
         device_filter,
-        kind_mask: input_kind,
+        kind_mask,
         context,
         cb,
-        stopped: false,
+        state: CallbackState::new(),
     });
     if !out_token.is_null() {
         *out_token = token;
@@ -1109,11 +1156,13 @@ unsafe extern "win64" fn gi_register_device_callback(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let device_filter = if device.is_null() || (*device).is_aggregate {
-        None
+    let (device_filter, agg_mask) = device_filter_from_ptr(device);
+    let base_kind = if input_kind == 0 {
+        GAMEINPUT_KIND_ANY
     } else {
-        Some((*device).device_id)
+        input_kind
     };
+    let kind_mask = base_kind & agg_mask;
     let (entry, initial_devices, dispatchers) = {
         let mut st = input_state().lock().unwrap();
         let token = st.next_token;
@@ -1121,17 +1170,13 @@ unsafe extern "win64" fn gi_register_device_callback(
         let entry = ComDeviceCallbackEntry {
             token,
             device_filter,
-            kind_mask: if input_kind == 0 {
-                GAMEINPUT_KIND_ANY
-            } else {
-                input_kind
-            },
+            kind_mask,
             status_filter,
             context,
             cb,
-            stopped: false,
+            state: CallbackState::new(),
         };
-        st.com_device_callbacks.push(entry);
+        st.com_device_callbacks.push(entry.clone());
         let initial: Vec<(u32, u32)> = if enumeration_kind != GAMEINPUT_NO_ENUMERATION {
             st.devices
                 .values()
@@ -1154,22 +1199,28 @@ unsafe extern "win64" fn gi_register_device_callback(
         *out_token = entry.token;
     }
     let ts = monotonic_now_us();
-    if enumeration_kind == GAMEINPUT_ASYNC_ENUMERATION && !dispatchers.is_empty() {
-        for disp in dispatchers {
+    if enumeration_kind == GAMEINPUT_ASYNC_ENUMERATION {
+        if let Some(disp) = dispatchers.into_iter().next() {
             for &(dev_id, status) in &initial_devices {
                 disp.push_event(QueuedEvent::ComDevice {
-                    entry,
+                    entry: entry.clone(),
                     device_id: dev_id,
                     timestamp_us: ts,
                     current_status: status,
                     previous_status: GAMEINPUT_DEVICE_NO_STATUS,
                 });
             }
+            return S_OK;
         }
-    } else {
-        for (dev_id, status) in initial_devices {
-            invoke_com_device_callback(entry, dev_id, ts, status, GAMEINPUT_DEVICE_NO_STATUS);
-        }
+    }
+    for (dev_id, status) in initial_devices {
+        invoke_com_device_callback(
+            entry.clone(),
+            dev_id,
+            ts,
+            status,
+            GAMEINPUT_DEVICE_NO_STATUS,
+        );
     }
     S_OK
 }
@@ -1188,11 +1239,7 @@ unsafe extern "win64" fn gi_register_system_button_callback(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let device_filter = if device.is_null() || (*device).is_aggregate {
-        None
-    } else {
-        Some((*device).device_id)
-    };
+    let (device_filter, _agg_mask) = device_filter_from_ptr(device);
     let mut st = input_state().lock().unwrap();
     let token = st.next_token;
     st.next_token += 1;
@@ -1202,7 +1249,7 @@ unsafe extern "win64" fn gi_register_system_button_callback(
             device_filter,
             context,
             cb,
-            stopped: false,
+            state: CallbackState::new(),
         });
     if !out_token.is_null() {
         *out_token = token;
@@ -1223,11 +1270,7 @@ unsafe extern "win64" fn gi_register_keyboard_layout_callback(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let device_filter = if device.is_null() || (*device).is_aggregate {
-        None
-    } else {
-        Some((*device).device_id)
-    };
+    let (device_filter, _agg_mask) = device_filter_from_ptr(device);
     let mut st = input_state().lock().unwrap();
     let token = st.next_token;
     st.next_token += 1;
@@ -1237,7 +1280,7 @@ unsafe extern "win64" fn gi_register_keyboard_layout_callback(
             device_filter,
             context,
             cb,
-            stopped: false,
+            state: CallbackState::new(),
         });
     if !out_token.is_null() {
         *out_token = token;
@@ -1246,56 +1289,104 @@ unsafe extern "win64" fn gi_register_keyboard_layout_callback(
 }
 
 unsafe extern "win64" fn gi_stop_callback(_this: *mut IGameInputObj, token: u64) {
-    let mut st = input_state().lock().unwrap();
-    for e in &mut st.com_reading_callbacks {
-        if e.token == token {
-            e.stopped = true;
+    let dispatchers = {
+        let st = input_state().lock().unwrap();
+        for e in &st.com_reading_callbacks {
+            if e.token == token {
+                e.state.stop();
+            }
         }
-    }
-    for e in &mut st.com_device_callbacks {
-        if e.token == token {
-            e.stopped = true;
+        for e in &st.com_device_callbacks {
+            if e.token == token {
+                e.state.stop();
+            }
         }
-    }
-    for e in &mut st.com_system_button_callbacks {
-        if e.token == token {
-            e.stopped = true;
+        for e in &st.com_system_button_callbacks {
+            if e.token == token {
+                e.state.stop();
+            }
         }
-    }
-    for e in &mut st.com_keyboard_layout_callbacks {
-        if e.token == token {
-            e.stopped = true;
+        for e in &st.com_keyboard_layout_callbacks {
+            if e.token == token {
+                e.state.stop();
+            }
         }
+        st.dispatchers.clone()
+    };
+    for disp in dispatchers {
+        disp.purge_token(token);
     }
 }
 
 unsafe extern "win64" fn gi_unregister_callback(
     _this: *mut IGameInputObj,
     token: u64,
-    _timeout_us: u64,
+    timeout_us: u64,
 ) -> u8 {
-    let mut st = input_state().lock().unwrap();
-    let mut removed = false;
-    let before = st.callbacks.len();
-    st.callbacks.retain(|e| e.token != token);
-    removed |= st.callbacks.len() != before;
-    let before = st.reading_callbacks.len();
-    st.reading_callbacks.retain(|e| e.token != token);
-    removed |= st.reading_callbacks.len() != before;
-    let before = st.com_reading_callbacks.len();
-    st.com_reading_callbacks.retain(|e| e.token != token);
-    removed |= st.com_reading_callbacks.len() != before;
-    let before = st.com_device_callbacks.len();
-    st.com_device_callbacks.retain(|e| e.token != token);
-    removed |= st.com_device_callbacks.len() != before;
-    let before = st.com_system_button_callbacks.len();
-    st.com_system_button_callbacks.retain(|e| e.token != token);
-    removed |= st.com_system_button_callbacks.len() != before;
-    let before = st.com_keyboard_layout_callbacks.len();
-    st.com_keyboard_layout_callbacks
-        .retain(|e| e.token != token);
-    removed |= st.com_keyboard_layout_callbacks.len() != before;
-    u8::from(removed)
+    let (removed, states, dispatchers) = {
+        let mut st = input_state().lock().unwrap();
+        let mut removed = false;
+        let mut states: Vec<Arc<CallbackState>> = Vec::new();
+        let before = st.callbacks.len();
+        st.callbacks.retain(|e| e.token != token);
+        removed |= st.callbacks.len() != before;
+        let before = st.reading_callbacks.len();
+        st.reading_callbacks.retain(|e| e.token != token);
+        removed |= st.reading_callbacks.len() != before;
+        st.com_reading_callbacks.retain(|e| {
+            if e.token == token {
+                e.state.stop();
+                states.push(Arc::clone(&e.state));
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        st.com_device_callbacks.retain(|e| {
+            if e.token == token {
+                e.state.stop();
+                states.push(Arc::clone(&e.state));
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        st.com_system_button_callbacks.retain(|e| {
+            if e.token == token {
+                e.state.stop();
+                states.push(Arc::clone(&e.state));
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        st.com_keyboard_layout_callbacks.retain(|e| {
+            if e.token == token {
+                e.state.stop();
+                states.push(Arc::clone(&e.state));
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        (removed, states, st.dispatchers.clone())
+    };
+    for disp in dispatchers {
+        disp.purge_token(token);
+    }
+    if !removed {
+        return 0;
+    }
+    for s in states {
+        if !s.wait_idle(timeout_us) {
+            return 0;
+        }
+    }
+    1
 }
 
 unsafe extern "win64" fn gi_create_dispatcher(
@@ -1411,20 +1502,16 @@ unsafe extern "win64" fn gi_find_device_from_object(
     if value.is_null() {
         return GAMEINPUT_E_DEVICE_NOT_FOUND;
     }
-    let is_live = input_state()
-        .lock()
-        .unwrap()
-        .live_device_objects
-        .contains(&(value as usize));
-    if !is_live {
-        return GAMEINPUT_E_DEVICE_NOT_FOUND;
-    }
-    let dev = value.cast::<IGameInputDeviceObj>();
-    let dev_id = (*dev).device_id;
-    let exists = input_state().lock().unwrap().devices.contains_key(&dev_id);
-    if !exists {
-        return GAMEINPUT_E_DEVICE_NOT_FOUND;
-    }
+    let dev_id = {
+        let st = input_state().lock().unwrap();
+        let Some(&id) = st.live_device_objects.get(&(value as usize)) else {
+            return GAMEINPUT_E_DEVICE_NOT_FOUND;
+        };
+        if !st.devices.contains_key(&id) {
+            return GAMEINPUT_E_DEVICE_NOT_FOUND;
+        }
+        id
+    };
     *out_device = create_device_ptr(dev_id);
     S_OK
 }
@@ -1585,9 +1672,18 @@ unsafe extern "win64" fn dev_get_device_info(
         .devices
         .get(&(*this).device_id)
     {
+        let prev = *backing;
+        if !prev.is_null() {
+            (*this).retained_backings.lock().unwrap().push(prev);
+        }
         *backing = build_device_info_backing(rec);
     }
-    &backing.info as *const GameInputDeviceInfo
+    let ptr = *backing;
+    if ptr.is_null() {
+        std::ptr::null()
+    } else {
+        &raw const (*ptr).info
+    }
 }
 
 unsafe extern "win64" fn dev_get_device_status(this: *mut IGameInputDeviceObj) -> u32 {
@@ -2287,6 +2383,12 @@ unsafe extern "win64" fn disp_dispatch(this: *mut IGameInputDispatcherObj, quota
     u8::from(more)
 }
 
+struct WaitHandleObj {
+    caller_fd: i32,
+    internal_fd: i32,
+    dispatcher: Weak<DispatcherInner>,
+}
+
 unsafe extern "win64" fn disp_open_wait_handle(
     this: *mut IGameInputDispatcherObj,
     out_handle: *mut *mut c_void,
@@ -2305,8 +2407,21 @@ unsafe extern "win64" fn disp_open_wait_handle(
         return E_INVALIDARG;
     }
     (*this).inner.register_wait_fd(internal_fd);
-    *out_handle = efd as isize as *mut c_void;
+    let obj = Box::new(WaitHandleObj {
+        caller_fd: efd,
+        internal_fd,
+        dispatcher: Arc::downgrade(&(*this).inner),
+    });
+    *out_handle = Box::into_raw(obj).cast();
     S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn GameInputGetWaitHandleFd(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    (*handle.cast::<WaitHandleObj>()).caller_fd
 }
 
 static GAME_INPUT_DISPATCHER_VTBL: IGameInputDispatcherVtbl = IGameInputDispatcherVtbl {
@@ -2516,14 +2631,20 @@ unsafe extern "win64" fn rep_set_raw_data(
     buffer_size: usize,
     buffer: *const c_void,
 ) -> u8 {
-    if this.is_null() || (buffer.is_null() && buffer_size > 0) {
+    if this.is_null()
+        || buffer.is_null()
+        || (*this).info.kind == GAMEINPUT_RAW_DEVICE_REPORT_INPUT
+        || buffer_size > isize::MAX as usize
+    {
         return 0;
     }
     let mut st = (*this).state.lock().unwrap();
+    if buffer_size != st.data.len() {
+        return 0;
+    }
     if buffer_size > 0 {
         let src = std::slice::from_raw_parts(buffer.cast::<u8>(), buffer_size);
-        let n = st.data.len().min(buffer_size);
-        st.data[..n].copy_from_slice(&src[..n]);
+        st.data.copy_from_slice(src);
     }
     1
 }
@@ -2615,16 +2736,23 @@ pub unsafe extern "win64" fn GameInputInitialize(
         return E_POINTER;
     }
     let id = *riid;
-    if id == IID_IUNKNOWN
-        || id == IID_IGAMEINPUT_V0
-        || id == IID_IGAMEINPUT_V1
-        || id == IID_IGAMEINPUT_V2
-        || id == IID_IGAMEINPUT_V3
-    {
-        *out_ppv = create_game_input_ptr().cast();
-        return S_OK;
-    }
-    E_NOINTERFACE
+    let vtbl: *const IGameInputVtbl = if id == IID_IUNKNOWN || id == IID_IGAMEINPUT_V0 {
+        &GAME_INPUT_VTBL as *const IGameInputVtbl
+    } else if id == IID_IGAMEINPUT_V1 {
+        (&GAME_INPUT_V1_VTBL as *const IGameInputV1Vtbl).cast()
+    } else if id == IID_IGAMEINPUT_V2 {
+        (&GAME_INPUT_V2_VTBL as *const IGameInputV2Vtbl).cast()
+    } else if id == IID_IGAMEINPUT_V3 {
+        (&GAME_INPUT_V3_VTBL as *const IGameInputV3Vtbl).cast()
+    } else {
+        return E_NOINTERFACE;
+    };
+    *out_ppv = Box::into_raw(Box::new(IGameInputObj {
+        lp_vtbl: vtbl,
+        ref_count: AtomicU32::new(1),
+    }))
+    .cast();
+    S_OK
 }
 
 // ============================================================================
@@ -2933,13 +3061,175 @@ pub unsafe extern "win64" fn GameInputDeviceCreateMapper(
     S_OK
 }
 
+#[repr(C)]
+pub struct IGameInputV1Vtbl {
+    pub QueryInterface:
+        unsafe extern "win64" fn(*mut IGameInputObj, *const Guid, *mut *mut c_void) -> i32,
+    pub AddRef: unsafe extern "win64" fn(*mut IGameInputObj) -> u32,
+    pub Release: unsafe extern "win64" fn(*mut IGameInputObj) -> u32,
+    pub GetCurrentTimestamp: unsafe extern "win64" fn(*mut IGameInputObj) -> u64,
+    pub GetCurrentReading: unsafe extern "win64" fn(
+        *mut IGameInputObj,
+        u32,
+        *mut IGameInputDeviceObj,
+        *mut *mut IGameInputReadingObj,
+    ) -> i32,
+    pub GetNextReading: unsafe extern "win64" fn(
+        *mut IGameInputObj,
+        *mut IGameInputReadingObj,
+        u32,
+        *mut IGameInputDeviceObj,
+        *mut *mut IGameInputReadingObj,
+    ) -> i32,
+    pub GetPreviousReading: unsafe extern "win64" fn(
+        *mut IGameInputObj,
+        *mut IGameInputReadingObj,
+        u32,
+        *mut IGameInputDeviceObj,
+        *mut *mut IGameInputReadingObj,
+    ) -> i32,
+    pub RegisterReadingCallback: unsafe extern "win64" fn(
+        *mut IGameInputObj,
+        *mut IGameInputDeviceObj,
+        u32,
+        f32,
+        *mut c_void,
+        Option<GameInputReadingCallback>,
+        *mut u64,
+    ) -> i32,
+    pub RegisterDeviceCallback: unsafe extern "win64" fn(
+        *mut IGameInputObj,
+        *mut IGameInputDeviceObj,
+        u32,
+        u32,
+        u32,
+        *mut c_void,
+        Option<GameInputDeviceCallback>,
+        *mut u64,
+    ) -> i32,
+    pub RegisterKeyboardLayoutCallback: unsafe extern "win64" fn(
+        *mut IGameInputObj,
+        *mut IGameInputDeviceObj,
+        *mut c_void,
+        Option<GameInputKeyboardLayoutCallback>,
+        *mut u64,
+    ) -> i32,
+    pub StopCallback: unsafe extern "win64" fn(*mut IGameInputObj, u64),
+    pub UnregisterCallback: unsafe extern "win64" fn(*mut IGameInputObj, u64, u64) -> u8,
+    pub CreateDispatcher:
+        unsafe extern "win64" fn(*mut IGameInputObj, *mut *mut IGameInputDispatcherObj) -> i32,
+    pub FindDeviceFromId: unsafe extern "win64" fn(
+        *mut IGameInputObj,
+        *const AppLocalDeviceId,
+        *mut *mut IGameInputDeviceObj,
+    ) -> i32,
+    pub FindDeviceFromPlatformString: unsafe extern "win64" fn(
+        *mut IGameInputObj,
+        *const u16,
+        *mut *mut IGameInputDeviceObj,
+    ) -> i32,
+    pub SetFocusPolicy: unsafe extern "win64" fn(*mut IGameInputObj, u32),
+}
+
+#[repr(C)]
+pub struct IGameInputV2Vtbl {
+    pub v1: IGameInputV1Vtbl,
+    pub CreateAggregateDevice:
+        unsafe extern "win64" fn(*mut IGameInputObj, u32, *mut *mut IGameInputDeviceObj) -> i32,
+    pub EnableOemDeviceSupport:
+        unsafe extern "win64" fn(*mut IGameInputObj, u16, u16, u8, u8) -> i32,
+}
+
+#[repr(C)]
+pub struct IGameInputV3Vtbl {
+    pub v2: IGameInputV2Vtbl,
+    pub FindDeviceFromObject: unsafe extern "win64" fn(
+        *mut IGameInputObj,
+        *mut c_void,
+        *mut *mut IGameInputDeviceObj,
+    ) -> i32,
+}
+
+static GAME_INPUT_V1_VTBL: IGameInputV1Vtbl = IGameInputV1Vtbl {
+    QueryInterface: gi_query_interface,
+    AddRef: gi_add_ref,
+    Release: gi_release,
+    GetCurrentTimestamp: gi_get_current_timestamp,
+    GetCurrentReading: gi_get_current_reading,
+    GetNextReading: gi_get_next_reading,
+    GetPreviousReading: gi_get_previous_reading,
+    RegisterReadingCallback: gi_register_reading_callback,
+    RegisterDeviceCallback: gi_register_device_callback,
+    RegisterKeyboardLayoutCallback: gi_register_keyboard_layout_callback,
+    StopCallback: gi_stop_callback,
+    UnregisterCallback: gi_unregister_callback,
+    CreateDispatcher: gi_create_dispatcher,
+    FindDeviceFromId: gi_find_device_from_id,
+    FindDeviceFromPlatformString: gi_find_device_from_platform_string,
+    SetFocusPolicy: gi_set_focus_policy,
+};
+
+static GAME_INPUT_V2_VTBL: IGameInputV2Vtbl = IGameInputV2Vtbl {
+    v1: IGameInputV1Vtbl {
+        QueryInterface: gi_query_interface,
+        AddRef: gi_add_ref,
+        Release: gi_release,
+        GetCurrentTimestamp: gi_get_current_timestamp,
+        GetCurrentReading: gi_get_current_reading,
+        GetNextReading: gi_get_next_reading,
+        GetPreviousReading: gi_get_previous_reading,
+        RegisterReadingCallback: gi_register_reading_callback,
+        RegisterDeviceCallback: gi_register_device_callback,
+        RegisterKeyboardLayoutCallback: gi_register_keyboard_layout_callback,
+        StopCallback: gi_stop_callback,
+        UnregisterCallback: gi_unregister_callback,
+        CreateDispatcher: gi_create_dispatcher,
+        FindDeviceFromId: gi_find_device_from_id,
+        FindDeviceFromPlatformString: gi_find_device_from_platform_string,
+        SetFocusPolicy: gi_set_focus_policy,
+    },
+    CreateAggregateDevice: gi_create_aggregate_device,
+    EnableOemDeviceSupport: gi_enable_oem_device_support,
+};
+
+static GAME_INPUT_V3_VTBL: IGameInputV3Vtbl = IGameInputV3Vtbl {
+    v2: IGameInputV2Vtbl {
+        v1: IGameInputV1Vtbl {
+            QueryInterface: gi_query_interface,
+            AddRef: gi_add_ref,
+            Release: gi_release,
+            GetCurrentTimestamp: gi_get_current_timestamp,
+            GetCurrentReading: gi_get_current_reading,
+            GetNextReading: gi_get_next_reading,
+            GetPreviousReading: gi_get_previous_reading,
+            RegisterReadingCallback: gi_register_reading_callback,
+            RegisterDeviceCallback: gi_register_device_callback,
+            RegisterKeyboardLayoutCallback: gi_register_keyboard_layout_callback,
+            StopCallback: gi_stop_callback,
+            UnregisterCallback: gi_unregister_callback,
+            CreateDispatcher: gi_create_dispatcher,
+            FindDeviceFromId: gi_find_device_from_id,
+            FindDeviceFromPlatformString: gi_find_device_from_platform_string,
+            SetFocusPolicy: gi_set_focus_policy,
+        },
+        CreateAggregateDevice: gi_create_aggregate_device,
+        EnableOemDeviceSupport: gi_enable_oem_device_support,
+    },
+    FindDeviceFromObject: gi_find_device_from_object,
+};
+
 #[no_mangle]
 pub unsafe extern "win64" fn GameInputCloseWaitHandle(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
-    let fd = handle as isize as i32;
-    if fd >= 0 {
-        libc::close(fd);
+    let obj = Box::from_raw(handle.cast::<WaitHandleObj>());
+    if let Some(disp) = obj.dispatcher.upgrade() {
+        disp.unregister_wait_fd(obj.internal_fd);
+    } else if obj.internal_fd >= 0 {
+        libc::close(obj.internal_fd);
+    }
+    if obj.caller_fd >= 0 {
+        libc::close(obj.caller_fd);
     }
 }

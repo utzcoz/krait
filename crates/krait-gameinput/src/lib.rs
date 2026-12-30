@@ -8,10 +8,75 @@ pub use com::*;
 pub use types::*;
 
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NOT_FOUND, KRAIT_STATUS_SUCCESS};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CString};
 use std::fs;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+pub(crate) struct CallbackState {
+    pub(crate) stopped: AtomicBool,
+    pub(crate) in_flight: Mutex<usize>,
+    pub(crate) cv: Condvar,
+}
+
+impl CallbackState {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stopped: AtomicBool::new(false),
+            in_flight: Mutex::new(0),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn enter(&self) -> Option<CallbackGuard<'_>> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut g = self.in_flight.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        *g += 1;
+        Some(CallbackGuard(self))
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn wait_idle(&self, timeout_us: u64) -> bool {
+        let mut g = self.in_flight.lock().unwrap();
+        if *g == 0 {
+            return true;
+        }
+        if timeout_us == 0 {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_micros(timeout_us);
+        while *g > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (ng, _) = self.cv.wait_timeout(g, deadline - now).unwrap();
+            g = ng;
+        }
+        true
+    }
+}
+
+pub(crate) struct CallbackGuard<'a>(&'a CallbackState);
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.in_flight.lock().unwrap();
+        *g = g.saturating_sub(1);
+        if *g == 0 {
+            self.0.cv.notify_all();
+        }
+    }
+}
 
 pub type KraitGameInputHandle = *mut c_void;
 pub type KraitGameInputDispatcherHandle = *mut c_void;
@@ -137,18 +202,18 @@ pub(crate) struct ReadingCallbackEntry {
 }
 unsafe impl Send for ReadingCallbackEntry {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ComReadingCallbackEntry {
     pub(crate) token: u64,
     pub(crate) device_filter: Option<u32>,
     pub(crate) kind_mask: u32,
     pub(crate) context: *mut c_void,
     pub(crate) cb: GameInputReadingCallback,
-    pub(crate) stopped: bool,
+    pub(crate) state: Arc<CallbackState>,
 }
 unsafe impl Send for ComReadingCallbackEntry {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ComDeviceCallbackEntry {
     pub(crate) token: u64,
     pub(crate) device_filter: Option<u32>,
@@ -156,27 +221,27 @@ pub(crate) struct ComDeviceCallbackEntry {
     pub(crate) status_filter: u32,
     pub(crate) context: *mut c_void,
     pub(crate) cb: GameInputDeviceCallback,
-    pub(crate) stopped: bool,
+    pub(crate) state: Arc<CallbackState>,
 }
 unsafe impl Send for ComDeviceCallbackEntry {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ComSystemButtonCallbackEntry {
     pub(crate) token: u64,
     pub(crate) device_filter: Option<u32>,
     pub(crate) context: *mut c_void,
     pub(crate) cb: GameInputSystemButtonCallback,
-    pub(crate) stopped: bool,
+    pub(crate) state: Arc<CallbackState>,
 }
 unsafe impl Send for ComSystemButtonCallbackEntry {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ComKeyboardLayoutCallbackEntry {
     pub(crate) token: u64,
     pub(crate) device_filter: Option<u32>,
     pub(crate) context: *mut c_void,
     pub(crate) cb: GameInputKeyboardLayoutCallback,
-    pub(crate) stopped: bool,
+    pub(crate) state: Arc<CallbackState>,
 }
 unsafe impl Send for ComKeyboardLayoutCallbackEntry {}
 
@@ -275,6 +340,44 @@ impl DispatcherInner {
     pub(crate) fn register_wait_fd(&self, fd: i32) {
         self.wait_fds.lock().unwrap().push(fd);
     }
+
+    pub(crate) fn unregister_wait_fd(&self, fd: i32) {
+        let mut fds = self.wait_fds.lock().unwrap();
+        if let Some(pos) = fds.iter().position(|&f| f == fd) {
+            fds.swap_remove(pos);
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+
+    pub(crate) fn drain_wait_fds_if_empty(&self) {
+        if !self.queue.lock().unwrap().is_empty() {
+            return;
+        }
+        let fds = self.wait_fds.lock().unwrap().clone();
+        let mut buf = 0u64;
+        for fd in fds {
+            unsafe {
+                let _ = libc::read(
+                    fd,
+                    (&mut buf as *mut u64).cast::<c_void>(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn purge_token(&self, token: u64) {
+        self.queue.lock().unwrap().retain(|ev| match ev {
+            QueuedEvent::LegacyReading { entry, .. } => entry.token != token,
+            QueuedEvent::ComReading { entry, .. } => entry.token != token,
+            QueuedEvent::ComDevice { entry, .. } => entry.token != token,
+            QueuedEvent::ComSystemButton { entry, .. } => entry.token != token,
+            QueuedEvent::ComKeyboardLayout { entry, .. } => entry.token != token,
+        });
+        self.drain_wait_fds_if_empty();
+    }
 }
 
 impl Drop for DispatcherInner {
@@ -326,7 +429,7 @@ pub(crate) struct InputGlobalState {
     pub(crate) focus_policy: u32,
     pub(crate) oem_devices: Vec<(u16, u16, u8, u8)>,
     pub(crate) devices: HashMap<u32, DeviceRecord>,
-    pub(crate) live_device_objects: HashSet<usize>,
+    pub(crate) live_device_objects: HashMap<usize, u32>,
     pub(crate) callbacks: Vec<CallbackEntry>,
     pub(crate) reading_callbacks: Vec<ReadingCallbackEntry>,
     pub(crate) com_reading_callbacks: Vec<ComReadingCallbackEntry>,
@@ -347,7 +450,7 @@ pub(crate) fn input_state() -> &'static Mutex<InputGlobalState> {
             focus_policy: GAMEINPUT_DEFAULT_FOCUS_POLICY,
             oem_devices: Vec::new(),
             devices: HashMap::new(),
-            live_device_objects: HashSet::new(),
+            live_device_objects: HashMap::new(),
             callbacks: Vec::new(),
             reading_callbacks: Vec::new(),
             com_reading_callbacks: Vec::new(),
@@ -471,14 +574,14 @@ pub(crate) fn notify_device_status_change(
         let com: Vec<ComDeviceCallbackEntry> = st
             .com_device_callbacks
             .iter()
-            .copied()
             .filter(|e| {
-                !e.stopped
+                !e.state.stopped.load(Ordering::Acquire)
                     && e.device_filter.is_none_or(|f| f == device_id)
                     && (e.kind_mask & supported) != 0
                     && ((e.status_filter == GAMEINPUT_DEVICE_ANY_STATUS)
                         || ((current_status ^ previous_status) & e.status_filter) != 0)
             })
+            .cloned()
             .collect();
         (legacy, com, supported, st.dispatchers.clone())
     };
@@ -489,17 +592,15 @@ pub(crate) fn notify_device_status_change(
     }
 
     if !com_cbs.is_empty() {
-        if !dispatchers.is_empty() {
-            for disp in dispatchers {
-                for &entry in &com_cbs {
-                    disp.push_event(QueuedEvent::ComDevice {
-                        entry,
-                        device_id,
-                        timestamp_us,
-                        current_status,
-                        previous_status,
-                    });
-                }
+        if let Some(disp) = dispatchers.into_iter().next() {
+            for entry in com_cbs {
+                disp.push_event(QueuedEvent::ComDevice {
+                    entry,
+                    device_id,
+                    timestamp_us,
+                    current_status,
+                    previous_status,
+                });
             }
         } else {
             for entry in com_cbs {
@@ -552,12 +653,12 @@ fn dispatch_reading_notifications(snap: ReadingSnapshot, legacy_kind: u32, times
         let com: Vec<ComReadingCallbackEntry> = st
             .com_reading_callbacks
             .iter()
-            .copied()
             .filter(|e| {
-                !e.stopped
+                !e.state.stopped.load(Ordering::Acquire)
                     && e.device_filter.is_none_or(|f| f == snap.device_id)
                     && (e.kind_mask & snap.kind) != 0
             })
+            .cloned()
             .collect();
         (legacy, com, st.dispatchers.clone())
     };
@@ -566,23 +667,21 @@ fn dispatch_reading_notifications(snap: ReadingSnapshot, legacy_kind: u32, times
         return;
     }
 
-    if !dispatchers.is_empty() {
-        for disp in dispatchers {
-            for &entry in &legacy_matched {
-                disp.push_event(QueuedEvent::LegacyReading {
-                    entry,
-                    device_id: snap.device_id,
-                    kind: legacy_kind,
-                    timestamp_ns,
-                });
-            }
-            for &entry in &com_matched {
-                disp.push_event(QueuedEvent::ComReading {
-                    entry,
-                    snapshot: Box::new(snap.clone()),
-                    has_overrun: false,
-                });
-            }
+    if let Some(disp) = dispatchers.into_iter().next() {
+        for &entry in &legacy_matched {
+            disp.push_event(QueuedEvent::LegacyReading {
+                entry,
+                device_id: snap.device_id,
+                kind: legacy_kind,
+                timestamp_ns,
+            });
+        }
+        for entry in com_matched {
+            disp.push_event(QueuedEvent::ComReading {
+                entry,
+                snapshot: Box::new(snap.clone()),
+                has_overrun: false,
+            });
         }
         return;
     }
@@ -608,25 +707,26 @@ fn notify_system_buttons(device_id: u32, current_buttons: u32, previous_buttons:
         let matched: Vec<ComSystemButtonCallbackEntry> = st
             .com_system_button_callbacks
             .iter()
-            .copied()
-            .filter(|e| !e.stopped && e.device_filter.is_none_or(|f| f == device_id))
+            .filter(|e| {
+                !e.state.stopped.load(Ordering::Acquire)
+                    && e.device_filter.is_none_or(|f| f == device_id)
+            })
+            .cloned()
             .collect();
         (matched, st.dispatchers.clone())
     };
     if matched.is_empty() {
         return;
     }
-    if !dispatchers.is_empty() {
-        for disp in dispatchers {
-            for &entry in &matched {
-                disp.push_event(QueuedEvent::ComSystemButton {
-                    entry,
-                    device_id,
-                    timestamp_us,
-                    current_buttons,
-                    previous_buttons,
-                });
-            }
+    if let Some(disp) = dispatchers.into_iter().next() {
+        for entry in matched {
+            disp.push_event(QueuedEvent::ComSystemButton {
+                entry,
+                device_id,
+                timestamp_us,
+                current_buttons,
+                previous_buttons,
+            });
         }
         return;
     }
@@ -648,25 +748,26 @@ fn notify_keyboard_layout(device_id: u32, current_layout: u32, previous_layout: 
         let matched: Vec<ComKeyboardLayoutCallbackEntry> = st
             .com_keyboard_layout_callbacks
             .iter()
-            .copied()
-            .filter(|e| !e.stopped && e.device_filter.is_none_or(|f| f == device_id))
+            .filter(|e| {
+                !e.state.stopped.load(Ordering::Acquire)
+                    && e.device_filter.is_none_or(|f| f == device_id)
+            })
+            .cloned()
             .collect();
         (matched, st.dispatchers.clone())
     };
     if matched.is_empty() {
         return;
     }
-    if !dispatchers.is_empty() {
-        for disp in dispatchers {
-            for &entry in &matched {
-                disp.push_event(QueuedEvent::ComKeyboardLayout {
-                    entry,
-                    device_id,
-                    timestamp_us,
-                    current_layout,
-                    previous_layout,
-                });
-            }
+    if let Some(disp) = dispatchers.into_iter().next() {
+        for entry in matched {
+            disp.push_event(QueuedEvent::ComKeyboardLayout {
+                entry,
+                device_id,
+                timestamp_us,
+                current_layout,
+                previous_layout,
+            });
         }
         return;
     }

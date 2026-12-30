@@ -283,3 +283,67 @@ fn alloc_default_and_hooks() {
         assert_eq!(HOOK_FREE_CALLS.load(Ordering::Relaxed), 1);
     }
 }
+
+#[test]
+fn xmem_hardening_regressions() {
+    let _g = test_lock().lock().unwrap();
+    unsafe {
+        // 1. Graphics allocation is 64 KiB aligned.
+        let gfx = XMemVirtualAlloc(
+            ptr::null_mut(),
+            4096,
+            KRAIT_MEM_RESERVE | KRAIT_MEM_COMMIT | KRAIT_MEM_GRAPHICS,
+            KRAIT_PAGE_READWRITE,
+        );
+        assert!(!gfx.is_null());
+        assert_eq!((gfx as u64) % 65_536, 0);
+
+        // 2. Out-of-bounds XMemVirtualProtect is rejected without mutating old_protect.
+        let mut old = 0xCAFEu32;
+        assert_eq!(
+            XMemVirtualProtect(gfx, 128 * 1024, KRAIT_PAGE_READONLY, &mut old),
+            0
+        );
+        assert_eq!(old, 0xCAFEu32);
+        assert_eq!(XMemVirtualFree(gfx, 0, KRAIT_MEM_RELEASE), 1);
+
+        // 3. Two-phase MEM_RESERVE then MEM_COMMIT updates protection in place.
+        let res = XMemVirtualAlloc(
+            ptr::null_mut(),
+            8192,
+            KRAIT_MEM_RESERVE,
+            KRAIT_PAGE_NOACCESS,
+        );
+        assert!(!res.is_null());
+        let comm = XMemVirtualAlloc(res, 4096, KRAIT_MEM_COMMIT, KRAIT_PAGE_READWRITE);
+        assert_eq!(comm, res);
+        let mut q = KraitUmaQueryParams {
+            abi_version: KRAIT_UNIX_ABI_VERSION,
+            ..Default::default()
+        };
+        assert_eq!(XMemVirtualQuery(res, &mut q), KRAIT_STATUS_SUCCESS);
+        assert_eq!(q.out_win_protect, KRAIT_PAGE_READWRITE);
+        assert_eq!(XMemVirtualFree(res, 0, KRAIT_MEM_RELEASE), 1);
+
+        // 4. PAGE_GUARD maps to PROT_NONE; non-power-of-two page_size is rejected.
+        assert_eq!(win_protect_to_posix(0x104), libc::PROT_NONE);
+        assert!(!UmaRegionRegistry::instance().register(UmaRegion {
+            base_va: 0x6000_0000_0000,
+            size: 65_536,
+            page_size: 3000,
+            ..UmaRegion::default()
+        }));
+
+        // 5. ABI mismatch sets out_status when out is non-null.
+        let mut bad_q = KraitUmaQueryParams {
+            abi_version: KRAIT_UNIX_ABI_VERSION.wrapping_add(1),
+            out_status: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            XMemVirtualQuery(ptr::null(), &mut bad_q),
+            KRAIT_STATUS_ABI_MISMATCH
+        );
+        assert_eq!(bad_q.out_status, KRAIT_STATUS_ABI_MISMATCH);
+    }
+}

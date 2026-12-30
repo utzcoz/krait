@@ -97,8 +97,9 @@ impl TopologyMapper {
             return 0;
         }
         let effective_host = host_cpus.min(64);
+        let max_bits = Self::reported_logical_cpu_count().min(64);
         let mut host_mask = 0u64;
-        for bit in 0..Self::CONSOLE_TITLE_THREADS {
+        for bit in 0..max_bits {
             if (guest_mask & (1u64 << bit)) != 0 {
                 let mapped = bit % effective_host;
                 host_mask |= 1u64 << mapped;
@@ -117,7 +118,87 @@ struct FiberObj {
     stack: Vec<u8>,
     start_fn: Option<KraitFiberStartFn>,
     param: *mut c_void,
+    is_thread_fiber: bool,
 }
+
+const MAX_FIBER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+unsafe extern "C" fn fiber_deferred_free_dtor(ptr_val: *mut c_void) {
+    if !ptr_val.is_null() {
+        drop(Box::from_raw(ptr_val.cast::<FiberObj>()));
+    }
+}
+
+fn fiber_cleanup_key() -> libc::pthread_key_t {
+    static KEY: OnceLock<libc::pthread_key_t> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        let mut key: libc::pthread_key_t = 0;
+        unsafe {
+            libc::pthread_key_create(&mut key, Some(fiber_deferred_free_dtor));
+        }
+        key
+    })
+}
+
+const WAIT_BUCKET_COUNT: usize = 256;
+
+fn wait_buckets() -> &'static [AtomicU32; WAIT_BUCKET_COUNT] {
+    static BUCKETS: OnceLock<Box<[AtomicU32; WAIT_BUCKET_COUNT]>> = OnceLock::new();
+    BUCKETS.get_or_init(|| {
+        let mut v = Vec::with_capacity(WAIT_BUCKET_COUNT);
+        for _ in 0..WAIT_BUCKET_COUNT {
+            v.push(AtomicU32::new(0));
+        }
+        v.into_boxed_slice().try_into().unwrap()
+    })
+}
+
+fn wait_bucket_for(addr: *const c_void) -> &'static AtomicU32 {
+    let idx = ((addr as usize) >> 2) & (WAIT_BUCKET_COUNT - 1);
+    &wait_buckets()[idx]
+}
+
+unsafe fn address_matches(
+    address: *const c_void,
+    compare_address: *const c_void,
+    sz: usize,
+) -> bool {
+    let a = address as usize;
+    match sz {
+        1 => {
+            let cur = AtomicU8::from_ptr(address.cast::<u8>().cast_mut()).load(Ordering::Acquire);
+            let cmp = core::ptr::read_unaligned(compare_address.cast::<u8>());
+            cur == cmp
+        }
+        2 if a.is_multiple_of(2) => {
+            let cur = AtomicU16::from_ptr(address.cast::<u16>().cast_mut()).load(Ordering::Acquire);
+            let cmp = core::ptr::read_unaligned(compare_address.cast::<u16>());
+            cur == cmp
+        }
+        4 if a.is_multiple_of(4) => {
+            let cur = AtomicU32::from_ptr(address.cast::<u32>().cast_mut()).load(Ordering::Acquire);
+            let cmp = core::ptr::read_unaligned(compare_address.cast::<u32>());
+            cur == cmp
+        }
+        8 if a.is_multiple_of(8) => {
+            let cur = AtomicU64::from_ptr(address.cast::<u64>().cast_mut()).load(Ordering::Acquire);
+            let cmp = core::ptr::read_unaligned(compare_address.cast::<u64>());
+            cur == cmp
+        }
+        _ => {
+            let p = address.cast::<u8>();
+            let c = compare_address.cast::<u8>();
+            for i in 0..sz {
+                if core::ptr::read_volatile(p.add(i)) != core::ptr::read_unaligned(c.add(i)) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+use std::sync::atomic::{AtomicU16, AtomicU8};
 
 #[derive(Clone, Copy)]
 struct FiberPtr(*mut FiberObj);
@@ -152,16 +233,32 @@ extern "C" fn fiber_entry_trampoline(lo: u32, hi: u32) {
             if let Some(start_fn) = (*fiber).start_fn {
                 start_fn((*fiber).param);
             }
+            set_current_fiber(ptr::null_mut());
+            libc::pthread_setspecific(fiber_cleanup_key(), fiber.cast());
+            libc::pthread_exit(ptr::null_mut());
         }
     }
 }
 
-fn resolve_case_insensitive(root: &Path, rel: &str) -> PathBuf {
-    let mut current = root.to_path_buf();
+fn normalize_guest_segments(rel: &str) -> Option<Vec<&str>> {
+    let mut stack = Vec::new();
     for seg in rel
         .split(['\\', '/'])
         .filter(|s| !s.is_empty() && *s != ".")
     {
+        if seg == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(seg);
+        }
+    }
+    Some(stack)
+}
+
+fn resolve_case_insensitive(root: &Path, rel: &str) -> Option<PathBuf> {
+    let segs = normalize_guest_segments(rel)?;
+    let mut current = root.to_path_buf();
+    for seg in segs {
         let exact = current.join(seg);
         if exact.exists() {
             current = exact;
@@ -180,7 +277,7 @@ fn resolve_case_insensitive(root: &Path, rel: &str) -> PathBuf {
         }
         current = matched.unwrap_or(exact);
     }
-    current
+    Some(current)
 }
 
 fn probe_userfaultfd() -> i32 {
@@ -502,52 +599,74 @@ pub unsafe extern "win64" fn KraitWaitOnAddress(
         return 0;
     }
     let sz = address_size as usize;
-    let cur = std::slice::from_raw_parts(address.cast::<u8>(), sz);
-    let cmp = std::slice::from_raw_parts(compare_address.cast::<u8>(), sz);
-    if cur != cmp {
+    if !address_matches(address, compare_address, sz) {
         return 1;
     }
-    let mut exp_bytes = [0u8; 4];
-    let copy_len = sz.min(4);
-    exp_bytes[..copy_len].copy_from_slice(&cmp[..copy_len]);
-    let expected = u32::from_ne_bytes(exp_bytes);
-
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let ts_ptr = if timeout_ms != u32::MAX {
-        ts.tv_sec = libc::time_t::from(timeout_ms / 1000);
-        ts.tv_nsec = libc::c_long::from(timeout_ms % 1000) * 1_000_000;
-        &ts as *const libc::timespec
+    let bucket = wait_bucket_for(address);
+    let seq = bucket.load(Ordering::Acquire);
+    if !address_matches(address, compare_address, sz) {
+        return 1;
+    }
+    let deadline = if timeout_ms == u32::MAX {
+        None
     } else {
-        ptr::null()
+        Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
     };
 
-    let rc = libc::syscall(
-        libc::SYS_futex,
-        address as usize,
-        FUTEX_WAIT_PRIVATE_OP,
-        expected,
-        ts_ptr,
-        ptr::null::<c_void>(),
-        0usize,
-    );
-    if rc == 0 || *libc::__errno_location() == libc::EAGAIN {
-        1
-    } else {
-        0
+    loop {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let ts_ptr = if let Some(dl) = deadline {
+            let now = Instant::now();
+            if now >= dl {
+                return 0;
+            }
+            let rem = dl - now;
+            ts.tv_sec = rem.as_secs() as libc::time_t;
+            ts.tv_nsec = rem.subsec_nanos() as libc::c_long;
+            &ts as *const libc::timespec
+        } else {
+            ptr::null()
+        };
+
+        let rc = libc::syscall(
+            libc::SYS_futex,
+            bucket.as_ptr(),
+            FUTEX_WAIT_PRIVATE_OP,
+            seq,
+            ts_ptr,
+            ptr::null::<c_void>(),
+            0usize,
+        );
+        if rc == 0 {
+            return 1;
+        }
+        let err = *libc::__errno_location();
+        if err == libc::EAGAIN {
+            return 1;
+        }
+        if err == libc::EINTR {
+            if !address_matches(address, compare_address, sz) {
+                return 1;
+            }
+            continue;
+        }
+        return 0;
     }
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitWakeByAddressSingle(address: *mut c_void) {
     if !address.is_null() {
+        let bucket = wait_bucket_for(address);
+        bucket.fetch_add(1, Ordering::Release);
         libc::syscall(
             libc::SYS_futex,
-            address as usize,
+            bucket.as_ptr(),
             FUTEX_WAKE_PRIVATE_OP,
-            1i32,
+            i32::MAX,
             ptr::null::<libc::timespec>(),
             ptr::null::<c_void>(),
             0usize,
@@ -558,9 +677,11 @@ pub unsafe extern "win64" fn KraitWakeByAddressSingle(address: *mut c_void) {
 #[no_mangle]
 pub unsafe extern "win64" fn KraitWakeByAddressAll(address: *mut c_void) {
     if !address.is_null() {
+        let bucket = wait_bucket_for(address);
+        bucket.fetch_add(1, Ordering::Release);
         libc::syscall(
             libc::SYS_futex,
-            address as usize,
+            bucket.as_ptr(),
             FUTEX_WAKE_PRIVATE_OP,
             i32::MAX,
             ptr::null::<libc::timespec>(),
@@ -582,6 +703,7 @@ pub unsafe extern "win64" fn KraitConvertThreadToFiber(param: *mut c_void) -> *m
         stack: Vec::new(),
         start_fn: None,
         param,
+        is_thread_fiber: true,
     }));
     set_current_fiber(fiber);
     fiber.cast()
@@ -593,15 +715,21 @@ pub unsafe extern "win64" fn KraitCreateFiber(
     start_fn: Option<KraitFiberStartFn>,
     param: *mut c_void,
 ) -> *mut c_void {
-    if start_fn.is_none() {
+    if start_fn.is_none() || stack_size > MAX_FIBER_STACK_BYTES as u64 {
         return ptr::null_mut();
     }
     let sz = (stack_size as usize).max(65_536);
+    let mut stack = Vec::new();
+    if stack.try_reserve_exact(sz).is_err() {
+        return ptr::null_mut();
+    }
+    stack.resize(sz, 0);
     let fiber = Box::into_raw(Box::new(FiberObj {
         ctx: Box::new(std::mem::zeroed()),
-        stack: vec![0u8; sz],
+        stack,
         start_fn,
         param,
+        is_thread_fiber: false,
     }));
     if libc::getcontext((*fiber).ctx.as_mut()) != 0 {
         drop(Box::from_raw(fiber));
@@ -638,6 +766,13 @@ pub unsafe extern "win64" fn KraitDeleteFiber(fiber_raw: *mut c_void) {
     }
     if get_current_fiber() == fiber {
         set_current_fiber(ptr::null_mut());
+        if (*fiber).is_thread_fiber {
+            drop(Box::from_raw(fiber));
+            return;
+        }
+        // Defer freeing active heap stack until pthread teardown completes.
+        libc::pthread_setspecific(fiber_cleanup_key(), fiber.cast());
+        libc::pthread_exit(ptr::null_mut());
     }
     drop(Box::from_raw(fiber));
 }
@@ -680,7 +815,9 @@ pub unsafe extern "win64" fn KraitResolveGamePath(
     if root.is_empty() {
         return KRAIT_STATUS_NOT_FOUND;
     }
-    let resolved = resolve_case_insensitive(Path::new(&root), &s[2..]);
+    let Some(resolved) = resolve_case_insensitive(Path::new(&root), &s[2..]) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
     let resolved_str = resolved.to_string_lossy();
     let needed = resolved_str.len() + 1;
     if (needed as u64) > out_size {
@@ -710,7 +847,8 @@ fn event_table() -> &'static Mutex<HashMap<u64, Arc<EventObj>>> {
 
 struct TlsAllocator {
     next_slot: u32,
-    allocated: std::collections::HashSet<u32>,
+    allocated: HashMap<u32, u64>,
+    generations: HashMap<u32, u64>,
     free_list: Vec<u32>,
 }
 
@@ -719,14 +857,15 @@ fn tls_allocator() -> &'static Mutex<TlsAllocator> {
     ALLOC.get_or_init(|| {
         Mutex::new(TlsAllocator {
             next_slot: 0,
-            allocated: std::collections::HashSet::new(),
+            allocated: HashMap::new(),
+            generations: HashMap::new(),
             free_list: Vec::new(),
         })
     })
 }
 
 thread_local! {
-    static TLS_SLOTS: RefCell<HashMap<u32, usize>> = RefCell::new(HashMap::new());
+    static TLS_SLOTS: RefCell<HashMap<u32, (u64, usize)>> = RefCell::new(HashMap::new());
 }
 
 #[no_mangle]
@@ -835,9 +974,11 @@ pub unsafe extern "win64" fn KraitTlsAlloc() -> u32 {
     } else {
         return KRAIT_TLS_OUT_OF_INDEXES;
     };
-    alloc.allocated.insert(slot);
+    let next_gen = alloc.generations.get(&slot).copied().unwrap_or(0) + 1;
+    alloc.generations.insert(slot, next_gen);
+    alloc.allocated.insert(slot, next_gen);
     TLS_SLOTS.with(|map| {
-        map.borrow_mut().insert(slot, 0);
+        map.borrow_mut().insert(slot, (next_gen, 0));
     });
     slot
 }
@@ -845,7 +986,7 @@ pub unsafe extern "win64" fn KraitTlsAlloc() -> u32 {
 #[no_mangle]
 pub unsafe extern "win64" fn KraitTlsFree(slot: u32) -> i32 {
     let mut alloc = tls_allocator().lock().unwrap();
-    if alloc.allocated.remove(&slot) {
+    if alloc.allocated.remove(&slot).is_some() {
         alloc.free_list.push(slot);
         TLS_SLOTS.with(|map| {
             map.borrow_mut().remove(&slot);
@@ -858,21 +999,34 @@ pub unsafe extern "win64" fn KraitTlsFree(slot: u32) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitTlsGetValue(slot: u32) -> *mut c_void {
-    let is_alloc = tls_allocator().lock().unwrap().allocated.contains(&slot);
-    if !is_alloc {
+    let Some(cur_gen) = tls_allocator()
+        .lock()
+        .unwrap()
+        .allocated
+        .get(&slot)
+        .copied()
+    else {
         return ptr::null_mut();
-    }
-    TLS_SLOTS.with(|map| map.borrow().get(&slot).copied().unwrap_or(0) as *mut c_void)
+    };
+    TLS_SLOTS.with(|map| match map.borrow().get(&slot).copied() {
+        Some((gen, val)) if gen == cur_gen => val as *mut c_void,
+        _ => ptr::null_mut(),
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitTlsSetValue(slot: u32, val: *mut c_void) -> i32 {
-    let is_alloc = tls_allocator().lock().unwrap().allocated.contains(&slot);
-    if !is_alloc {
+    let Some(cur_gen) = tls_allocator()
+        .lock()
+        .unwrap()
+        .allocated
+        .get(&slot)
+        .copied()
+    else {
         return 0;
-    }
+    };
     TLS_SLOTS.with(|map| {
-        map.borrow_mut().insert(slot, val as usize);
+        map.borrow_mut().insert(slot, (cur_gen, val as usize));
     });
     1
 }
