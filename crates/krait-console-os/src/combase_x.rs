@@ -50,16 +50,35 @@ pub unsafe extern "win64" fn CoCreateInstance(
     CLASS_E_CLASSNOTAVAILABLE
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MultiQi {
+    pub p_iid: *const Guid,
+    pub p_itf: *mut c_void,
+    pub hr: i32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<MultiQi>() == 24);
+
 #[no_mangle]
 pub unsafe extern "win64" fn CoCreateInstanceFromApp(
-    rclsid: *const Guid,
-    outer: *mut c_void,
-    clsctx: u32,
+    _rclsid: *const Guid,
+    _outer: *mut c_void,
+    _clsctx: u32,
     _reserved: *mut c_void,
-    _count: u32,
-    results: *mut c_void,
+    count: u32,
+    results: *mut MultiQi,
 ) -> i32 {
-    CoCreateInstance(rclsid, outer, clsctx, std::ptr::null(), results.cast())
+    if count == 0 || results.is_null() {
+        return E_INVALIDARG;
+    }
+    let slice = std::slice::from_raw_parts_mut(results, count as usize);
+    for entry in slice {
+        entry.p_itf = std::ptr::null_mut();
+        entry.hr = CLASS_E_CLASSNOTAVAILABLE;
+    }
+    CLASS_E_CLASSNOTAVAILABLE
 }
 
 #[no_mangle]

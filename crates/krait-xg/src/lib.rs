@@ -15,6 +15,7 @@ pub type KraitXgComputerHandle = *mut c_void;
 struct XgTextureComputer {
     desc: KraitXgTexture2DDesc,
     layout: KraitXgTextureLayout,
+    is_3d: bool,
 }
 
 #[no_mangle]
@@ -47,6 +48,7 @@ pub unsafe extern "win64" fn XGCreateTexture2DComputer(
     let computer = Box::new(XgTextureComputer {
         desc: desc_val,
         layout,
+        is_3d: false,
     });
     *out_computer = Box::into_raw(computer).cast();
     KRAIT_STATUS_SUCCESS
@@ -112,10 +114,36 @@ pub unsafe extern "win64" fn XGCopyTexture2DLinearToTiled(
     if mip_level >= c.layout.mip_levels {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let max_slices = if c.is_3d {
+        (c.desc.array_size >> mip_level).max(1)
+    } else {
+        c.layout.array_size
+    };
+    if array_slice >= max_slices {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let Some(fmt) = AddrLibGfx10::query_format_info(c.desc.format) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
     let m = &c.layout.mips[mip_level as usize];
-    let src_len = u64::from(linear_row_pitch) * u64::from(m.height_elements);
-    let src_slice = std::slice::from_raw_parts(linear_src.cast::<u8>(), src_len as usize);
-    let dst_slice = std::slice::from_raw_parts_mut(tiled_dst.cast::<u8>(), tiled_dst_size as usize);
+    let Some(min_row) = m.width_elements.checked_mul(fmt.bytes_per_element) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    if linear_row_pitch < min_row {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let Some(src_len_u64) = u64::from(linear_row_pitch).checked_mul(u64::from(m.height_elements))
+    else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let (Ok(src_len), Ok(dst_len)) = (
+        usize::try_from(src_len_u64),
+        usize::try_from(tiled_dst_size),
+    ) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let src_slice = std::slice::from_raw_parts(linear_src.cast::<u8>(), src_len);
+    let dst_slice = std::slice::from_raw_parts_mut(tiled_dst.cast::<u8>(), dst_len);
     if AddrLibGfx10::copy_linear_to_tiled_cpu(
         &c.desc,
         &c.layout,
@@ -148,10 +176,36 @@ pub unsafe extern "win64" fn XGCopyTexture2DTiledToLinear(
     if mip_level >= c.layout.mip_levels {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let max_slices = if c.is_3d {
+        (c.desc.array_size >> mip_level).max(1)
+    } else {
+        c.layout.array_size
+    };
+    if array_slice >= max_slices {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let Some(fmt) = AddrLibGfx10::query_format_info(c.desc.format) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
     let m = &c.layout.mips[mip_level as usize];
-    let dst_len = u64::from(linear_row_pitch) * u64::from(m.height_elements);
-    let src_slice = std::slice::from_raw_parts(tiled_src.cast::<u8>(), tiled_src_size as usize);
-    let dst_slice = std::slice::from_raw_parts_mut(linear_dst.cast::<u8>(), dst_len as usize);
+    let Some(min_row) = m.width_elements.checked_mul(fmt.bytes_per_element) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    if linear_row_pitch < min_row {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let Some(dst_len_u64) = u64::from(linear_row_pitch).checked_mul(u64::from(m.height_elements))
+    else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let (Ok(src_len), Ok(dst_len)) = (
+        usize::try_from(tiled_src_size),
+        usize::try_from(dst_len_u64),
+    ) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let src_slice = std::slice::from_raw_parts(tiled_src.cast::<u8>(), src_len);
+    let dst_slice = std::slice::from_raw_parts_mut(linear_dst.cast::<u8>(), dst_len);
     if AddrLibGfx10::copy_tiled_to_linear_cpu(
         &c.desc,
         &c.layout,
@@ -192,6 +246,7 @@ pub unsafe extern "win64" fn XGCreateTexture3DComputer(
             sample_count: 1,
         },
         layout,
+        is_3d: true,
     });
     *out_computer = Box::into_raw(computer).cast();
     KRAIT_STATUS_SUCCESS

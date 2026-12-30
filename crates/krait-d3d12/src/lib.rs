@@ -160,6 +160,16 @@ pub unsafe fn as_cmd_list_mut<'a>(
     }
 }
 
+pub unsafe fn as_resource<'a>(h: KraitD3D12ResourceXHandle) -> Option<&'a D3D12ResourceXProxy> {
+    if h.is_null() {
+        return None;
+    }
+    match &(*h.cast::<ComObject>()).inner {
+        ComProxyInner::Resource(r) => Some(r),
+        _ => None,
+    }
+}
+
 pub unsafe fn as_resource_mut<'a>(
     h: KraitD3D12ResourceXHandle,
 ) -> Option<&'a mut D3D12ResourceXProxy> {
@@ -382,9 +392,9 @@ pub unsafe extern "win64" fn D3D12XCreateComputePipelineStateSpirv(
 
         let ps = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(64 * bcount)];
+            .descriptor_count(256 * bcount)];
         let dp_ci = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(64)
+            .max_sets(256)
             .pool_sizes(&ps);
         let Ok(created_pool) = dev.state.device.create_descriptor_pool(&dp_ci, None) else {
             dev.state.device.destroy_descriptor_set_layout(dsl, None);
@@ -437,7 +447,7 @@ pub unsafe extern "win64" fn D3D12XCreateComputePipelineStateSpirv(
         pipeline,
         layout,
         dsl,
-        pool,
+        std::sync::Arc::new(std::sync::Mutex::new(pool)),
         bcount,
         push_constant_bytes,
     )));
@@ -457,7 +467,12 @@ pub unsafe extern "win64" fn D3D12XCreateGraphicsPipelineStateSpirv(
     push_constant_bytes: u32,
     out_pso: *mut KraitD3D12PipelineStateXHandle,
 ) -> i32 {
-    if vs_words.is_null() || fs_words.is_null() || out_pso.is_null() {
+    if vs_words.is_null()
+        || vs_word_count == 0
+        || fs_words.is_null()
+        || fs_word_count == 0
+        || out_pso.is_null()
+    {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let Some(dev) = as_device(device) else {
@@ -502,7 +517,7 @@ pub unsafe extern "win64" fn D3D12XCreateGraphicsPipelineStateSpirv(
         pipeline,
         layout,
         vk::DescriptorSetLayout::null(),
-        vk::DescriptorPool::null(),
+        std::sync::Arc::new(std::sync::Mutex::new(vk::DescriptorPool::null())),
         0,
         push_constant_bytes,
     )));
@@ -567,7 +582,7 @@ pub unsafe extern "win64" fn D3D12XSetComputeRootBufferView(
     buffer: KraitD3D12ResourceXHandle,
     offset: u64,
 ) -> i32 {
-    let (Some(cl), Some(buf)) = (as_cmd_list_mut(list), as_resource_mut(buffer)) else {
+    let (Some(cl), Some(buf)) = (as_cmd_list_mut(list), as_resource(buffer)) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     if cl.set_root_buffer_view(true, slot, buf, offset) {
@@ -584,7 +599,7 @@ pub unsafe extern "win64" fn D3D12XSetGraphicsRootBufferView(
     buffer: KraitD3D12ResourceXHandle,
     offset: u64,
 ) -> i32 {
-    let (Some(cl), Some(buf)) = (as_cmd_list_mut(list), as_resource_mut(buffer)) else {
+    let (Some(cl), Some(buf)) = (as_cmd_list_mut(list), as_resource(buffer)) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     if cl.set_root_buffer_view(false, slot, buf, offset) {
@@ -681,7 +696,7 @@ pub unsafe extern "win64" fn D3D12XUploadTiledTexture(
     mip_level: u32,
     array_slice: u32,
 ) -> i32 {
-    if tiled_src.is_null() {
+    if tiled_src.is_null() || tiled_src_size == 0 {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let (Some(cl), Some(res)) = (as_cmd_list_mut(list), as_resource_mut(dst_tex)) else {
@@ -702,7 +717,7 @@ pub unsafe extern "win64" fn D3D12XWriteBufferImmediate(
     offset: u64,
     value: u32,
 ) -> i32 {
-    let (Some(cl), Some(res)) = (as_cmd_list_mut(list), as_resource_mut(dst_buf)) else {
+    let (Some(cl), Some(res)) = (as_cmd_list_mut(list), as_resource(dst_buf)) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     if cl.write_buffer_immediate(res, offset, value) {
@@ -723,8 +738,8 @@ pub unsafe extern "win64" fn D3D12XCopyBuffer(
 ) -> i32 {
     let (Some(cl), Some(dst), Some(src)) = (
         as_cmd_list_mut(list),
-        as_resource_mut(dst_buf),
-        as_resource_mut(src_buf),
+        as_resource(dst_buf),
+        as_resource(src_buf),
     ) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -804,8 +819,16 @@ pub unsafe extern "win64" fn D3D12XExecuteCommandLists(
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     let slice = core::slice::from_raw_parts(lists, count as usize);
+    let mut seen = Vec::with_capacity(slice.len());
     let mut cls = Vec::with_capacity(slice.len());
     for &h in slice {
+        if h.is_null() {
+            continue;
+        }
+        if seen.contains(&h) {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        }
+        seen.push(h);
         if let Some(cl) = as_cmd_list_mut(h) {
             cls.push(cl);
         }

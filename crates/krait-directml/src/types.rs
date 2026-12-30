@@ -11,6 +11,7 @@ pub const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 pub const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
 pub const E_FAIL: i32 = 0x8000_4005u32 as i32;
 pub const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002u32 as i32;
+pub const DXGI_ERROR_MORE_DATA: i32 = 0x887A_0003u32 as i32;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

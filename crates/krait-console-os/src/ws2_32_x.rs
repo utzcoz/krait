@@ -9,6 +9,137 @@ use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+pub const WIN_AF_INET6: i32 = 23;
+pub const WIN_FIONBIO: u32 = 0x8004_667E;
+pub const WIN_FIONREAD: u32 = 0x4004_667F;
+
+pub const WSA_POLLRDNORM: i16 = 0x0100;
+pub const WSA_POLLRDBAND: i16 = 0x0200;
+pub const WSA_POLLIN: i16 = 0x0300;
+pub const WSA_POLLPRI: i16 = 0x0400;
+pub const WSA_POLLWRNORM: i16 = 0x0010;
+pub const WSA_POLLOUT: i16 = 0x0010;
+pub const WSA_POLLWRBAND: i16 = 0x0020;
+pub const WSA_POLLERR: i16 = 0x0001;
+pub const WSA_POLLHUP: i16 = 0x0002;
+pub const WSA_POLLNVAL: i16 = 0x0004;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WsaPollFd {
+    pub fd: i64,
+    pub events: i16,
+    pub revents: i16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct WsaFdSet {
+    pub fd_count: u32,
+    pub fd_array: [i64; 64],
+}
+
+impl Default for WsaFdSet {
+    fn default() -> Self {
+        Self {
+            fd_count: 0,
+            fd_array: [0; 64],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WsaTimeval {
+    pub tv_sec: i32,
+    pub tv_usec: i32,
+}
+
+const _: () = assert!(core::mem::size_of::<WsaPollFd>() == 16);
+const _: () = assert!(core::mem::size_of::<WsaFdSet>() == 520);
+const _: () = assert!(core::mem::size_of::<WsaTimeval>() == 8);
+
+fn normalize_af(af: i32) -> i32 {
+    if af == WIN_AF_INET6 {
+        libc::AF_INET6
+    } else {
+        af
+    }
+}
+
+unsafe fn normalize_sockaddr_in6(
+    addr: *const libc::sockaddr,
+    len: u32,
+    scratch: &mut libc::sockaddr_in6,
+) -> *const libc::sockaddr {
+    if !addr.is_null()
+        && (len as usize) >= core::mem::size_of::<libc::sockaddr_in6>()
+        && (*addr).sa_family == WIN_AF_INET6 as u16
+    {
+        core::ptr::copy_nonoverlapping(
+            addr.cast::<u8>(),
+            (scratch as *mut libc::sockaddr_in6).cast::<u8>(),
+            core::mem::size_of::<libc::sockaddr_in6>(),
+        );
+        scratch.sin6_family = libc::AF_INET6 as u16;
+        (scratch as *const libc::sockaddr_in6).cast()
+    } else {
+        addr
+    }
+}
+
+fn wsa_poll_to_libc(ev: i16) -> i16 {
+    let mut out = 0i16;
+    if (ev & WSA_POLLRDNORM) != 0 {
+        out |= libc::POLLRDNORM;
+    }
+    if (ev & WSA_POLLRDBAND) != 0 {
+        out |= libc::POLLRDBAND;
+    }
+    if (ev & WSA_POLLIN) == WSA_POLLIN {
+        out |= libc::POLLIN;
+    }
+    if (ev & WSA_POLLPRI) != 0 {
+        out |= libc::POLLPRI;
+    }
+    if (ev & (WSA_POLLWRNORM | WSA_POLLOUT)) != 0 {
+        out |= libc::POLLOUT | libc::POLLWRNORM;
+    }
+    if (ev & WSA_POLLWRBAND) != 0 {
+        out |= libc::POLLWRBAND;
+    }
+    out
+}
+
+fn libc_poll_to_wsa(rev: i16) -> i16 {
+    let mut out = 0i16;
+    if (rev & (libc::POLLIN | libc::POLLRDNORM)) != 0 {
+        out |= WSA_POLLRDNORM;
+    }
+    if (rev & libc::POLLRDBAND) != 0 {
+        out |= WSA_POLLRDBAND;
+    }
+    if (rev & libc::POLLPRI) != 0 {
+        out |= WSA_POLLPRI;
+    }
+    if (rev & (libc::POLLOUT | libc::POLLWRNORM)) != 0 {
+        out |= WSA_POLLWRNORM;
+    }
+    if (rev & libc::POLLWRBAND) != 0 {
+        out |= WSA_POLLWRBAND;
+    }
+    if (rev & libc::POLLERR) != 0 {
+        out |= WSA_POLLERR;
+    }
+    if (rev & libc::POLLHUP) != 0 {
+        out |= WSA_POLLHUP;
+    }
+    if (rev & libc::POLLNVAL) != 0 {
+        out |= WSA_POLLNVAL;
+    }
+    out
+}
+
 thread_local! {
     static WSA_LAST_ERROR: Cell<i32> = const { Cell::new(0) };
 }
@@ -59,7 +190,7 @@ pub unsafe extern "win64" fn WSASetLastError(err: i32) {
 
 #[no_mangle]
 pub unsafe extern "win64" fn ws2x_socket(domain: i32, sock_type: i32, protocol: i32) -> i64 {
-    let fd = libc::socket(domain, sock_type, protocol);
+    let fd = libc::socket(normalize_af(domain), sock_type, protocol);
     if fd < 0 {
         capture_errno();
         return -1;
@@ -82,7 +213,12 @@ pub unsafe extern "win64" fn ioctlsocket(sock: i64, cmd: u64, argp: *mut u32) ->
     if argp.is_null() {
         return -1;
     }
-    if libc::ioctl(sock as c_int, cmd, argp) != 0 {
+    let linux_cmd = match cmd as u32 {
+        WIN_FIONBIO => libc::FIONBIO,
+        WIN_FIONREAD => libc::FIONREAD,
+        _ => cmd as libc::c_ulong,
+    };
+    if libc::ioctl(sock as c_int, linux_cmd, argp) != 0 {
         capture_errno();
         -1
     } else {
@@ -92,7 +228,9 @@ pub unsafe extern "win64" fn ioctlsocket(sock: i64, cmd: u64, argp: *mut u32) ->
 
 #[no_mangle]
 pub unsafe extern "win64" fn ws2x_bind(sock: i64, addr: *const libc::sockaddr, len: u32) -> i32 {
-    if libc::bind(sock as c_int, addr, len) != 0 {
+    let mut scratch: libc::sockaddr_in6 = std::mem::zeroed();
+    let eff = normalize_sockaddr_in6(addr, len, &mut scratch);
+    if libc::bind(sock as c_int, eff, len) != 0 {
         capture_errno();
         -1
     } else {
@@ -127,7 +265,9 @@ pub unsafe extern "win64" fn ws2x_accept(
 
 #[no_mangle]
 pub unsafe extern "win64" fn ws2x_connect(sock: i64, addr: *const libc::sockaddr, len: u32) -> i32 {
-    if libc::connect(sock as c_int, addr, len) != 0 {
+    let mut scratch: libc::sockaddr_in6 = std::mem::zeroed();
+    let eff = normalize_sockaddr_in6(addr, len, &mut scratch);
+    if libc::connect(sock as c_int, eff, len) != 0 {
         capture_errno();
         -1
     } else {
@@ -171,7 +311,9 @@ pub unsafe extern "win64" fn ws2x_sendto(
     addr: *const libc::sockaddr,
     addr_len: u32,
 ) -> i32 {
-    let n = libc::sendto(sock as c_int, buf, len, flags, addr, addr_len);
+    let mut scratch: libc::sockaddr_in6 = std::mem::zeroed();
+    let eff = normalize_sockaddr_in6(addr, addr_len, &mut scratch);
+    let n = libc::sendto(sock as c_int, buf, len, flags, eff, addr_len);
     if n < 0 {
         capture_errno();
         -1
@@ -268,26 +410,135 @@ pub unsafe extern "win64" fn ws2x_getpeername(
     }
 }
 
+unsafe fn populate_fd_set(
+    src: *const WsaFdSet,
+    dst: &mut libc::fd_set,
+    max_fd: &mut c_int,
+) -> bool {
+    if src.is_null() {
+        return false;
+    }
+    libc::FD_ZERO(dst);
+    let count = ((*src).fd_count as usize).min(64);
+    for i in 0..count {
+        let fd = (*src).fd_array[i];
+        if fd >= 0 && (fd as usize) < libc::FD_SETSIZE {
+            let cfd = fd as c_int;
+            libc::FD_SET(cfd, dst);
+            if cfd > *max_fd {
+                *max_fd = cfd;
+            }
+        }
+    }
+    true
+}
+
+unsafe fn compact_fd_set(dst: *mut WsaFdSet, src: &libc::fd_set) {
+    if dst.is_null() {
+        return;
+    }
+    let count = ((*dst).fd_count as usize).min(64);
+    let mut out_count = 0usize;
+    for i in 0..count {
+        let fd = (*dst).fd_array[i];
+        if fd >= 0 && (fd as usize) < libc::FD_SETSIZE && libc::FD_ISSET(fd as c_int, src) {
+            (*dst).fd_array[out_count] = fd;
+            out_count += 1;
+        }
+    }
+    (*dst).fd_count = out_count as u32;
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn ws2x_select(
-    nfds: i32,
-    readfds: *mut libc::fd_set,
-    writefds: *mut libc::fd_set,
-    exceptfds: *mut libc::fd_set,
-    timeout: *mut libc::timeval,
+    _nfds: i32,
+    readfds: *mut WsaFdSet,
+    writefds: *mut WsaFdSet,
+    exceptfds: *mut WsaFdSet,
+    timeout: *mut WsaTimeval,
 ) -> i32 {
-    let rc = libc::select(nfds, readfds, writefds, exceptfds, timeout);
+    let mut max_fd: c_int = -1;
+    let mut rset: libc::fd_set = std::mem::zeroed();
+    let mut wset: libc::fd_set = std::mem::zeroed();
+    let mut eset: libc::fd_set = std::mem::zeroed();
+    let has_r = populate_fd_set(readfds, &mut rset, &mut max_fd);
+    let has_w = populate_fd_set(writefds, &mut wset, &mut max_fd);
+    let has_e = populate_fd_set(exceptfds, &mut eset, &mut max_fd);
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let tv_ptr = if timeout.is_null() {
+        std::ptr::null_mut()
+    } else {
+        tv.tv_sec = i64::from((*timeout).tv_sec);
+        tv.tv_usec = i64::from((*timeout).tv_usec);
+        &mut tv as *mut libc::timeval
+    };
+    let rc = libc::select(
+        max_fd + 1,
+        if has_r {
+            &mut rset
+        } else {
+            std::ptr::null_mut()
+        },
+        if has_w {
+            &mut wset
+        } else {
+            std::ptr::null_mut()
+        },
+        if has_e {
+            &mut eset
+        } else {
+            std::ptr::null_mut()
+        },
+        tv_ptr,
+    );
     if rc < 0 {
         capture_errno();
+        return -1;
+    }
+    if has_r {
+        compact_fd_set(readfds, &rset);
+    }
+    if has_w {
+        compact_fd_set(writefds, &wset);
+    }
+    if has_e {
+        compact_fd_set(exceptfds, &eset);
     }
     rc
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn WSAPoll(fds: *mut libc::pollfd, nfds: u64, timeout: i32) -> i32 {
-    let rc = libc::poll(fds, nfds, timeout);
+pub unsafe extern "win64" fn WSAPoll(fds: *mut WsaPollFd, nfds: u64, timeout: i32) -> i32 {
+    if nfds == 0 {
+        return 0;
+    }
+    if fds.is_null() {
+        WSASetLastError(libc::EFAULT);
+        return -1;
+    }
+    let Ok(count) = usize::try_from(nfds) else {
+        WSASetLastError(libc::EINVAL);
+        return -1;
+    };
+    let wsa_slice = std::slice::from_raw_parts_mut(fds, count);
+    let mut native: Vec<libc::pollfd> = wsa_slice
+        .iter()
+        .map(|w| libc::pollfd {
+            fd: w.fd as c_int,
+            events: wsa_poll_to_libc(w.events),
+            revents: 0,
+        })
+        .collect();
+    let rc = libc::poll(native.as_mut_ptr(), native.len() as libc::nfds_t, timeout);
     if rc < 0 {
         capture_errno();
+        return -1;
+    }
+    for (w, n) in wsa_slice.iter_mut().zip(native.iter()) {
+        w.revents = libc_poll_to_wsa(n.revents);
     }
     rc
 }
@@ -319,7 +570,9 @@ pub unsafe extern "win64" fn ws2x_getnameinfo(
     servlen: u32,
     flags: i32,
 ) -> i32 {
-    libc::getnameinfo(addr, addrlen, host, hostlen, serv, servlen, flags)
+    let mut scratch: libc::sockaddr_in6 = std::mem::zeroed();
+    let eff = normalize_sockaddr_in6(addr, addrlen, &mut scratch);
+    libc::getnameinfo(eff, addrlen, host, hostlen, serv, servlen, flags)
 }
 
 #[no_mangle]
@@ -335,14 +588,15 @@ pub unsafe extern "win64" fn ws2x_inet_pton(af: i32, src: *const c_char, dst: *m
     let Ok(text) = std::ffi::CStr::from_ptr(src).to_str() else {
         return 0;
     };
-    if af == libc::AF_INET {
+    let af_norm = normalize_af(af);
+    if af_norm == libc::AF_INET {
         let Ok(ip) = text.parse::<std::net::Ipv4Addr>() else {
             return 0;
         };
         let octets = ip.octets();
         std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.cast::<u8>(), 4);
         1
-    } else if af == libc::AF_INET6 {
+    } else if af_norm == libc::AF_INET6 {
         let Ok(ip) = text.parse::<std::net::Ipv6Addr>() else {
             return 0;
         };
@@ -364,10 +618,11 @@ pub unsafe extern "win64" fn ws2x_inet_ntop(
     if src.is_null() || dst.is_null() || size == 0 {
         return std::ptr::null();
     }
-    let formatted = if af == libc::AF_INET {
+    let af_norm = normalize_af(af);
+    let formatted = if af_norm == libc::AF_INET {
         let b = std::slice::from_raw_parts(src.cast::<u8>(), 4);
         std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()
-    } else if af == libc::AF_INET6 {
+    } else if af_norm == libc::AF_INET6 {
         let mut arr = [0u8; 16];
         std::ptr::copy_nonoverlapping(src.cast::<u8>(), arr.as_mut_ptr(), 16);
         std::net::Ipv6Addr::from(arr).to_string()
@@ -469,8 +724,10 @@ pub unsafe extern "win64" fn WSAAddressToStringA(
     if addr.is_null() || out_buf.is_null() || out_len.is_null() {
         return -1;
     }
+    let mut scratch: libc::sockaddr_in6 = std::mem::zeroed();
+    let eff = normalize_sockaddr_in6(addr, addr_len, &mut scratch);
     let rc = libc::getnameinfo(
-        addr,
+        eff,
         addr_len,
         out_buf,
         *out_len,
@@ -524,12 +781,31 @@ pub unsafe extern "win64" fn WSAStringToAddressA(
     if addr_str.is_null() || out_addr.is_null() || out_len.is_null() {
         return -1;
     }
-    if af == libc::AF_INET && (*out_len as usize) >= core::mem::size_of::<libc::sockaddr_in>() {
+    let af_norm = normalize_af(af);
+    if af_norm == libc::AF_INET {
+        let needed = core::mem::size_of::<libc::sockaddr_in>() as i32;
+        if *out_len < needed {
+            *out_len = needed;
+            return -1;
+        }
         let sin = &mut *(out_addr as *mut libc::sockaddr_in);
         *sin = std::mem::zeroed();
         sin.sin_family = libc::AF_INET as u16;
-        if ws2x_inet_pton(af, addr_str, (&raw mut sin.sin_addr).cast()) == 1 {
-            *out_len = core::mem::size_of::<libc::sockaddr_in>() as i32;
+        if ws2x_inet_pton(af_norm, addr_str, (&raw mut sin.sin_addr).cast()) == 1 {
+            *out_len = needed;
+            return 0;
+        }
+    } else if af_norm == libc::AF_INET6 {
+        let needed = core::mem::size_of::<libc::sockaddr_in6>() as i32;
+        if *out_len < needed {
+            *out_len = needed;
+            return -1;
+        }
+        let sin6 = &mut *(out_addr as *mut libc::sockaddr_in6);
+        *sin6 = std::mem::zeroed();
+        sin6.sin6_family = af as u16;
+        if ws2x_inet_pton(af_norm, addr_str, (&raw mut sin6.sin6_addr).cast()) == 1 {
+            *out_len = needed;
             return 0;
         }
     }

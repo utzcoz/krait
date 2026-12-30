@@ -256,7 +256,10 @@ unsafe extern "win64" fn dml_get_private_data(
     };
     let cap = *data_size as usize;
     *data_size = bytes.len() as u32;
-    if !data.is_null() && cap >= bytes.len() {
+    if !data.is_null() {
+        if cap < bytes.len() {
+            return DXGI_ERROR_MORE_DATA;
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
     }
     S_OK
@@ -631,17 +634,54 @@ unsafe extern "win64" fn dml_record_dispatch(
     if st.outputs.is_empty() || st.outputs[0].buffer.is_null() {
         return E_INVALIDARG;
     }
-    let mut input_slices = Vec::with_capacity(st.inputs.len());
+    let out_b = st.outputs[0];
+    let (Ok(out_off), Ok(out_len)) = (
+        usize::try_from(out_b.offset),
+        usize::try_from(out_b.size_in_bytes),
+    ) else {
+        return E_INVALIDARG;
+    };
+    let out_ptr = out_b.buffer.cast::<u8>().add(out_off);
+    let out_start = out_ptr as usize;
+    let Some(out_end) = out_start.checked_add(out_len) else {
+        return E_INVALIDARG;
+    };
+
+    enum InputBuf<'a> {
+        Borrowed(&'a [u8]),
+        Owned(Vec<u8>),
+    }
+    let mut input_bufs = Vec::with_capacity(st.inputs.len());
     for b in &st.inputs {
         if b.buffer.is_null() {
             return E_INVALIDARG;
         }
-        let ptr = b.buffer.cast::<u8>().add(b.offset as usize);
-        input_slices.push(std::slice::from_raw_parts(ptr, b.size_in_bytes as usize));
+        let (Ok(in_off), Ok(in_len)) =
+            (usize::try_from(b.offset), usize::try_from(b.size_in_bytes))
+        else {
+            return E_INVALIDARG;
+        };
+        let ptr = b.buffer.cast::<u8>().add(in_off);
+        let in_start = ptr as usize;
+        let Some(in_end) = in_start.checked_add(in_len) else {
+            return E_INVALIDARG;
+        };
+        let overlaps = in_start < out_end && out_start < in_end;
+        let slice = std::slice::from_raw_parts(ptr, in_len);
+        if overlaps {
+            input_bufs.push(InputBuf::Owned(slice.to_vec()));
+        } else {
+            input_bufs.push(InputBuf::Borrowed(slice));
+        }
     }
-    let out_b = st.outputs[0];
-    let out_ptr = out_b.buffer.cast::<u8>().add(out_b.offset as usize);
-    let out_slice = std::slice::from_raw_parts_mut(out_ptr, out_b.size_in_bytes as usize);
+    let input_slices: Vec<&[u8]> = input_bufs
+        .iter()
+        .map(|ib| match ib {
+            InputBuf::Borrowed(s) => *s,
+            InputBuf::Owned(v) => v.as_slice(),
+        })
+        .collect();
+    let out_slice = std::slice::from_raw_parts_mut(out_ptr, out_len);
     if try_dispatch_elementwise_vulkan(&desc, &input_slices, out_slice) {
         set_last_dispatch_backend(DML_DISPATCH_BACKEND_VULKAN_COMPUTE);
         S_OK
@@ -737,11 +777,18 @@ pub unsafe extern "win64" fn DMLCreateDeviceAndDirectMLOperator(
     if out_device.is_null() || out_op.is_null() || desc.is_null() {
         return E_POINTER;
     }
+    *out_device = std::ptr::null_mut();
+    *out_op = std::ptr::null_mut();
     let hr = DMLCreateDevice(d3d12_device, flags, device_riid, out_device);
     if hr != S_OK {
         return hr;
     }
-    dml_create_operator((*out_device).cast(), desc, op_riid, out_op)
+    let op_hr = dml_create_operator((*out_device).cast(), desc, op_riid, out_op);
+    if op_hr != S_OK {
+        dml_release((*out_device).cast());
+        *out_device = std::ptr::null_mut();
+    }
+    op_hr
 }
 
 #[no_mangle]

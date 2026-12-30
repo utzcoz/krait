@@ -502,3 +502,198 @@ fn test_d3d11_x_device_context_dma_and_swapchain() {
         assert_eq!(D3D11XRelease(dev), 0);
     }
 }
+
+#[test]
+fn test_console_os_hardening_regressions() {
+    unsafe {
+        // 1. D3D11.X deferred ops keep resources alive after caller releases handles.
+        let (mut dev, mut ctx) = (ptr::null_mut(), ptr::null_mut());
+        assert_eq!(D3D11XCreateDeviceX(&mut dev, &mut ctx), S_OK);
+        let dvt = &*((*dev).vtbl as *const ID3D11DeviceXVtbl);
+        let cvt = &*((*ctx).vtbl as *const ID3D11ContextXVtbl);
+        let mut dctx = ptr::null_mut();
+        assert_eq!((dvt.CreateDeferredContext)(dev, &mut dctx), S_OK);
+        let dcvt = &*((*dctx).vtbl as *const ID3D11ContextXVtbl);
+        let (mut src_r, mut dst_r, mut cl) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        let seed = [1u8, 2, 3, 4];
+        assert_eq!((dvt.CreateBuffer)(dev, 4, seed.as_ptr(), &mut src_r), S_OK);
+        assert_eq!((dvt.CreateBuffer)(dev, 4, ptr::null(), &mut dst_r), S_OK);
+        assert_eq!((dcvt.CopyResource)(dctx, dst_r, src_r), S_OK);
+        assert_eq!((dcvt.FinishCommandList)(dctx, 0, &mut cl), S_OK);
+        assert_eq!(D3D11XRelease(src_r), 0);
+        assert_eq!(D3D11XRelease(dst_r), 0);
+        assert_eq!((cvt.ExecuteCommandList)(ctx, cl, 0), S_OK);
+        assert_eq!(D3D11XRelease(cl), 0);
+        assert_eq!(D3D11XRelease(dctx), 0);
+        assert_eq!(D3D11XRelease(ctx), 0);
+        assert_eq!(D3D11XRelease(dev), 0);
+
+        // 2. ACP: in_frames=1 fills entire dst; destroying contexts reclaims used_bytes.
+        let mut hal = ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut hal), S_OK);
+        assert_eq!(AcpHalReleaseShapeContexts(hal), S_OK);
+        let mut src_ctx = 0u64;
+        assert_eq!(AcpHalCreateSrcContext(&mut src_ctx), S_OK);
+        let mut used = 0u64;
+        let mut pool = 0u64;
+        assert_eq!(AcpHalGetMemoryUsage(&mut used, &mut pool), S_OK);
+        assert_eq!(used, 1024);
+        let s_in = [7.5f32];
+        let mut s_out = [0.0f32; 4];
+        assert_eq!(
+            AcpHalProcessSrc(src_ctx, s_in.as_ptr(), 1, s_out.as_mut_ptr(), 4),
+            S_OK
+        );
+        assert_eq!(s_out, [7.5, 7.5, 7.5, 7.5]);
+        assert_eq!(AcpHalDestroySrcContext(src_ctx), S_OK);
+        assert_eq!(AcpHalGetMemoryUsage(&mut used, &mut pool), S_OK);
+        assert_eq!(used, 0);
+        assert_eq!(AcpHalRelease(hal), S_OK);
+
+        // 3. CoCreateInstanceFromApp handles MULTI_QI array without clobbering p_iid.
+        let iid = IID_IUNKNOWN;
+        let mut mqi = [
+            MultiQi {
+                p_iid: &iid,
+                p_itf: std::ptr::dangling_mut::<c_void>(),
+                hr: 0,
+                _pad: 0,
+            },
+            MultiQi {
+                p_iid: &iid,
+                p_itf: std::ptr::dangling_mut::<c_void>(),
+                hr: 0,
+                _pad: 0,
+            },
+        ];
+        assert_eq!(
+            CoCreateInstanceFromApp(
+                &iid,
+                ptr::null_mut(),
+                1,
+                ptr::null_mut(),
+                2,
+                mqi.as_mut_ptr()
+            ),
+            CLASS_E_CLASSNOTAVAILABLE
+        );
+        for entry in &mqi {
+            assert_eq!(entry.p_iid, &iid as *const Guid);
+            assert!(entry.p_itf.is_null());
+            assert_eq!(entry.hr, CLASS_E_CLASSNOTAVAILABLE);
+        }
+
+        // 4. ws2_32_x: negative out_len, IPv6 AF translation, FIONBIO, WSAPoll, and select.
+        let mut wsa = [0u8; 16];
+        assert_eq!(WSAStartup(0x0202, wsa.as_mut_ptr()), 0);
+        let ip4 = CString::new("127.0.0.1").unwrap();
+        let mut addr4: libc::sockaddr_in = std::mem::zeroed();
+        let mut neg_len = -1i32;
+        assert_eq!(
+            WSAStringToAddressA(
+                ip4.as_ptr(),
+                libc::AF_INET,
+                ptr::null_mut(),
+                (&mut addr4 as *mut libc::sockaddr_in).cast(),
+                &mut neg_len
+            ),
+            -1
+        );
+        let ip6 = CString::new("::1").unwrap();
+        let mut addr6: libc::sockaddr_in6 = std::mem::zeroed();
+        let mut len6 = core::mem::size_of::<libc::sockaddr_in6>() as i32;
+        assert_eq!(
+            WSAStringToAddressA(
+                ip6.as_ptr(),
+                libc::AF_INET6,
+                ptr::null_mut(),
+                (&mut addr6 as *mut libc::sockaddr_in6).cast(),
+                &mut len6
+            ),
+            0
+        );
+        let mut addr6w: libc::sockaddr_in6 = std::mem::zeroed();
+        let mut len6w = core::mem::size_of::<libc::sockaddr_in6>() as i32;
+        assert_eq!(
+            WSAStringToAddressA(
+                ip6.as_ptr(),
+                WIN_AF_INET6,
+                ptr::null_mut(),
+                (&mut addr6w as *mut libc::sockaddr_in6).cast(),
+                &mut len6w
+            ),
+            0
+        );
+        assert_eq!(addr6w.sin6_family, WIN_AF_INET6 as u16);
+
+        let rx = ws2x_socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        let tx = ws2x_socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        assert!(rx >= 0 && tx >= 0);
+        let mut nb = 1u32;
+        assert_eq!(ioctlsocket(rx, u64::from(WIN_FIONBIO), &mut nb), 0);
+
+        let mut bind_addr: libc::sockaddr_in = std::mem::zeroed();
+        bind_addr.sin_family = libc::AF_INET as u16;
+        assert_eq!(
+            ws2x_inet_pton(
+                libc::AF_INET,
+                ip4.as_ptr(),
+                (&raw mut bind_addr.sin_addr).cast()
+            ),
+            1
+        );
+        let mut alen = core::mem::size_of::<libc::sockaddr_in>() as u32;
+        assert_eq!(
+            ws2x_bind(rx, (&bind_addr as *const libc::sockaddr_in).cast(), alen),
+            0
+        );
+        assert_eq!(
+            ws2x_getsockname(
+                rx,
+                (&mut bind_addr as *mut libc::sockaddr_in).cast(),
+                &mut alen
+            ),
+            0
+        );
+        let payload = b"poll-ok";
+        assert_eq!(
+            ws2x_sendto(
+                tx,
+                payload.as_ptr().cast(),
+                payload.len(),
+                0,
+                (&bind_addr as *const libc::sockaddr_in).cast(),
+                alen
+            ),
+            payload.len() as i32
+        );
+
+        let mut pfd = WsaPollFd {
+            fd: rx,
+            events: WSA_POLLIN,
+            revents: 0,
+        };
+        assert_eq!(WSAPoll(&mut pfd, 1, 250), 1);
+        assert_ne!(pfd.revents & WSA_POLLRDNORM, 0);
+
+        let mut rset = WsaFdSet {
+            fd_count: 1,
+            ..Default::default()
+        };
+        rset.fd_array[0] = rx;
+        let mut tv = WsaTimeval {
+            tv_sec: 0,
+            tv_usec: 250_000,
+        };
+        assert_eq!(
+            ws2x_select(0, &mut rset, ptr::null_mut(), ptr::null_mut(), &mut tv),
+            1
+        );
+        assert_eq!(rset.fd_count, 1);
+        assert_eq!(rset.fd_array[0], rx);
+
+        assert_eq!(closesocket(rx), 0);
+        assert_eq!(closesocket(tx), 0);
+        assert_eq!(WSACleanup(), 0);
+    }
+}

@@ -26,7 +26,7 @@ struct DetilePushConstants {
     uint32_t pipe_mask;
     uint32_t base_pipe_xor;
     uint32_t direction;
-    uint32_t pad0;
+    uint32_t tiled_row_pitch;
 };
 
 struct XgTextureComputer {
@@ -218,6 +218,7 @@ bool XgGpuDetiler::RecordConvert(VkCommandBuffer cmd, VkBuffer src_buffer, uint6
     pc.base_pipe_xor =
         AddrLibGfx10::ComputePipeXorForMip(layout.swizzle_mode, layout.device_type, mip_level, array_slice);
     pc.direction = linear_to_tiled ? 0u : 1u;
+    pc.tiled_row_pitch = (layout.swizzle_mode == KRAIT_XG_SWIZZLE_LINEAR) ? m.row_pitch_bytes : 0u;
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &set, 0, nullptr);

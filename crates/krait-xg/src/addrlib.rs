@@ -139,19 +139,19 @@ fn log2_floor(mut v: u32) -> u32 {
     r
 }
 
-fn align_up_u32(v: u32, a: u32) -> u32 {
+fn align_up_u32(v: u32, a: u32) -> Option<u32> {
     if a == 0 {
-        v
+        Some(v)
     } else {
-        (v + a - 1) & !(a - 1)
+        v.checked_add(a - 1).map(|x| x & !(a - 1))
     }
 }
 
-fn align_up_u64(v: u64, a: u64) -> u64 {
+fn align_up_u64(v: u64, a: u64) -> Option<u64> {
     if a == 0 {
-        v
+        Some(v)
     } else {
-        (v + a - 1) & !(a - 1)
+        v.checked_add(a - 1).map(|x| x & !(a - 1))
     }
 }
 
@@ -461,22 +461,27 @@ impl AddrLibGfx10 {
             if desc.swizzle_mode == KRAIT_XG_SWIZZLE_LINEAR {
                 m.padded_width_elements = w_elems;
                 m.padded_height_elements = h_elems;
-                m.row_pitch_bytes = align_up_u32(w_elems * fmt.bytes_per_element, 256);
-                m.slice_pitch_bytes = u64::from(m.row_pitch_bytes) * u64::from(h_elems);
-                cursor = align_up_u64(cursor, 256);
-            } else {
-                m.padded_width_elements = align_up_u32(w_elems, tp.tile_width_elements);
-                m.padded_height_elements = align_up_u32(h_elems, tp.tile_height_elements);
-                m.row_pitch_bytes = m.padded_width_elements * fmt.bytes_per_element;
+                let tight_row = w_elems.checked_mul(fmt.bytes_per_element)?;
+                m.row_pitch_bytes = align_up_u32(tight_row, 256)?;
                 m.slice_pitch_bytes =
-                    u64::from(m.row_pitch_bytes) * u64::from(m.padded_height_elements);
-                cursor = align_up_u64(cursor, u64::from(tp.tile_bytes));
+                    u64::from(m.row_pitch_bytes).checked_mul(u64::from(h_elems))?;
+                cursor = align_up_u64(cursor, 256)?;
+            } else {
+                m.padded_width_elements = align_up_u32(w_elems, tp.tile_width_elements)?;
+                m.padded_height_elements = align_up_u32(h_elems, tp.tile_height_elements)?;
+                m.row_pitch_bytes = m.padded_width_elements.checked_mul(fmt.bytes_per_element)?;
+                m.slice_pitch_bytes = u64::from(m.row_pitch_bytes)
+                    .checked_mul(u64::from(m.padded_height_elements))?;
+                cursor = align_up_u64(cursor, u64::from(tp.tile_bytes))?;
             }
             m.offset_bytes = cursor;
-            cursor += m.slice_pitch_bytes * u64::from(desc.array_size);
+            let mip_bytes = m
+                .slice_pitch_bytes
+                .checked_mul(u64::from(desc.array_size))?;
+            cursor = cursor.checked_add(mip_bytes)?;
         }
 
-        out.total_size_bytes = align_up_u64(cursor, alignment);
+        out.total_size_bytes = align_up_u64(cursor, alignment)?;
         Some(out)
     }
 
@@ -537,22 +542,25 @@ impl AddrLibGfx10 {
             if desc.swizzle_mode == KRAIT_XG_SWIZZLE_LINEAR {
                 m.padded_width_elements = w_elems;
                 m.padded_height_elements = h_elems;
-                m.row_pitch_bytes = align_up_u32(w_elems * fmt.bytes_per_element, 256);
-                m.slice_pitch_bytes = u64::from(m.row_pitch_bytes) * u64::from(h_elems);
-                cursor = align_up_u64(cursor, 256);
-            } else {
-                m.padded_width_elements = align_up_u32(w_elems, tp.tile_width_elements);
-                m.padded_height_elements = align_up_u32(h_elems, tp.tile_height_elements);
-                m.row_pitch_bytes = m.padded_width_elements * fmt.bytes_per_element;
+                let tight_row = w_elems.checked_mul(fmt.bytes_per_element)?;
+                m.row_pitch_bytes = align_up_u32(tight_row, 256)?;
                 m.slice_pitch_bytes =
-                    u64::from(m.row_pitch_bytes) * u64::from(m.padded_height_elements);
-                cursor = align_up_u64(cursor, u64::from(tp.tile_bytes));
+                    u64::from(m.row_pitch_bytes).checked_mul(u64::from(h_elems))?;
+                cursor = align_up_u64(cursor, 256)?;
+            } else {
+                m.padded_width_elements = align_up_u32(w_elems, tp.tile_width_elements)?;
+                m.padded_height_elements = align_up_u32(h_elems, tp.tile_height_elements)?;
+                m.row_pitch_bytes = m.padded_width_elements.checked_mul(fmt.bytes_per_element)?;
+                m.slice_pitch_bytes = u64::from(m.row_pitch_bytes)
+                    .checked_mul(u64::from(m.padded_height_elements))?;
+                cursor = align_up_u64(cursor, u64::from(tp.tile_bytes))?;
             }
             m.offset_bytes = cursor;
-            cursor += m.slice_pitch_bytes * u64::from(mip_d);
+            let mip_bytes = m.slice_pitch_bytes.checked_mul(u64::from(mip_d))?;
+            cursor = cursor.checked_add(mip_bytes)?;
         }
 
-        out.total_size_bytes = align_up_u64(cursor, alignment);
+        out.total_size_bytes = align_up_u64(cursor, alignment)?;
         Some(out)
     }
 
@@ -581,23 +589,41 @@ impl AddrLibGfx10 {
         };
 
         let m = &layout.mips[mip_level as usize];
-        let slice_offset = m.offset_bytes + m.slice_pitch_bytes * u64::from(array_slice);
-        let slice_end = slice_offset.saturating_add(m.slice_pitch_bytes);
+        let Some(slice_off_rel) = m.slice_pitch_bytes.checked_mul(u64::from(array_slice)) else {
+            return false;
+        };
+        let Some(slice_offset) = m.offset_bytes.checked_add(slice_off_rel) else {
+            return false;
+        };
+        let Some(slice_end) = slice_offset.checked_add(m.slice_pitch_bytes) else {
+            return false;
+        };
         if slice_end > tiled_dst.len() as u64 {
             return false;
         }
-        let min_row = m.width_elements * fmt.bytes_per_element;
+        let Some(min_row) = m.width_elements.checked_mul(fmt.bytes_per_element) else {
+            return false;
+        };
         if linear_row_pitch < min_row {
             return false;
         }
-        let required_src = u64::from(linear_row_pitch)
-            * u64::from(m.height_elements.saturating_sub(1))
-            + u64::from(min_row);
+        let Some(required_src) = u64::from(linear_row_pitch)
+            .checked_mul(u64::from(m.height_elements.saturating_sub(1)))
+            .and_then(|v| v.checked_add(u64::from(min_row)))
+        else {
+            return false;
+        };
         if m.height_elements > 0 && required_src > linear_src.len() as u64 {
             return false;
         }
 
-        let dst_slice = &mut tiled_dst[slice_offset as usize..slice_end as usize];
+        let Ok(so) = usize::try_from(slice_offset) else {
+            return false;
+        };
+        let Ok(se) = usize::try_from(slice_end) else {
+            return false;
+        };
+        let dst_slice = &mut tiled_dst[so..se];
         let bpe = fmt.bytes_per_element as usize;
 
         if layout.swizzle_mode == KRAIT_XG_SWIZZLE_LINEAR {
@@ -674,23 +700,41 @@ impl AddrLibGfx10 {
         };
 
         let m = &layout.mips[mip_level as usize];
-        let slice_offset = m.offset_bytes + m.slice_pitch_bytes * u64::from(array_slice);
-        let slice_end = slice_offset.saturating_add(m.slice_pitch_bytes);
+        let Some(slice_off_rel) = m.slice_pitch_bytes.checked_mul(u64::from(array_slice)) else {
+            return false;
+        };
+        let Some(slice_offset) = m.offset_bytes.checked_add(slice_off_rel) else {
+            return false;
+        };
+        let Some(slice_end) = slice_offset.checked_add(m.slice_pitch_bytes) else {
+            return false;
+        };
         if slice_end > tiled_src.len() as u64 {
             return false;
         }
-        let min_row = m.width_elements * fmt.bytes_per_element;
+        let Some(min_row) = m.width_elements.checked_mul(fmt.bytes_per_element) else {
+            return false;
+        };
         if linear_row_pitch < min_row {
             return false;
         }
-        let required_dst = u64::from(linear_row_pitch)
-            * u64::from(m.height_elements.saturating_sub(1))
-            + u64::from(min_row);
+        let Some(required_dst) = u64::from(linear_row_pitch)
+            .checked_mul(u64::from(m.height_elements.saturating_sub(1)))
+            .and_then(|v| v.checked_add(u64::from(min_row)))
+        else {
+            return false;
+        };
         if m.height_elements > 0 && required_dst > linear_dst.len() as u64 {
             return false;
         }
 
-        let src_slice = &tiled_src[slice_offset as usize..slice_end as usize];
+        let Ok(so) = usize::try_from(slice_offset) else {
+            return false;
+        };
+        let Ok(se) = usize::try_from(slice_end) else {
+            return false;
+        };
+        let src_slice = &tiled_src[so..se];
         let bpe = fmt.bytes_per_element as usize;
 
         if layout.swizzle_mode == KRAIT_XG_SWIZZLE_LINEAR {

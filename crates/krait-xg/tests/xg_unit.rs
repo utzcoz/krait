@@ -438,3 +438,145 @@ fn invalid_parameters_and_lut_consistency() {
         }
     }
 }
+
+#[test]
+fn hardening_3d_mip_depth_overflow_and_linear_pitch() {
+    unsafe {
+        // 3D texture mip 2 (depth=8 -> mip_depth=2): slice 1 succeeds, slice 2 rejected.
+        let desc3d = KraitXgTexture3DDesc {
+            width: 32,
+            height: 32,
+            depth: 8,
+            mip_levels: 3,
+            format: KRAIT_XG_FMT_R8G8B8A8_UNORM,
+            swizzle_mode: KRAIT_XG_SWIZZLE_64KB_S_X,
+            bind_flags: KRAIT_XG_BIND_SHADER_RESOURCE,
+            reserved: 0,
+        };
+        let mut comp3d = ptr::null_mut();
+        assert_eq!(
+            XGCreateTexture3DComputer(&desc3d, KRAIT_CONSOLE_DEVICE_SERIES_X, &mut comp3d),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut layout3d = KraitXgTextureLayout::default();
+        assert_eq!(
+            XGComputeTexture3DLayout(comp3d, &mut layout3d),
+            KRAIT_STATUS_SUCCESS
+        );
+        let m2 = &layout3d.mips[2];
+        let row_pitch = m2.width_elements * 4;
+        let src = vec![0x42u8; (row_pitch * m2.height_elements) as usize];
+        let mut tiled = vec![0u8; layout3d.total_size_bytes as usize];
+        assert_eq!(
+            XGCopyTexture3DLinearToTiled(
+                comp3d,
+                2,
+                1,
+                src.as_ptr().cast(),
+                row_pitch,
+                tiled.as_mut_ptr().cast(),
+                tiled.len() as u64,
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            XGCopyTexture3DLinearToTiled(
+                comp3d,
+                2,
+                2,
+                src.as_ptr().cast(),
+                row_pitch,
+                tiled.as_mut_ptr().cast(),
+                tiled.len() as u64,
+            ),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        XGReleaseTextureComputer(comp3d);
+
+        // Overflowing 2D/3D dimensions return INVALID_PARAMETER cleanly without panic.
+        let huge2d = KraitXgTexture2DDesc {
+            width: u32::MAX,
+            height: u32::MAX,
+            array_size: 4,
+            mip_levels: 1,
+            format: KRAIT_XG_FMT_R32G32B32A32_FLOAT,
+            swizzle_mode: KRAIT_XG_SWIZZLE_LINEAR,
+            bind_flags: KRAIT_XG_BIND_SHADER_RESOURCE,
+            sample_count: 1,
+        };
+        let mut comp_bad = ptr::null_mut();
+        assert_eq!(
+            XGCreateTexture2DComputer(&huge2d, KRAIT_CONSOLE_DEVICE_SERIES_X, &mut comp_bad),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        let huge3d = KraitXgTexture3DDesc {
+            width: u32::MAX,
+            height: u32::MAX,
+            depth: u32::MAX,
+            mip_levels: 1,
+            format: KRAIT_XG_FMT_R32G32B32A32_FLOAT,
+            swizzle_mode: KRAIT_XG_SWIZZLE_LINEAR,
+            bind_flags: KRAIT_XG_BIND_SHADER_RESOURCE,
+            reserved: 0,
+        };
+        assert_eq!(
+            XGCreateTexture3DComputer(&huge3d, KRAIT_CONSOLE_DEVICE_SERIES_X, &mut comp_bad),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        // Non-256-aligned SWIZZLE_LINEAR texture (300x4 RGBA8 -> 1200B tight vs 1280B aligned).
+        let lin_desc = KraitXgTexture2DDesc {
+            width: 300,
+            height: 4,
+            array_size: 1,
+            mip_levels: 1,
+            format: KRAIT_XG_FMT_R8G8B8A8_UNORM,
+            swizzle_mode: KRAIT_XG_SWIZZLE_LINEAR,
+            bind_flags: KRAIT_XG_BIND_SHADER_RESOURCE,
+            sample_count: 1,
+        };
+        let mut comp_lin = ptr::null_mut();
+        assert_eq!(
+            XGCreateTexture2DComputer(&lin_desc, KRAIT_CONSOLE_DEVICE_SERIES_X, &mut comp_lin),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut lin_layout = KraitXgTextureLayout::default();
+        assert_eq!(
+            XGComputeTexture2DLayout(comp_lin, &mut lin_layout),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(lin_layout.mips[0].row_pitch_bytes, 1280);
+        let tight_pitch = 300u32 * 4;
+        let lin_src: Vec<u8> = (0..(tight_pitch * 4) as usize)
+            .map(|i| (i.wrapping_mul(13) & 0xFF) as u8)
+            .collect();
+        let mut tiled_lin = vec![0u8; lin_layout.total_size_bytes as usize];
+        assert_eq!(
+            XGCopyTexture2DLinearToTiled(
+                comp_lin,
+                0,
+                0,
+                lin_src.as_ptr().cast(),
+                tight_pitch,
+                tiled_lin.as_mut_ptr().cast(),
+                tiled_lin.len() as u64,
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut lin_dst = vec![0u8; lin_src.len()];
+        assert_eq!(
+            XGCopyTexture2DTiledToLinear(
+                comp_lin,
+                0,
+                0,
+                tiled_lin.as_ptr().cast(),
+                tiled_lin.len() as u64,
+                lin_dst.as_mut_ptr().cast(),
+                tight_pitch,
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(lin_dst, lin_src);
+        XGReleaseTextureComputer(comp_lin);
+    }
+}

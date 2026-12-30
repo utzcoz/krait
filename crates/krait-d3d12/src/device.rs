@@ -138,6 +138,7 @@ pub struct DeviceState {
     pub device: ash::Device,
     pub graphics_queue: vk::Queue,
     pub graphics_queue_family: u32,
+    pub queue_mutex: Arc<Mutex<()>>,
     pub device_type: u32,
     pub immediate_pool: Mutex<vk::CommandPool>,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -381,6 +382,7 @@ impl DeviceState {
             }
         };
 
+        let queue_mutex = Arc::new(Mutex::new(()));
         let mut uma_manager = UmaMemoryManager::new();
         if !uma_manager.initialize(
             &instance,
@@ -388,6 +390,7 @@ impl DeviceState {
             device.clone(),
             graphics_queue,
             graphics_queue_family,
+            Arc::clone(&queue_mutex),
             caps.has_external_host_mem != 0,
             caps.has_buffer_device_address != 0,
             host_mem_props.min_imported_host_pointer_alignment,
@@ -436,6 +439,7 @@ impl DeviceState {
             device,
             graphics_queue,
             graphics_queue_family,
+            queue_mutex,
             device_type: normalized_type,
             immediate_pool: Mutex::new(immediate_pool),
             mem_props,
@@ -687,7 +691,8 @@ impl DeviceState {
     }
 
     pub fn run_immediate<F: FnOnce(vk::CommandBuffer)>(&self, record: F) -> bool {
-        let pool = *self.immediate_pool.lock().unwrap();
+        let pool_guard = self.immediate_pool.lock().unwrap();
+        let pool = *pool_guard;
         let cbai = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -712,7 +717,10 @@ impl DeviceState {
         };
         let submit_cmds = [cmd];
         let si = [vk::SubmitInfo::default().command_buffers(&submit_cmds)];
-        let sr = unsafe { self.device.queue_submit(self.graphics_queue, &si, fence) };
+        let sr = {
+            let _q_guard = self.queue_mutex.lock().unwrap();
+            unsafe { self.device.queue_submit(self.graphics_queue, &si, fence) }
+        };
         if sr.is_ok() {
             let _ = unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) };
         }
@@ -720,6 +728,7 @@ impl DeviceState {
             self.device.destroy_fence(fence, None);
             self.device.free_command_buffers(pool, &[cmd]);
         }
+        drop(pool_guard);
         sr.is_ok()
     }
 

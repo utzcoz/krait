@@ -82,18 +82,18 @@ impl DeviceStatsAtomic {
 #[derive(Clone)]
 enum DeferredOp {
     DmaFill {
-        dst: usize,
+        dst: Arc<Mutex<Vec<u8>>>,
         value: u8,
         size: usize,
     },
     CopyResource {
-        dst: usize,
-        src: usize,
+        dst: Arc<Mutex<Vec<u8>>>,
+        src: Arc<Mutex<Vec<u8>>>,
     },
     DmaCopy {
-        dst: usize,
+        dst: Arc<Mutex<Vec<u8>>>,
         dst_offset: usize,
-        src: usize,
+        src: Arc<Mutex<Vec<u8>>>,
         src_offset: usize,
         size: usize,
     },
@@ -175,7 +175,7 @@ pub struct D3D11XObj {
     pub vtbl: *const c_void,
     ref_count: AtomicU32,
     pub kind: D3D11XKind,
-    data: Mutex<Vec<u8>>,
+    data: Arc<Mutex<Vec<u8>>>,
     placement_va: u64,
     frame_count: AtomicU64,
     stats: Arc<DeviceStatsAtomic>,
@@ -197,7 +197,7 @@ fn make_obj(
         vtbl,
         ref_count: AtomicU32::new(1),
         kind,
-        data: Mutex::new(bytes),
+        data: Arc::new(Mutex::new(bytes)),
         placement_va,
         frame_count: AtomicU64::new(0),
         stats,
@@ -338,9 +338,12 @@ unsafe extern "win64" fn dev_create_texture2d(
     if this.is_null() || out_res.is_null() || width == 0 || height == 0 || bpp == 0 {
         return E_INVALIDARG;
     }
-    let total = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(bpp as usize);
+    let Some(total) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(bpp as usize))
+    else {
+        return E_INVALIDARG;
+    };
     let mut buf = vec![0u8; total];
     if !init_data.is_null() && total > 0 {
         std::ptr::copy_nonoverlapping(init_data, buf.as_mut_ptr(), total);
@@ -432,25 +435,19 @@ unsafe extern "win64" fn ctx_unmap(_this: *mut D3D11XObj, res: *mut D3D11XObj) -
     S_OK
 }
 
-unsafe fn apply_deferred_op(op: &DeferredOp) {
-    match *op {
+fn apply_deferred_op(op: &DeferredOp) {
+    match op {
         DeferredOp::DmaFill { dst, value, size } => {
-            if dst == 0 {
-                return;
-            }
-            let d = &*(dst as *const D3D11XObj);
-            let mut buf = d.data.lock().unwrap();
-            let n = size.min(buf.len());
-            buf[..n].fill(value);
+            let mut buf = dst.lock().unwrap();
+            let n = (*size).min(buf.len());
+            buf[..n].fill(*value);
         }
         DeferredOp::CopyResource { dst, src } => {
-            if dst == 0 || src == 0 || dst == src {
+            if Arc::ptr_eq(dst, src) {
                 return;
             }
-            let s = &*(src as *const D3D11XObj);
-            let d = &*(dst as *const D3D11XObj);
-            let src_bytes = s.data.lock().unwrap().clone();
-            let mut dst_bytes = d.data.lock().unwrap();
+            let src_bytes = src.lock().unwrap().clone();
+            let mut dst_bytes = dst.lock().unwrap();
             let n = src_bytes.len().min(dst_bytes.len());
             dst_bytes[..n].copy_from_slice(&src_bytes[..n]);
         }
@@ -461,34 +458,33 @@ unsafe fn apply_deferred_op(op: &DeferredOp) {
             src_offset,
             size,
         } => {
-            if dst == 0 || src == 0 || size == 0 {
+            if *size == 0 {
                 return;
             }
-            if dst == src {
-                let d = &*(dst as *const D3D11XObj);
-                let mut buf = d.data.lock().unwrap();
-                if src_offset < buf.len() && dst_offset < buf.len() {
-                    let n = size.min(buf.len() - src_offset).min(buf.len() - dst_offset);
-                    buf.copy_within(src_offset..src_offset + n, dst_offset);
+            if Arc::ptr_eq(dst, src) {
+                let mut buf = dst.lock().unwrap();
+                if *src_offset < buf.len() && *dst_offset < buf.len() {
+                    let n = (*size)
+                        .min(buf.len() - *src_offset)
+                        .min(buf.len() - *dst_offset);
+                    buf.copy_within(*src_offset..*src_offset + n, *dst_offset);
                 }
                 return;
             }
-            let s = &*(src as *const D3D11XObj);
-            let d = &*(dst as *const D3D11XObj);
             let src_snapshot = {
-                let sb = s.data.lock().unwrap();
-                if src_offset >= sb.len() {
+                let sb = src.lock().unwrap();
+                if *src_offset >= sb.len() {
                     return;
                 }
-                let n = size.min(sb.len() - src_offset);
-                sb[src_offset..src_offset + n].to_vec()
+                let n = (*size).min(sb.len() - *src_offset);
+                sb[*src_offset..*src_offset + n].to_vec()
             };
-            let mut db = d.data.lock().unwrap();
-            if dst_offset >= db.len() {
+            let mut db = dst.lock().unwrap();
+            if *dst_offset >= db.len() {
                 return;
             }
-            let n = src_snapshot.len().min(db.len() - dst_offset);
-            db[dst_offset..dst_offset + n].copy_from_slice(&src_snapshot[..n]);
+            let n = src_snapshot.len().min(db.len() - *dst_offset);
+            db[*dst_offset..*dst_offset + n].copy_from_slice(&src_snapshot[..n]);
         }
     }
 }
@@ -502,8 +498,8 @@ unsafe extern "win64" fn ctx_copy(
         return E_INVALIDARG;
     }
     let op = DeferredOp::CopyResource {
-        dst: dst as usize,
-        src: src as usize,
+        dst: Arc::clone(&(*dst).data),
+        src: Arc::clone(&(*src).data),
     };
     if !this.is_null() && (*this).is_deferred {
         (*this).recorded_ops.lock().unwrap().push(op);
@@ -523,7 +519,7 @@ unsafe extern "win64" fn ctx_dma_fill(
         return E_INVALIDARG;
     }
     let op = DeferredOp::DmaFill {
-        dst: dst as usize,
+        dst: Arc::clone(&(*dst).data),
         value,
         size,
     };
@@ -592,9 +588,9 @@ unsafe extern "win64" fn ctx_dma_copy(
         return E_INVALIDARG;
     }
     let op = DeferredOp::DmaCopy {
-        dst: dst as usize,
+        dst: Arc::clone(&(*dst).data),
         dst_offset,
-        src: src as usize,
+        src: Arc::clone(&(*src).data),
         src_offset,
         size,
     };
@@ -735,7 +731,7 @@ pub unsafe extern "win64" fn D3D11XCreateDeviceXAndSwapChain(
     out_context: *mut *mut D3D11XObj,
     out_swapchain: *mut *mut D3D11XObj,
 ) -> i32 {
-    if out_swapchain.is_null() {
+    if out_device.is_null() || out_context.is_null() || out_swapchain.is_null() {
         return E_POINTER;
     }
     let hr = D3D11XCreateDeviceX(out_device, out_context);

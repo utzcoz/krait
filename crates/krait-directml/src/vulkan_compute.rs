@@ -150,6 +150,53 @@ pub struct VulkanComputeBackend {
 
 impl VulkanComputeBackend {
     pub fn try_new() -> Option<Self> {
+        struct InitGuard {
+            instance: Option<ash::Instance>,
+            device: Option<ash::Device>,
+            cmd_pool: vk::CommandPool,
+            fence: vk::Fence,
+            dsl: vk::DescriptorSetLayout,
+            desc_pool: vk::DescriptorPool,
+            pipe_layout: vk::PipelineLayout,
+            shader_module: vk::ShaderModule,
+            pipeline: vk::Pipeline,
+        }
+        impl Drop for InitGuard {
+            fn drop(&mut self) {
+                if let Some(ref dev) = self.device {
+                    unsafe {
+                        if self.pipeline != vk::Pipeline::null() {
+                            dev.destroy_pipeline(self.pipeline, None);
+                        }
+                        if self.shader_module != vk::ShaderModule::null() {
+                            dev.destroy_shader_module(self.shader_module, None);
+                        }
+                        if self.pipe_layout != vk::PipelineLayout::null() {
+                            dev.destroy_pipeline_layout(self.pipe_layout, None);
+                        }
+                        if self.desc_pool != vk::DescriptorPool::null() {
+                            dev.destroy_descriptor_pool(self.desc_pool, None);
+                        }
+                        if self.dsl != vk::DescriptorSetLayout::null() {
+                            dev.destroy_descriptor_set_layout(self.dsl, None);
+                        }
+                        if self.fence != vk::Fence::null() {
+                            dev.destroy_fence(self.fence, None);
+                        }
+                        if self.cmd_pool != vk::CommandPool::null() {
+                            dev.destroy_command_pool(self.cmd_pool, None);
+                        }
+                        dev.destroy_device(None);
+                    }
+                }
+                if let Some(ref inst) = self.instance {
+                    unsafe {
+                        inst.destroy_instance(None);
+                    }
+                }
+            }
+        }
+
         let entry = unsafe { ash::Entry::load() }.ok()?;
         let app_name = c"Krait DirectML";
         let app_info = vk::ApplicationInfo::default()
@@ -157,12 +204,21 @@ impl VulkanComputeBackend {
             .api_version(vk::API_VERSION_1_3);
         let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
         let instance = unsafe { entry.create_instance(&inst_info, None) }.ok()?;
+        let mut guard = InitGuard {
+            instance: Some(instance),
+            device: None,
+            cmd_pool: vk::CommandPool::null(),
+            fence: vk::Fence::null(),
+            dsl: vk::DescriptorSetLayout::null(),
+            desc_pool: vk::DescriptorPool::null(),
+            pipe_layout: vk::PipelineLayout::null(),
+            shader_module: vk::ShaderModule::null(),
+            pipeline: vk::Pipeline::null(),
+        };
 
-        let phys_devices = unsafe { instance.enumerate_physical_devices() }.ok()?;
+        let inst = guard.instance.as_ref().unwrap();
+        let phys_devices = unsafe { inst.enumerate_physical_devices() }.ok()?;
         if phys_devices.is_empty() {
-            unsafe {
-                instance.destroy_instance(None);
-            }
             return None;
         }
         let requested_idx = std::env::var("KRAIT_GPU_INDEX")
@@ -174,31 +230,33 @@ impl VulkanComputeBackend {
             .copied()
             .unwrap_or(phys_devices[0]);
 
-        let qf_props = unsafe { instance.get_physical_device_queue_family_properties(phys) };
+        let qf_props = unsafe { inst.get_physical_device_queue_family_properties(phys) };
         let compute_qf = qf_props
             .iter()
             .position(|p| p.queue_flags.contains(vk::QueueFlags::COMPUTE))?
             as u32;
-        let mem_props = unsafe { instance.get_physical_device_memory_properties(phys) };
+        let mem_props = unsafe { inst.get_physical_device_memory_properties(phys) };
 
         let q_prio = [1.0f32];
         let q_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(compute_qf)
             .queue_priorities(&q_prio)];
         let dev_info = vk::DeviceCreateInfo::default().queue_create_infos(&q_info);
-        let device = unsafe { instance.create_device(phys, &dev_info, None) }.ok()?;
-        let queue = unsafe { device.get_device_queue(compute_qf, 0) };
+        let device = unsafe { inst.create_device(phys, &dev_info, None) }.ok()?;
+        guard.device = Some(device);
+        let dev = guard.device.as_ref().unwrap();
+        let queue = unsafe { dev.get_device_queue(compute_qf, 0) };
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(compute_qf)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        let cmd_pool = unsafe { device.create_command_pool(&pool_info, None) }.ok()?;
+        guard.cmd_pool = unsafe { dev.create_command_pool(&pool_info, None) }.ok()?;
         let alloc_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(cmd_pool)
+            .command_pool(guard.cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        let cmd_buf = unsafe { device.allocate_command_buffers(&alloc_info) }.ok()?[0];
-        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.ok()?;
+        let cmd_buf = unsafe { dev.allocate_command_buffers(&alloc_info) }.ok()?[0];
+        guard.fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.ok()?;
 
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -218,7 +276,7 @@ impl VulkanComputeBackend {
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        let dsl = unsafe { device.create_descriptor_set_layout(&dsl_info, None) }.ok()?;
+        guard.dsl = unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }.ok()?;
 
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -226,12 +284,12 @@ impl VulkanComputeBackend {
         let dpool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
             .pool_sizes(&pool_sizes);
-        let desc_pool = unsafe { device.create_descriptor_pool(&dpool_info, None) }.ok()?;
-        let dsl_arr = [dsl];
+        guard.desc_pool = unsafe { dev.create_descriptor_pool(&dpool_info, None) }.ok()?;
+        let dsl_arr = [guard.dsl];
         let ds_alloc = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(desc_pool)
+            .descriptor_pool(guard.desc_pool)
             .set_layouts(&dsl_arr);
-        let desc_set = unsafe { device.allocate_descriptor_sets(&ds_alloc) }.ok()?[0];
+        let desc_set = unsafe { dev.allocate_descriptor_sets(&ds_alloc) }.ok()?[0];
 
         let pc_range = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -240,21 +298,32 @@ impl VulkanComputeBackend {
         let pl_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&dsl_arr)
             .push_constant_ranges(&pc_range);
-        let pipe_layout = unsafe { device.create_pipeline_layout(&pl_info, None) }.ok()?;
+        guard.pipe_layout = unsafe { dev.create_pipeline_layout(&pl_info, None) }.ok()?;
 
         let sm_info = vk::ShaderModuleCreateInfo::default().code(ELEMENTWISE_SPV);
-        let shader_module = unsafe { device.create_shader_module(&sm_info, None) }.ok()?;
+        guard.shader_module = unsafe { dev.create_shader_module(&sm_info, None) }.ok()?;
         let entry_name = c"main";
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader_module)
+            .module(guard.shader_module)
             .name(entry_name);
         let cp_info = [vk::ComputePipelineCreateInfo::default()
             .stage(stage)
-            .layout(pipe_layout)];
-        let pipeline =
-            unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &cp_info, None) }
+            .layout(guard.pipe_layout)];
+        guard.pipeline =
+            unsafe { dev.create_compute_pipelines(vk::PipelineCache::null(), &cp_info, None) }
                 .ok()?[0];
+
+        let instance = guard.instance.take().unwrap();
+        let device = guard.device.take().unwrap();
+        let cmd_pool = guard.cmd_pool;
+        let fence = guard.fence;
+        let dsl = guard.dsl;
+        let desc_pool = guard.desc_pool;
+        let pipe_layout = guard.pipe_layout;
+        let shader_module = guard.shader_module;
+        let pipeline = guard.pipeline;
+        core::mem::forget(guard);
 
         Some(Self {
             _entry: entry,
@@ -393,7 +462,9 @@ impl VulkanComputeBackend {
         out: &mut [u8],
     ) -> bool {
         let count = pc.count;
-        let byte_len = (count as usize).saturating_mul(4);
+        let Some(byte_len) = (count as usize).checked_mul(4) else {
+            return false;
+        };
         if count == 0 || in_a.len() < byte_len || out.len() < byte_len {
             return false;
         }
@@ -587,13 +658,25 @@ pub fn try_dispatch_elementwise_vulkan(
         DML_OPERATOR_ACTIVATION_LEAKY_RELU => (1u32, false, desc.alpha, 0.0),
         DML_OPERATOR_ELEMENT_WISE_ADD => (2u32, true, 0.0, 0.0),
         DML_OPERATOR_ELEMENT_WISE_MULTIPLY => (3u32, true, 0.0, 0.0),
-        DML_OPERATOR_ELEMENT_WISE_CLIP => (4u32, false, desc.clip_min, desc.clip_max),
+        DML_OPERATOR_ELEMENT_WISE_CLIP => {
+            if desc.clip_min.is_nan() || desc.clip_max.is_nan() || desc.clip_min > desc.clip_max {
+                return false;
+            }
+            (4u32, false, desc.clip_min, desc.clip_max)
+        }
         _ => return false,
     };
-    if needs_b && inputs.len() < 2 {
+    if needs_b
+        && (inputs.len() < 2 || desc.input_descs[1].data_type != DML_TENSOR_DATA_TYPE_FLOAT32)
+    {
         return false;
     }
-    let count = crate::ops::tensor_element_count(&desc.output_desc) as u32;
+    let Some(count_usize) = crate::ops::checked_tensor_element_count(&desc.output_desc) else {
+        return false;
+    };
+    let Ok(count) = u32::try_from(count_usize) else {
+        return false;
+    };
     let Some(mutex) = backend() else {
         return false;
     };

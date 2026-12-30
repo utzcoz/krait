@@ -23,7 +23,7 @@ struct DetilePushConstants {
     pipe_mask: u32,
     base_pipe_xor: u32,
     direction: u32,
-    pad0: u32,
+    tiled_row_pitch: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<DetilePushConstants>() == 64);
@@ -271,6 +271,9 @@ impl XgGpuDetiler {
         }
 
         let m = &layout.mips[mip_level as usize];
+        if linear_row_pitch < m.width_elements.saturating_mul(fmt.bytes_per_element) {
+            return false;
+        }
         let set = self.sets[self.next_set % self.sets.len()];
         self.next_set = (self.next_set + 1) % self.sets.len();
 
@@ -322,7 +325,11 @@ impl XgGpuDetiler {
                 array_slice,
             ),
             direction: u32::from(!linear_to_tiled),
-            pad0: 0,
+            tiled_row_pitch: if layout.swizzle_mode == crate::addrlib::KRAIT_XG_SWIZZLE_LINEAR {
+                m.row_pitch_bytes
+            } else {
+                0
+            },
         };
         let pc_bytes = unsafe {
             core::slice::from_raw_parts(

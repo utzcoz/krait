@@ -109,6 +109,7 @@ const _: () = assert!(core::mem::size_of::<UffdMsg>() == 32);
 
 struct SignalRegionSlot {
     active: AtomicBool,
+    readers: AtomicUsize,
     base_va: AtomicU64,
     size: AtomicU64,
     host_page_size: AtomicU32,
@@ -120,6 +121,7 @@ impl SignalRegionSlot {
     const fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
+            readers: AtomicUsize::new(0),
             base_va: AtomicU64::new(0),
             size: AtomicU64::new(0),
             host_page_size: AtomicU32::new(4096),
@@ -134,7 +136,8 @@ const EMPTY_SLOT: SignalRegionSlot = SignalRegionSlot::new();
 
 static SIGNAL_SLOTS: [SignalRegionSlot; MAX_SIGNAL_REGIONS] = [EMPTY_SLOT; MAX_SIGNAL_REGIONS];
 static SIGNAL_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
-static SIG_STATE: Mutex<Option<libc::sigaction>> = Mutex::new(None);
+static PREV_SIGACTION: AtomicPtr<libc::sigaction> = AtomicPtr::new(core::ptr::null_mut());
+static SIG_LOCK: Mutex<bool> = Mutex::new(false);
 
 extern "C" fn uma_sigsegv_handler(
     sig: libc::c_int,
@@ -146,6 +149,11 @@ extern "C" fn uma_sigsegv_handler(
         if fault_addr != 0 {
             for slot in &SIGNAL_SLOTS {
                 if !slot.active.load(Ordering::Acquire) {
+                    continue;
+                }
+                slot.readers.fetch_add(1, Ordering::AcqRel);
+                if !slot.active.load(Ordering::Acquire) {
+                    slot.readers.fetch_sub(1, Ordering::Release);
                     continue;
                 }
                 let base = slot.base_va.load(Ordering::Relaxed);
@@ -170,15 +178,18 @@ extern "C" fn uma_sigsegv_handler(
                         );
                     }
                     SIGNAL_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+                    slot.readers.fetch_sub(1, Ordering::Release);
                     return;
                 }
+                slot.readers.fetch_sub(1, Ordering::Release);
             }
         }
     }
 
-    // Read previous sigaction without locking (async-signal-safe).
-    let prev_opt = SIG_STATE.try_lock().ok().and_then(|g| *g);
-    if let Some(prev) = prev_opt {
+    // Read previous sigaction lock-free (async-signal-safe).
+    let prev_ptr = PREV_SIGACTION.load(Ordering::Acquire);
+    if !prev_ptr.is_null() {
+        let prev = unsafe { *prev_ptr };
         let handler = prev.sa_sigaction;
         if (prev.sa_flags & libc::SA_SIGINFO) != 0 && handler != 0 {
             let f: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut c_void) =
@@ -202,8 +213,8 @@ extern "C" fn uma_sigsegv_handler(
 }
 
 fn ensure_sigsegv_handler_installed() {
-    let mut guard = SIG_STATE.lock().unwrap();
-    if guard.is_some() {
+    let mut guard = SIG_LOCK.lock().unwrap();
+    if *guard {
         return;
     }
     let mut sa: libc::sigaction = unsafe { core::mem::zeroed() };
@@ -214,7 +225,9 @@ fn ensure_sigsegv_handler_installed() {
     }
     let mut prev: libc::sigaction = unsafe { core::mem::zeroed() };
     if unsafe { libc::sigaction(libc::SIGSEGV, &sa, &mut prev) } == 0 {
-        *guard = Some(prev);
+        let leaked = Box::into_raw(Box::new(prev));
+        PREV_SIGACTION.store(leaked, Ordering::Release);
+        *guard = true;
     }
 }
 
@@ -229,7 +242,7 @@ fn allocate_signal_slot(base_va: u64, size: u64, host_page_size: u32) -> i32 {
     let boxed: Box<[AtomicU64]> = vec.into_boxed_slice();
     let raw_ptr = Box::into_raw(boxed).cast::<AtomicU64>();
 
-    let _guard = SIG_STATE.lock().unwrap();
+    let _guard = SIG_LOCK.lock().unwrap();
     for (idx, slot) in SIGNAL_SLOTS.iter().enumerate() {
         if !slot.active.load(Ordering::Relaxed) {
             slot.base_va.store(base_va, Ordering::Relaxed);
@@ -253,9 +266,12 @@ fn release_signal_slot(slot_idx: i32) {
         return;
     }
     let (raw_ptr, word_count) = {
-        let _guard = SIG_STATE.lock().unwrap();
+        let _guard = SIG_LOCK.lock().unwrap();
         let slot = &SIGNAL_SLOTS[slot_idx as usize];
         slot.active.store(false, Ordering::Release);
+        while slot.readers.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
         let ptr = slot
             .dirty_words
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
@@ -303,6 +319,7 @@ unsafe impl Send for TrackedRegion {}
 pub struct UmaMemoryManager {
     device: Option<ash::Device>,
     queue: vk::Queue,
+    queue_mutex: Arc<Mutex<()>>,
     internal_cmd_pool: vk::CommandPool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     ext_host_mem: Option<external_memory_host::Device>,
@@ -332,6 +349,7 @@ impl UmaMemoryManager {
         Self {
             device: None,
             queue: vk::Queue::null(),
+            queue_mutex: Arc::new(Mutex::new(())),
             internal_cmd_pool: vk::CommandPool::null(),
             mem_props: vk::PhysicalDeviceMemoryProperties::default(),
             ext_host_mem: None,
@@ -466,11 +484,13 @@ impl UmaMemoryManager {
         device: ash::Device,
         queue: vk::Queue,
         queue_family: u32,
+        queue_mutex: Arc<Mutex<()>>,
         has_external_host_mem: bool,
         has_buffer_device_address: bool,
         min_host_ptr_alignment: u64,
     ) -> bool {
         self.shutdown();
+        self.queue_mutex = queue_mutex;
         self.mem_props = unsafe { instance.get_physical_device_memory_properties(phys_dev) };
         self.has_external_host_mem = has_external_host_mem;
         self.has_bda = has_buffer_device_address;
@@ -536,7 +556,6 @@ impl UmaMemoryManager {
     }
 
     pub fn shutdown(&mut self) {
-        self.stop_userfaultfd();
         let dev_opt = self.device.as_ref();
         let uffd_fd = self.uffd_fd;
         {
@@ -545,6 +564,7 @@ impl UmaMemoryManager {
                 Self::destroy_region_inner(dev_opt, uffd_fd, &mut reg);
             }
         }
+        self.stop_userfaultfd();
         if let Some(dev) = self.device.take() {
             if self.internal_cmd_pool != vk::CommandPool::null() {
                 unsafe {
@@ -650,6 +670,12 @@ impl UmaMemoryManager {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buf = unsafe { dev.create_buffer(&bci, None) }.ok()?;
         let req = unsafe { dev.get_buffer_memory_requirements(buf) };
+        if req.size > size {
+            unsafe {
+                dev.destroy_buffer(buf, None);
+            }
+            return None;
+        }
         let type_mask = req.memory_type_bits & host_props.memory_type_bits;
         let Some(mem_type) = self.find_memory_type(
             type_mask,
@@ -830,6 +856,9 @@ impl UmaMemoryManager {
             reg.write_protected = true;
             return;
         }
+        if reg.signal_slot < 0 {
+            return;
+        }
         if unsafe {
             libc::mprotect(
                 reg.base_va as *mut c_void,
@@ -950,6 +979,7 @@ impl UmaMemoryManager {
         let mut any_uploaded = false;
         let mut copies = Vec::<vk::BufferCopy>::new();
         let mut registry_ranges = Vec::<PageRange>::new();
+        let mut dirty_intervals = Vec::<(u64, u64)>::new();
 
         for reg in regions.values_mut() {
             if reg.tier != UmaTier::Tier2ShadowDirty || reg.staging_mapped.is_null() {
@@ -957,31 +987,18 @@ impl UmaMemoryManager {
             }
             copies.clear();
             registry_ranges.clear();
+            dirty_intervals.clear();
 
             UmaRegionRegistry::instance().drain_dirty_ranges(reg.base_va, &mut registry_ranges);
             for pr in &registry_ranges {
                 if pr.size == 0 {
                     continue;
                 }
+                let start = pr.offset.min(reg.size);
                 let end = pr.offset.saturating_add(pr.size).min(reg.size);
-                let len = end.saturating_sub(pr.offset) as usize;
-                if len == 0 {
-                    continue;
+                if start < end {
+                    dirty_intervals.push((start, end));
                 }
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        (reg.base_va + pr.offset) as *const u8,
-                        reg.staging_mapped.add(pr.offset as usize),
-                        len,
-                    );
-                }
-                copies.push(
-                    vk::BufferCopy::default()
-                        .src_offset(pr.offset)
-                        .dst_offset(pr.offset)
-                        .size(len as u64),
-                );
-                self.upload_bytes.fetch_add(len as u64, Ordering::Relaxed);
             }
 
             if reg.signal_slot >= 0 {
@@ -1011,43 +1028,61 @@ impl UmaMemoryManager {
                             }
                         } else if in_run {
                             let run_end = ((page as u64) * ps).min(reg.size);
-                            let len = run_end.saturating_sub(run_start) as usize;
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    (reg.base_va + run_start) as *const u8,
-                                    reg.staging_mapped.add(run_start as usize),
-                                    len,
-                                );
+                            if run_start < run_end {
+                                dirty_intervals.push((run_start, run_end));
                             }
-                            copies.push(
-                                vk::BufferCopy::default()
-                                    .src_offset(run_start)
-                                    .dst_offset(run_start)
-                                    .size(len as u64),
-                            );
-                            self.upload_bytes.fetch_add(len as u64, Ordering::Relaxed);
                             in_run = false;
                         }
                     }
                 }
-                if in_run {
-                    let run_end = reg.size;
-                    let len = run_end.saturating_sub(run_start) as usize;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            (reg.base_va + run_start) as *const u8,
-                            reg.staging_mapped.add(run_start as usize),
-                            len,
-                        );
-                    }
-                    copies.push(
-                        vk::BufferCopy::default()
-                            .src_offset(run_start)
-                            .dst_offset(run_start)
-                            .size(len as u64),
-                    );
-                    self.upload_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                if in_run && run_start < reg.size {
+                    dirty_intervals.push((run_start, reg.size));
                 }
+            } else if !reg.uffd_registered && reg.size > 0 {
+                dirty_intervals.push((0, reg.size));
+            }
+
+            if !dirty_intervals.is_empty() {
+                dirty_intervals.sort_unstable_by_key(|&(start, _)| start);
+                let (mut cur_start, mut cur_end) = dirty_intervals[0];
+                for &(next_start, next_end) in &dirty_intervals[1..] {
+                    if next_start <= cur_end {
+                        cur_end = cur_end.max(next_end);
+                    } else {
+                        let len = cur_end - cur_start;
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                (reg.base_va + cur_start) as *const u8,
+                                reg.staging_mapped.add(cur_start as usize),
+                                len as usize,
+                            );
+                        }
+                        copies.push(
+                            vk::BufferCopy::default()
+                                .src_offset(cur_start)
+                                .dst_offset(cur_start)
+                                .size(len),
+                        );
+                        self.upload_bytes.fetch_add(len, Ordering::Relaxed);
+                        cur_start = next_start;
+                        cur_end = next_end;
+                    }
+                }
+                let len = cur_end - cur_start;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (reg.base_va + cur_start) as *const u8,
+                        reg.staging_mapped.add(cur_start as usize),
+                        len as usize,
+                    );
+                }
+                copies.push(
+                    vk::BufferCopy::default()
+                        .src_offset(cur_start)
+                        .dst_offset(cur_start)
+                        .size(len),
+                );
+                self.upload_bytes.fetch_add(len, Ordering::Relaxed);
             }
 
             if !copies.is_empty() {
@@ -1153,7 +1188,10 @@ impl UmaMemoryManager {
         };
         let submit_cmds = [cmd];
         let si = [vk::SubmitInfo::default().command_buffers(&submit_cmds)];
-        let sr = unsafe { dev.queue_submit(self.queue, &si, fence) };
+        let sr = {
+            let _q_guard = self.queue_mutex.lock().unwrap();
+            unsafe { dev.queue_submit(self.queue, &si, fence) }
+        };
         if sr.is_ok() {
             let _ = unsafe { dev.wait_for_fences(&[fence], true, u64::MAX) };
         }

@@ -562,3 +562,175 @@ fn test_dml_expanded_operators_and_vulkan_compute_parity() {
         assert_eq!((vt.base.Release)(dev), 0);
     }
 }
+
+#[test]
+fn test_dml_hardening_regressions() {
+    unsafe {
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            DMLCreateDevice(ptr::null_mut(), 0, &IID_IDML_DEVICE, &mut dev_raw),
+            S_OK
+        );
+        let dev = dev_raw as *mut DmlComObj;
+        let vt = &*((*dev).vtbl as *const IDmlDeviceVtbl);
+
+        // GetPrivateData returns DXGI_ERROR_MORE_DATA when buffer is too small.
+        let pguid = Guid::new(9, 8, 7, [6; 8]);
+        let payload = [10u8, 20, 30, 40, 50];
+        assert_eq!(
+            (vt.base.SetPrivateData)(dev, &pguid, payload.len() as u32, payload.as_ptr().cast()),
+            S_OK
+        );
+        let mut small = [0u8; 2];
+        let mut sz = small.len() as u32;
+        assert_eq!(
+            (vt.base.GetPrivateData)(dev, &pguid, &mut sz, small.as_mut_ptr().cast()),
+            DXGI_ERROR_MORE_DATA
+        );
+        assert_eq!(sz, 5);
+        let mut qsz = 0u32;
+        assert_eq!(
+            (vt.base.GetPrivateData)(dev, &pguid, &mut qsz, ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(qsz, 5);
+
+        // DMLCreateDeviceAndDirectMLOperator releases *out_device on operator creation failure.
+        let bad_riid = Guid::new(0xDEAD, 0, 0, [0; 8]);
+        let simple_desc = DmlOperatorDesc::default();
+        let mut out_dev = ptr::null_mut();
+        let mut out_op = ptr::null_mut();
+        assert_ne!(
+            DMLCreateDeviceAndDirectMLOperator(
+                ptr::null_mut(),
+                0,
+                &simple_desc,
+                &IID_IDML_DEVICE,
+                &mut out_dev,
+                &bad_riid,
+                &mut out_op,
+            ),
+            S_OK
+        );
+        assert!(out_dev.is_null());
+        assert!(out_op.is_null());
+
+        // Invalid clip bounds (min > max or NaN) fail cleanly without panicking.
+        let bad_clip = DmlOperatorDesc {
+            op_type: DML_OPERATOR_ELEMENT_WISE_CLIP,
+            clip_min: 5.0,
+            clip_max: 1.0,
+            input_count: 1,
+            output_desc: DmlBufferTensorDesc {
+                dimension_count: 1,
+                sizes: [4, 1, 1, 1],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut out = vec![0u8; 16];
+        assert!(!execute_operator_cpu(
+            &bad_clip,
+            &[&to_bytes(&[1.0, 2.0, 3.0, 4.0])],
+            &mut out
+        ));
+        let nan_clip = DmlOperatorDesc {
+            clip_min: f32::NAN,
+            ..bad_clip
+        };
+        assert!(!execute_operator_cpu(
+            &nan_clip,
+            &[&to_bytes(&[1.0, 2.0, 3.0, 4.0])],
+            &mut out
+        ));
+
+        // Multi-batch Conv2D (N=2, C=1, H=2, W=2 with 1x1x2x2 kernel).
+        let mut cdesc = DmlOperatorDesc {
+            op_type: DML_OPERATOR_CONVOLUTION,
+            input_count: 2,
+            ..Default::default()
+        };
+        cdesc.input_descs[0].dimension_count = 4;
+        cdesc.input_descs[0].sizes = [2, 1, 2, 2];
+        cdesc.input_descs[1].dimension_count = 4;
+        cdesc.input_descs[1].sizes = [1, 1, 2, 2];
+        cdesc.output_desc.dimension_count = 4;
+        cdesc.output_desc.sizes = [2, 1, 1, 1];
+        let mut cout = vec![0u8; 8];
+        run_op(
+            dev,
+            &cdesc,
+            &[
+                to_bytes(&[1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]),
+                to_bytes(&[1.0, 1.0, 1.0, 1.0]),
+            ],
+            &mut cout,
+        );
+        assert_eq!(from_bytes(&cout), vec![10.0, 100.0]);
+
+        // In-place RecordDispatch (input[0] and output[0] share the same buffer).
+        let relu_desc = DmlOperatorDesc {
+            op_type: DML_OPERATOR_ACTIVATION_RELU,
+            input_count: 1,
+            input_descs: [
+                DmlBufferTensorDesc {
+                    dimension_count: 1,
+                    sizes: [4, 1, 1, 1],
+                    ..Default::default()
+                },
+                DmlBufferTensorDesc::default(),
+                DmlBufferTensorDesc::default(),
+            ],
+            output_desc: DmlBufferTensorDesc {
+                dimension_count: 1,
+                sizes: [4, 1, 1, 1],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut inplace = to_bytes(&[-3.0, 0.0, 2.0, -5.0]);
+        let mut op_raw = ptr::null_mut();
+        assert_eq!(
+            (vt.CreateOperator)(dev, &relu_desc, &IID_IDML_OPERATOR, &mut op_raw),
+            S_OK
+        );
+        let op = op_raw as *mut DmlComObj;
+        let mut comp_raw = ptr::null_mut();
+        assert_eq!(
+            (vt.CompileOperator)(dev, op, 0, &IID_IDML_COMPILED_OPERATOR, &mut comp_raw),
+            S_OK
+        );
+        let comp = comp_raw as *mut DmlComObj;
+        let mut tbl_raw = ptr::null_mut();
+        assert_eq!(
+            (vt.CreateBindingTable)(dev, &IID_IDML_BINDING_TABLE, &mut tbl_raw),
+            S_OK
+        );
+        let tbl = tbl_raw as *mut DmlComObj;
+        let tvt = &*((*tbl).vtbl as *const IDmlBindingTableVtbl);
+        let mut rec_raw = ptr::null_mut();
+        assert_eq!(
+            (vt.CreateCommandRecorder)(dev, &IID_IDML_COMMAND_RECORDER, &mut rec_raw),
+            S_OK
+        );
+        let rec = rec_raw as *mut DmlComObj;
+        let rvt = &*((*rec).vtbl as *const IDmlCommandRecorderVtbl);
+        let binding = DmlBufferBinding {
+            buffer: inplace.as_mut_ptr().cast(),
+            offset: 0,
+            size_in_bytes: inplace.len() as u64,
+        };
+        assert_eq!((tvt.BindInputs)(tbl, 1, &binding), S_OK);
+        assert_eq!((tvt.BindOutputs)(tbl, 1, &binding), S_OK);
+        assert_eq!((rvt.RecordDispatch)(rec, ptr::null_mut(), comp, tbl), S_OK);
+        assert_eq!(from_bytes(&inplace), vec![0.0, 0.0, 2.0, 0.0]);
+
+        (rvt.base.Release)(rec);
+        (tvt.base.Release)(tbl);
+        let cvt = &*((*comp).vtbl as *const IDmlDispatchableVtbl);
+        (cvt.base.Release)(comp);
+        let ovt = &*((*op).vtbl as *const IDmlObjectVtbl);
+        (ovt.Release)(op);
+        assert_eq!((vt.base.Release)(dev), 0);
+    }
+}

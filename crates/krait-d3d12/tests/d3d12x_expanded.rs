@@ -285,3 +285,239 @@ fn d3d12x_all_exports_null_and_lifecycle_on_vulkan() {
         assert_eq!(XMemVirtualFree(buf_ptr, 0, KRAIT_MEM_RELEASE), 1);
     }
 }
+
+#[test]
+fn d3d12x_hardening_regressions() {
+    use krait_d3d12::{as_fence, DeviceState};
+    use krait_xg::{KRAIT_XG_FMT_BC7_UNORM, KRAIT_XG_FMT_D32_FLOAT};
+
+    let state = DeviceState::initialize(0, KRAIT_CONSOLE_DEVICE_SERIES_X).expect("vulkan device");
+    // Cross-thread Condvar wakeup for D3D12FenceXProxy::wait_for_value.
+    let fence_obj = std::sync::Arc::new(krait_d3d12::D3D12FenceXProxy::new(
+        std::sync::Arc::clone(&state),
+        0,
+    ));
+    assert!(!fence_obj.wait_for_value(5, 10_000_000));
+    assert_eq!(fence_obj.get_completed_value(), 0);
+    let f_sig = std::sync::Arc::clone(&fence_obj);
+    let waiter = std::thread::spawn(move || f_sig.wait_for_value(5, 5_000_000_000));
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    fence_obj.mark_completed(5);
+    assert!(waiter.join().unwrap());
+    assert_eq!(fence_obj.get_completed_value(), 5);
+    drop(fence_obj);
+    drop(state);
+
+    unsafe {
+        let mut dev = ptr::null_mut();
+        assert_eq!(
+            D3D12XboxCreateDevice(0, KRAIT_CONSOLE_DEVICE_SERIES_X, &mut dev),
+            KRAIT_STATUS_SUCCESS
+        );
+        let buf_ptr = XMemVirtualAlloc(
+            ptr::null_mut(),
+            512 * 1024,
+            KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
+            KRAIT_PAGE_READWRITE,
+        );
+        assert!(!buf_ptr.is_null());
+        let buf_va = buf_ptr as u64;
+        assert_eq!(
+            D3D12XConfigureVirtualMemory(dev, buf_va, 512 * 1024),
+            KRAIT_STATUS_SUCCESS
+        );
+
+        // BC7 and D32 placed textures create cleanly with format-appropriate usage and aspects.
+        let bc7_desc = KraitResourceDescX {
+            resource_type: KRAIT_D3D12_RES_TEXTURE2D,
+            width: 16,
+            height: 16,
+            mip_levels: 1,
+            format: KRAIT_XG_FMT_BC7_UNORM,
+            swizzle_mode: KRAIT_XG_SWIZZLE_LINEAR,
+            ..Default::default()
+        };
+        let mut bc7_tex = ptr::null_mut();
+        assert_eq!(
+            D3D12XCreatePlacedResource(dev, buf_va, &bc7_desc, &mut bc7_tex),
+            KRAIT_STATUS_SUCCESS
+        );
+        let d32_desc = KraitResourceDescX {
+            resource_type: KRAIT_D3D12_RES_TEXTURE2D,
+            width: 16,
+            height: 16,
+            mip_levels: 1,
+            format: KRAIT_XG_FMT_D32_FLOAT,
+            swizzle_mode: KRAIT_XG_SWIZZLE_LINEAR,
+            ..Default::default()
+        };
+        let mut d32_tex = ptr::null_mut();
+        assert_eq!(
+            D3D12XCreatePlacedResource(dev, buf_va + 65_536, &d32_desc, &mut d32_tex),
+            KRAIT_STATUS_SUCCESS
+        );
+        let rgba_desc = KraitResourceDescX {
+            resource_type: KRAIT_D3D12_RES_TEXTURE2D,
+            width: 8,
+            height: 8,
+            mip_levels: 1,
+            format: KRAIT_XG_FMT_R8G8B8A8_UNORM,
+            swizzle_mode: KRAIT_XG_SWIZZLE_LINEAR,
+            ..Default::default()
+        };
+        let mut rgba_tex = ptr::null_mut();
+        assert_eq!(
+            D3D12XCreatePlacedResource(dev, buf_va + 131_072, &rgba_desc, &mut rgba_tex),
+            KRAIT_STATUS_SUCCESS
+        );
+
+        let buf_desc = KraitResourceDescX {
+            resource_type: KRAIT_D3D12_RES_BUFFER,
+            buffer_size: 4096,
+            ..Default::default()
+        };
+        let mut buf_res = ptr::null_mut();
+        assert_eq!(
+            D3D12XCreatePlacedResource(dev, buf_va + 196_608, &buf_desc, &mut buf_res),
+            KRAIT_STATUS_SUCCESS
+        );
+
+        let mut list = ptr::null_mut();
+        let mut queue = ptr::null_mut();
+        let mut fence = ptr::null_mut();
+        assert_eq!(
+            D3D12XCreateCommandList(dev, &mut list),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            D3D12XCreateCommandQueue(dev, &mut queue),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(D3D12XCreateFence(dev, 0, &mut fence), KRAIT_STATUS_SUCCESS);
+
+        // Clearing depth/BC targets is rejected.
+        assert_eq!(
+            D3D12XClearRenderTarget(list, bc7_tex, 0.0, 0.0, 0.0, 1.0),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            D3D12XClearRenderTarget(list, d32_tex, 1.0, 0.0, 0.0, 1.0),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        // Same-buffer non-overlapping copy succeeds; OOB copy/write are rejected.
+        assert_eq!(
+            D3D12XCopyBuffer(list, buf_res, 256, buf_res, 0, 64),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            D3D12XCopyBuffer(list, buf_res, 4090, buf_res, 0, 64),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            D3D12XWriteBufferImmediate(list, buf_res, 4096, 1),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        // Unsignaled fence wait times out without forging completed value.
+        assert_eq!(
+            D3D12XWaitForFence(fence, 99, 5_000_000),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(as_fence(fence).unwrap().get_completed_value(), 0);
+
+        // Duplicate command list handle is rejected.
+        assert_eq!(D3D12XCloseCommandList(list), KRAIT_STATUS_SUCCESS);
+        let dup_lists = [list, list];
+        assert_eq!(
+            D3D12XExecuteCommandLists(queue, 2, dup_lists.as_ptr()),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        // Reset clears bound PSO.
+        let dummy_comp_spv = [
+            0x0723_0203u32,
+            0x0001_0600,
+            0x0008_000B,
+            0x0000_0006,
+            0x0000_0000,
+            0x0002_0011,
+            0x0000_0001,
+            0x0003_000E,
+            0x0000_0000,
+            0x0000_0001,
+            0x0005_000F,
+            0x0000_0005,
+            0x0000_0004,
+            0x6E69_616D,
+            0x0000_0000,
+            0x0006_0010,
+            0x0000_0004,
+            0x0000_0011,
+            0x0000_0001,
+            0x0000_0001,
+            0x0000_0001,
+            0x0002_0013,
+            0x0000_0002,
+            0x0003_0021,
+            0x0000_0003,
+            0x0000_0002,
+            0x0005_0036,
+            0x0000_0002,
+            0x0000_0004,
+            0x0000_0000,
+            0x0000_0003,
+            0x0002_00F8,
+            0x0000_0005,
+            0x0001_00FD,
+            0x0001_0038,
+        ];
+        let mut pso = ptr::null_mut();
+        assert_eq!(
+            D3D12XCreateComputePipelineStateSpirv(
+                dev,
+                dummy_comp_spv.as_ptr(),
+                dummy_comp_spv.len() as u64,
+                c"main".as_ptr(),
+                0,
+                0,
+                &mut pso
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(D3D12XResetCommandList(list), KRAIT_STATUS_SUCCESS);
+        assert_eq!(D3D12XSetPipelineState(list, pso), KRAIT_STATUS_SUCCESS);
+        assert_eq!(D3D12XResetCommandList(list), KRAIT_STATUS_SUCCESS);
+        assert_eq!(
+            D3D12XDispatch(list, 1, 1, 1),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        // Over 300 consecutive presents succeed without exhausting present_pool (max_sets=256).
+        let mut pp = KraitPresentParamsX {
+            plane_count: 1,
+            swap_interval: 0,
+            has_hdr_metadata: 0,
+            reserved: 0,
+            hdr: Default::default(),
+            planes: [KraitPresentPlaneParams::default(); 2],
+        };
+        pp.planes[0].resource = rgba_tex;
+        pp.planes[0].src_width = 8;
+        pp.planes[0].src_height = 8;
+        for _ in 0..270 {
+            assert_eq!(D3D12XPresentX(queue, &pp), KRAIT_STATUS_SUCCESS);
+        }
+
+        D3D12XRelease(pso);
+        D3D12XRelease(fence);
+        D3D12XRelease(queue);
+        D3D12XRelease(list);
+        D3D12XRelease(buf_res);
+        D3D12XRelease(rgba_tex);
+        D3D12XRelease(d32_tex);
+        D3D12XRelease(bc7_tex);
+        D3D12XRelease(dev);
+        assert_eq!(XMemVirtualFree(buf_ptr, 0, KRAIT_MEM_RELEASE), 1);
+    }
+}

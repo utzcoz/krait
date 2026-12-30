@@ -18,23 +18,33 @@ pub fn data_type_byte_size(data_type: u32) -> usize {
     }
 }
 
-pub fn tensor_element_count(desc: &DmlBufferTensorDesc) -> usize {
+pub fn checked_tensor_element_count(desc: &DmlBufferTensorDesc) -> Option<usize> {
     let dims = (desc.dimension_count as usize).clamp(1, 4);
     let mut n = 1usize;
     for &sz in desc.sizes.iter().take(dims) {
-        n = n.saturating_mul(sz.max(1) as usize);
+        n = n.checked_mul(sz.max(1) as usize)?;
     }
-    n
+    Some(n)
+}
+
+pub fn tensor_element_count(desc: &DmlBufferTensorDesc) -> usize {
+    checked_tensor_element_count(desc).unwrap_or(0)
 }
 
 pub fn compute_tensor_byte_size(desc: &DmlBufferTensorDesc) -> u64 {
     let elem = data_type_byte_size(desc.data_type) as u64;
-    let raw = elem.saturating_mul(tensor_element_count(desc) as u64);
-    (raw + 3) & !3
+    let count = checked_tensor_element_count(desc).unwrap_or(0) as u64;
+    let raw = elem.saturating_mul(count);
+    raw.saturating_add(3) & !3
 }
 
 pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> bool {
-    let n_out = tensor_element_count(&desc.output_desc);
+    let Some(n_out) = checked_tensor_element_count(&desc.output_desc) else {
+        return false;
+    };
+    if n_out == 0 {
+        return false;
+    }
     match desc.op_type {
         DML_OPERATOR_IDENTITY => {
             if inputs.is_empty() {
@@ -106,7 +116,11 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ELEMENT_WISE_CLIP => {
-            if inputs.is_empty() {
+            if inputs.is_empty()
+                || desc.clip_min.is_nan()
+                || desc.clip_max.is_nan()
+                || desc.clip_min > desc.clip_max
+            {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -171,7 +185,9 @@ fn read_f32_slice(bytes: &[u8], count: usize) -> Vec<f32> {
 }
 
 fn write_f32_slice(vals: &[f32], out: &mut [u8]) -> bool {
-    let needed = vals.len() * 4;
+    let Some(needed) = vals.len().checked_mul(4) else {
+        return false;
+    };
     if out.len() < needed {
         return false;
     }
@@ -188,14 +204,18 @@ fn execute_gemm(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> 
     let m = desc.input_descs[0].sizes[0].max(1) as usize;
     let k = desc.input_descs[0].sizes[1].max(1) as usize;
     let n = desc.input_descs[1].sizes[1].max(1) as usize;
-    let a = read_f32_slice(inputs[0], m * k);
-    let b = read_f32_slice(inputs[1], k * n);
+    let (Some(mk), Some(kn), Some(mn)) = (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
+    else {
+        return false;
+    };
+    let a = read_f32_slice(inputs[0], mk);
+    let b = read_f32_slice(inputs[1], kn);
     let c = if inputs.len() >= 3 {
-        Some(read_f32_slice(inputs[2], m * n))
+        Some(read_f32_slice(inputs[2], mn))
     } else {
         None
     };
-    let mut out = vec![0.0f32; m * n];
+    let mut out = vec![0.0f32; mn];
     for row in 0..m {
         for col in 0..n {
             let mut acc = 0.0f32;
@@ -217,6 +237,7 @@ fn execute_conv2d(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -
         return false;
     }
     // NCHW layout: sizes = [N, C, H, W]
+    let n = desc.input_descs[0].sizes[0].max(1) as usize;
     let in_c = desc.input_descs[0].sizes[1].max(1) as usize;
     let in_h = desc.input_descs[0].sizes[2].max(1) as usize;
     let in_w = desc.input_descs[0].sizes[3].max(1) as usize;
@@ -228,28 +249,57 @@ fn execute_conv2d(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -
     }
     let out_h = in_h - kh + 1;
     let out_w = in_w - kw + 1;
-    let x = read_f32_slice(inputs[0], in_c * in_h * in_w);
-    let w = read_f32_slice(inputs[1], out_c * in_c * kh * kw);
+    let Some(in_spatial) = in_h.checked_mul(in_w) else {
+        return false;
+    };
+    let Some(out_spatial) = out_h.checked_mul(out_w) else {
+        return false;
+    };
+    let Some(k_spatial) = kh.checked_mul(kw) else {
+        return false;
+    };
+    let Some(in_batch) = in_c.checked_mul(in_spatial) else {
+        return false;
+    };
+    let Some(out_batch) = out_c.checked_mul(out_spatial) else {
+        return false;
+    };
+    let (Some(x_len), Some(w_len), Some(out_len)) = (
+        n.checked_mul(in_batch),
+        out_c
+            .checked_mul(in_c)
+            .and_then(|v| v.checked_mul(k_spatial)),
+        n.checked_mul(out_batch),
+    ) else {
+        return false;
+    };
+    let x = read_f32_slice(inputs[0], x_len);
+    let w = read_f32_slice(inputs[1], w_len);
     let bias = if inputs.len() >= 3 {
         Some(read_f32_slice(inputs[2], out_c))
     } else {
         None
     };
-    let mut out = vec![0.0f32; out_c * out_h * out_w];
-    for oc in 0..out_c {
-        for oy in 0..out_h {
-            for ox in 0..out_w {
-                let mut acc = bias.as_ref().map_or(0.0, |b| b[oc]);
-                for ic in 0..in_c {
-                    for ky in 0..kh {
-                        for kx in 0..kw {
-                            let xv = x[ic * in_h * in_w + (oy + ky) * in_w + (ox + kx)];
-                            let wv = w[oc * in_c * kh * kw + ic * kh * kw + ky * kw + kx];
-                            acc += xv * wv;
+    let mut out = vec![0.0f32; out_len];
+    for bi in 0..n {
+        for oc in 0..out_c {
+            for oy in 0..out_h {
+                for ox in 0..out_w {
+                    let mut acc = bias.as_ref().map_or(0.0, |b| b[oc]);
+                    for ic in 0..in_c {
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                let xv = x[bi * in_batch
+                                    + ic * in_spatial
+                                    + (oy + ky) * in_w
+                                    + (ox + kx)];
+                                let wv = w[oc * in_c * k_spatial + ic * k_spatial + ky * kw + kx];
+                                acc += xv * wv;
+                            }
                         }
                     }
+                    out[bi * out_batch + oc * out_spatial + oy * out_w + ox] = acc;
                 }
-                out[oc * out_h * out_w + oy * out_w + ox] = acc;
             }
         }
     }
@@ -279,10 +329,15 @@ fn execute_cast(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> 
     if inputs.is_empty() {
         return false;
     }
-    let n = tensor_element_count(&desc.output_desc);
+    let Some(n) = checked_tensor_element_count(&desc.output_desc) else {
+        return false;
+    };
+    let Some(byte_len) = n.checked_mul(4) else {
+        return false;
+    };
     match (desc.src_data_type, desc.dst_data_type) {
         (DML_TENSOR_DATA_TYPE_FLOAT32, DML_TENSOR_DATA_TYPE_INT32) => {
-            if output.len() < n * 4 {
+            if output.len() < byte_len {
                 return false;
             }
             let src = read_f32_slice(inputs[0], n);
@@ -292,7 +347,7 @@ fn execute_cast(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> 
             true
         }
         (DML_TENSOR_DATA_TYPE_INT32, DML_TENSOR_DATA_TYPE_FLOAT32) => {
-            if inputs[0].len() < n * 4 || output.len() < n * 4 {
+            if inputs[0].len() < byte_len || output.len() < byte_len {
                 return false;
             }
             let mut vals = vec![0.0f32; n];
@@ -355,8 +410,18 @@ fn execute_pool2d(
     let out_w = desc.output_desc.sizes[3].max(1) as usize;
     let kh = (in_h / out_h).max(1);
     let kw = (in_w / out_w).max(1);
-    let x = read_f32_slice(inputs[0], n * c * in_h * in_w);
-    let mut out = vec![0.0f32; n * c * out_h * out_w];
+    let (Some(in_total), Some(out_total)) = (
+        n.checked_mul(c)
+            .and_then(|v| v.checked_mul(in_h))
+            .and_then(|v| v.checked_mul(in_w)),
+        n.checked_mul(c)
+            .and_then(|v| v.checked_mul(out_h))
+            .and_then(|v| v.checked_mul(out_w)),
+    ) else {
+        return false;
+    };
+    let x = read_f32_slice(inputs[0], in_total);
+    let mut out = vec![0.0f32; out_total];
     for bi in 0..n {
         for ci in 0..c {
             let in_base = (bi * c + ci) * in_h * in_w;
@@ -402,8 +467,12 @@ fn execute_batch_norm(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8
     let c = desc.input_descs[0].sizes[1].max(1) as usize;
     let h = desc.input_descs[0].sizes[2].max(1) as usize;
     let w = desc.input_descs[0].sizes[3].max(1) as usize;
-    let spatial = h * w;
-    let total = n * c * spatial;
+    let Some(spatial) = h.checked_mul(w) else {
+        return false;
+    };
+    let Some(total) = n.checked_mul(c).and_then(|v| v.checked_mul(spatial)) else {
+        return false;
+    };
     let eps = if desc.alpha > 0.0 { desc.alpha } else { 1e-5 };
     let x = read_f32_slice(inputs[0], total);
     let (mean, var) = if inputs.len() >= 3 {
@@ -559,11 +628,19 @@ fn execute_transpose(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]
         let c = desc.input_descs[0].sizes[1].max(1) as usize;
         let h = desc.input_descs[0].sizes[2].max(1) as usize;
         let w = desc.input_descs[0].sizes[3].max(1) as usize;
-        let x = read_f32_slice(inputs[0], n * c * h * w);
-        let mut out = vec![0.0f32; n * c * h * w];
+        let (Some(spatial), Some(total)) = (
+            h.checked_mul(w),
+            n.checked_mul(c)
+                .and_then(|v| v.checked_mul(h))
+                .and_then(|v| v.checked_mul(w)),
+        ) else {
+            return false;
+        };
+        let x = read_f32_slice(inputs[0], total);
+        let mut out = vec![0.0f32; total];
         for bi in 0..n {
             for ci in 0..c {
-                let base = (bi * c + ci) * h * w;
+                let base = (bi * c + ci) * spatial;
                 for y in 0..h {
                     for xi in 0..w {
                         out[base + xi * h + y] = x[base + y * w + xi];
@@ -575,8 +652,11 @@ fn execute_transpose(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]
     } else {
         let rows = desc.input_descs[0].sizes[0].max(1) as usize;
         let cols = desc.input_descs[0].sizes[1].max(1) as usize;
-        let x = read_f32_slice(inputs[0], rows * cols);
-        let mut out = vec![0.0f32; rows * cols];
+        let Some(total) = rows.checked_mul(cols) else {
+            return false;
+        };
+        let x = read_f32_slice(inputs[0], total);
+        let mut out = vec![0.0f32; total];
         for r in 0..rows {
             for c in 0..cols {
                 out[c * rows + r] = x[r * cols + c];

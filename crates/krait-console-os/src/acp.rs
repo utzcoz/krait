@@ -10,6 +10,7 @@ struct AcpContext {
     kind: u32,
     sample_rate: u32,
     channels: u32,
+    mem_bytes: u64,
     position_samples: u64,
     gain: f32,
     packets: Vec<Vec<u8>>,
@@ -51,6 +52,7 @@ fn alloc_ctx(kind: u32, sample_rate: u32, channels: u32, mem_bytes: u64) -> u64 
             kind,
             sample_rate: sample_rate.max(1),
             channels: channels.max(1),
+            mem_bytes,
             position_samples: 0,
             gain: 1.0,
             packets: Vec::new(),
@@ -129,7 +131,9 @@ pub unsafe extern "win64" fn AcpHalCreateXmaContext(
 
 #[no_mangle]
 pub unsafe extern "win64" fn AcpHalDestroyXmaContext(ctx: u64) -> i32 {
-    if state().lock().unwrap().contexts.remove(&ctx).is_some() {
+    let mut st = state().lock().unwrap();
+    if let Some(removed) = st.contexts.remove(&ctx) {
+        st.used_bytes = st.used_bytes.saturating_sub(removed.mem_bytes);
         S_OK
     } else {
         E_INVALIDARG
@@ -245,7 +249,11 @@ pub unsafe extern "win64" fn AcpHalProcessSrc(
     }
     let src = std::slice::from_raw_parts(input, in_frames as usize);
     let dst = std::slice::from_raw_parts_mut(output, out_frames as usize);
-    if in_frames == 1 || out_frames == 1 {
+    if in_frames == 1 {
+        dst.fill(src[0]);
+        return S_OK;
+    }
+    if out_frames == 1 {
         dst[0] = src[0];
         return S_OK;
     }
