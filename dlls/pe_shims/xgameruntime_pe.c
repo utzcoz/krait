@@ -431,12 +431,14 @@ static void k_trace(const char* msg) {
 }
 
 static int k_trace_on(void) {
-    if (g_trace_enabled < 0) {
+    int cached = __atomic_load_n(&g_trace_enabled, __ATOMIC_ACQUIRE);
+    if (cached < 0) {
         char buf[8];
         uint32_t n = GetEnvironmentVariableA("KRAIT_GDK_TRACE", buf, (uint32_t)sizeof(buf));
-        g_trace_enabled = (n == 1u && buf[0] == '1') ? 1 : 0;
+        cached = (n == 1u && buf[0] == '1') ? 1 : 0;
+        __atomic_store_n(&g_trace_enabled, cached, __ATOMIC_RELEASE);
     }
-    return g_trace_enabled;
+    return cached;
 }
 
 static void k_trace_append(char* dst, size_t cap, size_t* pos, const char* s) {
@@ -2529,7 +2531,7 @@ static int k_auth_broker_exchange(KraitTokenAsyncCtx* ctx) {
         return 0;
     }
 
-    for (attempt = 0u; attempt < 10000u; ++attempt) {
+    for (attempt = 0u; attempt < 10250u; ++attempt) {
         fh = CreateFileA(resp_path, kGenericRead, kFileShareRead, 0, kOpenExisting, kFileAttrNormal, 0);
         if (fh != kInvalidHandle) {
             int64_t fsz = 0;
@@ -2554,7 +2556,7 @@ static int k_auth_broker_exchange(KraitTokenAsyncCtx* ctx) {
             DeleteFileA(resp_path);
             return 0;
         }
-        Sleep(2u);
+        Sleep((attempt < 250u) ? 1u : 2u);
     }
     DeleteFileA(req_path);
     return 0;
@@ -3704,10 +3706,17 @@ void XStoreCloseLicenseHandle(void* handle) {
     }
 }
 
+static int32_t g_offline_env_cached = -1;
+
 static int32_t k_is_offline_env(void) {
-    char buf[8];
-    uint32_t n = GetEnvironmentVariableA("KRAIT_OFFLINE", buf, (uint32_t)sizeof(buf));
-    return (n == 1u && buf[0] == '0') ? 0 : 1;
+    int32_t cached = __atomic_load_n(&g_offline_env_cached, __ATOMIC_ACQUIRE);
+    if (cached < 0) {
+        char buf[8];
+        uint32_t n = GetEnvironmentVariableA("KRAIT_OFFLINE", buf, (uint32_t)sizeof(buf));
+        cached = (n == 1u && buf[0] == '0') ? 0 : 1;
+        __atomic_store_n(&g_offline_env_cached, cached, __ATOMIC_RELEASE);
+    }
+    return cached;
 }
 
 typedef struct KraitXNetworkingConnectivityHint {

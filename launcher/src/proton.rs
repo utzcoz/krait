@@ -504,6 +504,29 @@ pub fn apply_nvapi_env(cmd: &mut std::process::Command, enabled: bool) {
     }
 }
 
+pub fn apply_shader_cache_env(
+    cmd: &mut std::process::Command,
+    shader_dir: &Path,
+) -> io::Result<()> {
+    let dxvk_dir = shader_dir.join("dxvk");
+    let vkd3d_dir = shader_dir.join("vkd3d");
+    let mesa_dir = shader_dir.join("mesa");
+    fs::create_dir_all(&dxvk_dir)?;
+    fs::create_dir_all(&vkd3d_dir)?;
+    fs::create_dir_all(&mesa_dir)?;
+    cmd.env("KRAIT_SHADER_CACHE_DIR", shader_dir);
+    if env::var_os("DXVK_STATE_CACHE_PATH").is_none() {
+        cmd.env("DXVK_STATE_CACHE_PATH", &dxvk_dir);
+    }
+    if env::var_os("VKD3D_SHADER_CACHE_PATH").is_none() {
+        cmd.env("VKD3D_SHADER_CACHE_PATH", &vkd3d_dir);
+    }
+    if env::var_os("MESA_SHADER_CACHE_DIR").is_none() {
+        cmd.env("MESA_SHADER_CACHE_DIR", &mesa_dir);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,5 +850,54 @@ mod tests {
         assert!(envs.contains(&("PROTON_ENABLE_NVAPI".to_owned(), Some("1".to_owned()))));
         assert!(envs.contains(&("DXVK_ENABLE_NVAPI".to_owned(), Some("1".to_owned()))));
         assert!(envs.contains(&("PROTON_HIDE_NVIDIA_GPU".to_owned(), Some("0".to_owned()))));
+    }
+
+    #[test]
+    fn shader_cache_env_creates_subdirs_and_respects_overrides() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_shader_cache_{stamp}"));
+        let mut cmd = std::process::Command::new("true");
+        apply_shader_cache_env(&mut cmd, &root).unwrap();
+        assert!(root.join("dxvk").is_dir());
+        assert!(root.join("vkd3d").is_dir());
+        assert!(root.join("mesa").is_dir());
+
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&(
+            "KRAIT_SHADER_CACHE_DIR".to_owned(),
+            Some(root.to_string_lossy().into_owned())
+        )));
+        if env::var_os("DXVK_STATE_CACHE_PATH").is_none() {
+            assert!(envs.contains(&(
+                "DXVK_STATE_CACHE_PATH".to_owned(),
+                Some(root.join("dxvk").to_string_lossy().into_owned())
+            )));
+        } else {
+            assert!(!envs.iter().any(|(k, _)| k == "DXVK_STATE_CACHE_PATH"));
+        }
+        if env::var_os("VKD3D_SHADER_CACHE_PATH").is_none() {
+            assert!(envs.contains(&(
+                "VKD3D_SHADER_CACHE_PATH".to_owned(),
+                Some(root.join("vkd3d").to_string_lossy().into_owned())
+            )));
+        }
+        if env::var_os("MESA_SHADER_CACHE_DIR").is_none() {
+            assert!(envs.contains(&(
+                "MESA_SHADER_CACHE_DIR".to_owned(),
+                Some(root.join("mesa").to_string_lossy().into_owned())
+            )));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

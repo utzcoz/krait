@@ -275,6 +275,7 @@ cargo build -p krait-gui --features x11
 | `KRAIT_ALLOW_XODUS_LOG` | `0` (default) / `1` | Preserve `XODUS_LOG` when invoking `xodus-cli` (stripped by default to avoid leaking tokens in trace logs) |
 | `KRAIT_PROTON_DIR` | *(optional)* | Explicit Proton directory containing `proton` (otherwise searches Steam `Proton - Experimental`, `Proton*`, and `GE-Proton*`) |
 | `KRAIT_ENABLE_NVAPI` | `0` (default) / `1` | Enable Proton/DXVK NVAPI, DLSS, and Reflex passthrough (`PROTON_ENABLE_NVAPI=1`, `DXVK_ENABLE_NVAPI=1`, `PROTON_HIDE_NVIDIA_GPU=0`; same as `--nvapi`) |
+| `KRAIT_SHADER_CACHE_DIR` | `~/.local/share/krait/shaders/<TitleId>` | Persistent per-title shader cache root (`dxvk/`, `vkd3d/`, and `mesa/` subdirectories are created automatically; explicit `DXVK_STATE_CACHE_PATH`, `VKD3D_SHADER_CACHE_PATH`, and `MESA_SHADER_CACHE_DIR` host overrides are preserved) |
 | `KRAIT_PE_SHIMS_DIR` | *(optional)* | Directory containing freestanding PE32+ `.dll` overrides (defaults to `build/pe_dlls`) |
 | `KRAIT_EXTRA_PE_SHIMS_DIR` | *(optional)* | Directory containing opt-in PE32+ override DLLs staged into the prefix and game overlay (same as `--extra-pe-shims-dir`) |
 | `KRAIT_GAMEPAD_STATE_FILE` | *(optional)* | Path to a 64-byte `KPG1` virtual gamepad state file read by opt-in XInput/GameInput shims |

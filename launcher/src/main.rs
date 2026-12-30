@@ -24,11 +24,11 @@ use krait_run::overlay::{
     cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_options, OverlayMode,
 };
 use krait_run::proton::{
-    apply_nvapi_env, collect_bundled_dll_names_recursive, find_gst_plugins_dir, find_pe_shims_dir,
-    find_proton_dir, find_steam_client_dir, find_xodus_service_binary,
-    invalidate_stale_gst_registry, merge_colon_path, merge_winedlloverrides,
-    patch_proton_mf_bytestream_handlers, proton_uses_mediaconv, remove_skipped_shims,
-    stage_pe_shims_with_skip, wait_proton_wineserver,
+    apply_nvapi_env, apply_shader_cache_env, collect_bundled_dll_names_recursive,
+    find_gst_plugins_dir, find_pe_shims_dir, find_proton_dir, find_steam_client_dir,
+    find_xodus_service_binary, invalidate_stale_gst_registry, merge_colon_path,
+    merge_winedlloverrides, patch_proton_mf_bytestream_handlers, proton_uses_mediaconv,
+    remove_skipped_shims, stage_pe_shims_with_skip, wait_proton_wineserver,
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
@@ -1177,6 +1177,12 @@ fn run() -> Result<i32, String> {
             if let Some(ref ad) = auth_dir_env {
                 cmd.env("KRAIT_AUTH_DIR", ad);
             }
+            if let Err(e) = apply_shader_cache_env(&mut cmd, &layout.shader_dir) {
+                eprintln!(
+                    "warning: failed to configure shader cache under {}: {e}",
+                    layout.shader_dir.display()
+                );
+            }
             if let Some(ref gpf) = gamepad_state_env {
                 cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
             }
@@ -1344,6 +1350,12 @@ fn run() -> Result<i32, String> {
                     .env("PROTON_LOG_DIR", &layout.log_dir);
             }
             apply_nvapi_env(&mut cmd, enable_nvapi);
+            if let Err(e) = apply_shader_cache_env(&mut cmd, &layout.shader_dir) {
+                eprintln!(
+                    "warning: failed to configure shader cache under {}: {e}",
+                    layout.shader_dir.display()
+                );
+            }
             if let Some(ref sid) = store_id {
                 cmd.env("KRAIT_STORE_ID", sid);
             }

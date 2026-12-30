@@ -352,7 +352,7 @@ impl AuthBrokerHandle {
             }
             while !stop_bg.load(Ordering::Acquire) {
                 process_mailbox_once(&dir_bg, &inner);
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(2));
             }
         });
         Ok(Self {

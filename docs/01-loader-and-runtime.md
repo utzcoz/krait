@@ -73,7 +73,7 @@ Source game directories are **never mutated**. Persistent state lives under `$XD
 ├── saves/<TitleId>/                # XGameSave blobs + D:\ persistent storage
 ├── achievements/<TitleId>/         # AchievementStore JSON + incremental events.spool
 ├── checkpoints/<TitleId>/<label>/  # krait-run checkpoint snapshots (saves, achievements, profile)
-├── shaders/<TitleId>/              # Persistent SHA-256 disk shader cache (cache_v1.bin)
+├── shaders/<TitleId>/              # Persistent shader caches (cache_v1.bin, dxvk/, vkd3d/, mesa/)
 ├── profiles/default/               # Offline virtual gamertag & profile JSON
 └── logs/<TitleId>/                 # Session logs & unimplemented_imports.json
 ```
