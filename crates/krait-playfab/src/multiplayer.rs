@@ -16,10 +16,32 @@ struct LobbyObj {
     owner: CString,
     membership_lock: u32,
     members: Vec<CString>,
+    member_ptrs: Vec<*const c_char>,
     lobby_props: HashMap<String, CString>,
+    lobby_key_cache: Vec<CString>,
+    lobby_key_ptrs: Vec<*const c_char>,
     search_props: HashMap<String, CString>,
+    search_key_cache: Vec<CString>,
+    search_key_ptrs: Vec<*const c_char>,
     member_props: HashMap<String, CString>,
+    member_key_cache: Vec<CString>,
+    member_key_ptrs: Vec<*const c_char>,
 }
+
+unsafe impl Send for LobbyObj {}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct PfStateChange {
+    state_change_type: u32,
+}
+
+struct ActiveBatch {
+    ptrs: Box<[*const c_void]>,
+    _changes: Box<[PfStateChange]>,
+}
+
+unsafe impl Send for ActiveBatch {}
 
 struct TicketObj {
     id: CString,
@@ -31,8 +53,10 @@ struct MultiplayerState {
     initialized: bool,
     entity_token: String,
     affinity_mask: u64,
-    lobby_state_changes: Vec<usize>,
-    mm_state_changes: Vec<usize>,
+    lobby_state_changes: Vec<u32>,
+    active_lobby_batches: HashMap<usize, ActiveBatch>,
+    mm_state_changes: Vec<u32>,
+    active_mm_batches: HashMap<usize, ActiveBatch>,
 }
 
 fn mp_state() -> &'static Mutex<MultiplayerState> {
@@ -43,9 +67,32 @@ fn mp_state() -> &'static Mutex<MultiplayerState> {
             entity_token: String::new(),
             affinity_mask: 0,
             lobby_state_changes: Vec::new(),
+            active_lobby_batches: HashMap::new(),
             mm_state_changes: Vec::new(),
+            active_mm_batches: HashMap::new(),
         })
     })
+}
+
+fn build_active_batch(types: Vec<u32>) -> (u32, *const *const c_void, ActiveBatch) {
+    let mut changes: Box<[PfStateChange]> = types
+        .into_iter()
+        .map(|state_change_type| PfStateChange { state_change_type })
+        .collect();
+    let ptrs: Box<[*const c_void]> = changes
+        .iter_mut()
+        .map(|c| (c as *mut PfStateChange).cast::<c_void>().cast_const())
+        .collect();
+    let count = ptrs.len() as u32;
+    let base = ptrs.as_ptr();
+    (
+        count,
+        base,
+        ActiveBatch {
+            ptrs,
+            _changes: changes,
+        },
+    )
 }
 
 fn new_lobby_ptr(max_members: u32, access_policy: u32) -> *mut c_void {
@@ -57,9 +104,16 @@ fn new_lobby_ptr(max_members: u32, access_policy: u32) -> *mut c_void {
         owner: make_c_string("krait-entity-local"),
         membership_lock: 0,
         members: vec![make_c_string("krait-entity-local")],
+        member_ptrs: Vec::new(),
         lobby_props: HashMap::new(),
+        lobby_key_cache: Vec::new(),
+        lobby_key_ptrs: Vec::new(),
         search_props: HashMap::new(),
+        search_key_cache: Vec::new(),
+        search_key_ptrs: Vec::new(),
         member_props: HashMap::new(),
+        member_key_cache: Vec::new(),
+        member_key_ptrs: Vec::new(),
     };
     Box::into_raw(Box::new(Arc::new(Mutex::new(lobby)))).cast()
 }
@@ -91,7 +145,9 @@ pub unsafe extern "win64" fn PFMultiplayerUninitialize(_handle: *mut c_void) -> 
     let mut st = mp_state().lock().unwrap();
     st.initialized = false;
     st.lobby_state_changes.clear();
+    st.active_lobby_batches.clear();
     st.mm_state_changes.clear();
+    st.active_mm_batches.clear();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -142,18 +198,25 @@ pub unsafe extern "win64" fn PFMultiplayerStartProcessingLobbyStateChanges(
     out_changes: *mut *const *const c_void,
 ) -> i32 {
     let mut st = mp_state().lock().unwrap();
-    let count = st.lobby_state_changes.len() as u32;
+    let drained = std::mem::take(&mut st.lobby_state_changes);
+    if drained.is_empty() {
+        if !out_count.is_null() {
+            *out_count = 0;
+        }
+        if !out_changes.is_null() {
+            *out_changes = ptr::null();
+        }
+        return KRAIT_STATUS_SUCCESS;
+    }
+    let (count, base, batch) = build_active_batch(drained);
+    let key = batch.ptrs.as_ptr() as usize;
+    st.active_lobby_batches.insert(key, batch);
     if !out_count.is_null() {
         *out_count = count;
     }
     if !out_changes.is_null() {
-        *out_changes = if count == 0 {
-            ptr::null()
-        } else {
-            st.lobby_state_changes.as_ptr().cast()
-        };
+        *out_changes = base;
     }
-    st.lobby_state_changes.clear();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -161,8 +224,15 @@ pub unsafe extern "win64" fn PFMultiplayerStartProcessingLobbyStateChanges(
 pub unsafe extern "win64" fn PFMultiplayerFinishProcessingLobbyStateChanges(
     _handle: *mut c_void,
     _count: u32,
-    _changes: *const *const c_void,
+    changes: *const *const c_void,
 ) -> i32 {
+    if !changes.is_null() {
+        mp_state()
+            .lock()
+            .unwrap()
+            .active_lobby_batches
+            .remove(&(changes as usize));
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -173,18 +243,25 @@ pub unsafe extern "win64" fn PFMultiplayerStartProcessingMatchmakingStateChanges
     out_changes: *mut *const *const c_void,
 ) -> i32 {
     let mut st = mp_state().lock().unwrap();
-    let count = st.mm_state_changes.len() as u32;
+    let drained = std::mem::take(&mut st.mm_state_changes);
+    if drained.is_empty() {
+        if !out_count.is_null() {
+            *out_count = 0;
+        }
+        if !out_changes.is_null() {
+            *out_changes = ptr::null();
+        }
+        return KRAIT_STATUS_SUCCESS;
+    }
+    let (count, base, batch) = build_active_batch(drained);
+    let key = batch.ptrs.as_ptr() as usize;
+    st.active_mm_batches.insert(key, batch);
     if !out_count.is_null() {
         *out_count = count;
     }
     if !out_changes.is_null() {
-        *out_changes = if count == 0 {
-            ptr::null()
-        } else {
-            st.mm_state_changes.as_ptr().cast()
-        };
+        *out_changes = base;
     }
-    st.mm_state_changes.clear();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -192,8 +269,15 @@ pub unsafe extern "win64" fn PFMultiplayerStartProcessingMatchmakingStateChanges
 pub unsafe extern "win64" fn PFMultiplayerFinishProcessingMatchmakingStateChanges(
     _handle: *mut c_void,
     _count: u32,
-    _changes: *const *const c_void,
+    changes: *const *const c_void,
 ) -> i32 {
+    if !changes.is_null() {
+        mp_state()
+            .lock()
+            .unwrap()
+            .active_mm_batches
+            .remove(&(changes as usize));
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -427,10 +511,15 @@ pub unsafe extern "win64" fn PFLobbyGetMembers(
     if lobby.is_null() || out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
-    *out_count = g.members.len() as u32;
+    let mut g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
+    g.member_ptrs = g.members.iter().map(|s| s.as_ptr()).collect();
+    *out_count = g.member_ptrs.len() as u32;
     if !out_members.is_null() {
-        *out_members = ptr::null();
+        *out_members = if g.member_ptrs.is_empty() {
+            ptr::null()
+        } else {
+            g.member_ptrs.as_ptr().cast()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -488,13 +577,18 @@ pub unsafe extern "win64" fn PFLobbyGetLobbyPropertyKeys(
     if lobby.is_null() || out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_count = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .lobby_props
-        .len() as u32;
+    let mut g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
+    let mut keys: Vec<String> = g.lobby_props.keys().cloned().collect();
+    keys.sort();
+    g.lobby_key_cache = keys.into_iter().map(|k| make_c_string(&k)).collect();
+    g.lobby_key_ptrs = g.lobby_key_cache.iter().map(|s| s.as_ptr()).collect();
+    *out_count = g.lobby_key_ptrs.len() as u32;
     if !out_keys.is_null() {
-        *out_keys = ptr::null();
+        *out_keys = if g.lobby_key_ptrs.is_empty() {
+            ptr::null()
+        } else {
+            g.lobby_key_ptrs.as_ptr()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -527,13 +621,18 @@ pub unsafe extern "win64" fn PFLobbyGetMemberPropertyKeys(
     if lobby.is_null() || out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_count = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .member_props
-        .len() as u32;
+    let mut g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
+    let mut keys: Vec<String> = g.member_props.keys().cloned().collect();
+    keys.sort();
+    g.member_key_cache = keys.into_iter().map(|k| make_c_string(&k)).collect();
+    g.member_key_ptrs = g.member_key_cache.iter().map(|s| s.as_ptr()).collect();
+    *out_count = g.member_key_ptrs.len() as u32;
     if !out_keys.is_null() {
-        *out_keys = ptr::null();
+        *out_keys = if g.member_key_ptrs.is_empty() {
+            ptr::null()
+        } else {
+            g.member_key_ptrs.as_ptr()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -564,13 +663,18 @@ pub unsafe extern "win64" fn PFLobbyGetSearchPropertyKeys(
     if lobby.is_null() || out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_count = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .search_props
-        .len() as u32;
+    let mut g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
+    let mut keys: Vec<String> = g.search_props.keys().cloned().collect();
+    keys.sort();
+    g.search_key_cache = keys.into_iter().map(|k| make_c_string(&k)).collect();
+    g.search_key_ptrs = g.search_key_cache.iter().map(|s| s.as_ptr()).collect();
+    *out_count = g.search_key_ptrs.len() as u32;
     if !out_keys.is_null() {
-        *out_keys = ptr::null();
+        *out_keys = if g.search_key_ptrs.is_empty() {
+            ptr::null()
+        } else {
+            g.search_key_ptrs.as_ptr()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }

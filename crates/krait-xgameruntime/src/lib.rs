@@ -506,18 +506,21 @@ pub(crate) fn start_port(mode: u32) -> Arc<Mutex<TaskPort>> {
 }
 
 pub(crate) fn stop_port(port: &Arc<Mutex<TaskPort>>) {
-    let mut port = port.lock().unwrap();
+    let (shared, worker) = {
+        let mut port = port.lock().unwrap();
+        (Arc::clone(&port.shared), port.worker.take())
+    };
     {
-        let (lock, cv) = &*port.shared;
+        let (lock, cv) = &*shared;
         let mut inner = lock.lock().unwrap();
         inner.stopping = true;
         cv.notify_all();
     }
-    if let Some(handle) = port.worker.take() {
+    if let Some(handle) = worker {
         let _ = handle.join();
     }
     let remaining: Vec<TaskItem> = {
-        let (lock, _) = &*port.shared;
+        let (lock, _) = &*shared;
         let mut inner = lock.lock().unwrap();
         inner.items.drain(..).collect()
     };
@@ -648,8 +651,11 @@ pub unsafe extern "win64" fn XTaskQueueCloseHandle(queue: KraitTaskQueueHandle) 
     }
     let q = Arc::from_raw(queue.cast::<TaskQueueObj>());
     if Arc::strong_count(&q) == 1 {
-        stop_port(&q.ports[KRAIT_TASK_QUEUE_PORT_WORK as usize]);
-        stop_port(&q.ports[KRAIT_TASK_QUEUE_PORT_COMPLETION as usize]);
+        for port in &q.ports {
+            if Arc::strong_count(port) == 1 {
+                stop_port(port);
+            }
+        }
     }
 }
 
@@ -862,13 +868,18 @@ pub unsafe extern "win64" fn XUserGetTokenAndSignatureResult(
     {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let tok_ref = &*(*async_blk).result_ptr.cast::<String>();
+    let needed = (tok_ref.len() + 1) as u64;
+    if !out_used.is_null() {
+        *out_used = needed;
+    }
+    if token_buf_size < needed {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
     let tok = Box::from_raw((*async_blk).result_ptr.cast::<String>());
     (*async_blk).result_ptr = ptr::null_mut();
     let slice = std::slice::from_raw_parts_mut(token_buf, token_buf_size as usize);
     copy_c_string(slice, &tok);
-    if !out_used.is_null() {
-        *out_used = (tok.len() + 1) as u64;
-    }
     (*async_blk).status
 }
 

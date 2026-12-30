@@ -190,6 +190,14 @@ pub unsafe extern "win64" fn XUserGetTokenAndSignatureUtf16Result(
     if async_blk.is_null() || (*async_blk).result_ptr.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let tok_ref = &*(*async_blk).result_ptr.cast::<String>();
+    let needed = tok_ref.encode_utf16().count() + 1;
+    if !out_used.is_null() {
+        *out_used = needed;
+    }
+    if buf.is_null() || buf_chars < needed {
+        return krait_abi::KRAIT_STATUS_NO_MEMORY;
+    }
     let tok = Box::from_raw((*async_blk).result_ptr.cast::<String>());
     (*async_blk).result_ptr = ptr::null_mut();
     copy_wstr_out(buf, buf_chars, &tok, out_used)

@@ -102,6 +102,31 @@ pub(crate) fn save_kv_json(subdir: &str, filename: &str, map: &HashMap<String, S
     let _ = fs::write(path, buf);
 }
 
+fn json_unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub(crate) fn load_kv_json(subdir: &str, filename: &str) -> HashMap<String, String> {
     let path = playfab_save_dir(subdir).join(filename);
     let Ok(text) = fs::read_to_string(path) else {
@@ -111,10 +136,10 @@ pub(crate) fn load_kv_json(subdir: &str, filename: &str) -> HashMap<String, Stri
     for line in text.lines() {
         let t = line.trim().trim_end_matches(',');
         if let Some((k_raw, v_raw)) = t.split_once(':') {
-            let k = k_raw.trim().trim_matches('"');
-            let v = v_raw.trim().trim_matches('"');
+            let k = json_unescape(k_raw.trim().trim_matches('"'));
+            let v = json_unescape(v_raw.trim().trim_matches('"'));
             if !k.is_empty() {
-                map.insert(k.to_owned(), v.to_owned());
+                map.insert(k, v);
             }
         }
     }
@@ -155,6 +180,17 @@ pub(crate) unsafe fn read_json_result(
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let len = if (*async_blk).result_ptr.is_null() {
+        3 // "{}\0"
+    } else {
+        (&*(*async_blk).result_ptr.cast::<Vec<u8>>()).len()
+    };
+    if !out_used.is_null() {
+        *out_used = len;
+    }
+    if buf.is_null() || buf_size < len {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
     let bytes = if (*async_blk).result_ptr.is_null() {
         b"{}\0".to_vec()
     } else {
@@ -162,12 +198,6 @@ pub(crate) unsafe fn read_json_result(
         (*async_blk).result_ptr = ptr::null_mut();
         *b
     };
-    if !out_used.is_null() {
-        *out_used = bytes.len();
-    }
-    if buf.is_null() || buf_size < bytes.len() {
-        return KRAIT_STATUS_NO_MEMORY;
-    }
     ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
     KRAIT_STATUS_SUCCESS
 }

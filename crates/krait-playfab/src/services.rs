@@ -36,7 +36,11 @@ fn map_to_json(map: &HashMap<String, String>) -> String {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!("\"{k}\":\"{}\"", map[*k]));
+        out.push_str(&format!(
+            "\"{}\":\"{}\"",
+            crate::json_escape(k),
+            crate::json_escape(&map[*k])
+        ));
     }
     out.push('}');
     out

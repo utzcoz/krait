@@ -276,6 +276,104 @@ pub(crate) unsafe fn copy_cstr_to_buf(s: &str, buf: *mut c_char, buf_size: u32) 
     S_OK
 }
 
+#[repr(C)]
+pub struct ComClassFactoryVtbl {
+    pub QueryInterface:
+        unsafe extern "win64" fn(*mut ComClassFactoryObj, *const Guid, *mut *mut c_void) -> i32,
+    pub AddRef: unsafe extern "win64" fn(*mut ComClassFactoryObj) -> u32,
+    pub Release: unsafe extern "win64" fn(*mut ComClassFactoryObj) -> u32,
+    pub CreateInstance: unsafe extern "win64" fn(
+        *mut ComClassFactoryObj,
+        *mut c_void,
+        *const Guid,
+        *mut *mut c_void,
+    ) -> i32,
+    pub LockServer: unsafe extern "win64" fn(*mut ComClassFactoryObj, i32) -> i32,
+}
+
+#[repr(C)]
+pub struct ComClassFactoryObj {
+    pub vtbl: *const ComClassFactoryVtbl,
+    pub ref_count: AtomicU32,
+    pub interface_iid: Guid,
+    pub class_id: u32,
+}
+
+unsafe extern "win64" fn cf_qi(
+    this: *mut ComClassFactoryObj,
+    riid: *const Guid,
+    out_ppv: *mut *mut c_void,
+) -> i32 {
+    if out_ppv.is_null() {
+        return E_POINTER;
+    }
+    *out_ppv = std::ptr::null_mut();
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let id = *riid;
+    if id == IID_IUNKNOWN || id == IID_ICLASS_FACTORY {
+        cf_add_ref(this);
+        *out_ppv = this.cast();
+        return S_OK;
+    }
+    E_NOINTERFACE
+}
+
+unsafe extern "win64" fn cf_add_ref(this: *mut ComClassFactoryObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "win64" fn cf_release(this: *mut ComClassFactoryObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let prev = (*this).ref_count.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        let _ = Box::from_raw(this);
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "win64" fn cf_create_instance(
+    this: *mut ComClassFactoryObj,
+    outer: *mut c_void,
+    riid: *const Guid,
+    out_ppv: *mut *mut c_void,
+) -> i32 {
+    if out_ppv.is_null() {
+        return E_POINTER;
+    }
+    *out_ppv = std::ptr::null_mut();
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    if !outer.is_null() {
+        return E_NOINTERFACE;
+    }
+    let inst = create_inspectable((*this).interface_iid, (*this).class_id);
+    let hr = insp_qi(inst, riid, out_ppv);
+    insp_release(inst);
+    hr
+}
+
+unsafe extern "win64" fn cf_lock_server(_this: *mut ComClassFactoryObj, _lock: i32) -> i32 {
+    S_OK
+}
+
+static CLASS_FACTORY_VTBL: ComClassFactoryVtbl = ComClassFactoryVtbl {
+    QueryInterface: cf_qi,
+    AddRef: cf_add_ref,
+    Release: cf_release,
+    CreateInstance: cf_create_instance,
+    LockServer: cf_lock_server,
+};
+
 #[no_mangle]
 pub unsafe extern "win64" fn KraitGsDllGetClassObject(
     _rclsid: *const Guid,
@@ -288,6 +386,16 @@ pub unsafe extern "win64" fn KraitGsDllGetClassObject(
     *out_ppv = std::ptr::null_mut();
     if riid.is_null() {
         return E_POINTER;
+    }
+    if *riid == IID_ICLASS_FACTORY || *riid == IID_IUNKNOWN {
+        let cf = Box::into_raw(Box::new(ComClassFactoryObj {
+            vtbl: &CLASS_FACTORY_VTBL,
+            ref_count: AtomicU32::new(1),
+            interface_iid: IID_IGAMING_SERVICES_PROXY,
+            class_id: 0,
+        }));
+        *out_ppv = cf.cast();
+        return S_OK;
     }
     let obj = create_inspectable(IID_IGAMING_SERVICES_PROXY, 0);
     let hr = insp_qi(obj, riid, out_ppv);

@@ -91,7 +91,16 @@ pub unsafe extern "win64" fn XGamePlatformGetTitleId(out_title_id: *mut u32) -> 
     }
     let tid = std::env::var("KRAIT_TITLE_ID")
         .ok()
-        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .and_then(|s| {
+            let t = s.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<u32>()
+                    .ok()
+                    .or_else(|| u32::from_str_radix(t, 16).ok())
+            }
+        })
         .unwrap_or(0);
     *out_title_id = tid;
     S_OK

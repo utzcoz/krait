@@ -4,7 +4,7 @@
 use crate::{
     alloc_token, async_meta_table, complete_async, stop_port, KraitAsyncBlock,
     KraitTaskQueueCallback, KraitTaskQueueHandle, TaskPort, TaskQueueObj,
-    KRAIT_TASK_QUEUE_PORT_COMPLETION, KRAIT_TASK_QUEUE_PORT_WORK,
+    KRAIT_TASK_QUEUE_PORT_COMPLETION,
 };
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use std::cell::Cell;
@@ -157,8 +157,11 @@ pub unsafe extern "win64" fn XTaskQueueTerminate(
         cv.notify_all();
     }
     if wait != 0 {
-        stop_port(&q.ports[KRAIT_TASK_QUEUE_PORT_WORK as usize]);
-        stop_port(&q.ports[KRAIT_TASK_QUEUE_PORT_COMPLETION as usize]);
+        for port in &q.ports {
+            if Arc::strong_count(port) == 1 {
+                stop_port(port);
+            }
+        }
     }
     if let Some(cb) = callback {
         cb(context);
@@ -233,7 +236,8 @@ pub unsafe extern "win64" fn XTaskQueueGetCurrentProcessTaskQueue(
     if out_queue.is_null() {
         return 0;
     }
-    let q_addr = *process_queue_slot().lock().unwrap();
+    let slot = process_queue_slot().lock().unwrap();
+    let q_addr = *slot;
     if q_addr == 0 {
         *out_queue = ptr::null_mut();
         return 0;
@@ -304,6 +308,8 @@ pub unsafe extern "win64" fn XAsyncBegin(
     entry.provider_ctx = context as usize;
     entry.provider_fn = provider as usize;
     entry.canceled = false;
+    entry.result_bytes.clear();
+    entry.result_size = 0;
     (*async_blk).completed = 0;
     (*async_blk).status = 1;
     KRAIT_STATUS_SUCCESS
@@ -337,12 +343,14 @@ pub unsafe extern "win64" fn XAsyncComplete(
         return;
     }
     let effective_size = if result < 0 { 0 } else { result_size };
-    async_meta_table()
-        .lock()
-        .unwrap()
-        .entry(async_blk as usize)
-        .or_default()
-        .result_size = effective_size;
+    {
+        let mut tbl = async_meta_table().lock().unwrap();
+        let entry = tbl.entry(async_blk as usize).or_default();
+        entry.result_size = effective_size;
+        if result < 0 {
+            entry.result_bytes.clear();
+        }
+    }
     complete_async(async_blk, result, (*async_blk).result_ptr);
 }
 
@@ -400,15 +408,27 @@ pub unsafe extern "win64" fn XAsyncGetResult(
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let bytes = async_meta_table()
-        .lock()
-        .unwrap()
-        .get(&(async_blk as usize))
-        .map(|m| m.result_bytes.clone())
-        .unwrap_or_default();
-    if !out_used.is_null() {
-        *out_used = bytes.len();
-    }
+    let bytes = {
+        let mut tbl = async_meta_table().lock().unwrap();
+        let len = tbl
+            .get(&(async_blk as usize))
+            .map_or(0, |m| m.result_bytes.len());
+        if !out_used.is_null() {
+            *out_used = len;
+        }
+        if !buf.is_null() && buf_size < len {
+            return krait_abi::KRAIT_STATUS_NO_MEMORY;
+        }
+        if buf.is_null() {
+            tbl.get(&(async_blk as usize))
+                .map(|m| m.result_bytes.clone())
+                .unwrap_or_default()
+        } else {
+            tbl.remove(&(async_blk as usize))
+                .map(|m| m.result_bytes)
+                .unwrap_or_default()
+        }
+    };
     if !buf.is_null() && buf_size >= bytes.len() && !bytes.is_empty() {
         ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), bytes.len());
     }

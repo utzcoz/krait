@@ -77,13 +77,19 @@ struct PartyGlobalState {
     xbl_initialized: bool,
     options: HashMap<u32, u64>,
     local_users: Vec<usize>,
+    local_user_ptrs: Vec<*mut c_void>,
     networks: Vec<usize>,
+    network_ptrs: Vec<*mut c_void>,
     chat_controls: Vec<usize>,
+    chat_control_ptrs: Vec<*mut c_void>,
     xbl_chat_users: Vec<usize>,
+    xbl_chat_user_ptrs: Vec<*mut c_void>,
     next_endpoint_uid: u16,
     pending_messages: Vec<QueuedPartyMessage>,
     active_batches: HashMap<usize, ActivePartyBatch>,
 }
+
+unsafe impl Send for PartyGlobalState {}
 
 fn party_state() -> &'static Mutex<PartyGlobalState> {
     static ST: OnceLock<Mutex<PartyGlobalState>> = OnceLock::new();
@@ -93,9 +99,13 @@ fn party_state() -> &'static Mutex<PartyGlobalState> {
             xbl_initialized: false,
             options: HashMap::new(),
             local_users: Vec::new(),
+            local_user_ptrs: Vec::new(),
             networks: Vec::new(),
+            network_ptrs: Vec::new(),
             chat_controls: Vec::new(),
+            chat_control_ptrs: Vec::new(),
             xbl_chat_users: Vec::new(),
+            xbl_chat_user_ptrs: Vec::new(),
             next_endpoint_uid: 1,
             pending_messages: Vec::new(),
             active_batches: HashMap::new(),
@@ -120,9 +130,27 @@ pub unsafe extern "win64" fn PartyInitialize(
 pub unsafe extern "win64" fn PartyCleanup(_handle: *mut c_void) -> i32 {
     let mut st = party_state().lock().unwrap();
     st.initialized = false;
-    st.local_users.clear();
-    st.networks.clear();
-    st.chat_controls.clear();
+    for u in st.local_users.drain(..) {
+        drop(Box::from_raw(u as *mut PartyLocalUserObj));
+    }
+    st.local_user_ptrs.clear();
+    for n in st.networks.drain(..) {
+        let mut net = Box::from_raw(n as *mut PartyNetworkObj);
+        for ep in net.endpoints.drain(..) {
+            drop(Box::from_raw(ep as *mut PartyEndpointObj));
+        }
+    }
+    st.network_ptrs.clear();
+    for c in st.chat_controls.drain(..) {
+        drop(Box::from_raw(c as *mut PartyChatControlObj));
+    }
+    st.chat_control_ptrs.clear();
+    for x in st.xbl_chat_users.drain(..) {
+        drop(Box::from_raw(x as *mut PartyXblChatUserObj));
+    }
+    st.xbl_chat_user_ptrs.clear();
+    st.pending_messages.clear();
+    st.active_batches.clear();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -309,10 +337,19 @@ pub unsafe extern "win64" fn PartyDestroyLocalUser(_handle: *mut c_void, user: *
 pub unsafe extern "win64" fn PartyGetLocalUsers(
     _handle: *mut c_void,
     out_count: *mut u32,
-    _out_users: *mut *const *mut c_void,
+    out_users: *mut *const *mut c_void,
 ) -> i32 {
+    let mut st = party_state().lock().unwrap();
+    st.local_user_ptrs = st.local_users.iter().map(|&p| p as *mut c_void).collect();
     if !out_count.is_null() {
-        *out_count = party_state().lock().unwrap().local_users.len() as u32;
+        *out_count = st.local_user_ptrs.len() as u32;
+    }
+    if !out_users.is_null() {
+        *out_users = if st.local_user_ptrs.is_empty() {
+            ptr::null()
+        } else {
+            st.local_user_ptrs.as_ptr()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -380,10 +417,19 @@ pub unsafe extern "win64" fn PartyConnectToNetwork(
 pub unsafe extern "win64" fn PartyGetNetworks(
     _handle: *mut c_void,
     out_count: *mut u32,
-    _out_networks: *mut *const *mut c_void,
+    out_networks: *mut *const *mut c_void,
 ) -> i32 {
+    let mut st = party_state().lock().unwrap();
+    st.network_ptrs = st.networks.iter().map(|&p| p as *mut c_void).collect();
     if !out_count.is_null() {
-        *out_count = party_state().lock().unwrap().networks.len() as u32;
+        *out_count = st.network_ptrs.len() as u32;
+    }
+    if !out_networks.is_null() {
+        *out_networks = if st.network_ptrs.is_empty() {
+            ptr::null()
+        } else {
+            st.network_ptrs.as_ptr()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -399,7 +445,10 @@ pub unsafe extern "win64" fn PartyNetworkLeaveNetwork(
             .unwrap()
             .networks
             .retain(|&n| n != network as usize);
-        drop(Box::from_raw(network.cast::<PartyNetworkObj>()));
+        let mut net = Box::from_raw(network.cast::<PartyNetworkObj>());
+        for ep in net.endpoints.drain(..) {
+            drop(Box::from_raw(ep as *mut PartyEndpointObj));
+        }
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -658,10 +707,19 @@ pub unsafe extern "win64" fn PartyDeviceDestroyChatControl(
 pub unsafe extern "win64" fn PartyGetChatControls(
     _handle: *mut c_void,
     out_count: *mut u32,
-    _out_controls: *mut *const *mut c_void,
+    out_controls: *mut *const *mut c_void,
 ) -> i32 {
+    let mut st = party_state().lock().unwrap();
+    st.chat_control_ptrs = st.chat_controls.iter().map(|&p| p as *mut c_void).collect();
     if !out_count.is_null() {
-        *out_count = party_state().lock().unwrap().chat_controls.len() as u32;
+        *out_count = st.chat_control_ptrs.len() as u32;
+    }
+    if !out_controls.is_null() {
+        *out_controls = if st.chat_control_ptrs.is_empty() {
+            ptr::null()
+        } else {
+            st.chat_control_ptrs.as_ptr()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -909,10 +967,23 @@ pub unsafe extern "win64" fn PartyXblDestroyChatUser(
 pub unsafe extern "win64" fn PartyXblGetChatUsers(
     _handle: *mut c_void,
     out_count: *mut u32,
-    _out_users: *mut *const *mut c_void,
+    out_users: *mut *const *mut c_void,
 ) -> i32 {
+    let mut st = party_state().lock().unwrap();
+    st.xbl_chat_user_ptrs = st
+        .xbl_chat_users
+        .iter()
+        .map(|&p| p as *mut c_void)
+        .collect();
     if !out_count.is_null() {
-        *out_count = party_state().lock().unwrap().xbl_chat_users.len() as u32;
+        *out_count = st.xbl_chat_user_ptrs.len() as u32;
+    }
+    if !out_users.is_null() {
+        *out_users = if st.xbl_chat_user_ptrs.is_empty() {
+            ptr::null()
+        } else {
+            st.xbl_chat_user_ptrs.as_ptr()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }

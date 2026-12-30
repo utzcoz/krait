@@ -122,10 +122,14 @@ pub unsafe extern "win64" fn XGameSaveReadBlobDataResult(
     if (*async_blk).result_ptr.is_null() {
         return (*async_blk).status;
     }
+    let bytes_ref = &*(*async_blk).result_ptr.cast::<Vec<u8>>();
+    *out_read = bytes_ref.len() as u64;
+    if !bytes_ref.is_empty() && (buffer.is_null() || buffer_size < bytes_ref.len() as u64) {
+        return krait_abi::KRAIT_STATUS_NO_MEMORY;
+    }
     let bytes = Box::from_raw((*async_blk).result_ptr.cast::<Vec<u8>>());
     (*async_blk).result_ptr = ptr::null_mut();
-    *out_read = bytes.len() as u64;
-    if !buffer.is_null() && buffer_size >= bytes.len() as u64 && !bytes.is_empty() {
+    if !buffer.is_null() && !bytes.is_empty() {
         ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
     }
     (*async_blk).status

@@ -735,11 +735,14 @@ fn invite_protocol_state() -> &'static Mutex<InviteProtocolState> {
 }
 
 extern "win64" fn fire_uri_cb_trampoline(context: *mut c_void, canceled: u32) {
-    if canceled != 0 || context.is_null() {
+    if context.is_null() {
         return;
     }
     unsafe {
         let entry = Box::from_raw(context.cast::<UriCbEntry>());
+        if canceled != 0 {
+            return;
+        }
         if entry.cb != 0 {
             let cb: unsafe extern "win64" fn(*mut c_void, *const c_char) =
                 std::mem::transmute(entry.cb);
@@ -748,14 +751,17 @@ extern "win64" fn fire_uri_cb_trampoline(context: *mut c_void, canceled: u32) {
     }
 }
 
-unsafe fn register_uri_cb(
-    list: &mut Vec<UriCbEntry>,
+unsafe fn register_uri_cb_with<F>(
+    pick: F,
     env_name: &str,
     queue: *mut c_void,
     ctx: *mut c_void,
     cb: *mut c_void,
     out_token: *mut u64,
-) -> i32 {
+) -> i32
+where
+    F: FnOnce(&mut InviteProtocolState) -> &mut Vec<UriCbEntry>,
+{
     if out_token.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -763,12 +769,15 @@ unsafe fn register_uri_cb(
     let env_uri = std::env::var(env_name).ok().filter(|s| !s.is_empty());
     let uri = CString::new(env_uri.clone().unwrap_or_default())
         .unwrap_or_else(|_| CString::new("").unwrap());
-    list.push(UriCbEntry {
-        token,
-        ctx: ctx as usize,
-        cb: cb as usize,
-        uri: uri.clone(),
-    });
+    {
+        let mut st = invite_protocol_state().lock().unwrap();
+        pick(&mut st).push(UriCbEntry {
+            token,
+            ctx: ctx as usize,
+            cb: cb as usize,
+            uri: uri.clone(),
+        });
+    }
     *out_token = token;
     if env_uri.is_some() && !cb.is_null() {
         let payload = Box::into_raw(Box::new(UriCbEntry {
@@ -798,9 +807,8 @@ pub unsafe extern "win64" fn XGameInviteRegisterForEvent(
     cb: *mut c_void,
     out_token: *mut u64,
 ) -> i32 {
-    let mut st = invite_protocol_state().lock().unwrap();
-    register_uri_cb(
-        &mut st.invite,
+    register_uri_cb_with(
+        |st| &mut st.invite,
         "KRAIT_INVITE_URI",
         queue,
         ctx,
@@ -824,9 +832,8 @@ pub unsafe extern "win64" fn XGameInviteRegisterForPendingEvent(
     cb: *mut c_void,
     out_token: *mut u64,
 ) -> i32 {
-    let mut st = invite_protocol_state().lock().unwrap();
-    register_uri_cb(
-        &mut st.invite_pending,
+    register_uri_cb_with(
+        |st| &mut st.invite_pending,
         "KRAIT_INVITE_URI",
         queue,
         ctx,
@@ -850,9 +857,8 @@ pub unsafe extern "win64" fn XGameProtocolRegisterForActivation(
     cb: *mut c_void,
     out_token: *mut u64,
 ) -> i32 {
-    let mut st = invite_protocol_state().lock().unwrap();
-    register_uri_cb(
-        &mut st.protocol,
+    register_uri_cb_with(
+        |st| &mut st.protocol,
         "KRAIT_LAUNCH_URI",
         queue,
         ctx,
