@@ -12,9 +12,9 @@ use crate::lifecycle::{
     build_xodus_cli, clear_game_prefix, download_achievement_icon, fetch_account_social,
     list_checkpoints, list_save_backups, load_local_achievements, open_path_in_file_manager,
     parse_axel_progress, probe_account, refresh_account_session, restore_save_backup,
-    run_krait_subcommand, run_xodus_login, run_xodus_logout, spawn_download, spawn_game, stop_game,
-    summarize_local_achievements, summarize_local_saves, uninstall_game, unix_now,
-    verify_game_files, AccountSocialSnapshot,
+    run_krait_subcommand, run_xodus_login, run_xodus_logout, sanitize_title_id, spawn_download,
+    spawn_game, stop_game, summarize_local_achievements, summarize_local_saves, uninstall_game,
+    unix_now, verify_game_files, AccountSocialSnapshot,
 };
 use crate::models::{
     format_bytes, AccountState, AchievementView, CheckpointInfo, DetailTab, DownloadJob,
@@ -40,6 +40,7 @@ use krait_run::proton::find_proton_dir;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -114,7 +115,10 @@ struct RunningGame {
     runtime: String,
     proton_dir: String,
     pid: u32,
+    stopping: bool,
 }
+
+type DownloadCancelHandle = (Arc<AtomicBool>, Arc<Mutex<Option<u32>>>);
 
 pub struct KraitGuiApp {
     paths: GuiPaths,
@@ -155,6 +159,7 @@ pub struct KraitGuiApp {
     toast: Option<String>,
     proton_detected: Option<PathBuf>,
     running_game: Option<RunningGame>,
+    download_cancels: HashMap<String, DownloadCancelHandle>,
     next_job_seq: u64,
     root_focus: FocusHandle,
     show_guide: bool,
@@ -174,6 +179,27 @@ pub struct KraitGuiApp {
     rx: Receiver<BgEvent>,
     _poller: Option<gpui::Task<()>>,
     _controller: Option<ControllerHandle>,
+}
+
+impl Drop for KraitGuiApp {
+    fn drop(&mut self) {
+        for (cancel, pid_slot) in self.download_cancels.values() {
+            cancel.store(true, Ordering::Release);
+            let maybe_pid = *pid_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pid) = maybe_pid {
+                crate::lifecycle::kill_process_group(pid);
+            }
+        }
+        if let Some(rg) = self.running_game.take() {
+            stop_game(
+                rg.pid,
+                &rg.title_id,
+                &self.settings.data_dir,
+                &rg.runtime,
+                &rg.proton_dir,
+            );
+        }
+    }
 }
 
 fn current_clock_hhmm() -> String {
@@ -294,6 +320,7 @@ impl KraitGuiApp {
             toast: None,
             proton_detected,
             running_game: None,
+            download_cancels: HashMap::new(),
             next_job_seq: 1,
             root_focus,
             show_guide: start_guide,
@@ -627,6 +654,7 @@ impl KraitGuiApp {
                     self.rebuild_merged();
                 }
                 BgEvent::DownloadFinished { job_id, ok, error } => {
+                    self.download_cancels.remove(&job_id);
                     if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
                         job.pid = None;
                         if job.state == DownloadState::Paused {
@@ -1137,6 +1165,16 @@ impl KraitGuiApp {
         if pid.is_empty() {
             return;
         }
+        if self
+            .downloads
+            .iter()
+            .any(|d| d.product_id.eq_ignore_ascii_case(&pid) && d.state.is_active())
+        {
+            self.toast = Some(format!("Download already active for {pid}."));
+            self.nav_tab = NavTab::Downloads;
+            cx.notify();
+            return;
+        }
         let market = self.settings.default_market.clone();
         let games_dir = self.settings.games_dir.clone();
         let threads = self.settings.download_threads;
@@ -1170,11 +1208,26 @@ impl KraitGuiApp {
             id
         };
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let pid_slot = Arc::new(Mutex::new(None));
+        self.download_cancels.insert(
+            job_id.clone(),
+            (Arc::clone(&cancel_flag), Arc::clone(&pid_slot)),
+        );
+
         self.nav_tab = NavTab::Downloads;
         self.rebuild_merged();
 
         let tx = self.tx.clone();
         thread::spawn(move || {
+            if cancel_flag.load(Ordering::Acquire) {
+                let _ = tx.send(BgEvent::DownloadFinished {
+                    job_id,
+                    ok: false,
+                    error: Some("cancelled".to_owned()),
+                });
+                return;
+            }
             let mut child = match spawn_download(&pid, &market, &games_dir, threads) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1187,6 +1240,18 @@ impl KraitGuiApp {
                 }
             };
             let child_pid = child.id();
+            *pid_slot.lock().unwrap() = Some(child_pid);
+            if cancel_flag.load(Ordering::Acquire) {
+                crate::lifecycle::kill_process_group(child_pid);
+                let _ = child.wait();
+                *pid_slot.lock().unwrap() = None;
+                let _ = tx.send(BgEvent::DownloadFinished {
+                    job_id,
+                    ok: false,
+                    error: Some("cancelled".to_owned()),
+                });
+                return;
+            }
             let _ = tx.send(BgEvent::DownloadSpawned {
                 job_id: job_id.clone(),
                 pid: child_pid,
@@ -1245,22 +1310,36 @@ impl KraitGuiApp {
     }
 
     fn pause_download(&mut self, job_id: &str, cx: &mut Context<Self>) {
-        if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
-            if let Some(pid) = job.pid.take() {
-                job.state = DownloadState::Paused;
-                job.speed_text.clear();
-                job.logs
-                    .push("Paused (partial .msixvc.st preserved for resume).".to_owned());
+        if let Some((cancel, pid_slot)) = self.download_cancels.get(job_id) {
+            cancel.store(true, Ordering::Release);
+            let maybe_pid = *pid_slot.lock().unwrap();
+            if let Some(pid) = maybe_pid {
                 thread::spawn(move || {
                     crate::lifecycle::kill_process_group(pid);
                 });
             }
+        }
+        if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
+            job.pid = None;
+            job.state = DownloadState::Paused;
+            job.speed_text.clear();
+            job.logs
+                .push("Paused (partial .msixvc.st preserved for resume).".to_owned());
         }
         self.rebuild_merged();
         cx.notify();
     }
 
     fn remove_download(&mut self, job_id: &str, cx: &mut Context<Self>) {
+        if let Some((cancel, pid_slot)) = self.download_cancels.remove(job_id) {
+            cancel.store(true, Ordering::Release);
+            let maybe_pid = *pid_slot.lock().unwrap();
+            if let Some(pid) = maybe_pid {
+                thread::spawn(move || {
+                    crate::lifecycle::kill_process_group(pid);
+                });
+            }
+        }
         if let Some(idx) = self.downloads.iter().position(|j| j.id == job_id) {
             let job = self.downloads.remove(idx);
             if let Some(pid) = job.pid {
@@ -1302,6 +1381,7 @@ impl KraitGuiApp {
                     runtime: cfg.runtime.clone(),
                     proton_dir: pdir,
                     pid,
+                    stopping: false,
                 });
                 self.toast = Some(format!("Launched {}", entry.title));
                 self.rebuild_merged();
@@ -1352,11 +1432,19 @@ impl KraitGuiApp {
     }
 
     fn stop_running(&mut self, cx: &mut Context<Self>) {
-        if let Some(rg) = self.running_game.take() {
+        if let Some(ref mut rg) = self.running_game {
+            if rg.stopping {
+                return;
+            }
+            rg.stopping = true;
+            let pid = rg.pid;
+            let title_id = rg.title_id.clone();
+            let runtime = rg.runtime.clone();
+            let proton_dir = rg.proton_dir.clone();
             let data_dir = self.settings.data_dir.clone();
-            self.toast = Some(format!("Stopping {}...", rg.title_id));
+            self.toast = Some(format!("Stopping {title_id}..."));
             thread::spawn(move || {
-                stop_game(rg.pid, &rg.title_id, &data_dir, &rg.runtime, &rg.proton_dir);
+                stop_game(pid, &title_id, &data_dir, &runtime, &proton_dir);
             });
             self.rebuild_merged();
         }
@@ -4848,7 +4936,9 @@ impl KraitGuiApp {
                         .cloned()
                         .unwrap_or_default();
                     let cloud_out = self.cloud_status_outputs.get(&entry.id).cloned();
-                    let saves_dir = self.settings.data_dir.join("saves").join(&entry.title_id);
+                    let saves_dir = self.settings.data_dir.join("saves").join(
+                        sanitize_title_id(&entry.title_id).unwrap_or_else(|| "invalid".to_owned()),
+                    );
                     let g_pull = gid.clone();
                     let g_push = gid.clone();
                     let g_stat = gid.clone();
@@ -6067,7 +6157,14 @@ impl KraitGuiApp {
                             .child(theme::primary_button("set-save-dir", t.save).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     let v = this.games_dir_input.read(cx).value().to_owned();
-                                    this.settings.games_dir = PathBuf::from(v.trim());
+                                    let trimmed = v.trim();
+                                    if trimmed.is_empty() {
+                                        this.toast =
+                                            Some("Games directory cannot be empty.".to_owned());
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.settings.games_dir = PathBuf::from(trimmed);
                                     let _ = save_settings(&this.paths, &this.settings);
                                     this.refresh_local_library();
                                     this.toast = Some("Saved games directory.".to_owned());

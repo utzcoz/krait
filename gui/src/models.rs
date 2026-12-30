@@ -173,6 +173,7 @@ impl Default for GlobalSettings {
             .unwrap_or_else(|| PathBuf::from("."));
         let xdg_data = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".local/share"));
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 32) as u32)

@@ -19,9 +19,11 @@ impl GuiPaths {
             .unwrap_or_else(|| PathBuf::from("."));
         let config_base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
         let cache_base = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".cache"));
         let config_dir = config_base.join("krait-gui");
         let cache_dir = cache_base.join("krait-gui");
@@ -81,7 +83,8 @@ fn write_json_file<T: serde::Serialize>(path: &Path, val: &T) -> Result<(), Stri
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))
+    krait_cloud::atomic_write(path, json.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
 fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -251,5 +254,24 @@ mod tests {
         assert_eq!(cached[0].title, "SampleTitle");
 
         let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn relative_xdg_env_vars_are_ignored() {
+        let prev_cfg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_cache = std::env::var_os("XDG_CACHE_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", "relative/cfg");
+        std::env::set_var("XDG_CACHE_HOME", "");
+        let paths = GuiPaths::from_env();
+        assert!(paths.config_dir.ends_with(".config/krait-gui"));
+        assert!(paths.cache_dir.ends_with(".cache/krait-gui"));
+        match prev_cfg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match prev_cache {
+            Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+            None => std::env::remove_var("XDG_CACHE_HOME"),
+        }
     }
 }

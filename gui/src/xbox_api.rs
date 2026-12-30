@@ -282,15 +282,19 @@ pub fn fetch_display_catalog_with_languages(
     } else {
         market.trim()
     });
-    let langs = if languages.trim().is_empty() {
+    let langs_enc = percent_encode_segment(if languages.trim().is_empty() {
         "en-US"
     } else {
         languages.trim()
-    };
+    });
     for chunk in product_ids.chunks(20) {
-        let big_ids = chunk.join(",");
+        let big_ids = chunk
+            .iter()
+            .map(|id| percent_encode_segment(id))
+            .collect::<Vec<_>>()
+            .join(",");
         let url = format!(
-            "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={big_ids}&market={mkt}&languages={langs}"
+            "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={big_ids}&market={mkt}&languages={langs_enc}"
         );
         let req = HttpRequest::new("GET", url).header("Accept", "application/json");
         let resp = send(&req)?;

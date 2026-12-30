@@ -27,12 +27,30 @@ fn find_cover_image(
     .flatten()
     {
         let normalized = rel.replace('\\', "/");
-        if normalized.contains("..") {
+        let rel_path = Path::new(&normalized);
+        if normalized.is_empty()
+            || normalized.starts_with('/')
+            || rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
             continue;
         }
-        let candidate = dir.join(&normalized);
+        let candidate = dir.join(rel_path);
         if candidate.is_file() {
-            return Some(candidate);
+            if let (Ok(canon_dir), Ok(canon_cand)) =
+                (fs::canonicalize(dir), fs::canonicalize(&candidate))
+            {
+                if canon_cand.starts_with(&canon_dir) {
+                    return Some(candidate);
+                }
+            }
         }
     }
     for name in COVER_CANDIDATES {
@@ -192,8 +210,8 @@ pub fn discover_partial_archives(games_dir: &Path) -> Vec<(String, u64)> {
 
 fn norm_title(s: &str) -> String {
     s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
         .collect()
 }
 
@@ -207,13 +225,13 @@ pub fn merge_libraries(
     let mut merged = local;
 
     for rem in remote {
+        let rem_norm = norm_title(&rem.title);
         let match_idx = merged.iter().position(|loc| {
             let same_pid = rem.product_id.is_some() && loc.product_id == rem.product_id;
             let same_tid = !rem.title_id.is_empty()
                 && rem.title_id != "00000000"
                 && loc.title_id.eq_ignore_ascii_case(&rem.title_id);
-            let same_title =
-                !rem.title.is_empty() && norm_title(&loc.title) == norm_title(&rem.title);
+            let same_title = !rem_norm.is_empty() && norm_title(&loc.title) == rem_norm;
             same_pid || same_tid || same_title
         });
 
@@ -513,5 +531,41 @@ mod tests {
         assert_eq!(ids, vec!["running", "recent", "fav", "installed"]);
         assert_eq!(total_library_gamerscore(&games), 500);
         assert!(build_home_recent_strip(&games, None, 0).is_empty());
+    }
+
+    #[test]
+    fn hardening_cjk_merge_and_cover_abs_path_rejection() {
+        let local = vec![GameEntry {
+            id: "a".to_owned(),
+            title: "星界冒险".to_owned(),
+            title_id: "11111111".to_owned(),
+            status: GameStatus::Installed,
+            ..Default::default()
+        }];
+        let remote = vec![GameEntry {
+            id: "b".to_owned(),
+            title: "深海迷航".to_owned(),
+            title_id: "22222222".to_owned(),
+            status: GameStatus::NotInstalled,
+            ..Default::default()
+        }];
+        let merged = merge_libraries(local, remote, &HashSet::new(), &PlaytimeMap::new(), None);
+        assert_eq!(merged.len(), 2);
+
+        let manifest = krait_inspect::manifest::GameManifest {
+            identity: None,
+            title_id: None,
+            display_name: None,
+            square_150_logo: Some("..\\secret.png".to_owned()),
+            splash_screen_image: Some("/etc/hosts".to_owned()),
+            store_id: None,
+            msa_app_id: None,
+            scid: None,
+            executables: Vec::new(),
+        };
+        let dir = std::env::temp_dir().join(format!("krait_gui_cov_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        assert!(find_cover_image(&dir, &manifest).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

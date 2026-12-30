@@ -42,6 +42,46 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
     Ok(true)
 }
 
+fn escape_desktop_exec_arg(s: &str) -> String {
+    let needs_quote = s.bytes().any(|b| {
+        matches!(
+            b,
+            b' ' | b'\t'
+                | b'\n'
+                | b'"'
+                | b'\''
+                | b'\\'
+                | b'>'
+                | b'<'
+                | b'~'
+                | b'|'
+                | b'&'
+                | b';'
+                | b'$'
+                | b'*'
+                | b'?'
+                | b'#'
+                | b'('
+                | b')'
+                | b'`'
+        )
+    });
+    let pct_escaped = s.replace('%', "%%");
+    if !needs_quote {
+        return pct_escaped;
+    }
+    let mut out = String::with_capacity(pct_escaped.len() + 4);
+    out.push('"');
+    for ch in pct_escaped.chars() {
+        if matches!(ch, '"' | '`' | '$' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
 pub fn ensure_xdg_desktop_icon(
     xdg_data_dir: &Path,
     exe_path: Option<&Path>,
@@ -52,27 +92,12 @@ pub fn ensure_xdg_desktop_icon(
     changed |= write_if_changed(&png_path, KRAIT_ICON_PNG)?;
     changed |= write_if_changed(&svg_path, KRAIT_ICON_SVG)?;
 
+    let exec_str = exe_path
+        .map(|p| escape_desktop_exec_arg(&p.to_string_lossy()))
+        .unwrap_or_else(|| "krait-gui".to_owned());
     let desktop_path = xdg_data_dir.join(format!("applications/{APP_ID}.desktop"));
-    let needs_desktop = match fs::read_to_string(&desktop_path) {
-        Ok(existing) => {
-            !existing.contains(&format!("StartupWMClass={APP_ID}"))
-                || !existing.contains("Icon=krait-icon")
-        }
-        Err(_) => true,
-    };
-    if needs_desktop {
-        let exec_str = exe_path
-            .map(|p| {
-                let s = p.to_string_lossy();
-                if s.contains(' ') {
-                    format!("\"{s}\"")
-                } else {
-                    s.into_owned()
-                }
-            })
-            .unwrap_or_else(|| "krait-gui".to_owned());
-        let desktop = format!(
-            "# SPDX-License-Identifier: GPL-3.0-only\n\
+    let desktop = format!(
+        "# SPDX-License-Identifier: GPL-3.0-only\n\
 [Desktop Entry]\n\
 Type=Application\n\
 Name=Krait\n\
@@ -88,9 +113,8 @@ Terminal=false\n\
 Categories=Game;Emulator;Utility;\n\
 Keywords=Xbox;GDK;GameCore;Proton;Wine;Vulkan;Launcher;\n\
 StartupWMClass={APP_ID}\n"
-        );
-        changed |= write_if_changed(&desktop_path, desktop.as_bytes())?;
-    }
+    );
+    changed |= write_if_changed(&desktop_path, desktop.as_bytes())?;
     Ok(changed)
 }
 
@@ -444,17 +468,40 @@ pub fn parse_axel_progress(line: &str) -> DownloadProgress {
     p
 }
 
+pub fn sanitize_title_id(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 pub fn spawn_download(
     product_id: &str,
     market: &str,
     games_dir: &Path,
     threads: u32,
 ) -> Result<Child, String> {
+    let pid = product_id.trim();
+    if pid.is_empty() || pid.starts_with('-') || !pid.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!("invalid product ID: {product_id}"));
+    }
+    let mkt = market.trim();
+    if mkt.len() != 2 || !mkt.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(format!("invalid market code: {market}"));
+    }
     let script = find_download_script().ok_or("scripts/download_game.sh not found")?;
     let mut cmd = Command::new("bash");
     cmd.arg(&script)
-        .arg(product_id)
-        .arg(market)
+        .arg(pid)
+        .arg(mkt)
         .arg("--threads")
         .arg(threads.clamp(1, 32).to_string())
         .arg("--out")
@@ -464,11 +511,11 @@ pub fn spawn_download(
         .stderr(Stdio::piped())
         .process_group(0);
     cmd.spawn()
-        .map_err(|e| format!("failed to start download for {product_id}: {e}"))
+        .map_err(|e| format!("failed to start download for {pid}: {e}"))
 }
 
 pub fn kill_process_group(pid: u32) {
-    if pid == 0 {
+    if pid <= 1 || pid > i32::MAX as u32 {
         return;
     }
     unsafe {
@@ -568,8 +615,9 @@ pub fn spawn_game(
 
 pub fn stop_game(pid: u32, title_id: &str, data_dir: &Path, runtime: &str, proton_dir: &str) {
     kill_process_group(pid);
-    let prefix_dir = data_dir.join("prefixes").join(title_id);
-    if runtime == "proton" && prefix_dir.is_dir() {
+    let prefix_dir = sanitize_title_id(title_id).map(|safe| data_dir.join("prefixes").join(safe));
+    if runtime == "proton" && prefix_dir.as_ref().is_some_and(|p| p.is_dir()) {
+        let pdir_val = prefix_dir.as_ref().unwrap();
         let explicit = (!proton_dir.trim().is_empty()).then(|| Path::new(proton_dir.trim()));
         if let Some(pdir) = find_proton_dir(explicit) {
             let ws = pdir.join("files/bin/wineserver");
@@ -577,7 +625,7 @@ pub fn stop_game(pid: u32, title_id: &str, data_dir: &Path, runtime: &str, proto
                 for flag in ["-k", "-k9"] {
                     let _ = Command::new(&ws)
                         .arg(flag)
-                        .env("WINEPREFIX", prefix_dir.join("pfx"))
+                        .env("WINEPREFIX", pdir_val.join("pfx"))
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
@@ -585,11 +633,12 @@ pub fn stop_game(pid: u32, title_id: &str, data_dir: &Path, runtime: &str, proto
                 }
             }
         }
-    } else if runtime == "wine" && prefix_dir.is_dir() {
+    } else if runtime == "wine" && prefix_dir.as_ref().is_some_and(|p| p.is_dir()) {
+        let pdir_val = prefix_dir.as_ref().unwrap();
         for flag in ["-k", "-k9"] {
             let _ = Command::new("wineserver")
                 .arg(flag)
-                .env("WINEPREFIX", &prefix_dir)
+                .env("WINEPREFIX", pdir_val)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -617,7 +666,10 @@ pub fn cleanup_stale_mem_overlays() {
             let parts: Vec<&str> = name.split('-').collect();
             if parts.len() >= 4 {
                 if let Ok(pid) = parts[parts.len() - 2].parse::<i32>() {
-                    if unsafe { libc::kill(pid, 0) != 0 } {
+                    if pid > 0
+                        && unsafe { libc::kill(pid, 0) } == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                    {
                         let _ = fs::remove_dir_all(entry.path());
                     }
                 }
@@ -706,13 +758,15 @@ pub fn verify_game_files(install_dir: &Path) -> Result<String, String> {
 }
 
 pub fn clear_game_prefix(title_id: &str, data_dir: &Path) -> Result<String, String> {
-    let pdir = data_dir.join("prefixes").join(title_id);
+    let safe_tid =
+        sanitize_title_id(title_id).ok_or_else(|| format!("invalid title ID: {title_id}"))?;
+    let pdir = data_dir.join("prefixes").join(&safe_tid);
     if !pdir.exists() {
-        return Ok(format!("No prefix directory for {title_id}."));
+        return Ok(format!("No prefix directory for {safe_tid}."));
     }
     fs::remove_dir_all(&pdir)
         .map_err(|e| format!("failed to clear prefix {}: {e}", pdir.display()))?;
-    Ok(format!("Cleared prefix for {title_id}."))
+    Ok(format!("Cleared prefix for {safe_tid}."))
 }
 
 pub fn uninstall_game(
@@ -721,6 +775,8 @@ pub fn uninstall_game(
     data_dir: &Path,
     keep_saves: bool,
 ) -> Result<String, String> {
+    let safe_tid =
+        sanitize_title_id(title_id).ok_or_else(|| format!("invalid title ID: {title_id}"))?;
     if !install_dir.exists() {
         return Err(format!(
             "install directory not found: {}",
@@ -729,25 +785,28 @@ pub fn uninstall_game(
     }
     fs::remove_dir_all(install_dir)
         .map_err(|e| format!("failed to remove {}: {e}", install_dir.display()))?;
-    let pdir = data_dir.join("prefixes").join(title_id);
+    let pdir = data_dir.join("prefixes").join(&safe_tid);
     if pdir.exists() {
         let _ = fs::remove_dir_all(&pdir);
     }
     if !keep_saves {
-        let sdir = data_dir.join("saves").join(title_id);
+        let sdir = data_dir.join("saves").join(&safe_tid);
         if sdir.exists() {
             let _ = fs::remove_dir_all(&sdir);
         }
     }
     Ok(if keep_saves {
-        format!("Uninstalled {title_id} (saves preserved).")
+        format!("Uninstalled {safe_tid} (saves preserved).")
     } else {
-        format!("Uninstalled {title_id} and removed local saves.")
+        format!("Uninstalled {safe_tid} and removed local saves.")
     })
 }
 
 pub fn summarize_local_saves(title_id: &str, data_dir: &Path) -> LocalSaveSummary {
-    let save_dir = data_dir.join("saves").join(title_id);
+    let Some(safe_tid) = sanitize_title_id(title_id) else {
+        return LocalSaveSummary::default();
+    };
+    let save_dir = data_dir.join("saves").join(safe_tid);
     let (file_count, total_bytes) = krait_cloud::scan_local_saves(&save_dir)
         .map(|blobs| {
             let count = blobs.len();
@@ -768,7 +827,10 @@ pub fn summarize_local_saves(title_id: &str, data_dir: &Path) -> LocalSaveSummar
 }
 
 pub fn list_checkpoints(title_id: &str, data_dir: &Path) -> Vec<CheckpointInfo> {
-    let dir = data_dir.join("checkpoints").join(title_id);
+    let Some(safe_tid) = sanitize_title_id(title_id) else {
+        return Vec::new();
+    };
+    let dir = data_dir.join("checkpoints").join(safe_tid);
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -858,7 +920,10 @@ fn copy_dir_recursive_filtered(
 }
 
 pub fn list_save_backups(title_id: &str, data_dir: &Path) -> Vec<SaveBackupEntry> {
-    let save_dir = data_dir.join("saves").join(title_id);
+    let Some(safe_tid) = sanitize_title_id(title_id) else {
+        return Vec::new();
+    };
+    let save_dir = data_dir.join("saves").join(safe_tid);
     let mut out = Vec::new();
     for (folder, kind) in [
         (".krait_backups", "Pre-Push Backup"),
@@ -901,7 +966,9 @@ pub fn restore_save_backup(
     title_id: &str,
     data_dir: &Path,
 ) -> Result<String, String> {
-    let save_dir = data_dir.join("saves").join(title_id);
+    let safe_tid =
+        sanitize_title_id(title_id).ok_or_else(|| format!("invalid title ID: {title_id}"))?;
+    let save_dir = data_dir.join("saves").join(safe_tid);
     if !save_dir.is_dir() {
         return Err(format!("save directory not found: {}", save_dir.display()));
     }
@@ -934,6 +1001,24 @@ pub fn restore_save_backup(
         .map_err(|e| format!("failed to create pre-restore snapshot dir: {e}"))?;
     copy_dir_recursive_filtered(&canon_save, &snapshot_dir, true)
         .map_err(|e| format!("failed to snapshot current saves before restore: {e}"))?;
+
+    // Remove existing non-metadata files so stale entries cannot linger after restore.
+    if let Ok(entries) = fs::read_dir(&canon_save) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            if fname.to_string_lossy().starts_with(".krait_") {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                fs::remove_dir_all(&p)
+                    .map_err(|e| format!("failed to clear old save dir {}: {e}", p.display()))?;
+            } else {
+                fs::remove_file(&p)
+                    .map_err(|e| format!("failed to clear old save file {}: {e}", p.display()))?;
+            }
+        }
+    }
 
     let restored = copy_dir_recursive_filtered(&canon_backup, &canon_save, true)
         .map_err(|e| format!("failed to restore backup files: {e}"))?;
@@ -1011,9 +1096,12 @@ pub fn download_achievement_icon(
 }
 
 pub fn summarize_local_achievements(title_id: &str, data_dir: &Path) -> (u32, u32, u32) {
+    let Some(safe_tid) = sanitize_title_id(title_id) else {
+        return (0, 0, 0);
+    };
     let path = data_dir
         .join("achievements")
-        .join(title_id)
+        .join(safe_tid)
         .join("achievements.json");
     let Ok(raw) = fs::read_to_string(&path) else {
         return (0, 0, 0);
@@ -1041,9 +1129,12 @@ pub fn load_local_achievements(
     data_dir: &Path,
     icons_dir: Option<&Path>,
 ) -> Vec<AchievementView> {
+    let Some(safe_tid) = sanitize_title_id(title_id) else {
+        return Vec::new();
+    };
     let path = data_dir
         .join("achievements")
-        .join(title_id)
+        .join(&safe_tid)
         .join("achievements.json");
     let Ok(raw) = fs::read_to_string(&path) else {
         return Vec::new();
@@ -1161,14 +1252,17 @@ pub fn load_local_achievements(
 }
 
 pub fn open_path_in_file_manager(path: &Path) -> Result<(), String> {
-    Command::new("xdg-open")
+    let mut child = Command::new("xdg-open")
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to open {}: {e}", path.display()))
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1530,6 +1624,52 @@ mod tests {
         let second = ensure_xdg_desktop_icon(&xdg, Some(exe)).unwrap();
         assert!(!second);
 
+        let moved = Path::new("/opt/my apps/krait-gui$1");
+        let third = ensure_xdg_desktop_icon(&xdg, Some(moved)).unwrap();
+        assert!(third);
+        let updated = fs::read_to_string(xdg.join(format!("applications/{APP_ID}.desktop")))
+            .expect("updated desktop entry");
+        assert!(updated.contains("Exec=\"/opt/my apps/krait-gui\\$1\""));
+
         let _ = fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn hardening_path_safety_kill_guard_and_restore_cleanup() {
+        assert_eq!(sanitize_title_id("1234ABCD"), Some("1234ABCD".to_owned()));
+        assert!(sanitize_title_id("").is_none());
+        assert!(sanitize_title_id(".").is_none());
+        assert!(sanitize_title_id("..").is_none());
+        assert!(sanitize_title_id("/etc").is_none());
+        assert!(sanitize_title_id("a/b").is_none());
+        assert!(sanitize_title_id("a\\b").is_none());
+
+        // Safe no-op for reserved PIDs (0, 1, > i32::MAX).
+        kill_process_group(0);
+        kill_process_group(1);
+        kill_process_group(u32::MAX);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_gui_restore_{nanos}"));
+        let data_dir = root.join("data");
+        let save_dir = data_dir.join("saves").join("12345678");
+        let backup_dir = save_dir.join(".krait_backups").join("bak1");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(backup_dir.join("slot1.bin"), b"old").unwrap();
+        fs::write(save_dir.join("slot1.bin"), b"new").unwrap();
+        fs::write(save_dir.join("stale.bin"), b"extra").unwrap();
+
+        assert!(clear_game_prefix("../escape", &data_dir).is_err());
+        assert!(spawn_download("-bad", "US", &root, 2).is_err());
+        assert!(spawn_download("9ABC12345678", "USA", &root, 2).is_err());
+
+        restore_save_backup(&backup_dir, "12345678", &data_dir).unwrap();
+        assert_eq!(fs::read(save_dir.join("slot1.bin")).unwrap(), b"old");
+        assert!(!save_dir.join("stale.bin").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

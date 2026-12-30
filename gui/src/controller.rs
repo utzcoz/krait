@@ -656,18 +656,18 @@ where
         let mut evdevs: HashMap<PathBuf, OpenEvdev> = HashMap::new();
         let mut jsdevs: HashMap<PathBuf, OpenJsdev> = HashMap::new();
         let mut kpg = KpgVirtualState::default();
-        let mut last_scan = Instant::now() - Duration::from_secs(5);
+        let mut last_scan: Option<Instant> = None;
         let mut last_count = 0usize;
         let mut last_name = String::new();
 
         while !stop_c.load(Ordering::Relaxed) {
             let now = Instant::now();
             #[cfg(target_os = "linux")]
-            if now.duration_since(last_scan) >= Duration::from_millis(1500) {
+            if last_scan.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(1500)) {
                 if let Some(name) = scan_devices(&mut evdevs, &mut jsdevs) {
                     last_name = name;
                 }
-                last_scan = now;
+                last_scan = Some(now);
             }
 
             let mut actions = Vec::new();
@@ -807,6 +807,8 @@ where
                     actions.extend(kpg.ingest(&buf, now));
                 } else {
                     kpg.connected = false;
+                    kpg.prev_buttons = 0;
+                    kpg.repeater = Default::default();
                 }
             }
 
