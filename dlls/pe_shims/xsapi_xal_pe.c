@@ -2,6 +2,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "krait_async_pe.h"
+
 extern void* GetProcessHeap(void);
 extern void* HeapAlloc(void* heap, uint32_t flags, size_t bytes);
 extern int32_t HeapFree(void* heap, uint32_t flags, void* ptr);
@@ -13,6 +15,13 @@ extern int32_t WriteFile(void* file, const void* buf, uint32_t to_write, uint32_
 extern int32_t CloseHandle(void* handle);
 extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
 extern void OutputDebugStringA(const char* msg);
+typedef struct KraitXsCriticalSection {
+    uint64_t opaque[5];
+} KraitXsCriticalSection;
+extern void InitializeCriticalSection(KraitXsCriticalSection* cs);
+extern void EnterCriticalSection(KraitXsCriticalSection* cs);
+extern void LeaveCriticalSection(KraitXsCriticalSection* cs);
+extern void DeleteCriticalSection(KraitXsCriticalSection* cs);
 
 static void* const kXsInvalidHandle = (void*)(uintptr_t)-1;
 static const uint32_t kXsGenericRead = 0x80000000u;
@@ -46,17 +55,61 @@ typedef struct KraitXblAchievementEntry {
     uint32_t unlocked;
 } KraitXblAchievementEntry;
 
+typedef struct KraitXblAchievementProgression {
+    const void* requirements;
+    size_t requirements_count;
+    int64_t time_unlocked;
+} KraitXblAchievementProgression;
+
+typedef struct KraitXblAchievementTimeWindow {
+    int64_t start_date;
+    int64_t end_date;
+} KraitXblAchievementTimeWindow;
+
 typedef struct KraitXblAchievementRecord {
     const char* id;
-    uint32_t progress_percent;
-    uint32_t unlocked;
+    const char* service_configuration_id;
+    const char* name;
+    const void* title_associations;
+    size_t title_associations_count;
+    uint32_t progress_state;
+    uint32_t _pad0;
+    KraitXblAchievementProgression progression;
+    const void* media_assets;
+    size_t media_assets_count;
+    const char* const* platforms_available_on;
+    size_t platforms_available_on_count;
+    uint8_t is_secret;
+    uint8_t _pad1[7];
+    const char* unlocked_description;
+    const char* locked_description;
+    const char* product_id;
+    uint32_t achievement_type;
+    uint32_t participation_type;
+    KraitXblAchievementTimeWindow available;
+    const void* rewards;
+    size_t rewards_count;
+    uint64_t estimated_unlock_time;
+    const char* deep_link;
+    uint8_t is_revoked;
+    uint8_t _pad2[7];
 } KraitXblAchievementRecord;
+_Static_assert(sizeof(KraitXblAchievementRecord) >= 176u, "XblAchievement ABI size");
 
 typedef struct KraitXblUserProfile {
     uint64_t xbox_user_id;
+    char app_display_name[256];
+    char app_display_picture_resize_uri[256];
+    char game_display_name[256];
+    char game_display_picture_resize_uri[256];
     char gamerscore[16];
-    char gamertag[64];
+    char gamertag[16];
+    char modern_gamertag[16];
+    char modern_gamertag_suffix[16];
+    char unique_modern_gamertag[16];
+    char xbox_one_rep[256];
 } KraitXblUserProfile;
+_Static_assert(sizeof(KraitXblUserProfile) == 1368u, "XblUserProfile ABI size");
 
 #define KRAIT_XS_MAX_ACH 64u
 
@@ -352,51 +405,131 @@ static void xs_save_ach_tsv(void) {
 typedef struct KraitXsAsyncSlot {
     KraitXblAsyncBlock* async;
     void* result_ptr;
+    uint8_t is_heap_alloc;
 } KraitXsAsyncSlot;
 
 static KraitXsAsyncSlot g_xs_async_slots[KRAIT_XS_ASYNC_RING];
 static uint32_t g_xs_async_cursor = 0u;
+static KraitXsCriticalSection g_xs_cs;
+static int32_t g_xs_cs_init = 0;
 
-static void xs_complete_async(KraitXblAsyncBlock* async, int32_t hr, void* result_ptr) {
-    size_t sz = 0u;
+static void xs_complete_async_owned(KraitXblAsyncBlock* async, int32_t hr, uint64_t result_size, void* result_ptr,
+                                    uint8_t is_heap_alloc) {
     uint32_t slot;
+    void* evicted = 0;
     if (!async) {
+        if (is_heap_alloc && result_ptr) {
+            HeapFree(GetProcessHeap(), 0u, result_ptr);
+        }
         return;
+    }
+    if (g_xs_cs_init) {
+        EnterCriticalSection(&g_xs_cs);
     }
     slot = g_xs_async_cursor % KRAIT_XS_ASYNC_RING;
     g_xs_async_cursor += 1u;
+    if (g_xs_async_slots[slot].is_heap_alloc && g_xs_async_slots[slot].result_ptr) {
+        evicted = g_xs_async_slots[slot].result_ptr;
+    }
     g_xs_async_slots[slot].async = async;
     g_xs_async_slots[slot].result_ptr = result_ptr;
-    xs_zero(async->internal, sizeof(async->internal));
-    xs_copy(&async->internal[0], &hr, sizeof(hr));
-    xs_copy(&async->internal[8], &sz, sizeof(sz));
-    __atomic_store_n(&async->internal[16], 1u, __ATOMIC_RELEASE);
-    if (async->callback) {
-        async->callback(async);
+    g_xs_async_slots[slot].is_heap_alloc = is_heap_alloc;
+    if (g_xs_cs_init) {
+        LeaveCriticalSection(&g_xs_cs);
     }
+    if (evicted) {
+        HeapFree(GetProcessHeap(), 0u, evicted);
+    }
+    krait_pe_async_complete((KraitPeAsyncBlock*)async, hr, result_size);
+}
+
+static void xs_complete_async(KraitXblAsyncBlock* async, int32_t hr, void* result_ptr) {
+    xs_complete_async_owned(async, hr, 0u, result_ptr, 0u);
+}
+
+static int32_t xs_zero_struct_result(size_t buf_size, void* buf, void** out_result, size_t* out_used,
+                                     size_t struct_size) {
+    if (out_result) {
+        *out_result = (void*)0;
+    }
+    if (out_used) {
+        *out_used = 0u;
+    }
+    if (!buf || buf_size < struct_size) {
+        return (int32_t)0x8007007Au;
+    }
+    xs_zero(buf, struct_size);
+    if (out_result) {
+        *out_result = buf;
+    }
+    if (out_used) {
+        *out_used = struct_size;
+    }
+    return kXsHrOk;
+}
+
+static int32_t xs_empty_array_result(size_t buf_size, void* buf, void** out_result, size_t* out_count,
+                                     size_t* out_used) {
+    if (buf && buf_size > 0u) {
+        xs_zero(buf, buf_size < 64u ? buf_size : 64u);
+    }
+    if (out_result) {
+        *out_result = (void*)0;
+    }
+    if (out_count) {
+        *out_count = 0u;
+    }
+    if (out_used) {
+        *out_used = 0u;
+    }
+    return kXsHrOk;
 }
 
 static void* xs_async_take_result(KraitXblAsyncBlock* async) {
     uint32_t i;
+    void* ptr = 0;
     if (!async) {
         return 0;
     }
+    if (g_xs_cs_init) {
+        EnterCriticalSection(&g_xs_cs);
+    }
     for (i = 0u; i < KRAIT_XS_ASYNC_RING; ++i) {
         if (g_xs_async_slots[i].async == async) {
-            void* ptr = g_xs_async_slots[i].result_ptr;
+            ptr = g_xs_async_slots[i].result_ptr;
             g_xs_async_slots[i].async = 0;
             g_xs_async_slots[i].result_ptr = 0;
-            return ptr;
+            g_xs_async_slots[i].is_heap_alloc = 0u;
+            break;
         }
     }
-    return 0;
+    if (g_xs_cs_init) {
+        LeaveCriticalSection(&g_xs_cs);
+    }
+    return ptr;
 }
 
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
     (void)reserved;
     if (reason == 1u) {
+        InitializeCriticalSection(&g_xs_cs);
+        g_xs_cs_init = 1;
         OutputDebugStringA("[krait:xsapi_xal] loaded freestanding PE32+ shim\n");
+    } else if (reason == 0u && g_xs_cs_init) {
+        uint32_t i;
+        EnterCriticalSection(&g_xs_cs);
+        for (i = 0u; i < KRAIT_XS_ASYNC_RING; ++i) {
+            if (g_xs_async_slots[i].is_heap_alloc && g_xs_async_slots[i].result_ptr) {
+                HeapFree(GetProcessHeap(), 0u, g_xs_async_slots[i].result_ptr);
+            }
+            g_xs_async_slots[i].async = 0;
+            g_xs_async_slots[i].result_ptr = 0;
+            g_xs_async_slots[i].is_heap_alloc = 0u;
+        }
+        LeaveCriticalSection(&g_xs_cs);
+        DeleteCriticalSection(&g_xs_cs);
+        g_xs_cs_init = 0;
     }
     return 1;
 }
@@ -467,9 +600,15 @@ int32_t XblAchievementsResultGetAchievements(void* result, const KraitXblAchieve
         xs_load_ach_tsv();
     }
     for (i = 0u; i < g_xbl_ach_count; ++i) {
+        xs_zero(&g_xbl_ach_recs[i], sizeof(g_xbl_ach_recs[i]));
         g_xbl_ach_recs[i].id = g_xbl_ach[i].id;
-        g_xbl_ach_recs[i].progress_percent = g_xbl_ach[i].percent;
-        g_xbl_ach_recs[i].unlocked = g_xbl_ach[i].unlocked;
+        g_xbl_ach_recs[i].service_configuration_id = g_xbl_scid;
+        g_xbl_ach_recs[i].name = g_xbl_ach[i].id;
+        g_xbl_ach_recs[i].progress_state = g_xbl_ach[i].unlocked ? 1u : 2u;
+        g_xbl_ach_recs[i].unlocked_description = "";
+        g_xbl_ach_recs[i].locked_description = "";
+        g_xbl_ach_recs[i].product_id = "";
+        g_xbl_ach_recs[i].deep_link = "";
     }
     *out_count = (size_t)g_xbl_ach_count;
     if (out_achievements) {
@@ -715,24 +854,13 @@ int32_t XblLeaderboardGetLeaderboardAsync(void* p0, const void* p1, KraitXblAsyn
     return 0;
 }
 int32_t XblLeaderboardGetLeaderboardResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t XblLeaderboardGetLeaderboardResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -743,24 +871,13 @@ int32_t XblLeaderboardResultGetNextAsync(const void* p0, uint32_t p1, KraitXblAs
     return 0;
 }
 int32_t XblLeaderboardResultGetNextResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t XblLeaderboardResultGetNextResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -797,24 +914,13 @@ int32_t XblMatchmakingGetHopperStatisticsAsync(void* p0, const char* p1, const c
     return 0;
 }
 int32_t XblMatchmakingGetHopperStatisticsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t XblMatchmakingGetHopperStatisticsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -829,24 +935,13 @@ int32_t XblMatchmakingGetMatchTicketDetailsAsync(void* p0, const char* p1, const
 }
 int32_t XblMatchmakingGetMatchTicketDetailsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
                                                   size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t XblMatchmakingGetMatchTicketDetailsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -875,27 +970,13 @@ int32_t XblMultiplayerActivityGetActivityAsync(void* p0, const uint64_t* p1, siz
 }
 int32_t XblMultiplayerActivityGetActivityResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4,
                                                 size_t* p5) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
-    if (p5) {
-        *p5 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_empty_array_result(p1, p2, p3, p4, p5);
 }
 int32_t XblMultiplayerActivityGetActivityResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1042,24 +1123,13 @@ int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupAsync(void* p0, c
 }
 int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2,
                                                                       size_t* p3, size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_empty_array_result(p1, p2, 0, p3, p4);
 }
 int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1074,24 +1144,13 @@ int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersAsync(void* p0, const c
 }
 int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2,
                                                                 size_t* p3, size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_empty_array_result(p1, p2, 0, p3, p4);
 }
 int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1154,7 +1213,13 @@ int32_t XblMultiplayerManagerAutoFillMembersDuringMatchmaking(void) {
 int32_t XblMultiplayerManagerCancelMatch(void) {
     return 0;
 }
-int32_t XblMultiplayerManagerDoWork(void) {
+int32_t XblMultiplayerManagerDoWork(const void** events, size_t* count) {
+    if (events) {
+        *events = (const void*)0;
+    }
+    if (count) {
+        *count = 0u;
+    }
     return 0;
 }
 int32_t XblMultiplayerManagerEstimatedMatchWaitTime(void) {
@@ -1777,27 +1842,13 @@ int32_t XblPrivacyBatchCheckPermissionAsync(void* p0, const uint32_t* p1, size_t
 }
 int32_t XblPrivacyBatchCheckPermissionResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4,
                                              size_t* p5) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
-    if (p5) {
-        *p5 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_empty_array_result(p1, p2, p3, p4, p5);
 }
 int32_t XblPrivacyBatchCheckPermissionResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1805,56 +1856,46 @@ int32_t XblPrivacyCheckPermissionAsync(void* p0, uint32_t p1, uint64_t p2, Krait
     (void)p0;
     (void)p1;
     (void)p2;
-    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
+    xs_complete_async_owned(p3, 0, 32u, (void*)(uintptr_t)1u, 0u);
     return 0;
 }
 int32_t XblPrivacyCheckPermissionForAnonymousUserAsync(void* p0, uint32_t p1, uint32_t p2, KraitXblAsyncBlock* p3) {
     (void)p0;
     (void)p1;
     (void)p2;
-    xs_complete_async(p3, 0, (void*)(uintptr_t)1u);
+    xs_complete_async_owned(p3, 0, 32u, (void*)(uintptr_t)1u, 0u);
     return 0;
 }
 int32_t XblPrivacyCheckPermissionForAnonymousUserResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
                                                         size_t* p4) {
+    int32_t hr;
     (void)p0;
-    if (p2 && p1 >= 16u) {
-        xs_zero(p2, 16u);
+    hr = xs_zero_struct_result(p1, p2, p3, p4, 32u);
+    if (hr == 0 && p2) {
         p2[0] = 1u;
     }
-    if (p3) {
-        *p3 = p2;
-    }
-    if (p4) {
-        *p4 = 16u;
-    }
-    return 0;
+    return hr;
 }
 int32_t XblPrivacyCheckPermissionForAnonymousUserResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 16u;
+        *p1 = 32u;
     }
     return 0;
 }
 int32_t XblPrivacyCheckPermissionResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4) {
+    int32_t hr;
     (void)p0;
-    if (p2 && p1 >= 16u) {
-        xs_zero(p2, 16u);
+    hr = xs_zero_struct_result(p1, p2, p3, p4, 32u);
+    if (hr == 0 && p2) {
         p2[0] = 1u;
     }
-    if (p3) {
-        *p3 = p2;
-    }
-    if (p4) {
-        *p4 = 16u;
-    }
-    return 0;
+    return hr;
 }
 int32_t XblPrivacyCheckPermissionResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 16u;
+        *p1 = 32u;
     }
     return 0;
 }
@@ -1864,11 +1905,10 @@ int32_t XblPrivacyGetAvoidListAsync(void* p0, KraitXblAsyncBlock* p1) {
     return 0;
 }
 int32_t XblPrivacyGetAvoidListResult(KraitXblAsyncBlock* p0, size_t p1, uint64_t* p2) {
-    if (p2) {
+    if (p2 && p1 > 0u) {
         *p2 = 0u;
     }
     (void)p0;
-    (void)p1;
     return 0;
 }
 int32_t XblPrivacyGetAvoidListResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
@@ -1884,11 +1924,10 @@ int32_t XblPrivacyGetMuteListAsync(void* p0, KraitXblAsyncBlock* p1) {
     return 0;
 }
 int32_t XblPrivacyGetMuteListResult(KraitXblAsyncBlock* p0, size_t p1, uint64_t* p2) {
-    if (p2) {
+    if (p2 && p1 > 0u) {
         *p2 = 0u;
     }
     (void)p0;
-    (void)p1;
     return 0;
 }
 int32_t XblPrivacyGetMuteListResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
@@ -1900,6 +1939,7 @@ int32_t XblPrivacyGetMuteListResultCount(KraitXblAsyncBlock* p0, size_t* p1) {
 }
 int32_t XblProfileGetUserProfileAsync(void* context, uint64_t xuid, KraitXblAsyncBlock* async) {
     KraitXblUserProfile* prof;
+    char gt[16];
     if (!context || !async) {
         return kXsHrInvalidArg;
     }
@@ -1907,10 +1947,15 @@ int32_t XblProfileGetUserProfileAsync(void* context, uint64_t xuid, KraitXblAsyn
     if (prof) {
         xs_zero(prof, sizeof(*prof));
         prof->xbox_user_id = (xuid != 0u) ? xuid : xs_resolve_xuid();
+        xs_resolve_gamertag(gt, sizeof(gt));
+        xs_strcpy(prof->app_display_name, sizeof(prof->app_display_name), gt);
+        xs_strcpy(prof->game_display_name, sizeof(prof->game_display_name), gt);
         xs_strcpy(prof->gamerscore, sizeof(prof->gamerscore), "0");
-        xs_resolve_gamertag(prof->gamertag, sizeof(prof->gamertag));
+        xs_strcpy(prof->gamertag, sizeof(prof->gamertag), gt);
+        xs_strcpy(prof->modern_gamertag, sizeof(prof->modern_gamertag), gt);
+        xs_strcpy(prof->unique_modern_gamertag, sizeof(prof->unique_modern_gamertag), gt);
     }
-    xs_complete_async(async, kXsHrOk, prof);
+    xs_complete_async_owned(async, kXsHrOk, sizeof(KraitXblUserProfile), prof, prof ? 1u : 0u);
     return kXsHrOk;
 }
 int32_t XblProfileGetUserProfileResult(KraitXblAsyncBlock* async, KraitXblUserProfile* out_profile) {
@@ -1923,10 +1968,16 @@ int32_t XblProfileGetUserProfileResult(KraitXblAsyncBlock* async, KraitXblUserPr
         xs_copy(out_profile, prof, sizeof(*out_profile));
         HeapFree(GetProcessHeap(), 0u, prof);
     } else {
+        char gt[16];
         xs_zero(out_profile, sizeof(*out_profile));
         out_profile->xbox_user_id = xs_resolve_xuid();
+        xs_resolve_gamertag(gt, sizeof(gt));
+        xs_strcpy(out_profile->app_display_name, sizeof(out_profile->app_display_name), gt);
+        xs_strcpy(out_profile->game_display_name, sizeof(out_profile->game_display_name), gt);
         xs_strcpy(out_profile->gamerscore, sizeof(out_profile->gamerscore), "0");
-        xs_resolve_gamertag(out_profile->gamertag, sizeof(out_profile->gamertag));
+        xs_strcpy(out_profile->gamertag, sizeof(out_profile->gamertag), gt);
+        xs_strcpy(out_profile->modern_gamertag, sizeof(out_profile->modern_gamertag), gt);
+        xs_strcpy(out_profile->unique_modern_gamertag, sizeof(out_profile->unique_modern_gamertag), gt);
     }
     return kXsHrOk;
 }
@@ -2037,7 +2088,13 @@ int32_t XblSocialManagerCreateSocialUserGroupFromList(void) {
 int32_t XblSocialManagerDestroySocialUserGroup(void) {
     return 0;
 }
-int32_t XblSocialManagerDoWork(void) {
+int32_t XblSocialManagerDoWork(const void** events, size_t* count) {
+    if (events) {
+        *events = (const void*)0;
+    }
+    if (count) {
+        *count = 0u;
+    }
     return 0;
 }
 int32_t XblSocialManagerGetLocalUserCount(void) {
@@ -2140,24 +2197,13 @@ int32_t XblStringVerifyStringAsync(void* p0, const char* p1, KraitXblAsyncBlock*
     return 0;
 }
 int32_t XblStringVerifyStringResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t XblStringVerifyStringResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -2170,27 +2216,13 @@ int32_t XblStringVerifyStringsAsync(void* p0, const void* const* p1, size_t p2, 
 }
 int32_t XblStringVerifyStringsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3, size_t* p4,
                                      size_t* p5) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
-    if (p5) {
-        *p5 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_empty_array_result(p1, p2, p3, p4, p5);
 }
 int32_t XblStringVerifyStringsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -2348,48 +2380,26 @@ int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfiguratio
 int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsResult(KraitXblAsyncBlock* p0,
                                                                                          size_t p1, uint8_t* p2,
                                                                                          void** p3, size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsResultSize(KraitXblAsyncBlock* p0,
                                                                                              size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
 int32_t XblUserStatisticsGetMultipleUserStatisticsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
                                                          size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t XblUserStatisticsGetMultipleUserStatisticsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -2404,24 +2414,13 @@ int32_t XblUserStatisticsGetSingleUserStatisticAsync(void* p0, uint64_t p1, cons
 }
 int32_t XblUserStatisticsGetSingleUserStatisticResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
                                                       size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t XblUserStatisticsGetSingleUserStatisticResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -2437,24 +2436,13 @@ int32_t XblUserStatisticsGetSingleUserStatisticsAsync(void* p0, uint64_t p1, con
 }
 int32_t XblUserStatisticsGetSingleUserStatisticsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
                                                        size_t* p4) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 0;
-    }
-    if (p4) {
-        *p4 = 3u;
-    }
     (void)p0;
-    return 0;
+    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t XblUserStatisticsGetSingleUserStatisticsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -2479,9 +2467,11 @@ int32_t XalAddUserWithUiAsync(void* p0, KraitXblAsyncBlock* p1) {
     xs_complete_async(p1, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XalAddUserWithUiResult(KraitXblAsyncBlock* p0, void* p1) {
+int32_t XalAddUserWithUiResult(KraitXblAsyncBlock* p0, void** new_user) {
     (void)p0;
-    (void)p1;
+    if (new_user) {
+        *new_user = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
+    }
     return 0;
 }
 int32_t XalCleanupAsync(KraitXblAsyncBlock* p0) {
@@ -2565,19 +2555,29 @@ int32_t XalTryAddDefaultUserSilentlyAsync(void* p0, KraitXblAsyncBlock* p1) {
     xs_complete_async(p1, 0, (void*)(uintptr_t)1u);
     return 0;
 }
-int32_t XalTryAddDefaultUserSilentlyResult(KraitXblAsyncBlock* p0, void* p1) {
+int32_t XalTryAddDefaultUserSilentlyResult(KraitXblAsyncBlock* p0, void** new_user) {
     (void)p0;
-    (void)p1;
+    if (new_user) {
+        *new_user = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
+    }
     return 0;
 }
-int32_t XalUserCheckPrivilege(void) {
+int32_t XalUserCheckPrivilege(void* user, uint32_t privilege, uint8_t* has_privilege, uint32_t* reason) {
+    (void)user;
+    (void)privilege;
+    if (has_privilege) {
+        *has_privilege = 1u;
+    }
+    if (reason) {
+        *reason = 0u;
+    }
     return 0;
 }
 void XalUserCloseHandle(void* h) {
     (void)h;
 }
-int32_t XalUserCompare(void) {
-    return 0;
+int32_t XalUserCompare(void* u1, void* u2) {
+    return (u1 == u2) ? 0 : ((uintptr_t)u1 < (uintptr_t)u2 ? -1 : 1);
 }
 int32_t XalUserDuplicateHandle(void* h, void** out) {
     if (out) {
@@ -2585,7 +2585,11 @@ int32_t XalUserDuplicateHandle(void* h, void** out) {
     }
     return 0;
 }
-int32_t XalUserGetAgeGroup(void) {
+int32_t XalUserGetAgeGroup(void* user, uint32_t* age_group) {
+    (void)user;
+    if (age_group) {
+        *age_group = 3u; /* XalAgeGroup::Adult */
+    }
     return 0;
 }
 int32_t XalUserGetGamerPictureAsync(void* p0, uint32_t p1, KraitXblAsyncBlock* p2) {
@@ -2595,71 +2599,123 @@ int32_t XalUserGetGamerPictureAsync(void* p0, uint32_t p1, KraitXblAsyncBlock* p
     return 0;
 }
 int32_t XalUserGetGamerPictureResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
     (void)p0;
+    (void)p1;
+    (void)p2;
+    if (p3) {
+        *p3 = 0u;
+    }
     return 0;
 }
 int32_t XalUserGetGamerPictureResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 0u;
     }
     return 0;
 }
-int32_t XalUserGetGamertag(void) {
-    return 0;
-}
-int32_t XalUserGetId(void) {
-    return 0;
-}
-int32_t XalUserGetIsGuest(void) {
-    return 0;
-}
-int32_t XalUserGetLocalId(void) {
-    return 0;
-}
-int32_t XalUserGetState(void) {
-    return 0;
-}
-int32_t XalUserGetTokenAndSignatureSilentlyAsync(void* p0, uint32_t p1, const char* p2, const char* p3,
-                                                 KraitXblAsyncBlock* p4) {
-    (void)p0;
-    (void)p1;
-    (void)p2;
-    (void)p3;
-    xs_complete_async(p4, 0, (void*)(uintptr_t)1u);
-    return 0;
-}
-int32_t XalUserGetTokenAndSignatureSilentlyResult(KraitXblAsyncBlock* p0, size_t p1, char* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
+int32_t XalUserGetGamertag(void* user, uint32_t component, size_t buf_size, char* buf, size_t* used) {
+    char gt[16];
+    size_t len;
+    (void)user;
+    (void)component;
+    xs_resolve_gamertag(gt, sizeof(gt));
+    len = xs_strlen(gt) + 1u;
+    if (used) {
+        *used = len;
     }
-    if (p3) {
-        *p3 = 3u;
+    if (!buf || buf_size < len) {
+        return (int32_t)0x8007007Au;
     }
-    (void)p0;
+    xs_copy(buf, gt, len);
+    return 0;
+}
+int32_t XalUserGetId(void* user, uint64_t* id) {
+    (void)user;
+    if (id) {
+        *id = xs_resolve_xuid();
+    }
+    return 0;
+}
+int32_t XalUserGetIsGuest(void* user, uint8_t* is_guest) {
+    (void)user;
+    if (is_guest) {
+        *is_guest = 0u;
+    }
+    return 0;
+}
+int32_t XalUserGetLocalId(void* user, uint64_t* local_id) {
+    (void)user;
+    if (local_id) {
+        *local_id = 1u;
+    }
+    return 0;
+}
+int32_t XalUserGetState(void* user, uint32_t* state) {
+    (void)user;
+    if (state) {
+        *state = 0u; /* XalUserState::SignedIn */
+    }
+    return 0;
+}
+int32_t XalUserGetTokenAndSignatureSilentlyAsync(void* user, const void* args, KraitXblAsyncBlock* async) {
+    (void)user;
+    (void)args;
+    xs_complete_async_owned(async, 0, 40u, (void*)(uintptr_t)1u, 0u);
+    return 0;
+}
+int32_t XalUserGetTokenAndSignatureSilentlyResult(KraitXblAsyncBlock* async, size_t buf_size, void* buf, void** result,
+                                                  size_t* used) {
+    uint8_t* base = (uint8_t*)buf;
+    size_t one = 1u;
+    const char* tok_ptr;
+    const char* sig_ptr;
+    (void)async;
+    if (result) {
+        *result = (void*)0;
+    }
+    if (used) {
+        *used = 0u;
+    }
+    if (!buf || buf_size < 40u) {
+        return (int32_t)0x8007007Au;
+    }
+    xs_zero(buf, 40u);
+    tok_ptr = (const char*)(base + 32u);
+    sig_ptr = (const char*)(base + 33u);
+    xs_copy(base + 0u, &one, sizeof(one));
+    xs_copy(base + 8u, &one, sizeof(one));
+    xs_copy(base + 16u, &tok_ptr, sizeof(tok_ptr));
+    xs_copy(base + 24u, &sig_ptr, sizeof(sig_ptr));
+    if (result) {
+        *result = buf;
+    }
+    if (used) {
+        *used = 40u;
+    }
     return 0;
 }
 int32_t XalUserGetTokenAndSignatureSilentlyResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 40u;
     }
     return 0;
 }
-int32_t XalUserIsDevice(void) {
+int32_t XalUserIsDevice(void* user, uint8_t* is_device) {
+    (void)user;
+    if (is_device) {
+        *is_device = 0u;
+    }
     return 0;
 }
-int32_t XalUserRegisterForChangeEvent(void) {
+int32_t XalUserRegisterForChangeEvent(void* queue, void* ctx, void* cb, uint64_t* token) {
+    (void)queue;
+    (void)ctx;
+    (void)cb;
+    if (token) {
+        *token = __atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL);
+    }
     return 0;
 }
 int32_t XalUserResolveIssueWithUiAsync(void* p0, const char* p1, KraitXblAsyncBlock* p2) {
@@ -2672,6 +2728,7 @@ int32_t XalUserResolveIssueWithUiResult(KraitXblAsyncBlock* p0) {
     (void)p0;
     return 0;
 }
-int32_t XalUserUnregisterForChangeEvent(void) {
-    return 0;
+uint8_t XalUserUnregisterForChangeEvent(uint64_t token, uint8_t wait) {
+    (void)wait;
+    return token != 0u ? 1u : 0u;
 }

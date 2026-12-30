@@ -57,9 +57,9 @@ for spec in \
     "xg_x.dll:XGGetFormatInfo:XGCreateTexture2DComputer:XGCopyTexture2DLinearToTiled:XGComputeHtileSize" \
     "xaudio2_x.dll:XAudio2Create:X3DAudioInitialize:KraitSpatialAudioClientCreate:KraitSpatialAudioStreamRenderStereo" \
     "pix_x.dll:PIXBeginEvent:PIXEndEvent:PIXSetMarker:PIXBeginCapture:PIXEndCapture" \
-    "xruntime.dll:XGameRuntimeInitialize:XUserAddAsync:XGameSaveInitializeProvider:XStoreQueryGameLicenseAsync" \
-    "xgameruntime.thunks.dll:XGameRuntimeInitialize:XUserAddAsync:XGameSaveInitializeProvider:XStoreQueryGameLicenseAsync" \
-    "XGamingRuntimeThunks.dll:XGameRuntimeInitialize:XUserAddAsync:XGameSaveInitializeProvider:XStoreQueryGameLicenseAsync" \
+    "xruntime.dll:XGameRuntimeInitialize:XUserAddAsync:XGameSaveInitializeProvider:XStoreQueryGameLicenseAsync:XGameInviteRegisterForPendingEvent" \
+    "xgameruntime.thunks.dll:XGameRuntimeInitialize:XUserAddAsync:XGameSaveInitializeProvider:XStoreQueryGameLicenseAsync:XGameInviteRegisterForPendingEvent" \
+    "XGamingRuntimeThunks.dll:XGameRuntimeInitialize:XUserAddAsync:XGameSaveInitializeProvider:XStoreQueryGameLicenseAsync:XGameInviteRegisterForPendingEvent" \
     "libHttpClient.dll:HCInitialize:HCCleanup:HCHttpCallCreate:HCHttpCallPerformAsync:HCWebSocketCreate" \
     "Xal.GDK.dll:XalInitialize:XalCleanupAsync:XalGetVersion:XalUserGetGamertag" \
     "Xal.Win32.dll:XalInitialize:XalCleanupAsync:XalGetVersion:XalUserGetGamertag" \
@@ -91,7 +91,7 @@ assert imports <= {"kernel32.dll"}, f"{dll_name}: unexpected imports {imports}"
 
 exports = {e["name"] for e in data["exports"] if e["name"]}
 min_counts = {
-    "xgameruntime.dll": 365,
+    "xgameruntime.dll": 367,
     "XCurl.dll": 61,
     "libHttpClient.GDK.dll": 112,
     "Microsoft.Xbox.Services.GDK.C.Thunks.dll": 397,
@@ -110,9 +110,9 @@ min_counts = {
     "xg_xs.dll": 16,
     "xg_x.dll": 16,
     "xaudio2_x.dll": 37,
-    "xruntime.dll": 365,
-    "xgameruntime.thunks.dll": 365,
-    "XGamingRuntimeThunks.dll": 365,
+    "xruntime.dll": 367,
+    "xgameruntime.thunks.dll": 367,
+    "XGamingRuntimeThunks.dll": 367,
     "libHttpClient.dll": 112,
     "Xal.GDK.dll": 42,
     "Xal.Win32.dll": 42,

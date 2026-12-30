@@ -115,6 +115,7 @@ typedef struct KraitSaveProvider {
 
 typedef struct KraitSaveContainer {
     uint32_t magic;
+    int32_t refs;
     KraitSaveProvider* provider;
     char name[128];
     char dir[520];
@@ -263,6 +264,7 @@ typedef struct KraitAsyncState {
     uint32_t callback_done;
     uint32_t callback_tid;
     uint32_t canceled;
+    void* save_container_ref;
     KraitAsyncBlock* async;
     void (*callback)(KraitAsyncBlock* async);
 } KraitAsyncState;
@@ -724,6 +726,59 @@ static volatile uint32_t g_async_lock = 0u;
 static const uint32_t kAsyncFlagCompleted = 1u;
 static const uint32_t kAsyncFlagCallbackDone = 2u;
 
+static int k_gs_valid_rel_name(const char* name) {
+    const char* p;
+    if (!name || name[0] == '\0' || name[0] == '/' || name[0] == '\\') {
+        return 0;
+    }
+    p = name;
+    while (*p != '\0') {
+        const char* seg = p;
+        size_t len = 0u;
+        while (*p != '\0' && *p != '/' && *p != '\\') {
+            if (*p == ':') {
+                return 0;
+            }
+            ++p;
+            ++len;
+        }
+        if (len == 0u || (len == 1u && seg[0] == '.') || (len == 2u && seg[0] == '.' && seg[1] == '.')) {
+            return 0;
+        }
+        if (*p == '/' || *p == '\\') {
+            ++p;
+            if (*p == '\0') {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static void k_gs_container_ref(KraitSaveContainer* c) {
+    if (c && c->magic == kMagicContainer) {
+        __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+    }
+}
+
+static void k_gs_container_release(KraitSaveContainer* c) {
+    if (!c || c->magic != kMagicContainer) {
+        return;
+    }
+    if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) <= 0) {
+        c->magic = 0u;
+        k_free(c);
+    }
+}
+
+static int k_gs_check_add_overflow(size_t a, size_t b, size_t* out) {
+    if (b > ((size_t)-1) - a) {
+        return 0;
+    }
+    *out = a + b;
+    return 1;
+}
+
 static void k_async_lock(void) {
     while (__atomic_exchange_n(&g_async_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
         Sleep(0u);
@@ -752,6 +807,10 @@ static void k_async_release(KraitAsyncState* st) {
             pdata.buffer = 0;
             pdata.context = st->context;
             st->provider(KraitAsyncOp_Cleanup, &pdata);
+        }
+        if (st->save_container_ref) {
+            k_gs_container_release((KraitSaveContainer*)st->save_container_ref);
+            st->save_container_ref = 0;
         }
         if (st->complete_event) {
             CloseHandle(st->complete_event);
@@ -838,7 +897,9 @@ static void k_async_completion_thunk(void* context, uint8_t canceled) {
     KraitAsyncState* st = (KraitAsyncState*)context;
     void (*cb)(KraitAsyncBlock* async);
     KraitAsyncBlock* async;
+    KraitAsyncState* det = 0;
     void* ev;
+    uint32_t flags = 0u;
     (void)canceled;
     if (!st || st->magic != kMagicAsyncState) {
         return;
@@ -852,8 +913,31 @@ static void k_async_completion_thunk(void* context, uint8_t canceled) {
     }
     __atomic_store_n(&st->callback_tid, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&st->callback_done, 1u, __ATOMIC_RELEASE);
+    if (async) {
+        uint32_t tag = 0u;
+        k_async_lock();
+        k_copy(&tag, &async->internal[24], sizeof(tag));
+        if (tag == kMagicAsyncState) {
+            k_copy(&flags, &async->internal[20], sizeof(flags));
+            flags |= kAsyncFlagCallbackDone;
+            k_copy(&async->internal[20], &flags, sizeof(flags));
+            if (st->result_size == 0u || st->status < 0) {
+                KraitAsyncState* cur = 0;
+                void* zero_ptr = 0;
+                k_copy(&cur, &async->internal[0], sizeof(cur));
+                if (cur == st) {
+                    k_copy(&async->internal[0], &zero_ptr, sizeof(zero_ptr));
+                    det = st;
+                }
+            }
+        }
+        k_async_unlock();
+    }
     if (ev) {
         SetEvent(ev);
+    }
+    if (det) {
+        k_async_release(det);
     }
     k_async_release(st);
 }
@@ -918,6 +1002,7 @@ static void k_complete_async(KraitAsyncBlock* async, int32_t status, size_t resu
         fresh->callback_done = 0u;
         fresh->callback_tid = 0u;
         fresh->canceled = 0u;
+        fresh->save_container_ref = 0;
         fresh->async = async;
         fresh->callback = async->callback;
         k_async_lock();
@@ -943,7 +1028,7 @@ static void k_complete_async(KraitAsyncBlock* async, int32_t status, size_t resu
         flags |= kAsyncFlagCallbackDone;
     }
     k_copy(&async->internal[20], &flags, sizeof(flags));
-    if (st->provider != 0 && (result_size == 0u || status < 0)) {
+    if (!st->callback && (result_size == 0u || status < 0)) {
         KraitAsyncState* cur = 0;
         void* zero_ptr = 0;
         k_copy(&cur, &async->internal[0], sizeof(cur));
@@ -1253,17 +1338,21 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
         if (p->inline_depth == 0u) {
             uint32_t iters = 0u;
             int has_more = 0;
-            /* Hold a temporary reference across inline execution in case the callback closes its queue. */
+            KraitQueueObject* pinned_q = 0;
+            /* Hold temporary refs across inline execution in case the callback closes its queue. */
             p->refs += 1;
             p->inline_depth = 1u;
             if (q && q->magic == kMagicQueue) {
+                __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
                 __atomic_add_fetch(&q->in_flight, 1, __ATOMIC_ACQ_REL);
+                pinned_q = q;
             }
             LeaveCriticalSection(&p->cs);
 
             cb(ctx, 0u);
-            if (q && q->magic == kMagicQueue) {
-                __atomic_sub_fetch(&q->in_flight, 1, __ATOMIC_ACQ_REL);
+            if (pinned_q) {
+                __atomic_sub_fetch(&pinned_q->in_flight, 1, __ATOMIC_ACQ_REL);
+                XTaskQueueCloseHandle(pinned_q);
             }
 
             while (iters < kInlineTrampolineLimit) {
@@ -1343,9 +1432,21 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
         if (p->wake_event) {
             SetEvent(p->wake_event);
         }
-        LeaveCriticalSection(&p->cs);
-        if (q && q->monitor_cb) {
-            q->monitor_cb(q->monitor_ctx, q, port_idx);
+        {
+            KraitQueueObject* mon_q = 0;
+            KraitTaskQueueMonitorCallback mon_cb = 0;
+            void* mon_ctx = 0;
+            if (q && q->magic == kMagicQueue && q->monitor_cb) {
+                __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
+                mon_q = q;
+                mon_cb = q->monitor_cb;
+                mon_ctx = q->monitor_ctx;
+            }
+            LeaveCriticalSection(&p->cs);
+            if (mon_q) {
+                mon_cb(mon_ctx, mon_q, port_idx);
+                XTaskQueueCloseHandle(mon_q);
+            }
         }
         return kHrOk;
     }
@@ -1376,10 +1477,21 @@ static int32_t k_port_submit(KraitPortObject* p, uint32_t delay_ms, void* ctx, K
         SetEvent(p->wake_event);
     }
     notify_monitor = 1;
-    LeaveCriticalSection(&p->cs);
-
-    if (notify_monitor && q && q->monitor_cb) {
-        q->monitor_cb(q->monitor_ctx, q, port_idx);
+    {
+        KraitQueueObject* mon_q = 0;
+        KraitTaskQueueMonitorCallback mon_cb = 0;
+        void* mon_ctx = 0;
+        if (notify_monitor && q && q->magic == kMagicQueue && q->monitor_cb) {
+            __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
+            mon_q = q;
+            mon_cb = q->monitor_cb;
+            mon_ctx = q->monitor_ctx;
+        }
+        LeaveCriticalSection(&p->cs);
+        if (mon_q) {
+            mon_cb(mon_ctx, mon_q, port_idx);
+            XTaskQueueCloseHandle(mon_q);
+        }
     }
     return kHrOk;
 }
@@ -1416,7 +1528,7 @@ static void k_queue_cleanup_waiters(KraitQueueObject* q) {
             SetEvent(cur->stop_event);
         }
         if (cur->thread) {
-            WaitForSingleObject(cur->thread, 100u);
+            WaitForSingleObject(cur->thread, kWaitInfinite);
             CloseHandle(cur->thread);
         }
         if (cur->stop_event) {
@@ -1453,6 +1565,7 @@ static int32_t k_tq_create_with_ports(KraitPortObject* work_port, KraitPortObjec
 static int32_t k_async_begin_internal(KraitAsyncBlock* async, void* context, const void* identity, const char* name,
                                       void* provider, size_t alloc_size) {
     KraitAsyncState* st;
+    size_t total_size;
     uint32_t tag = kMagicAsyncState;
     int32_t pending = kHrPending;
     KraitAsyncProvider prov = (KraitAsyncProvider)(uintptr_t)provider;
@@ -1460,7 +1573,10 @@ static int32_t k_async_begin_internal(KraitAsyncBlock* async, void* context, con
     if (!async) {
         return kHrInvalidArg;
     }
-    st = (KraitAsyncState*)k_alloc(sizeof(KraitAsyncState) + alloc_size);
+    if (!k_gs_check_add_overflow(sizeof(KraitAsyncState), alloc_size, &total_size)) {
+        return kHrOutOfMemory;
+    }
+    st = (KraitAsyncState*)k_alloc(total_size);
     if (!st) {
         return kHrOutOfMemory;
     }
@@ -1477,6 +1593,7 @@ static int32_t k_async_begin_internal(KraitAsyncBlock* async, void* context, con
     st->callback_done = 0u;
     st->callback_tid = 0u;
     st->canceled = 0u;
+    st->save_container_ref = 0;
     st->async = async;
     st->callback = async->callback;
     k_async_lock();
@@ -1497,7 +1614,7 @@ static int32_t k_async_begin_internal(KraitAsyncBlock* async, void* context, con
         if (hr < 0 && hr != kHrPending) {
             k_complete_async(async, hr, 0u);
             k_async_release(st);
-            return kHrOk;
+            return hr;
         }
     }
     k_async_release(st);
@@ -1821,14 +1938,16 @@ int32_t XTaskQueueRegisterWaiter(void* queue, uint32_t port, void* wait_handle, 
     w->port = port;
     w->wait_handle = wait_handle;
     w->stop_event = CreateEventA(0, 1 /* manual reset */, 0, 0);
+    if (!w->stop_event) {
+        k_free(w);
+        return kHrOutOfMemory;
+    }
     w->context = context;
     w->cb = cb;
     w->stopped = 0u;
     w->thread = CreateThread(0, 0u, k_waiter_thread_proc, w, 0u, 0);
     if (!w->thread) {
-        if (w->stop_event) {
-            CloseHandle(w->stop_event);
-        }
+        CloseHandle(w->stop_event);
         k_free(w);
         return kHrOutOfMemory;
     }
@@ -1868,7 +1987,7 @@ void XTaskQueueUnregisterWaiter(void* queue, uint64_t token) {
             SetEvent(cur->stop_event);
         }
         if (cur->thread) {
-            WaitForSingleObject(cur->thread, 100u);
+            WaitForSingleObject(cur->thread, kWaitInfinite);
             CloseHandle(cur->thread);
         }
         if (cur->stop_event) {
@@ -1984,8 +2103,13 @@ int32_t XAsyncGetResultSize(KraitAsyncBlock* async, size_t* size) {
     }
     st = k_async_acquire_state(async);
     if (st) {
+        if (!__atomic_load_n(&st->result_ready, __ATOMIC_ACQUIRE)) {
+            *size = 0u;
+            k_async_release(st);
+            return kHrPending;
+        }
         *size = st->result_size;
-        status = __atomic_load_n(&st->result_ready, __ATOMIC_ACQUIRE) ? st->status : kHrPending;
+        status = st->status;
         k_async_release(st);
         return status;
     }
@@ -2153,7 +2277,7 @@ int32_t XAsyncGetResult(KraitAsyncBlock* async, const void* identity, size_t buf
         if (k_async_read_meta(async, &meta_status, 0, &meta_flags)) {
             return (meta_flags & kAsyncFlagCompleted) != 0u ? meta_status : kHrPending;
         }
-        return kHrOk;
+        return kHrPending;
     }
     if (!__atomic_load_n(&st->result_ready, __ATOMIC_ACQUIRE)) {
         k_async_release(st);
@@ -2542,9 +2666,17 @@ static int k_auth_broker_exchange(KraitTokenAsyncCtx* ctx) {
     if (fh == kInvalidHandle) {
         return 0;
     }
-    (void)k_gs_write_all(fh, (const uint8_t*)hdr, pos);
+    if (k_gs_write_all(fh, (const uint8_t*)hdr, pos) < 0) {
+        CloseHandle(fh);
+        DeleteFileA(tmp_path);
+        return 0;
+    }
     if (ctx->body_copy && ctx->body_size > 0u) {
-        (void)k_gs_write_all(fh, ctx->body_copy, ctx->body_size);
+        if (k_gs_write_all(fh, ctx->body_copy, ctx->body_size) < 0) {
+            CloseHandle(fh);
+            DeleteFileA(tmp_path);
+            return 0;
+        }
     }
     CloseHandle(fh);
     if (!MoveFileExA(tmp_path, req_path, kMoveFileReplaceExisting)) {
@@ -2697,11 +2829,21 @@ static int32_t k_token_res_size(KraitAsyncBlock* async, size_t* size, uint32_t i
     st = k_async_acquire_state(async);
     if (st && st->context) {
         KraitTokenAsyncCtx* ctx = (KraitTokenAsyncCtx*)st->context;
-        *size = (ctx->status_hr < 0) ? 0u : k_token_struct_bytes(is_utf16, ctx->token_len, ctx->sig_len);
+        int32_t hr = (ctx->status_hr < 0) ? ctx->status_hr : kHrOk;
+        *size = (hr < 0) ? 0u : k_token_struct_bytes(is_utf16, ctx->token_len, ctx->sig_len);
         k_async_release(st);
-        return (ctx->status_hr < 0) ? ctx->status_hr : kHrOk;
+        return hr;
     }
     k_async_release(st);
+    {
+        int32_t meta_status = kHrPending;
+        uint32_t meta_flags = 0u;
+        if (k_async_read_meta(async, &meta_status, 0, &meta_flags) && (meta_flags & kAsyncFlagCompleted) != 0u &&
+            meta_status < 0) {
+            *size = 0u;
+            return meta_status;
+        }
+    }
     {
         char tok[kMaxTokenBytes];
         size_t tlen = k_resolve_online_token(tok, sizeof(tok));
@@ -2745,6 +2887,13 @@ int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, size_t buf_size,
         sig_src = ctx->sig;
         slen = ctx->sig_len;
     } else {
+        int32_t meta_status = kHrPending;
+        uint32_t meta_flags = 0u;
+        if (k_async_read_meta(async, &meta_status, 0, &meta_flags) && (meta_flags & kAsyncFlagCompleted) != 0u &&
+            meta_status < 0) {
+            k_async_release(st);
+            return meta_status;
+        }
         tlen = k_resolve_online_token(fallback, sizeof(fallback));
         tok_src = fallback;
     }
@@ -2778,7 +2927,13 @@ int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, size_t buf_size,
             *used = needed;
         }
     }
-    k_async_release(st);
+    if (st) {
+        KraitAsyncState* det = k_async_detach_state(async);
+        if (det) {
+            k_async_release(det);
+        }
+        k_async_release(st);
+    }
     return kHrOk;
 }
 
@@ -2821,6 +2976,13 @@ int32_t XUserGetTokenAndSignatureUtf16Result(KraitAsyncBlock* async, size_t buf_
         sig_src = ctx->sig;
         slen = ctx->sig_len;
     } else {
+        int32_t meta_status = kHrPending;
+        uint32_t meta_flags = 0u;
+        if (k_async_read_meta(async, &meta_status, 0, &meta_flags) && (meta_flags & kAsyncFlagCompleted) != 0u &&
+            meta_status < 0) {
+            k_async_release(st);
+            return meta_status;
+        }
         tlen = k_resolve_online_token(fallback, sizeof(fallback));
         tok_src = fallback;
     }
@@ -2857,7 +3019,13 @@ int32_t XUserGetTokenAndSignatureUtf16Result(KraitAsyncBlock* async, size_t buf_
             *used = needed;
         }
     }
-    k_async_release(st);
+    if (st) {
+        KraitAsyncState* det = k_async_detach_state(async);
+        if (det) {
+            k_async_release(det);
+        }
+        k_async_release(st);
+    }
     return kHrOk;
 }
 
@@ -3001,7 +3169,7 @@ int32_t XGameSaveDeleteContainer(void* provider, const char* name) {
     KraitSaveProvider* p = (KraitSaveProvider*)provider;
     char dir[520];
     int32_t hr;
-    if (!p || p->magic != kMagicProvider || !name) {
+    if (!p || p->magic != kMagicProvider || !k_gs_valid_rel_name(name)) {
         return kHrInvalidArg;
     }
     k_path_join(dir, sizeof(dir), p->root_dir, name);
@@ -3049,7 +3217,7 @@ int32_t XGameSaveGetContainerInfo(void* provider, const char* name, KraitGameSav
     char dir[520];
     KraitWin32FindDataA fd;
     void* h;
-    if (!p || p->magic != kMagicProvider || !name || !info) {
+    if (!p || p->magic != kMagicProvider || !k_gs_valid_rel_name(name) || !info) {
         return kHrInvalidArg;
     }
     k_path_join(dir, sizeof(dir), p->root_dir, name);
@@ -3149,7 +3317,7 @@ int32_t XGameSaveEnumerateContainerInfo(void* provider, void* ctx, KraitSaveCont
 int32_t XGameSaveCreateContainer(void* provider, const char* name, void** container) {
     KraitSaveProvider* p = (KraitSaveProvider*)provider;
     KraitSaveContainer* c;
-    if (!p || p->magic != kMagicProvider || !name || !container) {
+    if (!p || p->magic != kMagicProvider || !k_gs_valid_rel_name(name) || !container) {
         return kHrInvalidArg;
     }
     c = (KraitSaveContainer*)k_alloc(sizeof(KraitSaveContainer));
@@ -3157,6 +3325,7 @@ int32_t XGameSaveCreateContainer(void* provider, const char* name, void** contai
         return kHrOutOfMemory;
     }
     c->magic = kMagicContainer;
+    c->refs = 1;
     c->provider = p;
     k_strcpy(c->name, sizeof(c->name), name);
     k_path_join(c->dir, sizeof(c->dir), p->root_dir, name);
@@ -3166,11 +3335,7 @@ int32_t XGameSaveCreateContainer(void* provider, const char* name, void** contai
 }
 
 void XGameSaveCloseContainer(void* container) {
-    KraitSaveContainer* c = (KraitSaveContainer*)container;
-    if (c && c->magic == kMagicContainer) {
-        c->magic = 0u;
-        k_free(c);
-    }
+    k_gs_container_release((KraitSaveContainer*)container);
 }
 
 int32_t XGameSaveEnumerateBlobInfoByName(void* container, const char* blob_name_prefix, void* ctx,
@@ -3328,7 +3493,7 @@ int32_t XGameSaveCreateUpdate(void* container, const char* display_name, void** 
 int32_t XGameSaveSubmitBlobWrite(void* update, const char* blob_name, const uint8_t* data, size_t size) {
     KraitSaveUpdate* u = (KraitSaveUpdate*)update;
     KraitSaveOp* op;
-    if (!u || u->magic != kMagicUpdate || !blob_name || blob_name[0] == '\0') {
+    if (!u || u->magic != kMagicUpdate || !k_gs_valid_rel_name(blob_name)) {
         return kHrInvalidArg;
     }
     if (size > 0u && !data) {
@@ -3358,7 +3523,7 @@ int32_t XGameSaveSubmitBlobWrite(void* update, const char* blob_name, const uint
 int32_t XGameSaveSubmitBlobDelete(void* update, const char* blob_name) {
     KraitSaveUpdate* u = (KraitSaveUpdate*)update;
     KraitSaveOp* op;
-    if (!u || u->magic != kMagicUpdate || !blob_name || blob_name[0] == '\0') {
+    if (!u || u->magic != kMagicUpdate || !k_gs_valid_rel_name(blob_name)) {
         return kHrInvalidArg;
     }
     op = (KraitSaveOp*)k_alloc(sizeof(KraitSaveOp));
@@ -3481,7 +3646,7 @@ static int32_t k_gs_read_blobs_internal(KraitSaveContainer* c, const char* const
         size_t name_len;
         char* name_dst;
         uint8_t* data_dst;
-        if (!bname) {
+        if (!k_gs_valid_rel_name(bname)) {
             continue;
         }
         k_path_join(path, sizeof(path), c->dir, bname);
@@ -3542,6 +3707,7 @@ int32_t XGameSaveReadBlobDataAsync(void* container, const char** blob_names, uin
     KraitSaveContainer* c = (KraitSaveContainer*)container;
     size_t extra_bytes = sizeof(KraitSaveReadAsyncCtx);
     size_t str_bytes = 0u;
+    size_t total_alloc = 0u;
     uint32_t i;
     int32_t hr;
     KraitSaveReadAsyncCtx* rctx;
@@ -3553,13 +3719,23 @@ int32_t XGameSaveReadBlobDataAsync(void* container, const char** blob_names, uin
         return kHrInvalidArg;
     }
     if (blob_count > 1u) {
-        extra_bytes += (size_t)(blob_count - 1u) * sizeof(const char*);
+        size_t ptr_slots = (size_t)(blob_count - 1u);
+        if (ptr_slots > (((size_t)-1) - extra_bytes) / sizeof(const char*)) {
+            return kHrOutOfMemory;
+        }
+        extra_bytes += ptr_slots * sizeof(const char*);
     }
     for (i = 0u; i < blob_count; ++i) {
-        str_bytes += k_strlen(blob_names[i]) + 1u;
+        size_t blen = k_strlen(blob_names[i]);
+        if (!k_gs_check_add_overflow(str_bytes, blen + 1u, &str_bytes)) {
+            return kHrOutOfMemory;
+        }
+    }
+    if (!k_gs_check_add_overflow(extra_bytes, str_bytes, &total_alloc)) {
+        return kHrOutOfMemory;
     }
     hr = k_async_begin_internal(async, 0, (const void*)(uintptr_t)XGameSaveReadBlobDataAsync,
-                                "XGameSaveReadBlobDataAsync", 0, extra_bytes + str_bytes);
+                                "XGameSaveReadBlobDataAsync", 0, total_alloc);
     if (hr < 0) {
         return hr;
     }
@@ -3570,6 +3746,8 @@ int32_t XGameSaveReadBlobDataAsync(void* container, const char** blob_names, uin
             return kHrOutOfMemory;
         }
         rctx = (KraitSaveReadAsyncCtx*)st->context;
+        k_gs_container_ref(c);
+        st->save_container_ref = c;
         rctx->container = c;
         rctx->count = blob_count;
         rctx->status = kHrOk;
@@ -3600,6 +3778,12 @@ int32_t XGameSaveReadBlobDataResult(KraitAsyncBlock* async, size_t blobs_size, v
     rctx = (KraitSaveReadAsyncCtx*)st->context;
     hr = k_gs_read_blobs_internal(rctx->container, rctx->names, rctx->count, blobs_size, blobs_data, count);
     rctx->status = hr;
+    if (hr >= 0) {
+        KraitAsyncState* det = k_async_detach_state(async);
+        if (det) {
+            k_async_release(det);
+        }
+    }
     k_async_release(st);
     return hr;
 }
@@ -3961,8 +4145,7 @@ uint8_t XSystemIsRemoteConnectEnabled(void) {
 }
 
 int32_t XLaunchGetLaunchUri(size_t buf_size, char* buf, size_t* used) {
-    (void)buf_size;
-    if (buf) {
+    if (buf && buf_size > 0u) {
         buf[0] = '\0';
     }
     if (used) {
@@ -4932,14 +5115,10 @@ static void k_u_close(void* this_, void* user) {
     (void)this_;
     XUserCloseHandle(user);
 }
-static int32_t k_u_compare(void* this_, void* u1, void* u2, int32_t* out) {
+extern int32_t XUserCompare(void* user1, void* user2);
+static int32_t k_u_compare(void* this_, void* u1, void* u2) {
     (void)this_;
-    (void)u1;
-    (void)u2;
-    if (out) {
-        *out = 0;
-    }
-    return kHrOk;
+    return XUserCompare(u1, u2);
 }
 static int32_t k_u_get_gamerpic_async(void* this_, void* user, uint32_t picture_size, KraitAsyncBlock* async) {
     (void)this_;
@@ -5270,7 +5449,7 @@ static int32_t k_gs_files_folder_async(void* this_, void* user, const char* scid
     k_complete_async(async, kHrOk, k_strlen(g_save_root) + 1u);
     return kHrOk;
 }
-static int32_t k_gs_files_folder_res(void* this_, KraitAsyncBlock* async, size_t buf_size, char* buf, size_t* used) {
+static int32_t k_gs_files_folder_res(void* this_, KraitAsyncBlock* async, size_t buf_size, char* buf) {
     size_t len;
     (void)this_;
     (void)async;
@@ -5280,9 +5459,6 @@ static int32_t k_gs_files_folder_res(void* this_, KraitAsyncBlock* async, size_t
         return kHrInsufficientBuffer;
     }
     k_copy(buf, g_save_root, len);
-    if (used) {
-        *used = len;
-    }
     return kHrOk;
 }
 static int32_t k_gs_files_quota(void* this_, void* user, const char* scid, int64_t* remaining) {
@@ -5447,11 +5623,8 @@ K_DEF_SLOT_ASYNC3(store, "store", 11)
 K_DEF_SLOT_ASYNC5(store, "store", 13)
 K_DEF_SLOT_ASYNC3(store, "store", 17)
 K_DEF_SLOT_ASYNC4(store, "store", 24)
-K_DEF_SLOT_HR_OK(store, "store", 25)
 K_DEF_SLOT_ASYNC4(store, "store", 26)
-K_DEF_SLOT_HR_OK(store, "store", 27)
 K_DEF_SLOT_ASYNC4(store, "store", 33)
-K_DEF_SLOT_HR_OK(store, "store", 34)
 K_DEF_SLOT_ASYNC6(store, "store", 35)
 K_DEF_SLOT_HR_OK(store, "store", 36)
 K_DEF_SLOT_ASYNC5(store, "store", 37)
@@ -5469,7 +5642,6 @@ K_DEF_SLOT_HR_OK(store, "store", 48)
 K_DEF_SLOT_ASYNC6(store, "store", 49)
 K_DEF_SLOT_HR_OK(store, "store", 50)
 K_DEF_SLOT_ASYNC3(store, "store", 51)
-K_DEF_SLOT_HR_OK(store, "store", 52)
 K_DEF_SLOT_ASYNC7(store, "store", 53)
 K_DEF_SLOT_HR_OK(store, "store", 54)
 K_DEF_SLOT_ASYNC5(store, "store", 58)
@@ -5498,6 +5670,27 @@ K_DEF_SLOT_HR_OK(store, "store", 81)
 K_DEF_SLOT_ASYNC6(store, "store", 82)
 K_DEF_SLOT_HR_OK(store, "store", 83)
 
+extern int32_t XStoreCanAcquireLicenseForPackageResult(KraitAsyncBlock* async, void* result);
+extern int32_t XStoreCanAcquireLicenseForStoreIdResult(KraitAsyncBlock* async, void* result);
+extern int32_t XStoreQueryConsumableBalanceRemainingResult(KraitAsyncBlock* async, void* result);
+extern int32_t XStoreAcquireLicenseForDurablesResult(KraitAsyncBlock* async, void** handle);
+static int32_t k_st_can_acq_pkg_res(void* this_, KraitAsyncBlock* async, void* result) {
+    (void)this_;
+    return XStoreCanAcquireLicenseForPackageResult(async, result);
+}
+static int32_t k_st_can_acq_store_res(void* this_, KraitAsyncBlock* async, void* result) {
+    (void)this_;
+    return XStoreCanAcquireLicenseForStoreIdResult(async, result);
+}
+static int32_t k_st_q_cons_bal_res(void* this_, KraitAsyncBlock* async, void* result) {
+    (void)this_;
+    return XStoreQueryConsumableBalanceRemainingResult(async, result);
+}
+static int32_t k_st_acq_dur_res(void* this_, KraitAsyncBlock* async, void** handle) {
+    (void)this_;
+    return XStoreAcquireLicenseForDurablesResult(async, handle);
+}
+
 static const void* const kStoreVtbl[84] = {
     (const void*)(uintptr_t)k_store_qi,
     (const void*)(uintptr_t)k_com_addref,
@@ -5524,16 +5717,16 @@ static const void* const kStoreVtbl[84] = {
     (const void*)(uintptr_t)k_st_is_lic_valid,
     (const void*)(uintptr_t)k_st_close_lic,
     (const void*)(uintptr_t)k_slot_store_24,
-    (const void*)(uintptr_t)k_slot_store_25,
+    (const void*)(uintptr_t)k_st_can_acq_pkg_res,
     (const void*)(uintptr_t)k_slot_store_26,
-    (const void*)(uintptr_t)k_slot_store_27,
+    (const void*)(uintptr_t)k_st_can_acq_store_res,
     (const void*)(uintptr_t)k_st_q_game_lic_async,
     (const void*)(uintptr_t)k_st_q_game_lic_res,
     (const void*)(uintptr_t)k_st_q_addon_async,
     (const void*)(uintptr_t)k_st_q_addon_count,
     (const void*)(uintptr_t)k_st_q_addon_res,
     (const void*)(uintptr_t)k_slot_store_33,
-    (const void*)(uintptr_t)k_slot_store_34,
+    (const void*)(uintptr_t)k_st_q_cons_bal_res,
     (const void*)(uintptr_t)k_slot_store_35,
     (const void*)(uintptr_t)k_slot_store_36,
     (const void*)(uintptr_t)k_slot_store_37,
@@ -5551,7 +5744,7 @@ static const void* const kStoreVtbl[84] = {
     (const void*)(uintptr_t)k_slot_store_49,
     (const void*)(uintptr_t)k_slot_store_50,
     (const void*)(uintptr_t)k_slot_store_51,
-    (const void*)(uintptr_t)k_slot_store_52,
+    (const void*)(uintptr_t)k_st_acq_dur_res,
     (const void*)(uintptr_t)k_slot_store_53,
     (const void*)(uintptr_t)k_slot_store_54,
     (const void*)(uintptr_t)k_st_q_updates_async,
@@ -5691,8 +5884,6 @@ static int32_t k_pkg_get_user_locale(void* this_, size_t buf_size, char* buf) {
     (void)this_;
     return XUserGetLocale(buf_size, buf);
 }
-K_DEF_SLOT_HR_OK(pkg, "pkg", 5)
-K_DEF_SLOT_HR_OK(pkg, "pkg", 6)
 K_DEF_SLOT_HR_OK(pkg, "pkg", 7)
 K_DEF_SLOT_BOOL_FALSE(pkg, "pkg", 8)
 K_DEF_SLOT_REG4(pkg, "pkg", 9)
@@ -5702,7 +5893,6 @@ K_DEF_SLOT_HR_OK(pkg, "pkg", 13)
 K_DEF_SLOT_HR_OK(pkg, "pkg", 14)
 K_DEF_SLOT_HR_OK(pkg, "pkg", 15)
 K_DEF_SLOT_ASYNC6(pkg, "pkg", 16)
-K_DEF_SLOT_HR_OK(pkg, "pkg", 17)
 K_DEF_SLOT_HR_OK(pkg, "pkg", 18)
 K_DEF_SLOT_HR_OK(pkg, "pkg", 19)
 K_DEF_SLOT_HR_OK(pkg, "pkg", 20)
@@ -5723,33 +5913,55 @@ K_DEF_SLOT_HR_OK(pkg, "pkg", 34)
 K_DEF_SLOT_HR_OK(pkg, "pkg", 35)
 K_DEF_SLOT_REG4(pkg, "pkg", 36)
 K_DEF_SLOT_ASYNC4(pkg, "pkg", 37)
-K_DEF_SLOT_HR_OK(pkg, "pkg", 38)
 K_DEF_SLOT_HR_OK(pkg, "pkg", 39)
 K_DEF_SLOT_REG4(pkg, "pkg", 40)
 K_DEF_SLOT_HR_OK(pkg, "pkg", 41)
 
+extern int32_t XPackageCreateInstallationMonitor(const char* pkg_id, uint32_t selector_count, const void* selectors,
+                                                 uint32_t min_interval_ms, void* queue, void** monitor);
+extern void XPackageGetInstallationProgress(void* monitor, void* progress);
+extern int32_t XPackageInstallChunksResult(KraitAsyncBlock* async, void** monitor);
+extern int32_t XPackageMountWithUiResult(KraitAsyncBlock* async, void** mount_handle);
+static int32_t k_pkg_create_mon(void* this_, const char* pkg_id, uint32_t selector_count, const void* selectors,
+                                uint32_t min_interval_ms, void* queue, void** monitor) {
+    (void)this_;
+    return XPackageCreateInstallationMonitor(pkg_id, selector_count, selectors, min_interval_ms, queue, monitor);
+}
+static void k_pkg_get_progress(void* this_, void* monitor, void* progress) {
+    (void)this_;
+    XPackageGetInstallationProgress(monitor, progress);
+}
+static int32_t k_pkg_install_res(void* this_, KraitAsyncBlock* async, void** monitor) {
+    (void)this_;
+    return XPackageInstallChunksResult(async, monitor);
+}
+static int32_t k_pkg_mount_ui_res(void* this_, KraitAsyncBlock* async, void** mount_handle) {
+    (void)this_;
+    return XPackageMountWithUiResult(async, mount_handle);
+}
+
 static const void* const kPackageVtbl[42] = {
-    (const void*)(uintptr_t)k_pkg_qi,          (const void*)(uintptr_t)k_com_addref,
-    (const void*)(uintptr_t)k_com_release,     (const void*)(uintptr_t)k_pkg_get_current_id,
-    (const void*)(uintptr_t)k_pkg_is_packaged, (const void*)(uintptr_t)k_slot_pkg_5,
-    (const void*)(uintptr_t)k_slot_pkg_6,      (const void*)(uintptr_t)k_slot_pkg_7,
-    (const void*)(uintptr_t)k_slot_pkg_8,      (const void*)(uintptr_t)k_slot_pkg_9,
-    (const void*)(uintptr_t)k_slot_pkg_10,     (const void*)(uintptr_t)k_pkg_get_user_locale,
-    (const void*)(uintptr_t)k_slot_pkg_12,     (const void*)(uintptr_t)k_slot_pkg_13,
-    (const void*)(uintptr_t)k_slot_pkg_14,     (const void*)(uintptr_t)k_slot_pkg_15,
-    (const void*)(uintptr_t)k_slot_pkg_16,     (const void*)(uintptr_t)k_slot_pkg_17,
-    (const void*)(uintptr_t)k_slot_pkg_18,     (const void*)(uintptr_t)k_slot_pkg_19,
-    (const void*)(uintptr_t)k_slot_pkg_20,     (const void*)(uintptr_t)k_slot_pkg_21,
-    (const void*)(uintptr_t)k_slot_pkg_22,     (const void*)(uintptr_t)k_slot_pkg_23,
-    (const void*)(uintptr_t)k_slot_pkg_24,     (const void*)(uintptr_t)k_slot_pkg_25,
-    (const void*)(uintptr_t)k_slot_pkg_26,     (const void*)(uintptr_t)k_slot_pkg_27,
-    (const void*)(uintptr_t)k_slot_pkg_28,     (const void*)(uintptr_t)k_slot_pkg_29,
-    (const void*)(uintptr_t)k_slot_pkg_30,     (const void*)(uintptr_t)k_slot_pkg_31,
-    (const void*)(uintptr_t)k_slot_pkg_32,     (const void*)(uintptr_t)k_slot_pkg_33,
-    (const void*)(uintptr_t)k_slot_pkg_34,     (const void*)(uintptr_t)k_slot_pkg_35,
-    (const void*)(uintptr_t)k_slot_pkg_36,     (const void*)(uintptr_t)k_slot_pkg_37,
-    (const void*)(uintptr_t)k_slot_pkg_38,     (const void*)(uintptr_t)k_slot_pkg_39,
-    (const void*)(uintptr_t)k_slot_pkg_40,     (const void*)(uintptr_t)k_slot_pkg_41,
+    (const void*)(uintptr_t)k_pkg_qi,           (const void*)(uintptr_t)k_com_addref,
+    (const void*)(uintptr_t)k_com_release,      (const void*)(uintptr_t)k_pkg_get_current_id,
+    (const void*)(uintptr_t)k_pkg_is_packaged,  (const void*)(uintptr_t)k_pkg_create_mon,
+    (const void*)(uintptr_t)k_pkg_get_progress, (const void*)(uintptr_t)k_slot_pkg_7,
+    (const void*)(uintptr_t)k_slot_pkg_8,       (const void*)(uintptr_t)k_slot_pkg_9,
+    (const void*)(uintptr_t)k_slot_pkg_10,      (const void*)(uintptr_t)k_pkg_get_user_locale,
+    (const void*)(uintptr_t)k_slot_pkg_12,      (const void*)(uintptr_t)k_slot_pkg_13,
+    (const void*)(uintptr_t)k_slot_pkg_14,      (const void*)(uintptr_t)k_slot_pkg_15,
+    (const void*)(uintptr_t)k_slot_pkg_16,      (const void*)(uintptr_t)k_pkg_install_res,
+    (const void*)(uintptr_t)k_slot_pkg_18,      (const void*)(uintptr_t)k_slot_pkg_19,
+    (const void*)(uintptr_t)k_slot_pkg_20,      (const void*)(uintptr_t)k_slot_pkg_21,
+    (const void*)(uintptr_t)k_slot_pkg_22,      (const void*)(uintptr_t)k_slot_pkg_23,
+    (const void*)(uintptr_t)k_slot_pkg_24,      (const void*)(uintptr_t)k_slot_pkg_25,
+    (const void*)(uintptr_t)k_slot_pkg_26,      (const void*)(uintptr_t)k_slot_pkg_27,
+    (const void*)(uintptr_t)k_slot_pkg_28,      (const void*)(uintptr_t)k_slot_pkg_29,
+    (const void*)(uintptr_t)k_slot_pkg_30,      (const void*)(uintptr_t)k_slot_pkg_31,
+    (const void*)(uintptr_t)k_slot_pkg_32,      (const void*)(uintptr_t)k_slot_pkg_33,
+    (const void*)(uintptr_t)k_slot_pkg_34,      (const void*)(uintptr_t)k_slot_pkg_35,
+    (const void*)(uintptr_t)k_slot_pkg_36,      (const void*)(uintptr_t)k_slot_pkg_37,
+    (const void*)(uintptr_t)k_pkg_mount_ui_res, (const void*)(uintptr_t)k_slot_pkg_39,
+    (const void*)(uintptr_t)k_slot_pkg_40,      (const void*)(uintptr_t)k_slot_pkg_41,
 };
 static KraitComObject g_package_obj = {kPackageVtbl};
 
@@ -6135,7 +6347,9 @@ static int32_t k_acc_qi(void* this_, const KraitGuid* iid, void** out) {
 static int32_t k_acc_cc_props(void* this_, void* props) {
     (void)this_;
     if (props) {
-        k_zero(props, 32u);
+        uint32_t scale_bits = 0x3F800000u; /* IEEE-754 1.0f */
+        k_zero(props, 28u);
+        k_copy((uint8_t*)props + 20u, &scale_bits, sizeof(scale_bits));
     }
     return kHrOk;
 }

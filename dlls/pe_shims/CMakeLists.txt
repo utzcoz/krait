@@ -37,7 +37,7 @@ function(krait_add_pe_shim SHIM_NAME DEF_FILE)
                     -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
                     -O2 -Wall -Wextra -Werror
                     -c "${SRC_FILE}" -o "${OBJ_FILE}"
-                DEPENDS "${SRC_FILE}"
+                DEPENDS "${SRC_FILE}" "${CMAKE_CURRENT_SOURCE_DIR}/krait_async_pe.h"
                 COMMENT "Compiling freestanding PE32+ shim object ${SRC_BASE}.obj"
                 VERBATIM
             )

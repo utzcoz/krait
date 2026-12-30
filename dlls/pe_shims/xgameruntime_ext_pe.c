@@ -409,9 +409,11 @@ int32_t XAppCaptureRegisterMetadataPurged(void* queue, void* ctx, void* cb, uint
     return kExtHrOk;
 }
 
-int32_t XAppCaptureTakeDiagnosticScreenshot(uint8_t steal_focus, uint32_t options, void* result) {
-    (void)steal_focus;
-    (void)options;
+int32_t XAppCaptureTakeDiagnosticScreenshot(uint8_t gamescreen_only, uint32_t capture_flags,
+                                            const char* filename_prefix, void* result) {
+    (void)gamescreen_only;
+    (void)capture_flags;
+    (void)filename_prefix;
     if (result) {
         ext_zero(result, 256u);
     }
@@ -435,12 +437,38 @@ uint8_t XAppCaptureUnRegisterMetadataPurged(uint64_t token, uint8_t wait) {
  * XClosedCaption (2) & XHighContrast (1)
  * ============================================================================ */
 
+typedef struct KraitXClosedCaptionProperties {
+    uint32_t background_color;
+    uint32_t font_color;
+    uint32_t window_color;
+    uint32_t font_edge_attribute;
+    uint32_t font_style;
+    uint32_t font_scale_bits; /* IEEE-754 float font_scale */
+    uint8_t enabled;
+    uint8_t pad[3];
+} KraitXClosedCaptionProperties;
+_Static_assert(sizeof(KraitXClosedCaptionProperties) == 28u, "XClosedCaptionProperties ABI size");
+
+typedef struct KraitXDisplayHdrModeInfo {
+    float min_tone_map_luminance;
+    float max_tone_map_luminance;
+    float max_full_frame_tone_map_luminance;
+} KraitXDisplayHdrModeInfo;
+_Static_assert(sizeof(KraitXDisplayHdrModeInfo) == 12u, "XDisplayHdrModeInfo ABI size");
+
+typedef struct KraitXStoreConsumableResult {
+    uint32_t quantity;
+} KraitXStoreConsumableResult;
+_Static_assert(sizeof(KraitXStoreConsumableResult) == 4u, "XStoreConsumableResult ABI size");
+
 int32_t XClosedCaptionGetProperties(void* props) {
-    if (!props) {
+    KraitXClosedCaptionProperties* out = (KraitXClosedCaptionProperties*)props;
+    if (!out) {
         return kExtHrInvalidArg;
     }
-    ext_zero(props, 32u);
-    ((uint8_t*)props)[20] = (uint8_t)(g_ext_cc_enabled != 0u ? 1u : 0u);
+    ext_zero(out, sizeof(*out));
+    out->font_scale_bits = 0x3F800000u; /* 1.0f */
+    out->enabled = (uint8_t)(g_ext_cc_enabled != 0u ? 1u : 0u);
     return kExtHrOk;
 }
 
@@ -478,7 +506,7 @@ int32_t XDisplayTryEnableHdrMode(uint32_t* result, void* limits) {
         *result = 0u; /* XDisplayHdrModeResult::Unknown/SDR */
     }
     if (limits) {
-        ext_zero(limits, 16u);
+        ext_zero(limits, sizeof(KraitXDisplayHdrModeInfo));
     }
     return kExtHrOk;
 }
@@ -752,7 +780,7 @@ int32_t XGameStreamingGetStreamPhysicalDimensions(uint64_t client, uint32_t* wid
 int32_t XGameStreamingGetTouchBundleVersion(uint64_t client, void* version, size_t name_size, char* name) {
     (void)client;
     if (version) {
-        ext_zero(version, 16u);
+        ext_zero(version, sizeof(KraitXVersionExt));
     }
     if (name && name_size > 0u) {
         name[0] = '\0';
@@ -2019,13 +2047,13 @@ int32_t XStoreQueryAssociatedProductsResult(KraitAsyncBlock* async, void** query
 int32_t XStoreQueryConsumableBalanceRemainingAsync(void* ctx, const char* store_id, KraitAsyncBlock* async) {
     (void)ctx;
     (void)store_id;
-    return ext_store_complete_ok(async, 16u);
+    return ext_store_complete_ok(async, sizeof(KraitXStoreConsumableResult));
 }
 
 int32_t XStoreQueryConsumableBalanceRemainingResult(KraitAsyncBlock* async, void* result) {
     (void)async;
     if (result) {
-        ext_zero(result, 16u);
+        ext_zero(result, sizeof(KraitXStoreConsumableResult));
     }
     return kExtHrOk;
 }
@@ -2159,13 +2187,13 @@ int32_t XStoreReportConsumableFulfillmentAsync(void* ctx, const char* store_id, 
     (void)store_id;
     (void)quantity;
     (void)tracking_id;
-    return ext_store_complete_ok(async, 16u);
+    return ext_store_complete_ok(async, sizeof(KraitXStoreConsumableResult));
 }
 
 int32_t XStoreReportConsumableFulfillmentResult(KraitAsyncBlock* async, void* result) {
     (void)async;
     if (result) {
-        ext_zero(result, 16u);
+        ext_zero(result, sizeof(KraitXStoreConsumableResult));
     }
     return kExtHrOk;
 }
@@ -2366,7 +2394,7 @@ int32_t XUserGetDefaultAudioEndpointUtf16(uint32_t role, uint32_t usage, size_t 
 
 static uint8_t* g_gamerpic_bytes = 0;
 static size_t g_gamerpic_len = 0u;
-static int g_gamerpic_loaded = 0;
+static int32_t g_gamerpic_state = 0; /* 0=uninit, 1=loading, 2=ready */
 
 static void ext_load_gamerpic(const uint8_t** out_data, size_t* out_len) {
     static const uint32_t kExtGenericRead = 0x80000000u;
@@ -2376,41 +2404,48 @@ static void ext_load_gamerpic(const uint8_t** out_data, size_t* out_len) {
     static const size_t kMaxGamerpicBytes = 2u * 1024u * 1024u;
     static void* const kExtInvalidHandle = (void*)(intptr_t)-1;
 
-    if (!g_gamerpic_loaded) {
-        char path[512];
-        uint32_t n = GetEnvironmentVariableA("KRAIT_GAMERPIC_FILE", path, (uint32_t)sizeof(path));
-        if (n > 0u && n < (uint32_t)sizeof(path)) {
-            void* fh =
-                CreateFileA(path, kExtGenericRead, kExtFileShareRead, 0, kExtOpenExisting, kExtFileAttrNormal, 0);
-            if (fh != kExtInvalidHandle) {
-                int64_t fsz = 0;
-                if (GetFileSizeEx(fh, &fsz) && fsz > 0 && (size_t)fsz <= kMaxGamerpicBytes) {
-                    size_t total = (size_t)fsz;
-                    uint8_t* buf = (uint8_t*)ext_alloc(total);
-                    if (buf) {
-                        size_t off = 0u;
-                        int ok = 1;
-                        while (off < total) {
-                            uint32_t chunk = (total - off > 1048576u) ? 1048576u : (uint32_t)(total - off);
-                            uint32_t got = 0u;
-                            if (!ReadFile(fh, buf + off, chunk, &got, 0) || got == 0u) {
-                                ok = 0;
-                                break;
+    if (__atomic_load_n(&g_gamerpic_state, __ATOMIC_ACQUIRE) != 2) {
+        int32_t expected = 0;
+        if (__atomic_compare_exchange_n(&g_gamerpic_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            char path[512];
+            uint32_t n = GetEnvironmentVariableA("KRAIT_GAMERPIC_FILE", path, (uint32_t)sizeof(path));
+            if (n > 0u && n < (uint32_t)sizeof(path)) {
+                void* fh =
+                    CreateFileA(path, kExtGenericRead, kExtFileShareRead, 0, kExtOpenExisting, kExtFileAttrNormal, 0);
+                if (fh != kExtInvalidHandle) {
+                    int64_t fsz = 0;
+                    if (GetFileSizeEx(fh, &fsz) && fsz > 0 && (size_t)fsz <= kMaxGamerpicBytes) {
+                        size_t total = (size_t)fsz;
+                        uint8_t* buf = (uint8_t*)ext_alloc(total);
+                        if (buf) {
+                            size_t off = 0u;
+                            int ok = 1;
+                            while (off < total) {
+                                uint32_t chunk = (total - off > 1048576u) ? 1048576u : (uint32_t)(total - off);
+                                uint32_t got = 0u;
+                                if (!ReadFile(fh, buf + off, chunk, &got, 0) || got == 0u) {
+                                    ok = 0;
+                                    break;
+                                }
+                                off += (size_t)got;
                             }
-                            off += (size_t)got;
-                        }
-                        if (ok && off == total) {
-                            g_gamerpic_bytes = buf;
-                            g_gamerpic_len = total;
-                        } else {
-                            ext_free(buf);
+                            if (ok && off == total) {
+                                g_gamerpic_bytes = buf;
+                                g_gamerpic_len = total;
+                            } else {
+                                ext_free(buf);
+                            }
                         }
                     }
+                    CloseHandle(fh);
                 }
-                CloseHandle(fh);
+            }
+            __atomic_store_n(&g_gamerpic_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&g_gamerpic_state, __ATOMIC_ACQUIRE) == 1) {
+                /* spin briefly until initializer finishes */
             }
         }
-        g_gamerpic_loaded = 1;
     }
 
     if (g_gamerpic_bytes && g_gamerpic_len > 0u) {

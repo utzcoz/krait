@@ -46,3 +46,7 @@ EXPORTS
     TlsFree
     TlsGetValue
     TlsSetValue
+    CreateFileW
+    HeapReAlloc
+    DuplicateHandle
+    GetCurrentProcess

@@ -137,6 +137,8 @@ EXPORTS
     XGameEventWrite
     XGameInviteRegisterForEvent
     XGameInviteUnregisterForEvent
+    XGameInviteRegisterForPendingEvent
+    XGameInviteUnregisterForPendingEvent
     XGameProtocolRegisterForActivation
     XGameProtocolUnregisterForActivation
     XGameRuntimeIsFeatureAvailable

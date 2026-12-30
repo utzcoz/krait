@@ -2,6 +2,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "krait_async_pe.h"
+
 extern void* GetProcessHeap(void);
 extern void* HeapAlloc(void* heap, uint32_t flags, size_t bytes);
 extern int32_t HeapFree(void* heap, uint32_t flags, void* ptr);
@@ -34,18 +36,28 @@ static void pf_copy(void* dst, const void* src, size_t n) {
 }
 
 static void pf_complete_async(KraitPfAsyncBlock* async) {
-    int32_t hr = 0;
-    size_t sz = 0u;
-    if (!async) {
-        return;
+    krait_pe_async_complete((KraitPeAsyncBlock*)async, 0, 0u);
+}
+
+static int32_t pf_zero_struct_result(size_t buf_size, void* buf, void** out_result, size_t* out_used,
+                                     size_t struct_size) {
+    if (out_result) {
+        *out_result = (void*)0;
     }
-    pf_zero(async->internal, sizeof(async->internal));
-    pf_copy(&async->internal[0], &hr, sizeof(hr));
-    pf_copy(&async->internal[8], &sz, sizeof(sz));
-    __atomic_store_n(&async->internal[16], 1u, __ATOMIC_RELEASE);
-    if (async->callback) {
-        async->callback(async);
+    if (out_used) {
+        *out_used = 0u;
     }
+    if (!buf || buf_size < struct_size) {
+        return (int32_t)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+    }
+    pf_zero(buf, struct_size);
+    if (out_result) {
+        *out_result = buf;
+    }
+    if (out_used) {
+        *out_used = struct_size;
+    }
+    return 0;
 }
 
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
@@ -121,10 +133,22 @@ int32_t GameChat2SetSpeechToTextConversionPreference(void) {
 int32_t GameChat2SetThreadProcessor(void) {
     return 0;
 }
-int32_t GameChat2StartProcessingDataFrames(void) {
+int32_t GameChat2StartProcessingDataFrames(uint32_t* count, void** frames) {
+    if (count) {
+        *count = 0u;
+    }
+    if (frames) {
+        *frames = (void*)0;
+    }
     return 0;
 }
-int32_t GameChat2StartProcessingStateChanges(void) {
+int32_t GameChat2StartProcessingStateChanges(uint32_t* count, const void* const** changes) {
+    if (count) {
+        *count = 0u;
+    }
+    if (changes) {
+        *changes = (const void* const*)0;
+    }
     return 0;
 }
 
@@ -532,9 +556,8 @@ int32_t ChatManagerRemoveUser(void* user) {
     for (i = 0u; i < KGC_MAX_STREAMS; ++i) {
         if (g_gc_streams[i].active && g_gc_streams[i].user_idx == idx) {
             uint32_t ty = (g_gc_streams[i].kind == 1u) ? 2u : ((g_gc_streams[i].kind == 2u) ? 5u : 8u);
+            g_gc_streams[i].active = 2u; /* pending destruction until FinishProcessingStreamStateChanges */
             gc_push_ss(ty, &g_gc_streams[i]);
-            gc_free_stream_bufs(&g_gc_streams[i]);
-            g_gc_streams[i].active = 0u;
         }
     }
     return kGcOk;
@@ -718,8 +741,15 @@ int32_t ChatManagerStartProcessingStreamStateChanges(uint32_t* count, const void
     return kGcOk;
 }
 int32_t ChatManagerFinishProcessingStreamStateChanges(uint32_t count, const void** changes) {
+    uint32_t i;
     (void)count;
     (void)changes;
+    for (i = 0u; i < KGC_MAX_STREAMS; ++i) {
+        if (g_gc_streams[i].active == 2u) {
+            gc_free_stream_bufs(&g_gc_streams[i]);
+            g_gc_streams[i].active = 0u;
+        }
+    }
     g_gc_pending_ss_cnt = 0u;
     return kGcOk;
 }
@@ -1119,22 +1149,14 @@ int32_t PFCatalogSearchItemsAsync(void* p0, const void* p1, KraitPfAsyncBlock* p
     pf_complete_async(p2);
     return 0;
 }
-int32_t PFCatalogSearchItemsResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFCatalogSearchItemsResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t PFCatalogSearchItemsResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1144,22 +1166,14 @@ int32_t PFCloudScriptExecuteEntityCloudScriptAsync(void* p0, const void* p1, Kra
     pf_complete_async(p2);
     return 0;
 }
-int32_t PFCloudScriptExecuteEntityCloudScriptResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFCloudScriptExecuteEntityCloudScriptResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t PFCloudScriptExecuteEntityCloudScriptResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1169,22 +1183,14 @@ int32_t PFDataGetObjectsAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
     pf_complete_async(p2);
     return 0;
 }
-int32_t PFDataGetObjectsResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFDataGetObjectsResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t PFDataGetObjectsResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1208,16 +1214,32 @@ int32_t PFEntityDuplicateHandle(void* h, void** out) {
     }
     return 0;
 }
-int32_t PFEntityGetAPIEndpoint(void) {
+int32_t PFEntityGetAPIEndpoint(void* h, size_t buf_size, char* buf, size_t* used) {
+    (void)h;
+    if (buf && buf_size > 0u) {
+        buf[0] = '\0';
+    }
+    if (used) {
+        *used = 1u;
+    }
     return 0;
 }
-int32_t PFEntityGetAPIEndpointSize(void) {
+int32_t PFEntityGetAPIEndpointSize(void* h, size_t* size) {
+    (void)h;
+    if (size) {
+        *size = 1u;
+    }
     return 0;
 }
-int32_t PFEntityGetEntityKey(void) {
-    return 0;
+int32_t PFEntityGetEntityKey(void* h, size_t buf_size, void* buf, void** out_key, size_t* used) {
+    (void)h;
+    return pf_zero_struct_result(buf_size, buf, out_key, used, 16u);
 }
-int32_t PFEntityGetEntityKeySize(void) {
+int32_t PFEntityGetEntityKeySize(void* h, size_t* size) {
+    (void)h;
+    if (size) {
+        *size = 16u;
+    }
     return 0;
 }
 int32_t PFEntityGetEntityTokenAsync(void* p0, KraitPfAsyncBlock* p1) {
@@ -1225,22 +1247,14 @@ int32_t PFEntityGetEntityTokenAsync(void* p0, KraitPfAsyncBlock* p1) {
     pf_complete_async(p1);
     return 0;
 }
-int32_t PFEntityGetEntityTokenResult(KraitPfAsyncBlock* p0, size_t p1, char* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFEntityGetEntityTokenResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 32u);
 }
 int32_t PFEntityGetEntityTokenResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 32u;
     }
     return 0;
 }
@@ -1271,22 +1285,14 @@ int32_t PFFriendsClientGetFriendsListAsync(void* p0, const void* p1, KraitPfAsyn
     pf_complete_async(p2);
     return 0;
 }
-int32_t PFFriendsClientGetFriendsListResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFFriendsClientGetFriendsListResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t PFFriendsClientGetFriendsListResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1300,19 +1306,39 @@ int32_t PFGameSaveFilesAddUserWithUiResult(KraitPfAsyncBlock* p0) {
     (void)p0;
     return 0;
 }
-int32_t PFGameSaveFilesGetFolder(void) {
+int32_t PFGameSaveFilesGetFolder(void* user, size_t buf_size, char* buf, size_t* used) {
+    (void)user;
+    if (buf && buf_size > 0u) {
+        buf[0] = '\0';
+    }
+    if (used) {
+        *used = 1u;
+    }
     return 0;
 }
-int32_t PFGameSaveFilesGetFolderSize(void) {
+int32_t PFGameSaveFilesGetFolderSize(void* user, size_t* size) {
+    (void)user;
+    if (size) {
+        *size = 1u;
+    }
     return 0;
 }
-int32_t PFGameSaveFilesGetRemainingQuota(void) {
+int32_t PFGameSaveFilesGetRemainingQuota(void* user, int64_t* remaining) {
+    (void)user;
+    if (remaining) {
+        *remaining = 256LL * 1024LL * 1024LL;
+    }
     return 0;
 }
-int32_t PFGameSaveFilesInitialize(void) {
+int32_t PFGameSaveFilesInitialize(const void* args) {
+    (void)args;
     return 0;
 }
-int32_t PFGameSaveFilesIsConnectedToCloud(void) {
+int32_t PFGameSaveFilesIsConnectedToCloud(void* user, uint8_t* connected) {
+    (void)user;
+    if (connected) {
+        *connected = 0u;
+    }
     return 0;
 }
 int32_t PFGameSaveFilesResetCloudAsync(void* p0, KraitPfAsyncBlock* p1) {
@@ -1372,22 +1398,14 @@ int32_t PFInventoryGetInventoryItemsAsync(void* p0, const void* p1, KraitPfAsync
     pf_complete_async(p2);
     return 0;
 }
-int32_t PFInventoryGetInventoryItemsResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFInventoryGetInventoryItemsResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t PFInventoryGetInventoryItemsResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1397,22 +1415,14 @@ int32_t PFLeaderboardsGetLeaderboardAsync(void* p0, const void* p1, KraitPfAsync
     pf_complete_async(p2);
     return 0;
 }
-int32_t PFLeaderboardsGetLeaderboardResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFLeaderboardsGetLeaderboardResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t PFLeaderboardsGetLeaderboardResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1491,7 +1501,13 @@ int32_t PFLobbyServerDeleteLobby(void) {
 void PFLocalUserCloseHandle(void* h) {
     (void)h;
 }
-int32_t PFLocalUserCreateHandleWithXboxUser(void) {
+int32_t PFLocalUserCreateHandleWithXboxUser(void* cfg, void* user, void* queue, void** out) {
+    (void)cfg;
+    (void)user;
+    (void)queue;
+    if (out) {
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
+    }
     return 0;
 }
 int32_t PFLocalUserDuplicateHandle(void* h, void** out) {
@@ -1500,7 +1516,11 @@ int32_t PFLocalUserDuplicateHandle(void* h, void** out) {
     }
     return 0;
 }
-int32_t PFLocalUserGetEntityHandle(void) {
+int32_t PFLocalUserGetEntityHandle(void* local_user, void** out) {
+    (void)local_user;
+    if (out) {
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
+    }
     return 0;
 }
 int32_t PFLocalUserTryLoginAsync(void* p0, uint8_t p1, KraitPfAsyncBlock* p2) {
@@ -1596,10 +1616,24 @@ int32_t PFMultiplayerSetMemoryCallbacks(void) {
 int32_t PFMultiplayerSetThreadAffinityMask(void) {
     return 0;
 }
-int32_t PFMultiplayerStartProcessingLobbyStateChanges(void) {
+int32_t PFMultiplayerStartProcessingLobbyStateChanges(void* h, uint32_t* count, const void* const** changes) {
+    (void)h;
+    if (count) {
+        *count = 0u;
+    }
+    if (changes) {
+        *changes = (const void* const*)0;
+    }
     return 0;
 }
-int32_t PFMultiplayerStartProcessingMatchmakingStateChanges(void) {
+int32_t PFMultiplayerStartProcessingMatchmakingStateChanges(void* h, uint32_t* count, const void* const** changes) {
+    (void)h;
+    if (count) {
+        *count = 0u;
+    }
+    if (changes) {
+        *changes = (const void* const*)0;
+    }
     return 0;
 }
 int32_t PFMultiplayerUninitialize(void) {
@@ -1611,22 +1645,15 @@ int32_t PFPlayerDataManagementClientGetUserDataAsync(void* p0, const void* p1, K
     pf_complete_async(p2);
     return 0;
 }
-int32_t PFPlayerDataManagementClientGetUserDataResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFPlayerDataManagementClientGetUserDataResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3,
+                                                      size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t PFPlayerDataManagementClientGetUserDataResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1648,29 +1675,26 @@ int32_t PFProfilesGetProfileAsync(void* p0, const void* p1, KraitPfAsyncBlock* p
     pf_complete_async(p2);
     return 0;
 }
-int32_t PFProfilesGetProfileResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFProfilesGetProfileResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t PFProfilesGetProfileResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
 void PFServiceConfigCloseHandle(void* h) {
     (void)h;
 }
-int32_t PFServiceConfigCreateHandle(void) {
+int32_t PFServiceConfigCreateHandle(const char* endpoint, const char* title_id, void** out) {
+    (void)endpoint;
+    (void)title_id;
+    if (out) {
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
+    }
     return 0;
 }
 int32_t PFServiceConfigDuplicateHandle(void* h, void** out) {
@@ -1708,22 +1732,14 @@ int32_t PFStatisticsGetStatisticsAsync(void* p0, const void* p1, KraitPfAsyncBlo
     pf_complete_async(p2);
     return 0;
 }
-int32_t PFStatisticsGetStatisticsResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFStatisticsGetStatisticsResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t PFStatisticsGetStatisticsResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1733,22 +1749,15 @@ int32_t PFTitleDataManagementClientGetTitleDataAsync(void* p0, const void* p1, K
     pf_complete_async(p2);
     return 0;
 }
-int32_t PFTitleDataManagementClientGetTitleDataResult(KraitPfAsyncBlock* p0, size_t p1, uint8_t* p2, size_t* p3) {
-    if (p2 && p1 >= 3u) {
-        p2[0] = '{';
-        p2[1] = '}';
-        p2[2] = '\0';
-    }
-    if (p3) {
-        *p3 = 3u;
-    }
+int32_t PFTitleDataManagementClientGetTitleDataResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3,
+                                                      size_t* p4) {
     (void)p0;
-    return 0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
 }
 int32_t PFTitleDataManagementClientGetTitleDataResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     (void)p0;
     if (p1) {
-        *p1 = 3u;
+        *p1 = 64u;
     }
     return 0;
 }
@@ -1775,10 +1784,24 @@ int32_t PartyCleanup(void) {
 int32_t PartyConnectToNetwork(void) {
     return 0;
 }
-int32_t PartyCreateLocalUser(void) {
+int32_t PartyCreateLocalUser(void* party, const char* entity_id, const char* entity_token, void** out_user) {
+    (void)party;
+    (void)entity_id;
+    (void)entity_token;
+    if (out_user) {
+        *out_user = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
+    }
     return 0;
 }
-int32_t PartyCreateLocalUserWithEntityType(void) {
+int32_t PartyCreateLocalUserWithEntityType(void* party, const char* entity_id, const char* entity_type,
+                                           const char* entity_token, void** out_user) {
+    (void)party;
+    (void)entity_id;
+    (void)entity_type;
+    (void)entity_token;
+    if (out_user) {
+        *out_user = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
+    }
     return 0;
 }
 int32_t PartyCreateNewNetwork(void) {
@@ -1820,16 +1843,38 @@ int32_t PartyFinishProcessingStateChanges(void) {
 int32_t PartyGetChatControls(void) {
     return 0;
 }
-int32_t PartyGetErrorMessage(void) {
+int32_t PartyGetErrorMessage(uint32_t error, const char** message) {
+    (void)error;
+    if (message) {
+        *message = "";
+    }
     return 0;
 }
-int32_t PartyGetLocalDevice(void) {
+int32_t PartyGetLocalDevice(void* party, void** device) {
+    (void)party;
+    if (device) {
+        *device = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
+    }
     return 0;
 }
-int32_t PartyGetLocalUsers(void) {
+int32_t PartyGetLocalUsers(void* party, uint32_t* count, void*** users) {
+    (void)party;
+    if (count) {
+        *count = 0u;
+    }
+    if (users) {
+        *users = (void**)0;
+    }
     return 0;
 }
-int32_t PartyGetNetworks(void) {
+int32_t PartyGetNetworks(void* party, uint32_t* count, void*** networks) {
+    (void)party;
+    if (count) {
+        *count = 0u;
+    }
+    if (networks) {
+        *networks = (void**)0;
+    }
     return 0;
 }
 int32_t PartyGetOption(void) {
@@ -1899,7 +1944,14 @@ int32_t PartySetOption(void) {
 int32_t PartySetThreadAffinityMask(void) {
     return 0;
 }
-int32_t PartyStartProcessingStateChanges(void) {
+int32_t PartyStartProcessingStateChanges(void* party, uint32_t* count, const void* const** changes) {
+    (void)party;
+    if (count) {
+        *count = 0u;
+    }
+    if (changes) {
+        *changes = (const void* const*)0;
+    }
     return 0;
 }
 int32_t PartyXblCleanup(void) {
@@ -1926,13 +1978,18 @@ int32_t PartyXblGetChatUsers(void) {
 int32_t PartyXblGetEntityIdsFromXboxLiveUserIds(void) {
     return 0;
 }
-int32_t PartyXblGetErrorMessage(void) {
+int32_t PartyXblGetErrorMessage(uint32_t error, const char** message) {
+    (void)error;
+    if (message) {
+        *message = "";
+    }
     return 0;
 }
-int32_t PartyXblInitialize(const char* id, void** out) {
-    (void)id;
+int32_t PartyXblInitialize(void* party_handle, const char* title_id, void** out) {
+    (void)party_handle;
+    (void)title_id;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_handle++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -1945,6 +2002,13 @@ int32_t PartyXblSetMemoryCallbacks(void) {
 int32_t PartyXblSetThreadAffinityMask(void) {
     return 0;
 }
-int32_t PartyXblStartProcessingStateChanges(void) {
+int32_t PartyXblStartProcessingStateChanges(void* handle, uint32_t* count, const void* const** changes) {
+    (void)handle;
+    if (count) {
+        *count = 0u;
+    }
+    if (changes) {
+        *changes = (const void* const*)0;
+    }
     return 0;
 }

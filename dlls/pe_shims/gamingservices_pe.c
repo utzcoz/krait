@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <stdint.h>
 
+#include "krait_async_pe.h"
+
 int _fltused = 0;
 
 extern void* GetProcessHeap(void);
@@ -43,36 +45,49 @@ static void gs_copy_cstr(const char* src, char* dst, uint32_t dst_size) {
     d[i] = '\0';
 }
 
+static void gs_zero(void* dst, size_t n) {
+    volatile uint8_t* p = (volatile uint8_t*)dst;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        p[i] = 0u;
+    }
+}
+
 static uint32_t gs_add_ref(GsObj* self) {
     if (!self) {
         return 0u;
     }
-    self->ref_count += 1;
-    return (uint32_t)self->ref_count;
+    return (uint32_t)__atomic_add_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
 }
 
 static uint32_t gs_release(GsObj* self) {
+    int32_t rem;
     if (!self) {
         return 0u;
     }
-    self->ref_count -= 1;
-    if (self->ref_count <= 0) {
+    rem = __atomic_sub_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
+    if (rem <= 0) {
         HeapFree(GetProcessHeap(), 0u, self);
         return 0u;
     }
-    return (uint32_t)self->ref_count;
+    return (uint32_t)rem;
 }
 
 static const void* const g_gs_vtbl[];
+static const void* const g_gs_cf_vtbl[];
 
-static GsObj* gs_alloc(void) {
+static GsObj* gs_alloc_with_vtbl(const void* const* vtbl) {
     GsObj* obj = (GsObj*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)sizeof(GsObj));
     if (!obj) {
         return (GsObj*)0;
     }
-    obj->vtbl = g_gs_vtbl;
+    obj->vtbl = vtbl;
     obj->ref_count = 1;
     return obj;
+}
+
+static GsObj* gs_alloc(void) {
+    return gs_alloc_with_vtbl(g_gs_vtbl);
 }
 
 static int32_t gs_qi(GsObj* self, const GsGuid* riid, void** out) {
@@ -121,6 +136,34 @@ static int32_t gs_activate(GsObj* self, void** inst) {
     return *inst ? 0 : (int32_t)0x8007000Eu;
 }
 
+static int32_t gs_cf_create_instance(GsObj* self, void* outer, const GsGuid* riid, void** out) {
+    (void)self;
+    (void)riid;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = (void*)0;
+    if (outer) {
+        return (int32_t)0x80040110u; /* CLASS_E_NOAGGREGATION */
+    }
+    *out = gs_alloc();
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static int32_t gs_cf_lock_server(GsObj* self, int32_t lock) {
+    (void)self;
+    (void)lock;
+    return 0;
+}
+
+static const void* const g_gs_cf_vtbl[] = {
+    (const void*)gs_qi,
+    (const void*)gs_add_ref,
+    (const void*)gs_release,
+    (const void*)gs_cf_create_instance,
+    (const void*)gs_cf_lock_server,
+};
+
 static const void* const g_gs_vtbl[] = {
     (const void*)gs_qi,       (const void*)gs_add_ref,        (const void*)gs_release,
     (const void*)gs_get_iids, (const void*)gs_get_class_name, (const void*)gs_get_trust,
@@ -142,7 +185,7 @@ int32_t DllGetClassObject(const GsGuid* clsid, const GsGuid* riid, void** out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = gs_alloc();
+    *out = gs_alloc_with_vtbl(g_gs_cf_vtbl);
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 
@@ -413,12 +456,18 @@ void XStoreCloseContextHandle(void* ctx) {
 }
 int32_t XStoreQueryGameLicenseAsync(void* ctx, void* async) {
     (void)ctx;
-    (void)async;
+    if (!async) {
+        return (int32_t)0x80070057u;
+    }
+    krait_pe_async_complete((KraitPeAsyncBlock*)async, 0, 104u);
     return 0;
 }
 int32_t XStoreQueryGameLicenseResult(void* async, void* out) {
     (void)async;
-    (void)out;
+    if (!out) {
+        return (int32_t)0x80070057u;
+    }
+    gs_zero(out, 104u);
     return 0;
 }
 uint8_t XStoreIsLicenseValid(void* lic) {
@@ -430,7 +479,10 @@ void XStoreCloseLicenseHandle(void* lic) {
 }
 int32_t XStoreQueryAddOnLicensesAsync(void* ctx, void* async) {
     (void)ctx;
-    (void)async;
+    if (!async) {
+        return (int32_t)0x80070057u;
+    }
+    krait_pe_async_complete((KraitPeAsyncBlock*)async, 0, 0u);
     return 0;
 }
 int32_t XStoreQueryAddOnLicensesResultCount(void* async, uint32_t* count) {
@@ -534,31 +586,41 @@ int32_t XblStorageGetContainer(void* p, const char* name, void** out) {
 int32_t XblStorageWriteBlob(void* c, const char* name, const uint8_t* data, uint32_t sz) {
     void* h;
     uint32_t wr = 0u;
+    int32_t ok = 1;
     (void)c;
-    if (!name) {
+    if (!name || (sz > 0u && !data)) {
         return (int32_t)0x80070057u;
     }
     h = CreateFileA(name, 0x40000000u, 0u, (void*)0, 2u, 0x80u, (void*)0);
     if (h == (void*)(intptr_t)-1) {
         return (int32_t)0x80004005u;
     }
-    WriteFile(h, data, sz, &wr, (void*)0);
+    if (sz > 0u) {
+        ok = WriteFile(h, data, sz, &wr, (void*)0);
+    }
     CloseHandle(h);
-    return 0;
+    return (ok && wr == sz) ? 0 : (int32_t)0x80004005u;
 }
 int32_t XblStorageReadBlob(void* c, const char* name, uint8_t* buf, uint32_t sz, uint32_t* out_rd) {
     void* h;
     uint32_t rd = 0u;
+    int32_t ok = 1;
     (void)c;
-    if (!name || !out_rd) {
+    if (!name || !out_rd || (sz > 0u && !buf)) {
         return (int32_t)0x80070057u;
     }
+    *out_rd = 0u;
     h = CreateFileA(name, 0x80000000u, 1u, (void*)0, 3u, 0x80u, (void*)0);
     if (h == (void*)(intptr_t)-1) {
         return (int32_t)0x80070490u;
     }
-    ReadFile(h, buf, sz, &rd, (void*)0);
+    if (sz > 0u) {
+        ok = ReadFile(h, buf, sz, &rd, (void*)0);
+    }
     CloseHandle(h);
+    if (!ok) {
+        return (int32_t)0x80004005u;
+    }
     *out_rd = rd;
     return 0;
 }
