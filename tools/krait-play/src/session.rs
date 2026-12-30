@@ -177,6 +177,61 @@ fn kill_process_group(pid: u32) {
     }
 }
 
+fn parse_net_wm_pid(xprop_output: &str) -> Option<u32> {
+    for line in xprop_output.lines() {
+        if let Some((_, rhs)) = line.split_once('=') {
+            if let Ok(pid) = rhs.trim().parse::<u32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_window_ids(xwininfo_output: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in xwininfo_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("\"steam_proton\"") || trimmed.contains("(\"steam_proton\"") {
+            if let Some(id) = trimmed.split_whitespace().next() {
+                if id.starts_with("0x") {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn kill_steam_proton_windows() {
+    let Ok(out) = Command::new("xwininfo")
+        .args(["-root", "-tree"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for wid in parse_window_ids(&text) {
+        if let Ok(xp) = Command::new("xprop")
+            .args(["-id", &wid, "_NET_WM_PID"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if let Some(pid) = parse_net_wm_pid(&String::from_utf8_lossy(&xp.stdout)) {
+                kill_process_group(pid);
+            }
+        }
+    }
+}
+
 fn kill_wineserver_for_prefix(runtime: &str, proton_dir: Option<&Path>, prefix_dir: &Path) {
     if !prefix_dir.exists() {
         return;
@@ -185,30 +240,27 @@ fn kill_wineserver_for_prefix(runtime: &str, proton_dir: Option<&Path>, prefix_d
         if let Some(pdir) = find_proton_dir(proton_dir) {
             let ws = pdir.join("files/bin/wineserver");
             if ws.is_file() {
-                let _ = Command::new(&ws)
-                    .arg("-k")
-                    .env("WINEPREFIX", prefix_dir.join("pfx"))
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                let _ = Command::new(&ws)
-                    .arg("-w")
-                    .env("WINEPREFIX", prefix_dir.join("pfx"))
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                for flag in ["-k", "-k9", "-w"] {
+                    let _ = Command::new(&ws)
+                        .arg(flag)
+                        .env("WINEPREFIX", prefix_dir.join("pfx"))
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
             }
         }
     } else if runtime == "wine" {
-        let _ = Command::new("wineserver")
-            .arg("-k")
-            .env("WINEPREFIX", prefix_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        for flag in ["-k", "-k9"] {
+            let _ = Command::new("wineserver")
+                .arg(flag)
+                .env("WINEPREFIX", prefix_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -820,6 +872,7 @@ pub fn run_daemon(mut cfg: StartConfig) -> Result<(), String> {
         let _ = ch.wait();
     }
     kill_wineserver_for_prefix(&cfg.runtime, cfg.proton_dir.as_deref(), &prefix_dir);
+    kill_steam_proton_windows();
     let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_file(&ready_path);
     cleanup_stale_mem_overlays();
@@ -956,5 +1009,24 @@ mod tests {
         let resolved = absolute_path(Path::new(".krait-play")).unwrap();
         assert!(resolved.is_absolute());
         assert!(resolved.ends_with(".krait-play"));
+    }
+
+    #[test]
+    fn parses_x11_steam_proton_window_ids_and_pids() {
+        let tree = r#"
+     0x3600003 "SampleTitle": ("steam_proton" "steam_proton")  1920x1080+0+0
+     0x4200001 "OtherApp": ("other" "Other")  800x600+0+0
+     0x3800009 (has no name): ("steam_proton" "steam_proton")  640x480+0+0
+"#;
+        assert_eq!(
+            parse_window_ids(tree),
+            vec!["0x3600003".to_owned(), "0x3800009".to_owned()]
+        );
+        assert_eq!(
+            parse_net_wm_pid("_NET_WM_PID(CARDINAL) = 12345\n"),
+            Some(12345)
+        );
+        assert_eq!(parse_net_wm_pid("_NET_WM_PID:  not found.\n"), None);
+        assert_eq!(parse_net_wm_pid("_NET_WM_PID(CARDINAL) = 0\n"), None);
     }
 }
