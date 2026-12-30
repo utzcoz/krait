@@ -34,11 +34,11 @@ The non-UI backend has zero GPUI dependency and is covered by standalone unit te
 | View | Capabilities |
 | :--- | :--- |
 | **Library** | Grid/List toggle, live search, filter chips (`All`, `Installed`, `Owned`, `Favorites`, `Running`), sort modes (`Title A–Z`, `Recently Played`, `Disk Size`), favorite toggles, quick `Play`/`Stop`/`Download`, manual `+ Add Game` modal, and refresh |
-| **Game Detail** | Hero artwork banner, action bar (`Play`/`Stop`/`Download`, favorite, open folder), tabs for `Overview`, `Settings` (per-game runtime, profile, target family, offline mode, cloud sync, extra args), `Saves` (cloud sync + checkpoints), `Achievements`, `Audit` (`krait-run audit`, verify files, shader bake, clear prefix), and `Live Log`, plus uninstall confirmation |
+| **Game Detail** | Hero artwork banner, action bar (`Play`/`Stop`/`Download`, favorite, open folder), tabs for `Overview`, `Settings` (per-game runtime, profile, target family, offline/online mode defaulting to online when signed in, cloud sync, NVIDIA NVAPI, Xbox Live request signing, extra args), `Saves` (cloud sync + checkpoints), `Achievements`, `Audit` (`krait-run audit`, verify files, shader bake, clear prefix), and `Live Log`, plus uninstall confirmation |
 | **Store & Owned** | Sync owned Xbox account titles (using XSTS tokens from `xodus-cli xsts`), look up Store Product IDs via DisplayCatalog, and queue downloads directly |
 | **Downloads** | Parallel download queue backed by `scripts/download_game.sh` with real-time progress bars, speed/ETA parsing, `Pause`/`Resume`/`Retry`/`Remove`, and per-job log lines |
 | **Accounts** | Displays `xodus-cli` and `xsts` availability badges, active profile/gamertag/XUID status, and `Sign In`, `Refresh`, `Sync Library`, and `Sign Out` actions |
-| **Settings** | Global games directory, data/profile directory, default runtime (`proton`/`wine`/`native`), hardware profile, download thread count, store market, Proton auto-detection, and drop-in **Steam**, **Heroic**, and **Lutris** runner installers |
+| **Settings** | Global games directory, data/profile directory, default runtime (`proton`/`wine`/`native`), hardware profile, default NVIDIA NVAPI toggle, download thread count, store market, Proton auto-detection, and drop-in **Steam**, **Heroic**, and **Lutris** runner installers |
 | **Logs** | Rolling application log viewer for account sync, downloads, launched titles, and lifecycle operations |
 
 ---

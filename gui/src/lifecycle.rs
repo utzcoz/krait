@@ -280,6 +280,9 @@ pub fn build_launch_args(
     if per_cfg.no_notifications {
         args.push("--no-notifications".to_owned());
     }
+    if per_cfg.nvapi {
+        args.push("--nvapi".to_owned());
+    }
     let pdir = if !per_cfg.proton_dir.trim().is_empty() {
         per_cfg.proton_dir.trim()
     } else {
@@ -308,6 +311,9 @@ pub fn spawn_game(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    if per_cfg.auth_sign && !per_cfg.offline {
+        cmd.env("KRAIT_AUTH_SIGN", "1");
+    }
     for pair in per_cfg.env_vars.split_whitespace() {
         if let Some((k, v)) = pair.split_once('=') {
             if !k.is_empty() {
@@ -327,23 +333,27 @@ pub fn stop_game(pid: u32, title_id: &str, data_dir: &Path, runtime: &str, proto
         if let Some(pdir) = find_proton_dir(explicit) {
             let ws = pdir.join("files/bin/wineserver");
             if ws.is_file() {
-                let _ = Command::new(&ws)
-                    .arg("-k")
-                    .env("WINEPREFIX", prefix_dir.join("pfx"))
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                for flag in ["-k", "-k9"] {
+                    let _ = Command::new(&ws)
+                        .arg(flag)
+                        .env("WINEPREFIX", prefix_dir.join("pfx"))
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
             }
         }
     } else if runtime == "wine" && prefix_dir.is_dir() {
-        let _ = Command::new("wineserver")
-            .arg("-k")
-            .env("WINEPREFIX", &prefix_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        for flag in ["-k", "-k9"] {
+            let _ = Command::new("wineserver")
+                .arg(flag)
+                .env("WINEPREFIX", &prefix_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
     cleanup_stale_mem_overlays();
 }
@@ -624,6 +634,8 @@ mod tests {
             offline: false,
             cloud_sync: true,
             cloud_remote: "xbox".to_owned(),
+            nvapi: true,
+            auth_sign: true,
             extra_args: "--proton-log".to_owned(),
             ..Default::default()
         };
@@ -634,7 +646,11 @@ mod tests {
         let args = build_launch_args(&entry, &cfg, &globals).unwrap();
         assert!(args.contains(&"--online".to_owned()));
         assert!(args.contains(&"--cloud-sync".to_owned()));
+        assert!(args.contains(&"--nvapi".to_owned()));
         assert!(args.contains(&"--proton-log".to_owned()));
+
+        let default_args = build_launch_args(&entry, &PerGameConfig::default(), &globals).unwrap();
+        assert!(!default_args.contains(&"--nvapi".to_owned()));
 
         let v = verify_game_files(&install).unwrap();
         assert!(v.contains("Files: 2"));

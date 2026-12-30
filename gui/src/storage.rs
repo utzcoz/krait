@@ -98,10 +98,21 @@ pub fn load_game_config(
     game_id: &str,
     globals: &GlobalSettings,
 ) -> PerGameConfig {
+    load_game_config_for_session(paths, game_id, globals, false)
+}
+
+pub fn load_game_config_for_session(
+    paths: &GuiPaths,
+    game_id: &str,
+    globals: &GlobalSettings,
+    signed_in: bool,
+) -> PerGameConfig {
     read_json_file(&paths.game_config_file(game_id)).unwrap_or_else(|| PerGameConfig {
         runtime: globals.default_runtime.clone(),
         profile: globals.default_profile.clone(),
         proton_dir: globals.proton_dir.clone(),
+        offline: !signed_in,
+        nvapi: globals.default_nvapi,
         ..Default::default()
     })
 }
@@ -166,6 +177,7 @@ mod tests {
             data_dir: PathBuf::from("/tmp/sample-data"),
             default_runtime: "proton".to_owned(),
             default_profile: "series-s".to_owned(),
+            default_nvapi: true,
             proton_dir: String::new(),
             download_threads: 8,
             default_market: "US".to_owned(),
@@ -175,6 +187,16 @@ mod tests {
         let loaded = load_settings(&paths);
         assert_eq!(loaded.download_threads, 8);
         assert_eq!(loaded.default_profile, "series-s");
+        assert!(loaded.default_nvapi);
+
+        let unsaved_signed_in = load_game_config_for_session(&paths, "unsaved1", &globals, true);
+        assert!(!unsaved_signed_in.offline);
+        assert!(unsaved_signed_in.nvapi);
+        assert!(!unsaved_signed_in.auth_sign);
+
+        let unsaved_signed_out = load_game_config_for_session(&paths, "unsaved2", &globals, false);
+        assert!(unsaved_signed_out.offline);
+        assert!(unsaved_signed_out.nvapi);
 
         let mut favs = HashSet::new();
         favs.insert("12345678".to_owned());
@@ -195,12 +217,18 @@ mod tests {
         let gcfg = PerGameConfig {
             offline: false,
             cloud_sync: true,
+            nvapi: true,
+            auth_sign: true,
             ..Default::default()
         };
         save_game_config(&paths, "12345678", &gcfg).unwrap();
         let loaded_g = load_game_config(&paths, "12345678", &globals);
         assert!(!loaded_g.offline);
         assert!(loaded_g.cloud_sync);
+        assert!(loaded_g.nvapi);
+        assert!(loaded_g.auth_sign);
+        let loaded_explicit = load_game_config_for_session(&paths, "12345678", &globals, false);
+        assert!(!loaded_explicit.offline);
 
         let sample = vec![GameEntry {
             id: "12345678".to_owned(),

@@ -15,7 +15,7 @@ use crate::models::{
     PerGameConfig, PlaytimeMap, PlaytimeRecord, SortMode, ViewMode,
 };
 use crate::storage::{
-    load_favorites, load_game_config, load_library_cache, load_playtime, load_settings,
+    load_favorites, load_game_config_for_session, load_library_cache, load_playtime, load_settings,
     save_favorites, save_game_config, save_library_cache, save_playtime, save_settings, GuiPaths,
 };
 use crate::text_input::{TextInput, TextInputEvent};
@@ -363,7 +363,15 @@ impl KraitGuiApp {
                     self.toast = Some(msg);
                 }
                 BgEvent::AccountUpdated(acc) => {
+                    let was_signed_in = self.account.signed_in;
                     self.account = acc;
+                    if self.account.signed_in && !was_signed_in {
+                        for (id, cfg) in &mut self.game_configs {
+                            if !self.paths.game_config_file(id).is_file() {
+                                cfg.offline = false;
+                            }
+                        }
+                    }
                 }
                 BgEvent::RemoteLibraryLoaded(res) => {
                     self.account.syncing = false;
@@ -573,7 +581,12 @@ impl KraitGuiApp {
         if let Some(cfg) = self.game_configs.get(game_id) {
             return cfg.clone();
         }
-        let cfg = load_game_config(&self.paths, game_id, &self.settings);
+        let cfg = load_game_config_for_session(
+            &self.paths,
+            game_id,
+            &self.settings,
+            self.account.signed_in,
+        );
         self.game_configs.insert(game_id.to_owned(), cfg.clone());
         cfg
     }
@@ -2027,6 +2040,8 @@ impl KraitGuiApp {
                     let g_cs = gid.clone();
                     let g_ob = gid.clone();
                     let g_nm = gid.clone();
+                    let g_nv = gid.clone();
+                    let g_as = gid.clone();
 
                     theme::section_card()
                         .child(
@@ -2158,6 +2173,27 @@ impl KraitGuiApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let c = this.game_configs.entry(g_nm.clone()).or_default();
                                         c.no_media_codec = !c.no_media_codec;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    theme::toggle_pill("cfg-nvapi", "NVIDIA NVAPI", cfg.nvapi)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let c =
+                                                this.game_configs.entry(g_nv.clone()).or_default();
+                                            c.nvapi = !c.nvapi;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    theme::toggle_pill(
+                                        "cfg-auth-sign",
+                                        "Sign Xbox Live Requests",
+                                        cfg.auth_sign,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let c = this.game_configs.entry(g_as.clone()).or_default();
+                                        c.auth_sign = !c.auth_sign;
                                         cx.notify();
                                     })),
                                 ),
@@ -2878,6 +2914,37 @@ impl KraitGuiApp {
                                         cx.notify();
                                     }))
                             })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(170.0))
+                                    .text_sm()
+                                    .text_color(theme::text_secondary())
+                                    .child("Default NVIDIA NVAPI"),
+                            )
+                            .child(
+                                theme::toggle_pill(
+                                    "gs-default-nvapi",
+                                    if self.settings.default_nvapi {
+                                        "Enabled"
+                                    } else {
+                                        "Disabled"
+                                    },
+                                    self.settings.default_nvapi,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.settings.default_nvapi = !this.settings.default_nvapi;
+                                        let _ = save_settings(&this.paths, &this.settings);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     )
                     .child(
                         div()
