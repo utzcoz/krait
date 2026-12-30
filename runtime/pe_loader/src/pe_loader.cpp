@@ -2,12 +2,14 @@
 #include "krait/pe_loader.hpp"
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <vector>
 
 #include "krait_pe_abi.h"
@@ -31,6 +33,8 @@ constexpr size_t kStubSlotSize = 64;
 constexpr uint32_t kScnMemExecute = 0x20000000u;
 constexpr uint32_t kScnMemRead = 0x40000000u;
 constexpr uint32_t kScnMemWrite = 0x80000000u;
+
+constexpr uint16_t kFileRelocsStripped = 0x0001u;
 
 constexpr uint16_t kRelBasedAbsolute = 0;
 constexpr uint16_t kRelBasedHighLow = 3;
@@ -138,15 +142,60 @@ uint64_t ReadU64(const uint8_t* p) {
 }
 
 std::string JsonEscape(const std::string& s) {
+    static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.reserve(s.size());
     for (char ch : s) {
-        if (ch == '"' || ch == '\\') {
-            out.push_back('\\');
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        switch (uc) {
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\b':
+            out += "\\b";
+            break;
+        case '\f':
+            out += "\\f";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            if (uc < 0x20u) {
+                out += "\\u00";
+                out.push_back(kHex[(uc >> 4) & 0x0Fu]);
+                out.push_back(kHex[uc & 0x0Fu]);
+            } else {
+                out.push_back(ch);
+            }
+            break;
         }
-        out.push_back(ch);
     }
     return out;
+}
+
+bool ReadCStringBounded(const uint8_t* base, size_t image_size, uint32_t rva, std::string& out) {
+    if (!base || rva >= image_size) {
+        return false;
+    }
+    const uint8_t* start = base + rva;
+    const size_t avail = image_size - rva;
+    const void* nul = std::memchr(start, '\0', avail);
+    if (!nul) {
+        return false;
+    }
+    const size_t len = static_cast<const uint8_t*>(nul) - start;
+    out.assign(reinterpret_cast<const char*>(start), len);
+    return true;
 }
 
 struct ImageDataDirectory {
@@ -316,6 +365,7 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
     const uint16_t machine = ReadU16(coff);
     const uint16_t num_sections = ReadU16(coff + 2);
     const uint16_t opt_size = ReadU16(coff + 16);
+    const uint16_t characteristics = ReadU16(coff + 18);
     if (machine != kMachineAmd64) {
         error = "only AMD64 PE32+ binaries are supported";
         return false;
@@ -346,6 +396,10 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
         error = "invalid image or header size";
         return false;
     }
+    if (entry_rva == 0 || entry_rva >= size_of_image) {
+        error = "entry point RVA out of bounds";
+        return false;
+    }
 
     auto get_dir = [&](uint32_t idx) -> ImageDataDirectory {
         if (idx >= num_dirs || 112 + (idx + 1) * 8 > opt_size) {
@@ -365,15 +419,37 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
 
     std::vector<SectionHeader> sections;
     sections.reserve(num_sections);
+    bool entry_in_exec_section = false;
     for (uint16_t i = 0; i < num_sections; ++i) {
         const uint8_t* s = sec_table + static_cast<size_t>(i) * 40;
-        sections.push_back(SectionHeader{
+        const SectionHeader sec{
             .virtual_size = ReadU32(s + 8),
             .virtual_address = ReadU32(s + 12),
             .raw_size = ReadU32(s + 16),
             .raw_offset = ReadU32(s + 20),
             .characteristics = ReadU32(s + 36),
-        });
+        };
+        const uint64_t span = std::max<uint64_t>(sec.virtual_size, sec.raw_size);
+        if (span > 0) {
+            if (sec.virtual_address < size_of_headers ||
+                static_cast<uint64_t>(sec.virtual_address) + span > size_of_image) {
+                error = "section exceeds image bounds";
+                return false;
+            }
+            if ((sec.characteristics & kScnMemExecute) != 0 && entry_rva >= sec.virtual_address &&
+                entry_rva < sec.virtual_address + span) {
+                entry_in_exec_section = true;
+            }
+        }
+        if (sec.raw_size > 0 && static_cast<uint64_t>(sec.raw_offset) + sec.raw_size > size) {
+            error = "section exceeds file bounds";
+            return false;
+        }
+        sections.push_back(sec);
+    }
+    if (!sections.empty() && !entry_in_exec_section) {
+        error = "entry point RVA is not within an executable section";
+        return false;
     }
 
     void* mapping = ::mmap(reinterpret_cast<void*>(image_base), size_of_image, PROT_READ | PROT_WRITE,
@@ -398,47 +474,69 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
         if (s.raw_size == 0) {
             continue;
         }
-        if (static_cast<size_t>(s.raw_offset) + s.raw_size > size ||
-            static_cast<size_t>(s.virtual_address) + s.raw_size > size_of_image) {
-            error = "section exceeds image or file bounds";
-            return false;
-        }
-        std::memcpy(image.mapped_base + s.virtual_address, data + s.raw_offset, s.raw_size);
+        const size_t copy_len = (s.virtual_size > 0) ? std::min<size_t>(s.raw_size, s.virtual_size) : s.raw_size;
+        std::memcpy(image.mapped_base + s.virtual_address, data + s.raw_offset, copy_len);
     }
 
-    const int64_t reloc_delta =
-        static_cast<int64_t>(reinterpret_cast<uintptr_t>(image.mapped_base)) - static_cast<int64_t>(image_base);
+    const uint64_t reloc_delta = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image.mapped_base)) - image_base;
     const ImageDataDirectory reloc_dir = get_dir(kDirBaseReloc);
-    if (reloc_delta != 0 && reloc_dir.rva != 0 && reloc_dir.size >= 8) {
-        if (static_cast<size_t>(reloc_dir.rva) + reloc_dir.size > size_of_image) {
+    if (reloc_delta != 0 && (characteristics & kFileRelocsStripped) != 0) {
+        error = "relocations stripped on relocated image";
+        return false;
+    }
+    if (reloc_dir.rva != 0) {
+        if (reloc_dir.size < 8 || static_cast<uint64_t>(reloc_dir.rva) + reloc_dir.size > size_of_image) {
             error = "relocation directory out of bounds";
             return false;
         }
+    }
+    if (reloc_delta != 0 && reloc_dir.rva != 0) {
         size_t pos = 0;
-        while (pos + 8 <= reloc_dir.size) {
+        while (pos < reloc_dir.size) {
+            if (pos + 8 > reloc_dir.size) {
+                error = "truncated relocation block header";
+                return false;
+            }
             const uint8_t* block = image.mapped_base + reloc_dir.rva + pos;
             const uint32_t page_rva = ReadU32(block);
             const uint32_t block_size = ReadU32(block + 4);
-            if (block_size < 8 || pos + block_size > reloc_dir.size) {
-                break;
+            if (block_size < 8 || (block_size & 1u) != 0 || pos + block_size > reloc_dir.size) {
+                error = "invalid relocation block size";
+                return false;
             }
             const size_t entries = (block_size - 8) / 2;
             for (size_t i = 0; i < entries; ++i) {
                 const uint16_t entry = ReadU16(block + 8 + i * 2);
                 const uint16_t type = entry >> 12;
                 const uint16_t offset = entry & 0x0FFFu;
-                const size_t target_rva = static_cast<size_t>(page_rva) + offset;
+                const uint64_t target_rva = static_cast<uint64_t>(page_rva) + offset;
                 if (type == kRelBasedAbsolute) {
                     continue;
                 }
-                if (type == kRelBasedDir64 && target_rva + 8 <= size_of_image) {
+                if (type == kRelBasedDir64) {
+                    if (target_rva + 8 > size_of_image) {
+                        error = "DIR64 relocation target out of bounds";
+                        return false;
+                    }
                     uint64_t val = ReadU64(image.mapped_base + target_rva);
-                    val = static_cast<uint64_t>(static_cast<int64_t>(val) + reloc_delta);
+                    val += reloc_delta;
                     std::memcpy(image.mapped_base + target_rva, &val, sizeof(val));
-                } else if (type == kRelBasedHighLow && target_rva + 4 <= size_of_image) {
+                } else if (type == kRelBasedHighLow) {
+                    if (target_rva + 4 > size_of_image) {
+                        error = "HIGHLOW relocation target out of bounds";
+                        return false;
+                    }
                     uint32_t val = ReadU32(image.mapped_base + target_rva);
-                    val = static_cast<uint32_t>(static_cast<int64_t>(val) + reloc_delta);
+                    const uint64_t updated = static_cast<uint64_t>(val) + reloc_delta;
+                    if (updated > std::numeric_limits<uint32_t>::max()) {
+                        error = "HIGHLOW relocation overflows 32-bit range";
+                        return false;
+                    }
+                    val = static_cast<uint32_t>(updated);
                     std::memcpy(image.mapped_base + target_rva, &val, sizeof(val));
+                } else {
+                    error = "unsupported relocation type: " + std::to_string(type);
+                    return false;
                 }
             }
             pos += block_size;
@@ -449,10 +547,12 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
     auto resolve_import_table = [&](const std::string& dll_name, uint32_t lookup_rva, uint32_t iat_rva,
                                     bool is_delay) -> bool {
         size_t idx = 0;
-        while (static_cast<size_t>(lookup_rva) + (idx + 1) * 8 <= size_of_image &&
-               static_cast<size_t>(iat_rva) + (idx + 1) * 8 <= size_of_image) {
+        bool terminated = false;
+        while (static_cast<uint64_t>(lookup_rva) + (idx + 1) * 8 <= size_of_image &&
+               static_cast<uint64_t>(iat_rva) + (idx + 1) * 8 <= size_of_image) {
             const uint64_t entry = ReadU64(image.mapped_base + lookup_rva + idx * 8);
             if (entry == 0) {
+                terminated = true;
                 break;
             }
             void* resolved = nullptr;
@@ -465,12 +565,16 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                     pending_stubs.emplace_back(static_cast<uint32_t>(iat_rva + idx * 8), slot);
                 }
             } else {
-                const uint32_t ibn_rva = static_cast<uint32_t>(entry & 0x7FFFFFFFu);
-                if (ibn_rva + 2 >= size_of_image) {
+                if ((entry >> 32) != 0 || entry + 2 >= size_of_image) {
                     error = "import-by-name RVA out of bounds";
                     return false;
                 }
-                const char* sym_name = reinterpret_cast<const char*>(image.mapped_base + ibn_rva + 2);
+                const uint32_t ibn_rva = static_cast<uint32_t>(entry);
+                std::string sym_name;
+                if (!ReadCStringBounded(image.mapped_base, size_of_image, ibn_rva + 2u, sym_name)) {
+                    error = "unterminated import symbol name";
+                    return false;
+                }
                 resolved = symbols.LookupNamed(dll_name, sym_name);
                 if (!resolved) {
                     const uint32_t slot = static_cast<uint32_t>(image.unresolved_imports.size());
@@ -490,12 +594,16 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
             std::memcpy(image.mapped_base + iat_rva + idx * 8, &ptr_val, sizeof(ptr_val));
             idx += 1;
         }
+        if (!terminated) {
+            error = "unterminated import thunk table";
+            return false;
+        }
         return true;
     };
 
     const ImageDataDirectory imp_dir = get_dir(kDirImport);
     if (imp_dir.rva != 0 && imp_dir.size >= 20) {
-        if (static_cast<size_t>(imp_dir.rva) + imp_dir.size > size_of_image) {
+        if (static_cast<uint64_t>(imp_dir.rva) + imp_dir.size > size_of_image) {
             error = "import directory out of bounds";
             return false;
         }
@@ -509,11 +617,16 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
             if (orig_thunk_rva == 0 && name_rva == 0 && iat_rva == 0) {
                 break;
             }
-            if (name_rva >= size_of_image || iat_rva >= size_of_image) {
+            if (name_rva == 0 || iat_rva == 0 || name_rva >= size_of_image || iat_rva >= size_of_image ||
+                (orig_thunk_rva != 0 && orig_thunk_rva >= size_of_image)) {
                 error = "import descriptor RVA out of bounds";
                 return false;
             }
-            const std::string dll_name(reinterpret_cast<const char*>(image.mapped_base + name_rva));
+            std::string dll_name;
+            if (!ReadCStringBounded(image.mapped_base, size_of_image, name_rva, dll_name)) {
+                error = "unterminated import DLL name";
+                return false;
+            }
             const uint32_t lookup_rva = orig_thunk_rva != 0 ? orig_thunk_rva : iat_rva;
             if (!resolve_import_table(dll_name, lookup_rva, iat_rva, false)) {
                 return false;
@@ -523,7 +636,7 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
 
     const ImageDataDirectory delay_dir = get_dir(kDirDelayImport);
     if (delay_dir.rva != 0 && delay_dir.size >= 32) {
-        if (static_cast<size_t>(delay_dir.rva) + delay_dir.size > size_of_image) {
+        if (static_cast<uint64_t>(delay_dir.rva) + delay_dir.size > size_of_image) {
             error = "delay-import directory out of bounds";
             return false;
         }
@@ -560,11 +673,16 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                 error = "invalid legacy VA in delay-import descriptor";
                 return false;
             }
-            if (dll_rva >= size_of_image || iat_rva >= size_of_image || (int_rva != 0 && int_rva >= size_of_image)) {
+            if (dll_rva == 0 || iat_rva == 0 || dll_rva >= size_of_image || iat_rva >= size_of_image ||
+                (int_rva != 0 && int_rva >= size_of_image)) {
                 error = "delay-import descriptor RVA out of bounds";
                 return false;
             }
-            const std::string dll_name(reinterpret_cast<const char*>(image.mapped_base + dll_rva));
+            std::string dll_name;
+            if (!ReadCStringBounded(image.mapped_base, size_of_image, dll_rva, dll_name)) {
+                error = "unterminated delay-import DLL name";
+                return false;
+            }
             const uint32_t lookup_rva = int_rva != 0 ? int_rva : iat_rva;
             if (!resolve_import_table(dll_name, lookup_rva, iat_rva, true)) {
                 return false;
@@ -574,13 +692,14 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
 
     const ImageDataDirectory exc_dir = get_dir(kDirException);
     if (exc_dir.rva != 0 && exc_dir.size >= 12) {
-        if (static_cast<size_t>(exc_dir.rva) + exc_dir.size > size_of_image) {
+        if (static_cast<uint64_t>(exc_dir.rva) + exc_dir.size > size_of_image) {
             error = "exception (.pdata) directory out of bounds";
             return false;
         }
         image.exception_entry_count = exc_dir.size / 12u;
     }
 
+#if defined(__x86_64__)
     if (!pending_stubs.empty()) {
         const size_t raw_sz = pending_stubs.size() * kStubSlotSize;
         const size_t page_sz = (raw_sz + 4095u) & ~4095ULL;
@@ -598,16 +717,36 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                 const uint64_t ptr_val = reinterpret_cast<uint64_t>(slot_ptr);
                 std::memcpy(image.mapped_base + iat_off, &ptr_val, sizeof(ptr_val));
             }
-            ::mprotect(image.stub_page, image.stub_page_size, PROT_READ | PROT_EXEC);
+            if (::mprotect(image.stub_page, image.stub_page_size, PROT_READ | PROT_EXEC) != 0) {
+                const uint64_t fallback = reinterpret_cast<uint64_t>(&MissingImportStub);
+                for (const auto& [iat_off, slot] : pending_stubs) {
+                    (void)slot;
+                    std::memcpy(image.mapped_base + iat_off, &fallback, sizeof(fallback));
+                }
+                ::munmap(image.stub_page, image.stub_page_size);
+                image.stub_page = nullptr;
+                image.stub_page_size = 0;
+                delete image.stub_state;
+                image.stub_state = nullptr;
+            }
         }
     }
+#endif
 
     const ImageDataDirectory tls_dir = get_dir(kDirTls);
-    if (tls_dir.rva != 0 && tls_dir.size >= 40 && static_cast<size_t>(tls_dir.rva) + 40 <= size_of_image) {
+    if (tls_dir.rva != 0) {
+        if (tls_dir.size < 40 || static_cast<uint64_t>(tls_dir.rva) + tls_dir.size > size_of_image) {
+            error = "TLS directory out of bounds";
+            return false;
+        }
         const uint64_t cb_array_va = ReadU64(image.mapped_base + tls_dir.rva + 24);
         const uint64_t img_lo = reinterpret_cast<uint64_t>(image.mapped_base);
         const uint64_t img_hi = img_lo + size_of_image;
-        if (cb_array_va >= img_lo && cb_array_va + 8 <= img_hi) {
+        if (cb_array_va != 0) {
+            if (cb_array_va < img_lo || cb_array_va >= img_hi || (img_hi - cb_array_va) < 8u) {
+                error = "TLS callback array out of bounds";
+                return false;
+            }
             const uint64_t max_cbs = std::min<uint64_t>(64u, (img_hi - cb_array_va) / 8u);
             for (uint64_t i = 0; i < max_cbs; ++i) {
                 const uint64_t fn_va = ReadU64(reinterpret_cast<const uint8_t*>(cb_array_va + i * 8u));
@@ -621,14 +760,15 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
         }
     }
 
+    const long sys_page_size = ::sysconf(_SC_PAGESIZE);
+    const size_t page_size = (sys_page_size > 0) ? static_cast<size_t>(sys_page_size) : 4096u;
+    const size_t page_count = (static_cast<size_t>(size_of_image) + page_size - 1u) / page_size;
+    std::vector<int> page_prots(page_count, 0);
     for (const SectionHeader& s : sections) {
-        const uint64_t span = std::max(s.virtual_size, s.raw_size);
+        const uint64_t span = std::max<uint64_t>(s.virtual_size, s.raw_size);
         if (span == 0) {
             continue;
         }
-        const uint64_t start = reinterpret_cast<uint64_t>(image.mapped_base) + s.virtual_address;
-        const uint64_t aligned_start = start & ~4095ULL;
-        const uint64_t aligned_end = (start + span + 4095ULL) & ~4095ULL;
         int prot = 0;
         if (s.characteristics & kScnMemRead)
             prot |= PROT_READ;
@@ -638,7 +778,30 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
             prot |= PROT_EXEC;
         if (prot == 0)
             prot = PROT_READ;
-        ::mprotect(reinterpret_cast<void*>(aligned_start), aligned_end - aligned_start, prot);
+        const size_t first_page = static_cast<size_t>(s.virtual_address) / page_size;
+        const size_t end_off = std::min<size_t>(static_cast<size_t>(size_of_image),
+                                                static_cast<size_t>(static_cast<uint64_t>(s.virtual_address) + span));
+        const size_t last_page = std::min<size_t>(page_count, (end_off + page_size - 1u) / page_size);
+        for (size_t p = first_page; p < last_page; ++p) {
+            page_prots[p] |= prot;
+        }
+    }
+    size_t p = 0;
+    while (p < page_count) {
+        if (page_prots[p] == 0) {
+            ++p;
+            continue;
+        }
+        const int run_prot = page_prots[p];
+        size_t q = p + 1;
+        while (q < page_count && page_prots[q] == run_prot) {
+            ++q;
+        }
+        if (::mprotect(image.mapped_base + p * page_size, (q - p) * page_size, run_prot) != 0) {
+            error = "mprotect failed for PE section pages";
+            return false;
+        }
+        p = q;
     }
 
     out = std::move(image);
@@ -646,6 +809,9 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
 }
 
 int32_t PeLoader::Execute(const LoadedPe& image) {
+    if (!image.mapped_base || image.entry_point_rva == 0 || image.entry_point_rva >= image.image_size) {
+        return -1;
+    }
     using TlsCallbackFn = void(KRAIT_MS_ABI*)(void* dll_handle, uint32_t reason, void* reserved);
     for (uint64_t cb_va : image.tls_callbacks) {
         auto cb = reinterpret_cast<TlsCallbackFn>(cb_va);

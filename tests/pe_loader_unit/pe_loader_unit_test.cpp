@@ -263,6 +263,100 @@ int main() {
     KRAIT_CHECK(delay_json.find("\"exception_entry_count\": 1") != std::string::npos);
     std::filesystem::remove(delay_report_path);
 
+    // Regression: Execute on empty LoadedPe must fail safely.
+    krait::LoadedPe empty_img;
+    KRAIT_CHECK(krait::PeLoader::Execute(empty_img) == -1);
+
+    // Regression: reject OOB .bss section virtual_size (raw_size == 0).
+    {
+        auto bad_pe = BuildSyntheticPeWithTlsAndMissingImport();
+        const size_t sec0 = 0x40u + 4u + 20u + 240u;
+        WriteU32(bad_pe, sec0 + 40 * 2 + 8, 0x5000u); // virtual_size exceeds size_of_image (0x4000)
+        WriteU32(bad_pe, sec0 + 40 * 2 + 12, 0x3000u);
+        WriteU32(bad_pe, sec0 + 40 * 2 + 16, 0u);
+        krait::LoadedPe out_img;
+        std::string err;
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_pe.data(), bad_pe.size(), symbols, out_img, err));
+    }
+
+    // Regression: reject entry_point_rva == 0 or >= size_of_image.
+    {
+        auto bad_pe = BuildSyntheticPeWithTlsAndMissingImport();
+        WriteU32(bad_pe, 0x40u + 4u + 20u + 16u, 0u);
+        krait::LoadedPe out_img;
+        std::string err;
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_pe.data(), bad_pe.size(), symbols, out_img, err));
+        WriteU32(bad_pe, 0x40u + 4u + 20u + 16u, 0x4000u);
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_pe.data(), bad_pe.size(), symbols, out_img, err));
+    }
+
+    // Regression: reject TLS callback array wraparound and OOB TLS directory.
+    {
+        auto bad_pe = BuildSyntheticPeWithTlsAndMissingImport();
+        WriteU64(bad_pe, 0x2000u + 0x100u + 24u, 0xFFFFFFFFFFFFFFFCULL);
+        WriteU32(bad_pe, 0x3000u + 4u, 8u); // disable DIR64 reloc on cb_array_va
+        WriteU32(bad_pe, 0x40u + 4u + 20u + 112u + 5u * 8u + 4u, 8u);
+        krait::LoadedPe out_img;
+        std::string err;
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_pe.data(), bad_pe.size(), symbols, out_img, err));
+
+        auto bad_tls_dir = BuildSyntheticPeWithTlsAndMissingImport();
+        WriteU32(bad_tls_dir, 0x40u + 4u + 20u + 112u + 9u * 8u, 0x3FF0u);
+        WriteU32(bad_tls_dir, 0x40u + 4u + 20u + 112u + 9u * 8u + 4u, 40u);
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_tls_dir.data(), bad_tls_dir.size(), symbols, out_img, err));
+    }
+
+    // Regression: reject stripped relocations on relocated image and invalid/unknown reloc blocks.
+    {
+        auto stripped = BuildSyntheticPeWithTlsAndMissingImport();
+        WriteU16(stripped, 0x40u + 4u + 18u, 0x0001u); // IMAGE_FILE_RELOCS_STRIPPED
+        WriteU64(stripped, 0x40u + 4u + 20u + 24u, 0x7FFF00000000ULL);
+        krait::LoadedPe out_img;
+        std::string err;
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(stripped.data(), stripped.size(), symbols, out_img, err));
+
+        auto bad_reloc = BuildSyntheticPeWithTlsAndMissingImport();
+        WriteU64(bad_reloc, 0x40u + 4u + 20u + 24u, 0x7FFF00000000ULL);
+        WriteU16(bad_reloc, 0x3000u + 8u, static_cast<uint16_t>((9u << 12) | 0x10u)); // unknown type 9
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_reloc.data(), bad_reloc.size(), symbols, out_img, err));
+    }
+
+    // Regression: reject iat_rva == 0 and upper bits set in import-by-name thunk.
+    {
+        auto bad_iat = BuildSyntheticPeWithTlsAndMissingImport();
+        WriteU32(bad_iat, 0x2000u + 16u, 0u);
+        krait::LoadedPe out_img;
+        std::string err;
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_iat.data(), bad_iat.size(), symbols, out_img, err));
+
+        auto bad_ibn = BuildSyntheticPeWithTlsAndMissingImport();
+        WriteU64(bad_ibn, 0x2000u + 0x40u, (1ULL << 33) | (0x2000u + 0x60u));
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_ibn.data(), bad_ibn.size(), symbols, out_img, err));
+    }
+
+    // Regression: JsonEscape escapes control characters in WriteImportReport.
+    {
+        krait::LoadedPe esc_img;
+        esc_img.unresolved_imports.push_back(krait::UnresolvedImport{"bad\ndll", "sym\x01name", 0, 0});
+        const auto esc_path = std::filesystem::temp_directory_path() / "krait_pe_loader_esc_report.json";
+        KRAIT_CHECK(krait::PeLoader::WriteImportReport(esc_img, esc_path.string()));
+        std::ifstream ein(esc_path);
+        const std::string esc_json((std::istreambuf_iterator<char>(ein)), std::istreambuf_iterator<char>());
+        KRAIT_CHECK(esc_json.find("bad\\ndll") != std::string::npos);
+        KRAIT_CHECK(esc_json.find("sym\\u0001name") != std::string::npos);
+        std::filesystem::remove(esc_path);
+    }
+
+    // Regression: idempotent InstallCrashHandler and wraparound-safe FormatCrashReport.
+    krait::InstallCrashHandler();
+    krait::InstallCrashHandler();
+    krait::SetCrashImageRange(UINT64_MAX - 0x10u, 0x100u);
+    krait::CrashContext wrap_ctx{};
+    wrap_ctx.signal_number = 11;
+    wrap_ctx.backtrace_addrs = {0x10u};
+    const std::string wrap_report = krait::FormatCrashReport(wrap_ctx);
+    KRAIT_CHECK(wrap_report.find("<pe_image>") == std::string::npos);
+
     std::puts("pe_loader_unit_test passed");
     return 0;
 }
