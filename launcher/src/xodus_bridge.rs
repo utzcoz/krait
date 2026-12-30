@@ -113,6 +113,7 @@ fn is_safe_relative(rel: &Path) -> bool {
 
 pub fn parse_wine_dll_file_map(raw: &str, source_dir: &Path) -> Vec<(i32, PathBuf)> {
     let canon_source = fs::canonicalize(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+    let mut seen_fds = std::collections::HashSet::new();
     let mut out = Vec::new();
     for entry in raw.split('|') {
         let entry = entry.trim();
@@ -125,7 +126,7 @@ pub fn parse_wine_dll_file_map(raw: &str, source_dir: &Path) -> Vec<(i32, PathBu
         let Ok(fd) = fd_str.trim().parse::<i32>() else {
             continue;
         };
-        if fd < 0 {
+        if fd <= 2 || !seen_fds.insert(fd) {
             continue;
         }
         let Some(unix_path) = nt_to_unix_path(nt_path.trim()) else {
@@ -215,7 +216,11 @@ fn mirror_game_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
         if ftype.is_dir() {
             mirror_game_symlinks(&src_path, &dst_path)?;
         } else {
-            let abs = fs::canonicalize(&src_path)?;
+            let abs = match fs::canonicalize(&src_path) {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             symlink(abs, dst_path)?;
         }
     }
@@ -278,11 +283,41 @@ impl EphemeralRamOverlay {
         fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700))?;
 
         let overlay = Self { root_dir };
+        // Wrap all inherited FDs in File up front so none leak on early error or skip.
+        let mut owned_fds: Vec<(File, PathBuf)> = mapped_fds
+            .into_iter()
+            .filter(|(fd, _)| *fd > 2)
+            .map(|(fd, rel)| {
+                // SAFETY: xodus-cli inherits open, non-CLOEXEC memfd descriptors listed in
+                // WINE_DLL_FILE_MAP exclusively for this process.
+                (unsafe { File::from_raw_fd(fd) }, rel)
+            })
+            .collect();
         mirror_game_symlinks(source_dir, &overlay.root_dir)?;
 
-        for (fd, rel_path) in mapped_fds {
+        for (mut src_file, rel_path) in owned_fds.drain(..) {
             if !is_safe_relative(&rel_path) {
                 continue;
+            }
+            // Reject any intermediate directory symlink inside the overlay root.
+            let mut cursor = overlay.root_dir.clone();
+            let mut escaped = false;
+            if let Some(parent_rel) = rel_path.parent() {
+                for comp in parent_rel.components() {
+                    cursor.push(comp);
+                    if let Ok(meta) = cursor.symlink_metadata() {
+                        if meta.file_type().is_symlink() {
+                            escaped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if escaped {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to write overlay file through symlink directory",
+                ));
             }
             let target = overlay.root_dir.join(&rel_path);
             if let Some(parent) = target.parent() {
@@ -291,9 +326,6 @@ impl EphemeralRamOverlay {
             if target.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&target);
             }
-            // SAFETY: xodus-cli inherits open, non-CLOEXEC memfd descriptors listed in
-            // WINE_DLL_FILE_MAP exclusively for this process.
-            let mut src_file = unsafe { File::from_raw_fd(fd) };
             src_file.seek(SeekFrom::Start(0))?;
             let mut dst_file = OpenOptions::new()
                 .write(true)
@@ -457,6 +489,14 @@ mod tests {
         };
         assert!(!overlay_path.exists());
         let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn parse_wine_dll_file_map_rejects_stdio_and_duplicate_fds() {
+        let src = Path::new("/games/sample");
+        let raw = "0:Z:\\games\\sample\\a.exe|1:Z:\\games\\sample\\b.exe|2:Z:\\games\\sample\\c.exe|7:Z:\\games\\sample\\ok.exe|7:Z:\\games\\sample\\dup.exe";
+        let parsed = parse_wine_dll_file_map(raw, src);
+        assert_eq!(parsed, vec![(7, PathBuf::from("ok.exe"))]);
     }
 
     #[test]

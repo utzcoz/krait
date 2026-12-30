@@ -234,14 +234,18 @@ pub fn stage_pe_shims_with_skip(
     skip_names: &std::collections::HashSet<String>,
 ) -> io::Result<Vec<String>> {
     fs::create_dir_all(dst_dir)?;
-    let existing_lower: std::collections::HashSet<String> = fs::read_dir(dst_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    let mut existing_by_lower: std::collections::HashMap<String, Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    if let Ok(entries) = fs::read_dir(dst_dir) {
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                existing_by_lower
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .push(entry.path());
+            }
+        }
+    }
     let forced: std::collections::HashSet<String> = always_overwrite
         .iter()
         .map(|s| s.to_ascii_lowercase())
@@ -266,9 +270,17 @@ pub fn stage_pe_shims_with_skip(
         if skip_names.contains(&fname_lower) && !forced.contains(&fname_lower) {
             continue;
         }
-        let exists = existing_lower.contains(&fname_lower);
+        let existing_paths = existing_by_lower.get(&fname_lower);
+        let exists = existing_paths.is_some();
         if exists && !overwrite_existing && !forced.contains(&fname_lower) {
             continue;
+        }
+        if let Some(paths) = existing_paths {
+            for old in paths {
+                if old.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(old);
+                }
+            }
         }
         let dst = dst_dir.join(&fname);
         if dst.symlink_metadata().is_ok() {

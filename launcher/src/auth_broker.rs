@@ -35,11 +35,22 @@ pub fn relying_party_for_url(url: &str) -> String {
         .next()
         .unwrap_or("")
         .trim();
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split_once(']')
+            .map(|(h, _)| format!("[{h}]"))
+            .unwrap_or_else(|| host_port.to_owned())
+            .to_ascii_lowercase()
+    } else {
+        host_port
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
     if host.is_empty() {
         return "http://xboxlive.com".to_owned();
     }
@@ -57,9 +68,10 @@ pub fn relying_party_for_url(url: &str) -> String {
 
 pub fn extract_path_and_query(url: &str) -> String {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    match after_scheme.find(['/', '?']) {
+    let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    match no_frag.find(['/', '?']) {
         Some(idx) => {
-            let tail = &after_scheme[idx..];
+            let tail = &no_frag[idx..];
             if tail.starts_with('?') {
                 format!("/{tail}")
             } else {
@@ -345,11 +357,14 @@ impl AuthBrokerHandle {
             signer,
             nsal: NsalTable::default(),
         }));
-        let worker = thread::spawn(move || {
-            if let Some((tid_u32, xbl_tok)) = nsal_fetch {
+        if let Some((tid_u32, xbl_tok)) = nsal_fetch {
+            let inner_nsal = Arc::clone(&inner);
+            thread::spawn(move || {
                 let table = NsalTable::fetch(tid_u32, xbl_tok.as_deref());
-                inner.lock().unwrap().nsal = table;
-            }
+                inner_nsal.lock().unwrap().nsal = table;
+            });
+        }
+        let worker = thread::spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
                 process_mailbox_once(&dir_bg, &inner);
                 thread::sleep(Duration::from_millis(2));
@@ -546,5 +561,19 @@ mod tests {
         broker.stop_and_join();
         assert!(!auth_dir.exists());
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn relying_party_and_path_handle_userinfo_ipv6_and_fragments() {
+        let userinfo_url = format!("https://acct:{}@userstats.xboxlive.com:443/a#frag", "tok");
+        assert_eq!(relying_party_for_url(&userinfo_url), "http://xboxlive.com");
+        assert_eq!(
+            relying_party_for_url("https://[2001:db8::1]:8443/api"),
+            "https://[2001:db8::1]/"
+        );
+        assert_eq!(
+            extract_path_and_query("https://example.org/v1/items?k=v#section"),
+            "/v1/items?k=v"
+        );
     }
 }

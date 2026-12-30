@@ -77,6 +77,52 @@ fn find_inspect_bin() -> Option<PathBuf> {
     None
 }
 
+fn sanitize_title_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "00000000".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn validate_exe_rel_path(raw: &str) -> Result<String, String> {
+    let normalized = raw.replace('\\', "/");
+    if normalized.is_empty() || normalized.starts_with('/') || normalized.contains('\0') {
+        return Err(format!("unsafe executable path in manifest: {raw}"));
+    }
+    for comp in Path::new(&normalized).components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return Err(format!("unsafe executable path in manifest: {raw}"));
+        }
+    }
+    Ok(normalized)
+}
+
+struct FuseMountGuard(krait_run::overlay::PrefixLayout);
+
+impl std::ops::Deref for FuseMountGuard {
+    type Target = krait_run::overlay::PrefixLayout;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for FuseMountGuard {
+    fn drop(&mut self) {
+        cleanup_fuse_mount(&self.0);
+    }
+}
+
 fn handle_audit(args: &[String], full_args: &[String]) -> Result<i32, String> {
     let mut game_dir: Option<PathBuf> = None;
     let mut market: Option<String> = None;
@@ -261,6 +307,7 @@ fn handle_bake(args: &[String]) -> Result<i32, String> {
         let xml = fs::read_to_string(cfg_path).unwrap_or_default();
         parse_microsoft_game_config(&xml)
             .title_id
+            .map(|t| sanitize_title_id(&t))
             .unwrap_or_else(|| "00000000".to_owned())
     } else {
         "00000000".to_owned()
@@ -803,8 +850,11 @@ fn run() -> Result<i32, String> {
         let manifest = parse_microsoft_game_config(&xml);
         let selected = select_executable(&manifest, target_family)
             .ok_or("no executable declared in MicrosoftGame.config")?;
-        let exe_name = selected.name.clone();
-        let tid = manifest.title_id.unwrap_or_else(|| "00000000".to_owned());
+        let exe_name = validate_exe_rel_path(&selected.name)?;
+        let tid = manifest
+            .title_id
+            .map(|t| sanitize_title_id(&t))
+            .unwrap_or_else(|| "00000000".to_owned());
         (
             input_path,
             exe_name,
@@ -827,7 +877,8 @@ fn run() -> Result<i32, String> {
         });
         let tid = manifest
             .as_ref()
-            .and_then(|m| m.title_id.clone())
+            .and_then(|m| m.title_id.as_deref())
+            .map(sanitize_title_id)
             .unwrap_or_else(|| "00000000".to_owned());
         let sid = manifest.as_ref().and_then(|m| m.store_id.clone());
         let aid = manifest.as_ref().and_then(|m| m.msa_app_id.clone());
@@ -861,14 +912,16 @@ fn run() -> Result<i32, String> {
     let overlay_source_dir = _ram_overlay
         .as_ref()
         .map_or(source_dir.as_path(), |o| o.path());
-    let layout = prepare_prefix_with_options(
-        &data_dir,
-        &title_id,
-        overlay_source_dir,
-        overlay_mode,
-        unsafe_rw_game_dir,
-    )
-    .map_err(|e| format!("failed to prepare prefix: {e}"))?;
+    let layout = FuseMountGuard(
+        prepare_prefix_with_options(
+            &data_dir,
+            &title_id,
+            overlay_source_dir,
+            overlay_mode,
+            unsafe_rw_game_dir,
+        )
+        .map_err(|e| format!("failed to prepare prefix: {e}"))?,
+    );
     let effective_game_dir = _ram_overlay
         .as_ref()
         .map_or(layout.game_drive_dir.as_path(), |o| o.path());

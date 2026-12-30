@@ -211,11 +211,39 @@ fn save_session_file(path: &Path, session: &XodusSession) -> io::Result<PathBuf>
         "{{\n  \"gamertag\": \"{}\",\n  \"xuid\": {},\n  \"token\": \"{}\",\n  \"store_id\": \"{}\"{exp_field}\n}}\n",
         session.gamertag, session.xuid, session.token, session.store_id
     );
-    fs::write(path, json)?;
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("session"),
+        std::process::id()
+    );
+    let tmp_path = path
+        .parent()
+        .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp_path)?;
+    use std::io::Write;
+    let write_res = f.write_all(json.as_bytes()).and_then(|()| f.flush());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
     Ok(path.to_path_buf())
 }
@@ -537,6 +565,23 @@ fn allow_xodus_log_from_env() -> bool {
     env::var("KRAIT_ALLOW_XODUS_LOG").ok().as_deref() == Some("1")
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(Component::RootDir);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn normalize_with_existing_ancestor(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -545,8 +590,9 @@ fn normalize_with_existing_ancestor(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     };
+    let lex = normalize_lexical(&abs);
     let mut suffix = Vec::new();
-    let mut cursor = abs.as_path();
+    let mut cursor = lex.as_path();
     while !cursor.exists() {
         if let Some(name) = cursor.file_name() {
             suffix.push(name.to_os_string());
@@ -778,6 +824,10 @@ mod tests {
         assert!(is_path_inside_root(&repo, &repo));
         assert!(is_path_inside_root(&repo.join("nonexistent/game"), &repo));
         assert!(!is_path_inside_root(&external.join("game"), &repo));
+        assert!(!is_path_inside_root(
+            &repo.join("nonexistent/../../external_games/game"),
+            &repo
+        ));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -429,28 +429,29 @@ impl XvdFullHeader {
     }
 
     pub fn hashed_page_count(&self) -> u64 {
-        self.user_data_length.div_ceil(PAGE_SIZE as u64)
-            + self.xvc_data_length.div_ceil(PAGE_SIZE as u64)
-            + self.dynamic_header_length.div_ceil(PAGE_SIZE as u64)
-            + self.drive_size.div_ceil(PAGE_SIZE as u64)
+        self.user_data_length
+            .div_ceil(PAGE_SIZE as u64)
+            .saturating_add(self.xvc_data_length.div_ceil(PAGE_SIZE as u64))
+            .saturating_add(self.dynamic_header_length.div_ceil(PAGE_SIZE as u64))
+            .saturating_add(self.drive_size.div_ceil(PAGE_SIZE as u64))
     }
 
     pub fn layout(&self) -> XvdLayout {
         let mut cur_page = HEADER_PAGES;
         let mut take = |bytes: u64| -> (u64, u64) {
-            let start = cur_page * PAGE_SIZE as u64;
-            cur_page += bytes.div_ceil(PAGE_SIZE as u64);
+            let start = cur_page.saturating_mul(PAGE_SIZE as u64);
+            cur_page = cur_page.saturating_add(bytes.div_ceil(PAGE_SIZE as u64));
             (start, bytes)
         };
 
         let embedded_xvd = take(self.embedded_xvd_length);
-        let mutable_data = take(self.mutable_page_count * PAGE_SIZE as u64);
+        let mutable_data = take(self.mutable_page_count.saturating_mul(PAGE_SIZE as u64));
         let (hash_levels, hash_pages) = if self.is_data_integrity_enabled() {
             calculate_hash_tree_pages(self.hashed_page_count(), self.is_resilient())
         } else {
             (0, 0)
         };
-        let hash_tree = take(hash_pages * PAGE_SIZE as u64);
+        let hash_tree = take(hash_pages.saturating_mul(PAGE_SIZE as u64));
         let user_data = take(self.user_data_length);
         let xvc_info = take(self.xvc_data_length);
         let dynamic_header = take(self.dynamic_header_length);
@@ -952,11 +953,14 @@ fn find_partition_bounds<R: Read + Seek>(
         let entries_lba = read_u64_le(&hdr, 72);
         let num_entries = read_u32_le(&hdr, 80) as usize;
         let entry_size = read_u32_le(&hdr, 84) as usize;
-        if entry_size < 128 || num_entries == 0 {
+        if !(128..=4096).contains(&entry_size) || num_entries == 0 {
             continue;
         }
+        let Some(entries_off) = entries_lba.checked_mul(sector) else {
+            continue;
+        };
         drive
-            .seek(SeekFrom::Start(entries_lba * sector))
+            .seek(SeekFrom::Start(entries_off))
             .map_err(|e| format!("failed to seek GPT entries: {e}"))?;
         let mut entry = vec![0u8; entry_size];
         for _ in 0..num_entries.min(128) {
@@ -967,9 +971,16 @@ fn find_partition_bounds<R: Read + Seek>(
                 let first_lba = read_u64_le(&entry, 32);
                 let last_lba = read_u64_le(&entry, 40);
                 if last_lba >= first_lba {
-                    let start = first_lba * sector;
-                    let len = (last_lba - first_lba + 1) * sector;
-                    if start + len <= drive_size {
+                    let Some(start) = first_lba.checked_mul(sector) else {
+                        continue;
+                    };
+                    let Some(len) = (last_lba - first_lba)
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(sector))
+                    else {
+                        continue;
+                    };
+                    if start.checked_add(len).is_some_and(|end| end <= drive_size) {
                         return Ok((start, len));
                     }
                 }
@@ -1024,8 +1035,12 @@ fn parse_data_runs(bytes: &[u8]) -> Result<Vec<DataRun>, String> {
         }
         let len_size = (header & 0x0F) as usize;
         let off_size = ((header >> 4) & 0x0F) as usize;
-        if len_size == 0 || pos + len_size + off_size > bytes.len() {
-            return Err("truncated NTFS data run".into());
+        let run_end = pos
+            .checked_add(len_size)
+            .and_then(|p| p.checked_add(off_size));
+        if len_size == 0 || len_size > 8 || off_size > 8 || run_end.is_none_or(|e| e > bytes.len())
+        {
+            return Err("invalid or truncated NTFS data run".into());
         }
         let mut cluster_count = 0u64;
         for i in 0..len_size {
@@ -1062,18 +1077,25 @@ fn parse_data_runs(bytes: &[u8]) -> Result<Vec<DataRun>, String> {
     Ok(runs)
 }
 
-fn apply_usa_fixup(record: &mut [u8], bytes_per_sector: usize) -> Result<(), String> {
+const NTFS_USA_SECTOR_SIZE: usize = 512;
+
+fn apply_usa_fixup(record: &mut [u8]) -> Result<(), String> {
     if record.len() < 48 {
         return Err("MFT record too small".into());
     }
     let usa_off = read_u16_le(record, 0x04) as usize;
     let usa_count = read_u16_le(record, 0x06) as usize;
-    if usa_count < 1 || usa_off + usa_count * 2 > record.len() {
+    let usa_end = usa_count
+        .checked_mul(2)
+        .and_then(|len| usa_off.checked_add(len));
+    if usa_count < 1 || usa_end.is_none_or(|e| e > record.len()) {
         return Err("invalid MFT update sequence array".into());
     }
     let usn = read_u16_le(record, usa_off);
     for i in 1..usa_count {
-        let sector_end = i * bytes_per_sector;
+        let Some(sector_end) = i.checked_mul(NTFS_USA_SECTOR_SIZE) else {
+            break;
+        };
         if sector_end > record.len() || sector_end < 2 {
             break;
         }
@@ -1098,11 +1120,18 @@ fn read_partition_clusters<R: Read + Seek>(
 ) -> Result<(), String> {
     let mut run_byte_start = 0u64;
     let mut written = 0usize;
-    let target_end = byte_offset + out.len() as u64;
+    let target_end = byte_offset
+        .checked_add(out.len() as u64)
+        .ok_or("NTFS read offset overflow")?;
 
     for run in runs {
-        let run_len = run.clusters * cluster_size;
-        let run_byte_end = run_byte_start + run_len;
+        let run_len = run
+            .clusters
+            .checked_mul(cluster_size)
+            .ok_or("NTFS run length overflow")?;
+        let run_byte_end = run_byte_start
+            .checked_add(run_len)
+            .ok_or("NTFS run end overflow")?;
         if run_byte_end <= byte_offset {
             run_byte_start = run_byte_end;
             continue;
@@ -1115,10 +1144,13 @@ fn read_partition_clusters<R: Read + Seek>(
         let chunk_len = (end_in_run - start_in_run) as usize;
         match run.lcn {
             Some(lcn) => {
+                let abs_off = lcn
+                    .checked_mul(cluster_size)
+                    .and_then(|o| part_start.checked_add(o))
+                    .and_then(|o| o.checked_add(start_in_run))
+                    .ok_or("NTFS cluster seek offset overflow")?;
                 drive
-                    .seek(SeekFrom::Start(
-                        part_start + lcn * cluster_size + start_in_run,
-                    ))
+                    .seek(SeekFrom::Start(abs_off))
                     .map_err(|e| format!("failed to seek NTFS cluster: {e}"))?;
                 drive
                     .read_exact(&mut out[written..written + chunk_len])
@@ -1292,13 +1324,21 @@ fn extract_ntfs_volume<R: Read + Seek>(
     if bytes_per_sector == 0 || sectors_per_cluster == 0 {
         return Err("invalid NTFS geometry in boot sector".into());
     }
-    let cluster_size = bytes_per_sector as u64 * sectors_per_cluster;
+    let cluster_size = (bytes_per_sector as u64)
+        .checked_mul(sectors_per_cluster)
+        .ok_or("NTFS cluster size overflow")?;
     let mft_cluster = read_u64_le(&boot, 0x30);
     let raw_rec_sz = boot[0x40] as i8;
     let mft_record_size = if raw_rec_sz > 0 {
-        raw_rec_sz as usize * cluster_size as usize
+        (raw_rec_sz as usize)
+            .checked_mul(cluster_size as usize)
+            .ok_or("NTFS MFT record size overflow")?
     } else {
-        1usize << ((-raw_rec_sz) as u32)
+        let shift = u32::from(raw_rec_sz.unsigned_abs());
+        if !(9..=16).contains(&shift) {
+            return Err(format!("unsupported NTFS MFT record size shift: {shift}"));
+        }
+        1usize << shift
     };
     if !(512..=65536).contains(&mft_record_size) {
         return Err(format!(
@@ -1307,7 +1347,10 @@ fn extract_ntfs_volume<R: Read + Seek>(
     }
 
     // Read MFT record 0 ($MFT) to get $MFT extents
-    let mft_abs = part_start + mft_cluster * cluster_size;
+    let mft_abs = mft_cluster
+        .checked_mul(cluster_size)
+        .and_then(|o| part_start.checked_add(o))
+        .ok_or("NTFS $MFT offset overflow")?;
     drive
         .seek(SeekFrom::Start(mft_abs))
         .map_err(|e| format!("failed to seek $MFT: {e}"))?;
@@ -1315,7 +1358,7 @@ fn extract_ntfs_volume<R: Read + Seek>(
     drive
         .read_exact(&mut rec0)
         .map_err(|e| format!("failed to read $MFT record 0: {e}"))?;
-    apply_usa_fixup(&mut rec0, bytes_per_sector)?;
+    apply_usa_fixup(&mut rec0)?;
     let (_, mft0) = parse_mft_record_attrs(&rec0)?;
     let (mft_real_size, mft_runs) = match mft0.data {
         Some(NtfsDataAttr::NonResident { real_size, runs }) => (real_size, runs),
@@ -1344,7 +1387,7 @@ fn extract_ntfs_volume<R: Read + Seek>(
         if &rec_buf[0..4] != b"FILE" {
             continue;
         }
-        if apply_usa_fixup(&mut rec_buf, bytes_per_sector).is_err() {
+        if apply_usa_fixup(&mut rec_buf).is_err() {
             continue;
         }
         let Ok((in_use, entry)) = parse_mft_record_attrs(&rec_buf) else {
@@ -1489,10 +1532,18 @@ fn stream_runs_to_file<R: Read + Seek>(
         if remaining == 0 {
             break;
         }
-        let mut run_rem = (run.clusters * cluster_size).min(remaining);
+        let run_bytes = run
+            .clusters
+            .checked_mul(cluster_size)
+            .ok_or("NTFS file run size overflow")?;
+        let mut run_rem = run_bytes.min(remaining);
         if let Some(lcn) = run.lcn {
+            let seek_off = lcn
+                .checked_mul(cluster_size)
+                .and_then(|o| part_start.checked_add(o))
+                .ok_or("NTFS file cluster offset overflow")?;
             drive
-                .seek(SeekFrom::Start(part_start + lcn * cluster_size))
+                .seek(SeekFrom::Start(seek_off))
                 .map_err(|e| format!("failed to seek file cluster: {e}"))?;
             while run_rem > 0 {
                 let to_read = run_rem.min(buf.len() as u64) as usize;
@@ -2023,5 +2074,26 @@ mod tests {
         assert_eq!(fs::read(dir_out.join("Content/Game.exe")).unwrap(), exe);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_invalid_data_runs_and_fixes_4k_usa_with_512_stride() {
+        // len_size > 8 must be rejected instead of shifting >= 64 bits.
+        assert!(parse_data_runs(&[0x09, 1, 2, 3, 4, 5, 6, 7, 8, 9]).is_err());
+        assert!(parse_data_runs(&[0x91, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+
+        // NTFS USA fixup always uses 512-byte sectors even on 4K volumes.
+        let mut rec = vec![0u8; 1024];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[0x04..0x06].copy_from_slice(&48u16.to_le_bytes()); // usa_off
+        rec[0x06..0x08].copy_from_slice(&3u16.to_le_bytes()); // usn + 2 sectors
+        rec[48..50].copy_from_slice(&0xABCDu16.to_le_bytes()); // usn
+        rec[50..52].copy_from_slice(&0x1122u16.to_le_bytes()); // orig sector 0
+        rec[52..54].copy_from_slice(&0x3344u16.to_le_bytes()); // orig sector 1
+        rec[510..512].copy_from_slice(&0xABCDu16.to_le_bytes());
+        rec[1022..1024].copy_from_slice(&0xABCDu16.to_le_bytes());
+        apply_usa_fixup(&mut rec).unwrap();
+        assert_eq!(read_u16_le(&rec, 510), 0x1122);
+        assert_eq!(read_u16_le(&rec, 1022), 0x3344);
     }
 }
