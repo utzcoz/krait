@@ -405,6 +405,13 @@ pub struct Strings {
     pub activity_logs_title: &'static str,
     pub clear: &'static str,
 
+    // Game controller
+    pub controller_label: &'static str,
+    pub controller_connected: &'static str,
+    pub controller_none: &'static str,
+    pub controller_in_game: &'static str,
+    pub controller_hint_nav: &'static str,
+
     // Input placeholders
     pub ph_search: &'static str,
     pub ph_product_id: &'static str,
@@ -739,6 +746,12 @@ pub const EN: Strings = Strings {
     activity_logs_title: "Activity & Runtime Logs",
     clear: "Clear",
 
+    controller_label: "Game Controller",
+    controller_connected: "Controller",
+    controller_none: "No controller detected",
+    controller_in_game: "In Game (GUI paused)",
+    controller_hint_nav: "Navigate",
+
     ph_search: "Search library...",
     ph_product_id: "Store Product ID (e.g. 9SAMPLE00001)",
     ph_local_path: "/path/to/unpacked-game-dir",
@@ -978,6 +991,12 @@ pub const ZH_CN: Strings = Strings {
     activity_logs_title: "活动与运行日志",
     clear: "清空",
 
+    controller_label: "游戏手柄",
+    controller_connected: "手柄",
+    controller_none: "未检测到手柄",
+    controller_in_game: "游戏中（界面导航已暂停）",
+    controller_hint_nav: "导航选择",
+
     ph_search: "搜索游戏库...",
     ph_product_id: "商店商品 ID（如 9SAMPLE00001）",
     ph_local_path: "/path/to/unpacked-game-dir",
@@ -1216,6 +1235,12 @@ pub const ZH_TW: Strings = Strings {
 
     activity_logs_title: "活動與執行日誌",
     clear: "清空",
+
+    controller_label: "遊戲控制器",
+    controller_connected: "控制器",
+    controller_none: "未偵測到控制器",
+    controller_in_game: "遊戲中（介面導覽已暫停）",
+    controller_hint_nav: "導覽選取",
 
     ph_search: "搜尋遊戲庫...",
     ph_product_id: "商店商品 ID（如 9SAMPLE00001）",

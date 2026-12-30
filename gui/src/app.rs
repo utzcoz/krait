@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::controller::{
+    spawn_controller_monitor, ControllerAction, ControllerEvent, ControllerHandle,
+};
 use crate::i18n::{Language, ResolvedLanguage};
 use crate::library::{
     build_home_recent_strip, discover_partial_archives, filter_and_sort, merge_libraries,
@@ -44,6 +47,7 @@ use std::time::Duration;
 
 enum BgEvent {
     Toast(String),
+    Controller(ControllerEvent),
     AccountUpdated(AccountState),
     SocialLoaded(Result<AccountSocialSnapshot, String>),
     RemoteLibraryLoaded(Result<Vec<GameEntry>, String>),
@@ -156,10 +160,20 @@ pub struct KraitGuiApp {
     show_guide: bool,
     guide_tab: GuideTab,
     home_focus_idx: usize,
+    home_row: usize,
+    home_hub_idx: usize,
+    library_focus_idx: usize,
+    guide_focus_idx: usize,
+    settings_focus_idx: usize,
+    controller_name: Option<String>,
+    controller_count: usize,
+    pending_title_sync: bool,
+    last_clock_sec: u64,
     clock_text: String,
     tx: Sender<BgEvent>,
     rx: Receiver<BgEvent>,
     _poller: Option<gpui::Task<()>>,
+    _controller: Option<ControllerHandle>,
 }
 
 fn current_clock_hhmm() -> String {
@@ -285,11 +299,26 @@ impl KraitGuiApp {
             show_guide: start_guide,
             guide_tab: GuideTab::Home,
             home_focus_idx: 0,
+            home_row: 0,
+            home_hub_idx: 0,
+            library_focus_idx: 0,
+            guide_focus_idx: 0,
+            settings_focus_idx: 0,
+            controller_name: None,
+            controller_count: 0,
+            pending_title_sync: false,
+            last_clock_sec: unix_now(),
             clock_text,
             tx,
             rx,
             _poller: None,
+            _controller: None,
         };
+
+        let tx_pad = app.tx.clone();
+        app._controller = Some(spawn_controller_monitor(move |ev| {
+            let _ = tx_pad.send(BgEvent::Controller(ev));
+        }));
 
         app.refresh_local_library();
         app.seed_partial_downloads();
@@ -299,11 +328,11 @@ impl KraitGuiApp {
 
         let poller = cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(250))
+                .timer(Duration::from_millis(33))
                 .await;
             let alive = this
                 .update(cx, |app, cx| {
-                    if app.drain_events() {
+                    if app.drain_events(cx) {
                         cx.notify();
                     }
                 })
@@ -416,12 +445,16 @@ impl KraitGuiApp {
         }
     }
 
-    fn drain_events(&mut self) -> bool {
+    fn drain_events(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
-        let now_clock = current_clock_hhmm();
-        if now_clock != self.clock_text {
-            self.clock_text = now_clock;
-            changed = true;
+        let now_sec = unix_now();
+        if now_sec != self.last_clock_sec {
+            self.last_clock_sec = now_sec;
+            let now_clock = current_clock_hhmm();
+            if now_clock != self.clock_text {
+                self.clock_text = now_clock;
+                changed = true;
+            }
         }
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
@@ -430,6 +463,25 @@ impl KraitGuiApp {
                     self.push_log(msg.clone());
                     self.toast = Some(msg);
                 }
+                BgEvent::Controller(cev) => match cev {
+                    ControllerEvent::Connected { name, count } => {
+                        self.controller_name = Some(name.clone());
+                        self.controller_count = count;
+                        self.push_log(format!("Controller connected: {name} ({count})"));
+                    }
+                    ControllerEvent::Disconnected { count } => {
+                        self.controller_count = count;
+                        if count == 0 {
+                            self.controller_name = None;
+                        }
+                        self.push_log(format!("Controller disconnected ({count} remaining)"));
+                    }
+                    ControllerEvent::Action(act) => {
+                        if self.running_game.is_none() {
+                            self.handle_controller_action(act, cx);
+                        }
+                    }
+                },
                 BgEvent::AccountUpdated(mut acc) => {
                     let was_signed_in = self.account.signed_in;
                     if acc.signed_in && was_signed_in && acc.xuid == self.account.xuid {
@@ -987,11 +1039,10 @@ impl KraitGuiApp {
         ResolvedLanguage::resolve(self.settings.language)
     }
 
-    fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.settings.language = language;
         let _ = save_settings(&self.paths, &self.settings);
         let t = ResolvedLanguage::resolve(language).strings();
-        window.set_window_title(t.window_title);
         self.search_input
             .update(cx, |i, cx| i.set_placeholder(t.ph_search, cx));
         self.product_id_input
@@ -1004,7 +1055,15 @@ impl KraitGuiApp {
             .update(cx, |i, cx| i.set_placeholder(t.ph_extra_args, cx));
         self.cloud_remote_input
             .update(cx, |i, cx| i.set_placeholder(t.ph_cloud_remote, cx));
+        self.pending_title_sync = true;
         cx.notify();
+    }
+
+    fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_language(language, cx);
+        let t = ResolvedLanguage::resolve(language).strings();
+        window.set_window_title(t.window_title);
+        self.pending_title_sync = false;
     }
 
     fn sync_account_library(&mut self, cx: &mut Context<Self>) {
@@ -1531,6 +1590,428 @@ impl KraitGuiApp {
         cx.notify();
     }
 
+    fn cycle_profile_dir(&mut self, forward: bool) {
+        let profiles = ["series-x", "series-s", "pc-gdk"];
+        let idx = profiles
+            .iter()
+            .position(|&p| p == self.settings.default_profile)
+            .unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % profiles.len()
+        } else {
+            (idx + profiles.len() - 1) % profiles.len()
+        };
+        self.settings.default_profile = profiles[next].to_owned();
+        let _ = save_settings(&self.paths, &self.settings);
+    }
+
+    fn cycle_language_dir(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let langs = Language::all();
+        let idx = langs
+            .iter()
+            .position(|&l| l == self.settings.language)
+            .unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % langs.len()
+        } else {
+            (idx + langs.len() - 1) % langs.len()
+        };
+        self.apply_language(langs[next], cx);
+    }
+
+    fn handle_controller_action(&mut self, action: ControllerAction, cx: &mut Context<Self>) {
+        match action {
+            ControllerAction::Guide => {
+                self.show_guide = !self.show_guide;
+                self.guide_focus_idx = 0;
+                cx.notify();
+                return;
+            }
+            ControllerAction::Back => {
+                self.handle_back_action(cx);
+                return;
+            }
+            _ => {}
+        }
+
+        if self.show_guide {
+            match action {
+                ControllerAction::PrevTab => {
+                    self.guide_tab = self.guide_tab.prev();
+                    self.guide_focus_idx = 0;
+                }
+                ControllerAction::NextTab => {
+                    self.guide_tab = self.guide_tab.next();
+                    self.guide_focus_idx = 0;
+                }
+                ControllerAction::Up => {
+                    self.guide_focus_idx = self.guide_focus_idx.saturating_sub(1);
+                }
+                ControllerAction::Down => {
+                    let max_idx = match self.guide_tab {
+                        GuideTab::Home => {
+                            build_home_recent_strip(&self.games, self.running_id(), 5)
+                                .len()
+                                .saturating_sub(1)
+                        }
+                        GuideTab::Achievements => self
+                            .games
+                            .iter()
+                            .filter(|g| g.achievements_total > 0 || g.gamerscore > 0)
+                            .take(10)
+                            .count()
+                            .saturating_sub(1),
+                        GuideTab::System => 4,
+                        _ => 0,
+                    };
+                    self.guide_focus_idx = (self.guide_focus_idx + 1).min(max_idx);
+                }
+                ControllerAction::Left | ControllerAction::Right => {
+                    if self.guide_tab == GuideTab::System {
+                        let fwd = action == ControllerAction::Right;
+                        match self.guide_focus_idx {
+                            0 => self.cycle_profile_dir(fwd),
+                            1 => self.cycle_language_dir(fwd, cx),
+                            _ => {}
+                        }
+                    }
+                }
+                ControllerAction::Search => {
+                    if self.guide_tab == GuideTab::People && self.account.signed_in {
+                        self.spawn_account_social_fetch();
+                    }
+                }
+                ControllerAction::Secondary => {
+                    if self.guide_tab == GuideTab::Home {
+                        let gid = build_home_recent_strip(&self.games, self.running_id(), 5)
+                            .get(self.guide_focus_idx)
+                            .map(|g| g.id.clone());
+                        if let Some(id) = gid {
+                            self.show_guide = false;
+                            self.open_game_detail(id, cx);
+                        }
+                    }
+                }
+                ControllerAction::Confirm => match self.guide_tab {
+                    GuideTab::Home => {
+                        let entry = build_home_recent_strip(&self.games, self.running_id(), 5)
+                            .get(self.guide_focus_idx)
+                            .map(|g| (*g).clone());
+                        if let Some(e) = entry {
+                            self.show_guide = false;
+                            if e.is_installed() && e.status != GameStatus::Running {
+                                self.launch_selected(e.id, cx);
+                            } else {
+                                self.open_game_detail(e.id, cx);
+                            }
+                        }
+                    }
+                    GuideTab::Achievements => {
+                        let gid = self
+                            .games
+                            .iter()
+                            .filter(|g| g.achievements_total > 0 || g.gamerscore > 0)
+                            .nth(self.guide_focus_idx)
+                            .map(|g| g.id.clone());
+                        if let Some(id) = gid {
+                            self.show_guide = false;
+                            self.open_game_detail(id, cx);
+                            self.detail_tab = DetailTab::Achievements;
+                        }
+                    }
+                    GuideTab::Queue => {
+                        self.show_guide = false;
+                        self.selected_game_id = None;
+                        self.nav_tab = NavTab::Downloads;
+                    }
+                    GuideTab::System => match self.guide_focus_idx {
+                        0 => self.cycle_profile_dir(true),
+                        1 => self.cycle_language_dir(true, cx),
+                        2 => {
+                            self.show_guide = false;
+                            self.selected_game_id = None;
+                            self.nav_tab = NavTab::Accounts;
+                        }
+                        3 => {
+                            self.show_guide = false;
+                            self.selected_game_id = None;
+                            self.nav_tab = NavTab::Settings;
+                        }
+                        4 => {
+                            self.show_guide = false;
+                            self.selected_game_id = None;
+                            self.nav_tab = NavTab::Logs;
+                        }
+                        _ => {}
+                    },
+                    GuideTab::People => {}
+                },
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(entry) = self.selected_game().cloned() {
+            match action {
+                ControllerAction::PrevTab => self.detail_tab = self.detail_tab.prev(),
+                ControllerAction::NextTab => self.detail_tab = self.detail_tab.next(),
+                ControllerAction::Confirm => {
+                    if entry.status == GameStatus::Running {
+                        self.stop_running(cx);
+                    } else if entry.is_installed() {
+                        self.launch_selected(entry.id, cx);
+                    } else {
+                        let pid = entry.product_id.unwrap_or_else(|| entry.id.clone());
+                        self.start_download(pid, entry.title, cx);
+                    }
+                }
+                ControllerAction::Secondary => {
+                    if entry.is_installed() {
+                        self.run_game_tool(entry.id, ToolKind::CloudPull, cx);
+                    }
+                }
+                ControllerAction::Search => {
+                    if self.detail_tab == DetailTab::Achievements {
+                        self.run_game_tool(entry.id, ToolKind::AchievementSync, cx);
+                    } else if entry.is_installed() {
+                        self.run_game_tool(entry.id, ToolKind::Verify, cx);
+                    }
+                }
+                ControllerAction::Menu => {
+                    self.toggle_favorite(&entry.id, cx);
+                    return;
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        match self.nav_tab {
+            NavTab::Home => {
+                let recent_len = build_home_recent_strip(&self.games, self.running_id(), 8).len();
+                match action {
+                    ControllerAction::PrevTab => self.nav_tab = self.nav_tab.prev(),
+                    ControllerAction::NextTab => self.nav_tab = self.nav_tab.next(),
+                    ControllerAction::Up => self.home_row = 0,
+                    ControllerAction::Down => self.home_row = 1,
+                    ControllerAction::Left => {
+                        if self.home_row == 0 {
+                            self.home_focus_idx = self.home_focus_idx.saturating_sub(1);
+                        } else {
+                            self.home_hub_idx = self.home_hub_idx.saturating_sub(1);
+                        }
+                    }
+                    ControllerAction::Right => {
+                        if self.home_row == 0 {
+                            self.home_focus_idx = (self.home_focus_idx + 1).min(recent_len);
+                        } else {
+                            self.home_hub_idx = (self.home_hub_idx + 1).min(4);
+                        }
+                    }
+                    ControllerAction::Confirm => {
+                        if self.home_row == 0 {
+                            if self.home_focus_idx >= recent_len {
+                                self.nav_tab = NavTab::Library;
+                            } else {
+                                let focused =
+                                    build_home_recent_strip(&self.games, self.running_id(), 8)
+                                        .get(self.home_focus_idx)
+                                        .map(|g| (*g).clone());
+                                if let Some(entry) = focused {
+                                    if entry.is_installed() && entry.status != GameStatus::Running {
+                                        self.launch_selected(entry.id, cx);
+                                    } else {
+                                        self.open_game_detail(entry.id, cx);
+                                    }
+                                }
+                            }
+                        } else {
+                            match self.home_hub_idx {
+                                0 => self.nav_tab = NavTab::Library,
+                                1 => self.nav_tab = NavTab::Store,
+                                2 => {
+                                    self.guide_tab = GuideTab::People;
+                                    self.show_guide = true;
+                                }
+                                3 => self.nav_tab = NavTab::Downloads,
+                                4 => self.nav_tab = NavTab::Settings,
+                                _ => {}
+                            }
+                        }
+                    }
+                    ControllerAction::Secondary => {
+                        if self.home_row == 0 && self.home_focus_idx < recent_len {
+                            let gid = build_home_recent_strip(&self.games, self.running_id(), 8)
+                                .get(self.home_focus_idx)
+                                .map(|g| g.id.clone());
+                            if let Some(id) = gid {
+                                self.open_game_detail(id, cx);
+                            }
+                        }
+                    }
+                    ControllerAction::Search => {
+                        self.nav_tab = NavTab::Library;
+                    }
+                    ControllerAction::Menu
+                        if self.home_row == 0 && self.home_focus_idx < recent_len =>
+                    {
+                        let gid = build_home_recent_strip(&self.games, self.running_id(), 8)
+                            .get(self.home_focus_idx)
+                            .map(|g| g.id.clone());
+                        if let Some(id) = gid {
+                            self.toggle_favorite(&id, cx);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            NavTab::Library => {
+                let filtered: Vec<GameEntry> = filter_and_sort(
+                    &self.games,
+                    &self.search_query,
+                    self.filter_mode,
+                    self.sort_mode,
+                )
+                .into_iter()
+                .cloned()
+                .collect();
+                let len = filtered.len();
+                let stride = if self.view_mode == ViewMode::Grid {
+                    4
+                } else {
+                    1
+                };
+                match action {
+                    ControllerAction::PrevTab => self.nav_tab = self.nav_tab.prev(),
+                    ControllerAction::NextTab => self.nav_tab = self.nav_tab.next(),
+                    ControllerAction::Left => {
+                        self.library_focus_idx = self.library_focus_idx.saturating_sub(1);
+                    }
+                    ControllerAction::Right if len > 0 => {
+                        self.library_focus_idx = (self.library_focus_idx + 1).min(len - 1);
+                    }
+                    ControllerAction::Up => {
+                        self.library_focus_idx = self.library_focus_idx.saturating_sub(stride);
+                    }
+                    ControllerAction::Down if len > 0 => {
+                        self.library_focus_idx = (self.library_focus_idx + stride).min(len - 1);
+                    }
+                    ControllerAction::View => {
+                        self.filter_mode = self.filter_mode.next();
+                        self.library_focus_idx = 0;
+                    }
+                    ControllerAction::Menu => {
+                        self.sort_mode = self.sort_mode.next();
+                    }
+                    ControllerAction::Confirm => {
+                        if let Some(entry) = filtered.get(self.library_focus_idx).cloned() {
+                            if entry.is_installed() && entry.status != GameStatus::Running {
+                                self.launch_selected(entry.id, cx);
+                            } else {
+                                self.open_game_detail(entry.id, cx);
+                            }
+                        }
+                    }
+                    ControllerAction::Secondary => {
+                        if let Some(entry) = filtered.get(self.library_focus_idx).cloned() {
+                            self.open_game_detail(entry.id, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            NavTab::Settings => match action {
+                ControllerAction::PrevTab => self.nav_tab = self.nav_tab.prev(),
+                ControllerAction::NextTab => self.nav_tab = self.nav_tab.next(),
+                ControllerAction::Up => {
+                    self.settings_focus_idx = self.settings_focus_idx.saturating_sub(1);
+                }
+                ControllerAction::Down => {
+                    self.settings_focus_idx = (self.settings_focus_idx + 1).min(5);
+                }
+                ControllerAction::Left | ControllerAction::Right | ControllerAction::Confirm => {
+                    let fwd = action != ControllerAction::Left;
+                    match self.settings_focus_idx {
+                        0 => self.cycle_language_dir(fwd, cx),
+                        1 => {
+                            let rts = ["proton", "wine", "native"];
+                            let idx = rts
+                                .iter()
+                                .position(|&r| r == self.settings.default_runtime)
+                                .unwrap_or(0);
+                            let next = if fwd {
+                                (idx + 1) % rts.len()
+                            } else {
+                                (idx + rts.len() - 1) % rts.len()
+                            };
+                            self.settings.default_runtime = rts[next].to_owned();
+                            let _ = save_settings(&self.paths, &self.settings);
+                        }
+                        2 => self.cycle_profile_dir(fwd),
+                        3 => {
+                            self.settings.default_nvapi = !self.settings.default_nvapi;
+                            let _ = save_settings(&self.paths, &self.settings);
+                        }
+                        4 => {
+                            if fwd {
+                                self.settings.download_threads =
+                                    (self.settings.download_threads + 4).min(32);
+                            } else {
+                                self.settings.download_threads =
+                                    self.settings.download_threads.saturating_sub(4).max(1);
+                            }
+                            let _ = save_settings(&self.paths, &self.settings);
+                        }
+                        5 => {
+                            let mkts = ["US", "GB", "JP", "DE", "CN", "TW", "HK"];
+                            let idx = mkts
+                                .iter()
+                                .position(|&m| m == self.settings.default_market)
+                                .unwrap_or(0);
+                            let next = if fwd {
+                                (idx + 1) % mkts.len()
+                            } else {
+                                (idx + mkts.len() - 1) % mkts.len()
+                            };
+                            self.settings.default_market = mkts[next].to_owned();
+                            let _ = save_settings(&self.paths, &self.settings);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+            NavTab::Store => match action {
+                ControllerAction::PrevTab => self.nav_tab = self.nav_tab.prev(),
+                ControllerAction::NextTab => self.nav_tab = self.nav_tab.next(),
+                ControllerAction::Search if !self.account.syncing => {
+                    self.sync_account_library(cx);
+                }
+                _ => {}
+            },
+            NavTab::Accounts => match action {
+                ControllerAction::PrevTab => self.nav_tab = self.nav_tab.prev(),
+                ControllerAction::NextTab => self.nav_tab = self.nav_tab.next(),
+                ControllerAction::Search if self.account.signed_in => {
+                    self.spawn_account_social_fetch();
+                }
+                ControllerAction::Secondary => {
+                    self.refresh_token(cx);
+                }
+                _ => {}
+            },
+            NavTab::Downloads | NavTab::Logs => match action {
+                ControllerAction::PrevTab => self.nav_tab = self.nav_tab.prev(),
+                ControllerAction::NextTab => self.nav_tab = self.nav_tab.next(),
+                _ => {}
+            },
+        }
+        cx.notify();
+    }
+
     fn handle_root_key_down(
         &mut self,
         ev: &KeyDownEvent,
@@ -1543,90 +2024,17 @@ impl KraitGuiApp {
             return;
         }
         match key {
-            "g" | "f1" => {
-                self.show_guide = !self.show_guide;
-                cx.notify();
-            }
-            "escape" => {
-                self.handle_back_action(cx);
-            }
-            "[" => {
-                if self.show_guide {
-                    self.guide_tab = self.guide_tab.prev();
-                } else {
-                    self.selected_game_id = None;
-                    self.nav_tab = self.nav_tab.prev();
-                }
-                cx.notify();
-            }
-            "]" => {
-                if self.show_guide {
-                    self.guide_tab = self.guide_tab.next();
-                } else {
-                    self.selected_game_id = None;
-                    self.nav_tab = self.nav_tab.next();
-                }
-                cx.notify();
-            }
-            "left" => {
-                if !self.show_guide
-                    && self.selected_game_id.is_none()
-                    && self.nav_tab == NavTab::Home
-                {
-                    let len = build_home_recent_strip(&self.games, self.running_id(), 8).len();
-                    if len > 0 {
-                        self.home_focus_idx = self.home_focus_idx.saturating_sub(1);
-                        cx.notify();
-                    }
-                }
-            }
-            "right" => {
-                if !self.show_guide
-                    && self.selected_game_id.is_none()
-                    && self.nav_tab == NavTab::Home
-                {
-                    let len = build_home_recent_strip(&self.games, self.running_id(), 8).len();
-                    if len > 0 {
-                        self.home_focus_idx = (self.home_focus_idx + 1).min(len - 1);
-                        cx.notify();
-                    }
-                }
-            }
-            "enter" => {
-                if !self.show_guide
-                    && self.selected_game_id.is_none()
-                    && self.nav_tab == NavTab::Home
-                {
-                    let focused = build_home_recent_strip(&self.games, self.running_id(), 8)
-                        .get(self.home_focus_idx)
-                        .map(|g| (*g).clone());
-                    if let Some(entry) = focused {
-                        if entry.status == GameStatus::Running {
-                            self.open_game_detail(entry.id, cx);
-                        } else if entry.is_installed() {
-                            self.launch_selected(entry.id, cx);
-                        } else {
-                            self.open_game_detail(entry.id, cx);
-                        }
-                    }
-                }
-            }
-            "x" => {
-                if !self.show_guide
-                    && self.selected_game_id.is_none()
-                    && self.nav_tab == NavTab::Home
-                {
-                    let focused_id = build_home_recent_strip(&self.games, self.running_id(), 8)
-                        .get(self.home_focus_idx)
-                        .map(|g| g.id.clone());
-                    if let Some(gid) = focused_id {
-                        self.open_game_detail(gid, cx);
-                    }
-                }
-            }
-            "y" => {
-                self.focus_search_in_library(window, cx);
-            }
+            "g" | "f1" => self.handle_controller_action(ControllerAction::Guide, cx),
+            "escape" => self.handle_back_action(cx),
+            "[" => self.handle_controller_action(ControllerAction::PrevTab, cx),
+            "]" => self.handle_controller_action(ControllerAction::NextTab, cx),
+            "left" => self.handle_controller_action(ControllerAction::Left, cx),
+            "right" => self.handle_controller_action(ControllerAction::Right, cx),
+            "up" => self.handle_controller_action(ControllerAction::Up, cx),
+            "down" => self.handle_controller_action(ControllerAction::Down, cx),
+            "enter" => self.handle_controller_action(ControllerAction::Confirm, cx),
+            "x" => self.handle_controller_action(ControllerAction::Secondary, cx),
+            "y" => self.focus_search_in_library(window, cx),
             _ => {}
         }
     }
@@ -1924,6 +2332,25 @@ impl KraitGuiApp {
                                 ),
                         )
                     })
+                    .when(self.controller_count > 0, |el| {
+                        let label = if self.running_game.is_some() {
+                            t.controller_in_game.to_owned()
+                        } else {
+                            match self.controller_name.as_deref() {
+                                Some(name) => {
+                                    let short: String = name.chars().take(18).collect();
+                                    format!("{}: {short}", t.controller_connected)
+                                }
+                                None => t.controller_connected.to_owned(),
+                            }
+                        };
+                        let col = if self.running_game.is_some() {
+                            ACCENT_AMBER
+                        } else {
+                            theme::XBOX_GREEN_GLOW
+                        };
+                        el.child(theme::badge_pill(label, col))
+                    })
                     .child(theme::badge_pill(
                         if self.account.signed_in {
                             t.online
@@ -1989,6 +2416,7 @@ impl KraitGuiApp {
             .into_iter()
             .cloned()
             .collect();
+        let recent_count_for_apps = recent.len();
         let focused_idx = if recent.is_empty() {
             0
         } else {
@@ -2316,7 +2744,7 @@ impl KraitGuiApp {
                             .pb_1()
                             .overflow_x_scroll()
                             .children(recent.into_iter().enumerate().map(|(idx, entry)| {
-                                let focused = idx == focused_idx;
+                                let focused = self.home_row == 0 && idx == focused_idx;
                                 let tile_w = if idx == 0 { 202.0 } else { 156.0 };
                                 let tile_h = if idx == 0 { 196.0 } else { 150.0 };
                                 let tid: SharedString = format!("home-tile-{}", entry.id).into();
@@ -2370,35 +2798,38 @@ impl KraitGuiApp {
                                     )
                             }))
                             .child(
-                                theme::tile_surface(false)
-                                    .id("home-tile-my-games")
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap_2()
-                                    .w(px(156.0))
-                                    .h(px(150.0))
-                                    .hover(|s| s.bg(theme::bg_card_hover()))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.nav_tab = NavTab::Library;
-                                        cx.notify();
-                                    }))
-                                    .child(Self::render_xbox_apps_glyph())
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb(0xffffff))
-                                            .child(t.my_games_and_apps),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .child(format!("{installed_count} {}", t.ready_word)),
-                                    ),
+                                theme::tile_surface(
+                                    self.home_row == 0
+                                        && self.home_focus_idx >= recent_count_for_apps,
+                                )
+                                .id("home-tile-my-games")
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .w(px(156.0))
+                                .h(px(150.0))
+                                .hover(|s| s.bg(theme::bg_card_hover()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.nav_tab = NavTab::Library;
+                                    cx.notify();
+                                }))
+                                .child(Self::render_xbox_apps_glyph())
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(0xffffff))
+                                        .child(t.my_games_and_apps),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(format!("{installed_count} {}", t.ready_word)),
+                                ),
                             ),
                     ),
             )
@@ -2500,7 +2931,7 @@ impl KraitGuiApp {
                     .flex_wrap()
                     .gap_3()
                     .child(
-                        theme::tile_surface(false)
+                        theme::tile_surface(self.home_row == 1 && self.home_hub_idx == 0)
                             .id("hub-games")
                             .flex_1()
                             .min_w(px(180.0))
@@ -2531,7 +2962,7 @@ impl KraitGuiApp {
                             ),
                     )
                     .child(
-                        theme::tile_surface(false)
+                        theme::tile_surface(self.home_row == 1 && self.home_hub_idx == 1)
                             .id("hub-store")
                             .flex_1()
                             .min_w(px(180.0))
@@ -2559,7 +2990,7 @@ impl KraitGuiApp {
                             ),
                     )
                     .child(
-                        theme::tile_surface(false)
+                        theme::tile_surface(self.home_row == 1 && self.home_hub_idx == 2)
                             .id("hub-people")
                             .flex_1()
                             .min_w(px(180.0))
@@ -2592,7 +3023,7 @@ impl KraitGuiApp {
                             ),
                     )
                     .child(
-                        theme::tile_surface(false)
+                        theme::tile_surface(self.home_row == 1 && self.home_hub_idx == 3)
                             .id("hub-queue")
                             .flex_1()
                             .min_w(px(180.0))
@@ -2620,7 +3051,7 @@ impl KraitGuiApp {
                             ),
                     )
                     .child(
-                        theme::tile_surface(false)
+                        theme::tile_surface(self.home_row == 1 && self.home_hub_idx == 4)
                             .id("hub-settings")
                             .flex_1()
                             .min_w(px(180.0))
@@ -2762,7 +3193,8 @@ impl KraitGuiApp {
                         .text_color(theme::text_muted())
                         .child(t.quick_launch),
                 )
-                .children(recent_list.into_iter().map(|entry| {
+                .children(recent_list.into_iter().enumerate().map(|(g_idx, entry)| {
+                    let row_focused = self.controller_count > 0 && g_idx == self.guide_focus_idx;
                     let gid_open = entry.id.clone();
                     let gid_play = entry.id.clone();
                     let btn_id: SharedString = format!("guide-launch-{}", entry.id).into();
@@ -2777,8 +3209,12 @@ impl KraitGuiApp {
                         .rounded_lg()
                         .bg(theme::bg_card())
                         .hover(|s| s.bg(theme::bg_card_hover()))
-                        .border_1()
-                        .border_color(rgba(0xffffff14))
+                        .border_2()
+                        .border_color(if row_focused {
+                            rgb(theme::FOCUS_RING)
+                        } else {
+                            rgba(0xffffff14)
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.show_guide = false;
@@ -2940,7 +3376,8 @@ impl KraitGuiApp {
                             .child(t.no_achievements_cached),
                     )
                 })
-                .children(ach_games.into_iter().map(|entry| {
+                .children(ach_games.into_iter().enumerate().map(|(a_idx, entry)| {
+                    let row_focused = self.controller_count > 0 && a_idx == self.guide_focus_idx;
                     let gid = entry.id.clone();
                     let rid: SharedString = format!("guide-ach-{}", entry.id).into();
                     let pct = if entry.achievements_total > 0 {
@@ -2958,6 +3395,12 @@ impl KraitGuiApp {
                         .rounded_md()
                         .bg(theme::bg_card())
                         .hover(|s| s.bg(theme::bg_card_hover()))
+                        .border_2()
+                        .border_color(if row_focused {
+                            rgb(theme::FOCUS_RING)
+                        } else {
+                            rgba(0xffffff00)
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.show_guide = false;
@@ -3631,11 +4074,10 @@ impl KraitGuiApp {
                                     .child(t.no_matching_games_hint),
                             )
                     } else if self.view_mode == ViewMode::Grid {
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_4()
-                            .children(filtered.into_iter().map(|entry| {
+                        div().flex().flex_wrap().gap_4().children(
+                            filtered.into_iter().enumerate().map(|(card_idx, entry)| {
+                                let card_focused =
+                                    self.controller_count > 0 && card_idx == self.library_focus_idx;
                                 let gid = entry.id.clone();
                                 let gid_fav = entry.id.clone();
                                 let gid_act = entry.id.clone();
@@ -3657,8 +4099,12 @@ impl KraitGuiApp {
                                     .rounded_lg()
                                     .bg(theme::bg_card())
                                     .hover(|s| s.bg(theme::bg_card_hover()))
-                                    .border_1()
-                                    .border_color(theme::border_color())
+                                    .border_2()
+                                    .border_color(if card_focused {
+                                        rgb(theme::FOCUS_RING)
+                                    } else {
+                                        rgba(0xffffff1a)
+                                    })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_game_detail(gid.clone(), cx);
@@ -3750,13 +4196,13 @@ impl KraitGuiApp {
                                                     }))
                                             }),
                                     )
-                            }))
+                            }),
+                        )
                     } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .children(filtered.into_iter().map(|entry| {
+                        div().flex().flex_col().gap_2().children(
+                            filtered.into_iter().enumerate().map(|(row_idx, entry)| {
+                                let row_focused =
+                                    self.controller_count > 0 && row_idx == self.library_focus_idx;
                                 let gid = entry.id.clone();
                                 let gid_act = entry.id.clone();
                                 let pid_dl =
@@ -3775,8 +4221,12 @@ impl KraitGuiApp {
                                     .rounded_lg()
                                     .bg(theme::bg_card())
                                     .hover(|s| s.bg(theme::bg_card_hover()))
-                                    .border_1()
-                                    .border_color(theme::border_color())
+                                    .border_2()
+                                    .border_color(if row_focused {
+                                        rgb(theme::FOCUS_RING)
+                                    } else {
+                                        rgba(0xffffff1a)
+                                    })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_game_detail(gid.clone(), cx);
@@ -3842,7 +4292,8 @@ impl KraitGuiApp {
                                                     }))
                                             }),
                                     )
-                            }))
+                            }),
+                        )
                     }),
             )
     }
@@ -5575,6 +6026,16 @@ impl KraitGuiApp {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .p_1()
+                            .rounded_md()
+                            .border_2()
+                            .border_color(
+                                if self.controller_count > 0 && self.settings_focus_idx == 0 {
+                                    rgb(theme::FOCUS_RING)
+                                } else {
+                                    rgba(0xffffff00)
+                                },
+                            )
                             .child(
                                 div()
                                     .w(px(170.0))
@@ -5619,6 +6080,16 @@ impl KraitGuiApp {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .p_1()
+                            .rounded_md()
+                            .border_2()
+                            .border_color(
+                                if self.controller_count > 0 && self.settings_focus_idx == 1 {
+                                    rgb(theme::FOCUS_RING)
+                                } else {
+                                    rgba(0xffffff00)
+                                },
+                            )
                             .child(
                                 div()
                                     .w(px(170.0))
@@ -5641,6 +6112,16 @@ impl KraitGuiApp {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .p_1()
+                            .rounded_md()
+                            .border_2()
+                            .border_color(
+                                if self.controller_count > 0 && self.settings_focus_idx == 2 {
+                                    rgb(theme::FOCUS_RING)
+                                } else {
+                                    rgba(0xffffff00)
+                                },
+                            )
                             .child(
                                 div()
                                     .w(px(170.0))
@@ -5669,6 +6150,16 @@ impl KraitGuiApp {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .p_1()
+                            .rounded_md()
+                            .border_2()
+                            .border_color(
+                                if self.controller_count > 0 && self.settings_focus_idx == 3 {
+                                    rgb(theme::FOCUS_RING)
+                                } else {
+                                    rgba(0xffffff00)
+                                },
+                            )
                             .child(
                                 div()
                                     .w(px(170.0))
@@ -5700,6 +6191,16 @@ impl KraitGuiApp {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .p_1()
+                            .rounded_md()
+                            .border_2()
+                            .border_color(
+                                if self.controller_count > 0 && self.settings_focus_idx == 4 {
+                                    rgb(theme::FOCUS_RING)
+                                } else {
+                                    rgba(0xffffff00)
+                                },
+                            )
                             .child(
                                 div()
                                     .w(px(170.0))
@@ -5742,6 +6243,16 @@ impl KraitGuiApp {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .p_1()
+                            .rounded_md()
+                            .border_2()
+                            .border_color(
+                                if self.controller_count > 0 && self.settings_focus_idx == 5 {
+                                    rgb(theme::FOCUS_RING)
+                                } else {
+                                    rgba(0xffffff00)
+                                },
+                            )
                             .child(
                                 div()
                                     .w(px(170.0))
@@ -5766,7 +6277,43 @@ impl KraitGuiApp {
                             Some(p) => format!("{}: {}", t.detected_proton, p.display()),
                             None => format!("{}: {}", t.detected_proton, t.none_found),
                         },
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("{}:", t.controller_label)),
+                            )
+                            .child(theme::badge_pill(
+                                if self.controller_count > 0 {
+                                    let cname = self
+                                        .controller_name
+                                        .as_deref()
+                                        .unwrap_or(t.controller_connected);
+                                    if self.running_game.is_some() {
+                                        format!("{cname} · {}", t.controller_in_game)
+                                    } else {
+                                        cname.to_owned()
+                                    }
+                                } else {
+                                    t.controller_none.to_owned()
+                                },
+                                if self.controller_count > 0 {
+                                    if self.running_game.is_some() {
+                                        ACCENT_AMBER
+                                    } else {
+                                        theme::XBOX_GREEN_GLOW
+                                    }
+                                } else {
+                                    theme::TEXT_MUTED
+                                },
+                            )),
+                    ),
             )
             .child(
                 theme::section_card()
@@ -5857,7 +6404,12 @@ impl KraitGuiApp {
 }
 
 impl Render for KraitGuiApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_title_sync {
+            let title = self.lang().strings().window_title;
+            window.set_window_title(title);
+            self.pending_title_sync = false;
+        }
         let content = if self.selected_game_id.is_some() {
             self.render_detail_view(cx).into_any_element()
         } else {

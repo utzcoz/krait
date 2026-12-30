@@ -378,6 +378,31 @@ pub enum DetailTab {
     Logs,
 }
 
+impl DetailTab {
+    pub const fn all() -> [Self; 6] {
+        [
+            Self::Overview,
+            Self::Settings,
+            Self::Saves,
+            Self::Achievements,
+            Self::Audit,
+            Self::Logs,
+        ]
+    }
+
+    pub fn next(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&t| t == self).unwrap_or(0);
+        all[(idx + 1) % all.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&t| t == self).unwrap_or(0);
+        all[(idx + all.len() - 1) % all.len()]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterMode {
     All,
@@ -395,6 +420,16 @@ impl FilterMode {
             Self::Owned => "Owned",
             Self::Favorites => "Favorites",
             Self::Running => "Running",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Installed,
+            Self::Installed => Self::Owned,
+            Self::Owned => Self::Favorites,
+            Self::Favorites => Self::Running,
+            Self::Running => Self::All,
         }
     }
 }
@@ -503,5 +538,13 @@ mod tests {
             cur = cur.next();
             assert_eq!(cur, expected);
         }
+    }
+
+    #[test]
+    fn detail_tab_and_filter_mode_cycle() {
+        assert_eq!(DetailTab::Overview.prev(), DetailTab::Logs);
+        assert_eq!(DetailTab::Logs.next(), DetailTab::Overview);
+        assert_eq!(FilterMode::All.next(), FilterMode::Installed);
+        assert_eq!(FilterMode::Running.next(), FilterMode::All);
     }
 }

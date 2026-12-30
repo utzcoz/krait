@@ -317,6 +317,7 @@ cargo build -p krait-gui --features x11
 | `KRAIT_GUI_START_VIEW` | `home` | Optional initial view for `krait-gui` (`home`, `guide`, `library`, `store`, `downloads`, `accounts`, `settings`, `logs`) |
 | `KRAIT_GUI_SKIP_DESKTOP_INSTALL` | *(unset)* | Set to `1` to skip auto-installing the user XDG desktop entry and hicolor icon on `krait-gui` startup |
 | `KRAIT_GUI_LANG` | *(auto)* | Override `krait-gui` UI language (`auto`, `en`, `zh-CN`, `zh-TW`) |
+| `KRAIT_GAMEPAD_STATE_FILE` | *(unset)* | Optional `KPG1` 64-byte virtual gamepad state file read by `krait-gui` alongside Linux `evdev`/`jsdev` controllers |
 
 ## Repository Layout
 
@@ -328,7 +329,7 @@ cargo build -p krait-gui --features x11
 | `tools/krait-inspect/` | Pure-Rust PE32/PE32+ analyzer, manifest parser, export diffing, and stub generator |
 | `tools/krait-play/` | Zero-device-permission gameplay automation CLI, daemon, PNG/`P6` PPM capture and downscaling, and playbook runner |
 | `launcher/` | `krait-run` CLI, overlay prefix manager, `MSIXVC` inspector, and Steam/Heroic/Lutris installers |
-| `gui/` | Native GPUI `0.3.0` Xbox Series X|S-style console dashboard (`krait-gui`) with app icon/desktop integration, EN/zh-CN/zh-TW i18n, Home hero/tile strip, slide-over Guide, library, Xbox account sync, downloads, and lifecycle management |
+| `gui/` | Native GPUI `0.3.0` Xbox Series X|S-style console dashboard (`krait-gui`) with Linux game controller support (`evdev`/`jsdev`/`KPG1`), app icon/desktop integration, EN/zh-CN/zh-TW i18n, Home hero/tile strip, slide-over Guide, library, Xbox account sync, downloads, and lifecycle management |
 | `runtime/pe_loader/` | Native PE32+ host loader (`krait-host`) and chained `SIGSEGV`/`SIGBUS` crash handler |
 | `runtime/gst_codec/` | GStreamer 1.x video decoder plugin (`libgstkraitavdec.so`) backed by host FFmpeg libraries (`H.264`, `HEVC`, `MPEG-1/2/4`, `WMV/VC-1`, `VP8`, `VP9`, `Theora`, `AV1`, `MJPEG`) |
 | `dlls/` | Compatibility modules: `kernelx`, `xmem`, `d3d12_xs`, `xg_xs`, `dstorage_xs`, `xaudio2_x`, `xgameruntime`, `xcurl`, `gameinput_x`, `etwplus`, `pixevt`, and freestanding PE32+ overrides in `pe_shims/` |
