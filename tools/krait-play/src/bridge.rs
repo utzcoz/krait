@@ -167,7 +167,9 @@ impl BridgeClient {
         hold_ms: u32,
         timeout: Duration,
     ) -> io::Result<Option<BridgeAck>> {
-        self.send_and_wait(&format!("KEY_TAP {vk} {}", hold_ms.max(10)), timeout)
+        let hold = hold_ms.max(10);
+        let wait = timeout.saturating_add(Duration::from_millis(u64::from(hold)));
+        self.send_and_wait(&format!("KEY_TAP {vk} {hold}"), wait)
     }
 
     pub fn mouse_move(&self, nx: f32, ny: f32, timeout: Duration) -> io::Result<Option<BridgeAck>> {
@@ -184,12 +186,11 @@ impl BridgeClient {
         hold_ms: u32,
         timeout: Duration,
     ) -> io::Result<Option<BridgeAck>> {
+        let hold = hold_ms.max(10);
+        let wait = timeout.saturating_add(Duration::from_millis(u64::from(hold)));
         let ix = (nx.clamp(0.0, 1.0) * 10000.0).round() as i32;
         let iy = (ny.clamp(0.0, 1.0) * 10000.0).round() as i32;
-        self.send_and_wait(
-            &format!("MOUSE_CLICK {ix} {iy} {btn} {}", hold_ms.max(10)),
-            timeout,
-        )
+        self.send_and_wait(&format!("MOUSE_CLICK {ix} {iy} {btn} {hold}"), wait)
     }
 
     pub fn quit(&self) -> io::Result<()> {

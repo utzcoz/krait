@@ -222,10 +222,11 @@ pub fn decode_ppm_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         .checked_mul(h as usize)
         .and_then(|p| p.checked_mul(3))
         .ok_or("PPM dimensions overflow")?;
-    if bytes.len() < pos + expected {
-        return Err("truncated PPM pixel payload".to_owned());
-    }
-    Ok((w, h, bytes[pos..pos + expected].to_vec()))
+    let end = pos
+        .checked_add(expected)
+        .ok_or("PPM payload offset overflow")?;
+    let payload = bytes.get(pos..end).ok_or("truncated PPM pixel payload")?;
+    Ok((w, h, payload.to_vec()))
 }
 
 pub fn encode_ppm_rgb(path: &Path, w: u32, h: u32, rgb: &[u8]) -> Result<(), String> {
@@ -383,6 +384,8 @@ pub fn analyze_png_with_resize(
     analyze_pixels(path, w, h, &rgba, 4, prev_thumb)
 }
 
+const MAX_PNG_RGBA_BYTES: usize = 256 * 1024 * 1024;
+
 pub fn decode_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let mut decoder = png::Decoder::new(file);
@@ -390,15 +393,33 @@ pub fn decode_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("failed to read PNG header {}: {e}", path.display()))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let (hdr_w, hdr_h) = reader.info().size();
+    let rgba_len = (hdr_w as usize)
+        .checked_mul(hdr_h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("PNG dimensions overflow")?;
+    if rgba_len > MAX_PNG_RGBA_BYTES {
+        return Err(format!(
+            "PNG dimensions {hdr_w}x{hdr_h} exceed maximum decoded size ({MAX_PNG_RGBA_BYTES} bytes)"
+        ));
+    }
+    let out_size = reader.output_buffer_size();
+    if out_size > MAX_PNG_RGBA_BYTES {
+        return Err(format!(
+            "PNG output buffer ({out_size} bytes) exceeds maximum decoded size ({MAX_PNG_RGBA_BYTES} bytes)"
+        ));
+    }
+    let mut buf = vec![0u8; out_size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| format!("failed to decode PNG frame {}: {e}", path.display()))?;
     let data = &buf[..info.buffer_size()];
     let w = info.width;
     let h = info.height;
-    let pixels = (w as usize) * (h as usize);
-    let mut rgba = vec![0u8; pixels * 4];
+    let pixels = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or("PNG dimensions overflow")?;
+    let mut rgba = vec![0u8; pixels.checked_mul(4).ok_or("PNG buffer size overflow")?];
     match info.color_type {
         png::ColorType::Rgba => {
             rgba.copy_from_slice(&data[..pixels * 4]);
@@ -655,10 +676,37 @@ mod tests {
         fs::write(&bad_path, b"P6\n2 2\n255\n123").unwrap();
         assert!(decode_ppm_rgb(&bad_path).is_err());
 
+        fs::write(&bad_path, b"P6\n4294967295 1\n255\n123").unwrap();
+        assert!(decode_ppm_rgb(&bad_path).is_err());
+
         let (sw, sh, small_rgb) = downscale_rgb_nearest(100, 50, &vec![7u8; 100 * 50 * 3], 250);
         assert_eq!((sw, sh), (100, 50));
         assert_eq!(small_rgb.len(), 100 * 50 * 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_oversized_png_dimensions_before_allocating() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("krait_huge_png_{stamp}.png"));
+        // Minimal PNG signature + IHDR claiming 16384x16384 RGBA (1 GiB decoded).
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&16384u32.to_be_bytes());
+        ihdr.extend_from_slice(&16384u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(&ihdr);
+        bytes.extend_from_slice(&0u32.to_be_bytes()); // CRC ignored when header rejected early
+        fs::write(&path, &bytes).unwrap();
+        let res = decode_png_rgba(&path);
+        let _ = fs::remove_file(&path);
+        assert!(res.is_err());
     }
 }

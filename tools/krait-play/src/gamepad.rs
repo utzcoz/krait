@@ -2,8 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 pub const KPG_MAGIC: u32 = 0x4B50_4731;
@@ -229,18 +228,7 @@ impl GamepadStateFile {
 
     pub fn flush(&self) -> io::Result<()> {
         let bytes = self.state.encode();
-        let rc = unsafe {
-            libc::pwrite(
-                self.file.as_raw_fd(),
-                bytes.as_ptr().cast::<libc::c_void>(),
-                bytes.len(),
-                0,
-            )
-        };
-        if rc != bytes.len() as isize {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        self.file.write_all_at(&bytes, 0)
     }
 }
 

@@ -30,37 +30,92 @@ pub struct GameManifest {
     pub executables: Vec<ExecutableEntry>,
 }
 
+fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn unescape_xml(value: &str) -> String {
     value
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn extract_attr(tag: &str, attr: &str) -> Option<String> {
-    let mut rest = tag;
-    while let Some(pos) = rest.find(attr) {
-        let before_ok = pos == 0
-            || rest.as_bytes()[pos - 1].is_ascii_whitespace()
-            || rest.as_bytes()[pos - 1] == b'<';
-        let after = &rest[pos + attr.len()..];
-        if before_ok {
-            let trimmed = after.trim_start();
-            if let Some(after_eq) = trimmed.strip_prefix('=') {
-                let val_start = after_eq.trim_start();
-                if let Some(quote) = val_start.chars().next() {
-                    if quote == '"' || quote == '\'' {
-                        let inner = &val_start[1..];
-                        if let Some(end) = inner.find(quote) {
-                            return Some(unescape_xml(&inner[..end]));
-                        }
-                    }
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    // Skip leading '<tagName'.
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            if i < bytes.len() {
+                if name == attr {
+                    return Some(unescape_xml(&tag[val_start..i]));
                 }
+                i += 1;
+            } else {
+                break;
+            }
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            if name == attr {
+                return Some(unescape_xml(&tag[val_start..i]));
             }
         }
-        rest = after;
     }
     None
 }
@@ -73,6 +128,26 @@ fn extract_element_text(xml: &str, tag: &str) -> Option<String> {
     Some(unescape_xml(xml[start..end].trim()))
 }
 
+fn find_tag_end(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn find_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
     let needle = format!("<{tag_name}");
     let mut out = Vec::new();
@@ -82,8 +157,7 @@ fn find_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
         let next_idx = start + needle.len();
         let next_ch = xml.as_bytes().get(next_idx).copied().unwrap_or(b' ');
         let boundary_ok = next_ch.is_ascii_whitespace() || next_ch == b'>' || next_ch == b'/';
-        if let Some(end_rel) = xml[next_idx..].find('>') {
-            let end = next_idx + end_rel + 1;
+        if let Some(end) = find_tag_end(xml, next_idx) {
             if boundary_ok {
                 out.push(&xml[start..end]);
             }
@@ -96,6 +170,8 @@ fn find_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
 }
 
 pub fn parse_microsoft_game_config(xml: &str) -> GameManifest {
+    let cleaned = strip_xml_comments(xml);
+    let xml = cleaned.as_str();
     let identity = find_tags(xml, "Identity").first().map(|tag| IdentityInfo {
         name: extract_attr(tag, "Name").unwrap_or_default(),
         publisher: extract_attr(tag, "Publisher").unwrap_or_default(),
@@ -248,5 +324,20 @@ mod tests {
             m.scid.as_deref(),
             Some("00000000-0000-0000-0000-000012345678")
         );
+    }
+
+    #[test]
+    fn ignores_comments_handles_quoted_gt_and_unescapes_amp_last() {
+        let xml = r#"<Game>
+  <!-- <TitleId>DEADBEEF</TitleId> -->
+  <TitleId>12345678</TitleId>
+  <ShellVisuals Note="Name='Fake'" DefaultDisplayName="A &gt; B &amp;lt; C" />
+  <Executable Desc="a > b" Name="SampleGame.exe" TargetDeviceFamily="PC" Id="Game" />
+</Game>"#;
+        let m = parse_microsoft_game_config(xml);
+        assert_eq!(m.title_id.as_deref(), Some("12345678"));
+        assert_eq!(m.display_name.as_deref(), Some("A > B &lt; C"));
+        assert_eq!(m.executables.len(), 1);
+        assert_eq!(m.executables[0].name, "SampleGame.exe");
     }
 }

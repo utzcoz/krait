@@ -1,9 +1,96 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::pe::{ImportSymbol, ImportedDll};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
+
+fn is_cpp_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "alignas"
+            | "alignof"
+            | "and"
+            | "and_eq"
+            | "asm"
+            | "auto"
+            | "bitand"
+            | "bitor"
+            | "bool"
+            | "break"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "compl"
+            | "const"
+            | "constexpr"
+            | "const_cast"
+            | "continue"
+            | "decltype"
+            | "default"
+            | "delete"
+            | "do"
+            | "double"
+            | "dynamic_cast"
+            | "else"
+            | "enum"
+            | "explicit"
+            | "export"
+            | "extern"
+            | "false"
+            | "float"
+            | "for"
+            | "friend"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "mutable"
+            | "namespace"
+            | "new"
+            | "noexcept"
+            | "not"
+            | "not_eq"
+            | "nullptr"
+            | "operator"
+            | "or"
+            | "or_eq"
+            | "private"
+            | "protected"
+            | "public"
+            | "register"
+            | "reinterpret_cast"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "static_assert"
+            | "static_cast"
+            | "struct"
+            | "switch"
+            | "template"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typedef"
+            | "typeid"
+            | "typename"
+            | "union"
+            | "unsigned"
+            | "using"
+            | "virtual"
+            | "void"
+            | "volatile"
+            | "while"
+            | "xor"
+            | "xor_eq"
+    )
+}
 
 fn sanitize_ident(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -16,9 +103,48 @@ fn sanitize_ident(raw: &str) -> String {
     }
     if out.is_empty() {
         "unnamed".to_owned()
+    } else if is_cpp_keyword(&out) {
+        format!("{out}_")
     } else {
         out
     }
+}
+
+fn alloc_unique_ident(base: &str, used: &mut HashSet<String>) -> String {
+    let sanitized = sanitize_ident(base);
+    if used.insert(sanitized.clone()) {
+        return sanitized;
+    }
+    let mut suffix = 1usize;
+    loop {
+        let cand = format!("{sanitized}_{suffix}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
+fn escape_c_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(b as char),
+            other => out.push_str(&format!("\\x{other:02x}")),
+        }
+    }
+    out
+}
+
+fn sanitize_def_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .collect()
 }
 
 fn stem_for_dll(dll_name: &str) -> String {
@@ -29,8 +155,11 @@ fn stem_for_dll(dll_name: &str) -> String {
 
 pub fn generate_stub_sources(dll: &ImportedDll) -> (String, String) {
     let stem = stem_for_dll(&dll.name);
+    let lib_name = sanitize_def_token(&dll.name);
+    let esc_dll = escape_c_string(&dll.name);
     let mut cpp = String::new();
     let mut def = String::new();
+    let mut used = HashSet::<String>::new();
 
     cpp.push_str("// SPDX-License-Identifier: GPL-3.0-only\n");
     cpp.push_str("#include <cstdint>\n");
@@ -38,29 +167,32 @@ pub fn generate_stub_sources(dll: &ImportedDll) -> (String, String) {
     cpp.push_str("extern \"C\" {\n\n");
 
     def.push_str("; SPDX-License-Identifier: GPL-3.0-only\n");
-    def.push_str(&format!("LIBRARY {}\n", dll.name));
+    def.push_str(&format!("LIBRARY {lib_name}\n"));
     def.push_str("EXPORTS\n");
 
-    for (idx, sym) in dll.symbols.iter().enumerate() {
+    for sym in &dll.symbols {
         match sym {
             ImportSymbol::Named { name, .. } => {
-                let fn_name = sanitize_ident(name);
+                let fn_name = alloc_unique_ident(name, &mut used);
+                let esc_name = escape_c_string(name);
                 cpp.push_str(&format!(
-                    "int64_t {fn_name}(void) {{\n    std::fprintf(stderr, \"[krait-stub] {}::{}\\n\");\n    return 0;\n}}\n\n",
-                    dll.name, name
+                    "int64_t {fn_name}(void) {{\n    std::fprintf(stderr, \"[krait-stub] %s::%s\\n\", \"{esc_dll}\", \"{esc_name}\");\n    return 0;\n}}\n\n"
                 ));
-                def.push_str(&format!("    {fn_name}\n"));
+                if fn_name != *name {
+                    let def_raw = sanitize_def_token(name);
+                    def.push_str(&format!("    \"{def_raw}\"={fn_name}\n"));
+                } else {
+                    def.push_str(&format!("    {fn_name}\n"));
+                }
             }
             ImportSymbol::Ordinal(ord) => {
-                let fn_name = format!("krait_{stem}_ord_{ord}");
+                let fn_name = alloc_unique_ident(&format!("krait_{stem}_ord_{ord}"), &mut used);
                 cpp.push_str(&format!(
-                    "int64_t {fn_name}(void) {{\n    std::fprintf(stderr, \"[krait-stub] {}::#{ord}\\n\");\n    return 0;\n}}\n\n",
-                    dll.name
+                    "int64_t {fn_name}(void) {{\n    std::fprintf(stderr, \"[krait-stub] %s::#{ord}\\n\", \"{esc_dll}\");\n    return 0;\n}}\n\n"
                 ));
                 def.push_str(&format!("    {fn_name} @{ord} NONAME\n"));
             }
         }
-        let _ = idx;
     }
 
     cpp.push_str("} // extern \"C\"\n");
@@ -69,9 +201,21 @@ pub fn generate_stub_sources(dll: &ImportedDll) -> (String, String) {
 
 pub fn write_stubs(imports: &[ImportedDll], out_dir: &Path) -> io::Result<Vec<String>> {
     fs::create_dir_all(out_dir)?;
-    let mut written = Vec::new();
+    let mut merged = BTreeMap::<String, ImportedDll>::new();
     for dll in imports {
         let stem = stem_for_dll(&dll.name);
+        let entry = merged.entry(stem).or_insert_with(|| ImportedDll {
+            name: dll.name.clone(),
+            symbols: Vec::new(),
+        });
+        for sym in &dll.symbols {
+            if !entry.symbols.contains(sym) {
+                entry.symbols.push(sym.clone());
+            }
+        }
+    }
+    let mut written = Vec::new();
+    for (stem, dll) in &merged {
         let (cpp, def) = generate_stub_sources(dll);
         let cpp_path = out_dir.join(format!("{stem}_stub.cpp"));
         let def_path = out_dir.join(format!("{stem}_stub.def"));
@@ -105,5 +249,64 @@ mod tests {
         assert!(cpp.contains("int64_t krait_kernelx_ord_42(void)"));
         assert!(def.contains("LIBRARY kernelx.dll"));
         assert!(def.contains("krait_kernelx_ord_42 @42 NONAME"));
+        assert!(cpp.contains("\"[krait-stub] %s::%s\\n\", \"kernelx.dll\", \"XMemVirtualAlloc\""));
+    }
+
+    #[test]
+    fn escapes_literals_disambiguates_collisions_and_merges_dlls() {
+        let dll = ImportedDll {
+            name: "bad\n\"lib\".dll".into(),
+            symbols: vec![
+                ImportSymbol::Named {
+                    hint: 0,
+                    name: "foo@bar%s\"x".into(),
+                },
+                ImportSymbol::Named {
+                    hint: 1,
+                    name: "foo$bar%s\"x".into(),
+                },
+                ImportSymbol::Named {
+                    hint: 2,
+                    name: "class".into(),
+                },
+            ],
+        };
+        let (cpp, def) = generate_stub_sources(&dll);
+        assert!(def.contains("LIBRARY badlib.dll\n"));
+        assert!(def.contains("\"foo@bar%s\"=foo_bar_s_x") || def.contains("=foo_bar_s_x\n"));
+        assert!(def.contains("=foo_bar_s_x_1\n"));
+        assert!(def.contains("\"class\"=class_\n"));
+        assert!(cpp.contains("%s::%s\\n"));
+        assert!(cpp.contains("foo_bar_s_x(void)"));
+        assert!(cpp.contains("foo_bar_s_x_1(void)"));
+        assert!(cpp.contains("class_(void)"));
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("krait_stub_merge_{stamp}"));
+        let imports = vec![
+            ImportedDll {
+                name: "Dup.dll".into(),
+                symbols: vec![ImportSymbol::Named {
+                    hint: 0,
+                    name: "Alpha".into(),
+                }],
+            },
+            ImportedDll {
+                name: "dup.dll".into(),
+                symbols: vec![ImportSymbol::Named {
+                    hint: 0,
+                    name: "Beta".into(),
+                }],
+            },
+        ];
+        let written = write_stubs(&imports, &dir).unwrap();
+        assert_eq!(written.len(), 2);
+        let cpp_out = fs::read_to_string(dir.join("dup_stub.cpp")).unwrap();
+        assert!(cpp_out.contains("Alpha(void)"));
+        assert!(cpp_out.contains("Beta(void)"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

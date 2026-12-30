@@ -132,6 +132,17 @@ pub fn run_playbook(sock: &Path, pb: &Playbook) -> Result<usize, String> {
     run_steps(sock, &pb.steps)
 }
 
+fn require_ok(
+    resp: crate::protocol::PlayResponse,
+    action: &str,
+) -> Result<crate::protocol::PlayResponse, String> {
+    if resp.ok {
+        Ok(resp)
+    } else {
+        Err(resp.message.unwrap_or_else(|| format!("{action} failed")))
+    }
+}
+
 fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
     let mut executed = 0usize;
     for step in steps {
@@ -141,9 +152,7 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
             }
             PlayStep::Focus => {
                 let r = send_request(sock, &PlayRequest::Focus)?;
-                if !r.ok {
-                    return Err(r.message.unwrap_or_else(|| "focus failed".to_owned()));
-                }
+                require_ok(r, "focus")?;
             }
             PlayStep::Capture { name, grid, mode } => {
                 let r = send_request(
@@ -156,9 +165,7 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                         max_width: None,
                     },
                 )?;
-                if !r.ok {
-                    return Err(r.message.unwrap_or_else(|| "capture failed".to_owned()));
-                }
+                require_ok(r, "capture")?;
             }
             PlayStep::WaitNonBlack {
                 timeout_ms,
@@ -168,15 +175,18 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                 let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
                 let mut ready = false;
                 while Instant::now() < deadline {
-                    let r = send_request(
-                        sock,
-                        &PlayRequest::Capture {
-                            name: Some("poll_non_black".to_owned()),
-                            grid: false,
-                            mode: *mode,
-                            format: CaptureFormat::Ppm,
-                            max_width: Some(320),
-                        },
+                    let r = require_ok(
+                        send_request(
+                            sock,
+                            &PlayRequest::Capture {
+                                name: Some("poll_non_black".to_owned()),
+                                grid: false,
+                                mode: *mode,
+                                format: CaptureFormat::Ppm,
+                                max_width: Some(320),
+                            },
+                        )?,
+                        "capture",
                     )?;
                     if let Some(frame) = r.frame {
                         if !frame.is_near_black {
@@ -201,15 +211,18 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                 let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
                 let mut changed = false;
                 while Instant::now() < deadline {
-                    let r = send_request(
-                        sock,
-                        &PlayRequest::Capture {
-                            name: Some("poll_change".to_owned()),
-                            grid: false,
-                            mode: *mode,
-                            format: CaptureFormat::Ppm,
-                            max_width: Some(320),
-                        },
+                    let r = require_ok(
+                        send_request(
+                            sock,
+                            &PlayRequest::Capture {
+                                name: Some("poll_change".to_owned()),
+                                grid: false,
+                                mode: *mode,
+                                format: CaptureFormat::Ppm,
+                                max_width: Some(320),
+                            },
+                        )?,
+                        "capture",
                     )?;
                     if let Some(frame) = r.frame {
                         if frame.motion_delta.is_some_and(|d| d >= *threshold) {
@@ -226,69 +239,96 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                 }
             }
             PlayStep::PadTap { button, hold_ms } => {
-                let _ = send_request(
-                    sock,
-                    &PlayRequest::PadTap {
-                        button: button.clone(),
-                        hold_ms: *hold_ms,
-                    },
+                require_ok(
+                    send_request(
+                        sock,
+                        &PlayRequest::PadTap {
+                            button: button.clone(),
+                            hold_ms: *hold_ms,
+                        },
+                    )?,
+                    "pad_tap",
                 )?;
             }
             PlayStep::PadHold { button } => {
-                let _ = send_request(
-                    sock,
-                    &PlayRequest::PadHold {
-                        button: button.clone(),
-                    },
+                require_ok(
+                    send_request(
+                        sock,
+                        &PlayRequest::PadHold {
+                            button: button.clone(),
+                        },
+                    )?,
+                    "pad_hold",
                 )?;
             }
             PlayStep::PadRelease { button } => {
-                let _ = send_request(
-                    sock,
-                    &PlayRequest::PadRelease {
-                        button: button.clone(),
-                    },
+                require_ok(
+                    send_request(
+                        sock,
+                        &PlayRequest::PadRelease {
+                            button: button.clone(),
+                        },
+                    )?,
+                    "pad_release",
                 )?;
             }
             PlayStep::PadStick { stick, x, y } => {
-                let _ = send_request(
-                    sock,
-                    &PlayRequest::PadStick {
-                        stick: stick.clone(),
-                        x: *x,
-                        y: *y,
-                    },
+                require_ok(
+                    send_request(
+                        sock,
+                        &PlayRequest::PadStick {
+                            stick: stick.clone(),
+                            x: *x,
+                            y: *y,
+                        },
+                    )?,
+                    "pad_stick",
                 )?;
             }
             PlayStep::PadTrigger { trigger, value } => {
-                let _ = send_request(
-                    sock,
-                    &PlayRequest::PadTrigger {
-                        trigger: trigger.clone(),
-                        value: *value,
-                    },
+                require_ok(
+                    send_request(
+                        sock,
+                        &PlayRequest::PadTrigger {
+                            trigger: trigger.clone(),
+                            value: *value,
+                        },
+                    )?,
+                    "pad_trigger",
                 )?;
             }
             PlayStep::PadReset => {
-                let _ = send_request(sock, &PlayRequest::PadReset)?;
+                require_ok(send_request(sock, &PlayRequest::PadReset)?, "pad_reset")?;
             }
             PlayStep::KeyTap { key, hold_ms } => {
-                let _ = send_request(
-                    sock,
-                    &PlayRequest::KeyTap {
-                        key: key.clone(),
-                        hold_ms: *hold_ms,
-                    },
+                require_ok(
+                    send_request(
+                        sock,
+                        &PlayRequest::KeyTap {
+                            key: key.clone(),
+                            hold_ms: *hold_ms,
+                        },
+                    )?,
+                    "key_tap",
                 )?;
             }
             PlayStep::KeyHold { key } => {
-                let _ = send_request(sock, &PlayRequest::KeyHold { key: key.clone() })?;
+                require_ok(
+                    send_request(sock, &PlayRequest::KeyHold { key: key.clone() })?,
+                    "key_hold",
+                )?;
             }
             PlayStep::KeyRelease { key } => {
-                let _ = send_request(sock, &PlayRequest::KeyRelease { key: key.clone() })?;
+                require_ok(
+                    send_request(sock, &PlayRequest::KeyRelease { key: key.clone() })?,
+                    "key_release",
+                )?;
             }
             PlayStep::MouseMove { x, y } => {
-                let _ = send_request(sock, &PlayRequest::MouseMove { x: *x, y: *y })?;
+                require_ok(
+                    send_request(sock, &PlayRequest::MouseMove { x: *x, y: *y })?,
+                    "mouse_move",
+                )?;
             }
             PlayStep::MouseClick {
                 x,
@@ -296,18 +336,21 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                 button,
                 hold_ms,
             } => {
-                let _ = send_request(
-                    sock,
-                    &PlayRequest::MouseClick {
-                        x: *x,
-                        y: *y,
-                        button: button.clone(),
-                        hold_ms: *hold_ms,
-                    },
+                require_ok(
+                    send_request(
+                        sock,
+                        &PlayRequest::MouseClick {
+                            x: *x,
+                            y: *y,
+                            button: button.clone(),
+                            hold_ms: *hold_ms,
+                        },
+                    )?,
+                    "mouse_click",
                 )?;
             }
             PlayStep::AssertAlive => {
-                let r = send_request(sock, &PlayRequest::Status)?;
+                let r = require_ok(send_request(sock, &PlayRequest::Status)?, "status")?;
                 if !r.status.is_some_and(|s| s.alive) {
                     return Err("game process is no longer alive".to_owned());
                 }
@@ -341,31 +384,37 @@ pub fn run_auto_play(
                 let t = start.elapsed().as_secs_f32();
                 let x = (t * 1.4 * PI).cos().clamp(-1.0, 1.0);
                 let y = (t * 0.9 * PI).sin().clamp(-1.0, 1.0);
-                send_request(
-                    sock,
-                    &PlayRequest::PadStick {
-                        stick: "left".to_owned(),
-                        x,
-                        y,
-                    },
+                require_ok(
+                    send_request(
+                        sock,
+                        &PlayRequest::PadStick {
+                            stick: "left".to_owned(),
+                            x,
+                            y,
+                        },
+                    )?,
+                    "pad_stick",
                 )?;
                 ticks += 1;
                 if Instant::now() >= next_check {
-                    let st = send_request(sock, &PlayRequest::Status)?;
+                    let st = require_ok(send_request(sock, &PlayRequest::Status)?, "status")?;
                     if !st.status.is_some_and(|s| s.alive) {
                         let _ = send_request(sock, &PlayRequest::PadReset);
                         return Err("game exited during arena-kite auto-play".to_owned());
                     }
-                    let _ = send_request(
-                        sock,
-                        &PlayRequest::Capture {
-                            name: Some("autoplay_latest".to_owned()),
-                            grid: false,
-                            mode,
-                            format: CaptureFormat::Ppm,
-                            max_width: Some(320),
-                        },
-                    );
+                    require_ok(
+                        send_request(
+                            sock,
+                            &PlayRequest::Capture {
+                                name: Some("autoplay_latest".to_owned()),
+                                grid: false,
+                                mode,
+                                format: CaptureFormat::Ppm,
+                                max_width: Some(320),
+                            },
+                        )?,
+                        "capture",
+                    )?;
                     next_check = Instant::now() + Duration::from_secs(2);
                 }
                 thread::sleep(Duration::from_millis(40));
@@ -375,24 +424,30 @@ pub fn run_auto_play(
         }
         "story-advance" => {
             while Instant::now() < deadline {
-                let r = send_request(
-                    sock,
-                    &PlayRequest::Capture {
-                        name: Some("story_latest".to_owned()),
-                        grid: false,
-                        mode,
-                        format: CaptureFormat::Ppm,
-                        max_width: Some(320),
-                    },
+                let r = require_ok(
+                    send_request(
+                        sock,
+                        &PlayRequest::Capture {
+                            name: Some("story_latest".to_owned()),
+                            grid: false,
+                            mode,
+                            format: CaptureFormat::Ppm,
+                            max_width: Some(320),
+                        },
+                    )?,
+                    "capture",
                 )?;
                 if r.frame.is_some_and(|f| !f.is_near_black) {
-                    let _ = send_request(
-                        sock,
-                        &PlayRequest::PadTap {
-                            button: "a".to_owned(),
-                            hold_ms: 90,
-                        },
-                    );
+                    require_ok(
+                        send_request(
+                            sock,
+                            &PlayRequest::PadTap {
+                                button: "a".to_owned(),
+                                hold_ms: 90,
+                            },
+                        )?,
+                        "pad_tap",
+                    )?;
                 }
                 ticks += 1;
                 thread::sleep(Duration::from_millis(1200));
@@ -402,20 +457,22 @@ pub fn run_auto_play(
         "policy-exec" => {
             let cmd_str = exec_cmd.ok_or("--policy=policy-exec requires --exec <command>")?;
             while Instant::now() < deadline {
-                let r = send_request(
-                    sock,
-                    &PlayRequest::Capture {
-                        name: Some("policy_latest".to_owned()),
-                        grid: false,
-                        mode,
-                        format: CaptureFormat::Ppm,
-                        max_width: Some(320),
-                    },
+                let r = require_ok(
+                    send_request(
+                        sock,
+                        &PlayRequest::Capture {
+                            name: Some("policy_latest".to_owned()),
+                            grid: false,
+                            mode,
+                            format: CaptureFormat::Ppm,
+                            max_width: Some(320),
+                        },
+                    )?,
+                    "capture",
                 )?;
-                let stats: FrameStats = match r.frame {
-                    Some(f) => f,
-                    None => continue,
-                };
+                let stats: FrameStats = r
+                    .frame
+                    .ok_or_else(|| "capture returned no frame statistics".to_owned())?;
                 let input_json = serde_json::to_string(&stats).map_err(|e| e.to_string())?;
                 let mut child = Command::new("sh")
                     .arg("-c")
@@ -438,7 +495,7 @@ pub fn run_auto_play(
                         continue;
                     }
                     if let Ok(action) = serde_json::from_str::<PlayRequest>(trimmed) {
-                        let _ = send_request(sock, &action)?;
+                        require_ok(send_request(sock, &action)?, "policy_action")?;
                     }
                 }
                 ticks += 1;
@@ -522,5 +579,53 @@ mod tests {
         let _ = fs::remove_file(&sock_path);
         assert_eq!(count, 9);
         assert_eq!(seen.lock().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn playbook_and_policy_exec_propagate_daemon_errors() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_path = std::env::temp_dir().join(format!("krait_pb_err_{stamp}.sock"));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let resp = PlayResponse::err("mock failure");
+                let mut writer = &stream;
+                writer
+                    .write_all(serde_json::to_string(&resp).unwrap().as_bytes())
+                    .unwrap();
+                writer.write_all(b"\n").unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        let pb = Playbook {
+            name: "err".to_owned(),
+            steps: vec![PlayStep::PadTap {
+                button: "a".to_owned(),
+                hold_ms: 10,
+            }],
+        };
+        assert!(run_playbook(&sock_path, &pb)
+            .unwrap_err()
+            .contains("mock failure"));
+        assert!(run_auto_play(
+            &sock_path,
+            "policy-exec",
+            5,
+            CaptureMode::Active,
+            Some("true")
+        )
+        .unwrap_err()
+        .contains("mock failure"));
+        handle.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
     }
 }

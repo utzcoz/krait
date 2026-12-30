@@ -126,12 +126,17 @@ pub fn subsystem_name(subsystem: u16) -> &'static str {
 }
 
 fn rva_to_offset(sections: &[SectionInfo], rva: u32, header_size: u32) -> Option<usize> {
+    if rva == 0 {
+        return None;
+    }
     if rva < header_size {
         return Some(rva as usize);
     }
     for sec in sections {
         let span = sec.virtual_size.max(sec.raw_data_size);
-        let end = sec.virtual_address.checked_add(span)?;
+        let Some(end) = sec.virtual_address.checked_add(span) else {
+            continue;
+        };
         if rva >= sec.virtual_address && rva < end {
             let delta = rva - sec.virtual_address;
             if delta < sec.raw_data_size {
@@ -254,7 +259,7 @@ fn parse_exports(
         return Ok(exports);
     };
 
-    let mut name_map = std::collections::HashMap::<usize, String>::new();
+    let mut name_map = std::collections::HashMap::<usize, Vec<String>>::new();
     if let (Some(names_off), Some(ords_off)) = (
         rva_to_offset(sections, addr_of_names_rva, header_size),
         rva_to_offset(sections, addr_of_ordinals_rva, header_size),
@@ -268,7 +273,7 @@ fn parse_exports(
             let ord_idx = read_u16(data, ords_off + i * 2)? as usize;
             if let Some(n_off) = rva_to_offset(sections, n_rva, header_size) {
                 if let Ok(name) = read_cstr(data, n_off) {
-                    name_map.insert(ord_idx, name);
+                    name_map.entry(ord_idx).or_default().push(name);
                 }
             }
         }
@@ -284,11 +289,21 @@ fn parse_exports(
             continue;
         }
         let ordinal = (ordinal_base.wrapping_add(i as u32) & 0xFFFF) as u16;
-        exports.push(ExportedSymbol {
-            ordinal,
-            name: name_map.remove(&i),
-            rva,
-        });
+        if let Some(names) = name_map.remove(&i) {
+            for name in names {
+                exports.push(ExportedSymbol {
+                    ordinal,
+                    name: Some(name),
+                    rva,
+                });
+            }
+        } else {
+            exports.push(ExportedSymbol {
+                ordinal,
+                name: None,
+                rva,
+            });
+        }
     }
 
     Ok(exports)
@@ -495,5 +510,63 @@ mod tests {
     fn rejects_invalid_signature() {
         let err = parse_pe(&[0u8; 128]).unwrap_err();
         assert!(err.0.contains("MZ"));
+    }
+
+    #[test]
+    fn rva_to_offset_skips_zero_and_overflowing_sections() {
+        let sections = vec![
+            SectionInfo {
+                name: ".bad".into(),
+                virtual_address: u32::MAX - 4,
+                virtual_size: 16,
+                raw_data_offset: 0x200,
+                raw_data_size: 16,
+                characteristics: 0,
+            },
+            SectionInfo {
+                name: ".ok".into(),
+                virtual_address: 0x2000,
+                virtual_size: 0x100,
+                raw_data_offset: 0x400,
+                raw_data_size: 0x100,
+                characteristics: 0,
+            },
+        ];
+        assert_eq!(rva_to_offset(&sections, 0, 0x200), None);
+        assert_eq!(rva_to_offset(&sections, 0x2010, 0x200), Some(0x410));
+    }
+
+    #[test]
+    fn parses_aliased_exports() {
+        let mut buf = vec![0u8; 0x600];
+        let sections = vec![SectionInfo {
+            name: ".edata".into(),
+            virtual_address: 0x1000,
+            virtual_size: 0x400,
+            raw_data_offset: 0x100,
+            raw_data_size: 0x400,
+            characteristics: 0,
+        }];
+        let base = 0x100;
+        put_u32(&mut buf, base + 16, 1); // ordinal base
+        put_u32(&mut buf, base + 20, 1); // num_functions
+        put_u32(&mut buf, base + 24, 2); // num_names
+        put_u32(&mut buf, base + 28, 0x1040); // addr_of_functions
+        put_u32(&mut buf, base + 32, 0x1050); // addr_of_names
+        put_u32(&mut buf, base + 36, 0x1060); // addr_of_ordinals
+        put_u32(&mut buf, base + 0x40, 0x2000); // func 0 rva
+        put_u32(&mut buf, base + 0x50, 0x1070); // name 0
+        put_u32(&mut buf, base + 0x54, 0x1080); // name 1
+        put_u16(&mut buf, base + 0x60, 0); // name 0 -> func 0
+        put_u16(&mut buf, base + 0x62, 0); // name 1 -> func 0
+        buf[base + 0x70..base + 0x76].copy_from_slice(b"AliasA");
+        buf[base + 0x80..base + 0x86].copy_from_slice(b"AliasB");
+
+        let exps = parse_exports(&buf, &sections, 0x100, 0x1000, 0x100).unwrap();
+        assert_eq!(exps.len(), 2);
+        assert_eq!(exps[0].name.as_deref(), Some("AliasA"));
+        assert_eq!(exps[1].name.as_deref(), Some("AliasB"));
+        assert_eq!(exps[0].ordinal, 1);
+        assert_eq!(exps[1].ordinal, 1);
     }
 }

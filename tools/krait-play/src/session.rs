@@ -37,6 +37,8 @@ pub struct SessionMeta {
     pub prefix_rel: String,
     pub game_pid: Option<u32>,
     pub bridge_pid: Option<u32>,
+    #[serde(default)]
+    pub daemon_pid: Option<u32>,
     pub started_epoch: u64,
 }
 
@@ -144,6 +146,18 @@ pub fn find_play_shims_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     check(&rel).then_some(rel)
 }
 
+fn sanitize_title_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "00000000".to_owned()
+    } else {
+        cleaned
+    }
+}
+
 fn detect_title_id(game_path: &Path) -> String {
     let dir = if game_path.is_dir() {
         game_path
@@ -153,7 +167,7 @@ fn detect_title_id(game_path: &Path) -> String {
     if let Some(cfg) = find_game_config(dir) {
         if let Ok(xml) = fs::read_to_string(cfg) {
             if let Some(tid) = parse_microsoft_game_config(&xml).title_id {
-                return tid;
+                return sanitize_title_id(&tid);
             }
         }
     }
@@ -173,21 +187,44 @@ fn write_json_private<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     f.flush()
 }
 
+fn validate_kill_pid(pid: u32) -> Option<libc::pid_t> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        None
+    } else {
+        Some(pid as libc::pid_t)
+    }
+}
+
 fn kill_process_group(pid: u32) {
-    if pid == 0 {
+    let Some(kpid) = validate_kill_pid(pid) else {
         return;
-    }
+    };
     unsafe {
-        let _ = libc::kill(-(pid as i32), libc::SIGKILL);
-        let _ = libc::kill(pid as i32, libc::SIGKILL);
+        let _ = libc::kill(-kpid, libc::SIGKILL);
+        let _ = libc::kill(kpid, libc::SIGKILL);
     }
+}
+
+fn wait_or_kill_pid(pid: u32, timeout: Duration) {
+    let Some(kpid) = validate_kill_pid(pid) else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let alive = unsafe { libc::kill(kpid, 0) == 0 };
+        if !alive {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    kill_process_group(pid);
 }
 
 fn parse_net_wm_pid(xprop_output: &str) -> Option<u32> {
     for line in xprop_output.lines() {
         if let Some((_, rhs)) = line.split_once('=') {
             if let Ok(pid) = rhs.trim().parse::<u32>() {
-                if pid > 0 {
+                if validate_kill_pid(pid).is_some() {
                     return Some(pid);
                 }
             }
@@ -316,6 +353,11 @@ pub fn stop_all_sessions(state_dir: &Path, proton_dir: Option<&Path>) -> Result<
     let meta_path = sdir.join("session.json");
     if let Ok(raw) = fs::read_to_string(&meta_path) {
         if let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw) {
+            if let Some(dpid) = meta.daemon_pid {
+                if dpid != std::process::id() {
+                    wait_or_kill_pid(dpid, Duration::from_secs(2));
+                }
+            }
             if let Some(bpid) = meta.bridge_pid {
                 kill_process_group(bpid);
             }
@@ -327,6 +369,7 @@ pub fn stop_all_sessions(state_dir: &Path, proton_dir: Option<&Path>) -> Result<
         }
     }
 
+    let _ = fs::remove_file(&meta_path);
     let _ = fs::remove_file(&sock);
     let _ = fs::remove_file(sdir.join("launch_ready.flag"));
     cleanup_stale_mem_overlays();
@@ -562,14 +605,18 @@ impl DaemonState {
                 }
             }
             PlayRequest::KeyTap { key, hold_ms } => match parse_vk(&key) {
-                Ok(vk) => match self.bridge.key_tap(vk, hold_ms as u32, bridge_wait) {
-                    Ok(Some(_)) => (
-                        PlayResponse::ok(format!("key_tap {key} ({hold_ms}ms)")),
-                        false,
-                    ),
-                    Ok(None) => (PlayResponse::err("input bridge key_tap timed out"), false),
-                    Err(e) => (PlayResponse::err(e.to_string()), false),
-                },
+                Ok(vk) => {
+                    let hold = u32::try_from(hold_ms).unwrap_or(u32::MAX);
+                    let wait = bridge_wait.saturating_add(Duration::from_millis(u64::from(hold)));
+                    match self.bridge.key_tap(vk, hold, wait) {
+                        Ok(Some(_)) => (
+                            PlayResponse::ok(format!("key_tap {key} ({hold_ms}ms)")),
+                            false,
+                        ),
+                        Ok(None) => (PlayResponse::err("input bridge key_tap timed out"), false),
+                        Err(e) => (PlayResponse::err(e.to_string()), false),
+                    }
+                }
                 Err(e) => (PlayResponse::err(e), false),
             },
             PlayRequest::KeyHold { key } => match parse_vk(&key) {
@@ -608,20 +655,24 @@ impl DaemonState {
                 button,
                 hold_ms,
             } => match parse_mouse_button(&button) {
-                Ok(btn) => match self
-                    .bridge
-                    .mouse_click(x, y, btn, hold_ms as u32, bridge_wait)
-                {
-                    Ok(Some(ack)) => (
-                        PlayResponse::ok(format!("mouse_click {button} at ({}, {})", ack.x, ack.y)),
-                        false,
-                    ),
-                    Ok(None) => (
-                        PlayResponse::err("input bridge mouse_click timed out"),
-                        false,
-                    ),
-                    Err(e) => (PlayResponse::err(e.to_string()), false),
-                },
+                Ok(btn) => {
+                    let hold = u32::try_from(hold_ms).unwrap_or(u32::MAX);
+                    let wait = bridge_wait.saturating_add(Duration::from_millis(u64::from(hold)));
+                    match self.bridge.mouse_click(x, y, btn, hold, wait) {
+                        Ok(Some(ack)) => (
+                            PlayResponse::ok(format!(
+                                "mouse_click {button} at ({}, {})",
+                                ack.x, ack.y
+                            )),
+                            false,
+                        ),
+                        Ok(None) => (
+                            PlayResponse::err("input bridge mouse_click timed out"),
+                            false,
+                        ),
+                        Err(e) => (PlayResponse::err(e.to_string()), false),
+                    }
+                }
                 Err(e) => (PlayResponse::err(e), false),
             },
             PlayRequest::Capture {
@@ -783,6 +834,7 @@ pub fn run_daemon(mut cfg: StartConfig) -> Result<(), String> {
         prefix_rel: prefix_rel.clone(),
         game_pid: Some(game_pid),
         bridge_pid: None,
+        daemon_pid: Some(std::process::id()),
         started_epoch: unix_now_secs(),
     };
     let _ = write_json_private(&meta_path, &meta);
@@ -847,12 +899,20 @@ pub fn run_daemon(mut cfg: StartConfig) -> Result<(), String> {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                if let Some(req) = read_request(&stream) {
-                    let (resp, stop) = daemon.handle_request(req);
-                    write_response(&stream, &resp);
-                    if stop {
-                        should_stop = true;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                match read_request(&stream) {
+                    Some(Ok(req)) => {
+                        let (resp, stop) = daemon.handle_request(req);
+                        write_response(&stream, &resp);
+                        if stop {
+                            should_stop = true;
+                        }
                     }
+                    Some(Err(msg)) => {
+                        write_response(&stream, &PlayResponse::err(msg));
+                    }
+                    None => {}
                 }
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -881,18 +941,28 @@ pub fn run_daemon(mut cfg: StartConfig) -> Result<(), String> {
     kill_steam_proton_windows();
     let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_file(&ready_path);
+    let _ = fs::remove_file(&meta_path);
     cleanup_stale_mem_overlays();
     Ok(())
 }
 
-fn read_request(stream: &UnixStream) -> Option<PlayRequest> {
-    let mut reader = BufReader::new(stream);
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+
+fn read_request(stream: &UnixStream) -> Option<Result<PlayRequest, String>> {
+    use std::io::Read;
+    let reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    if line.trim().is_empty() {
+    let read = match reader.take(MAX_REQUEST_BYTES + 1).read_line(&mut line) {
+        Ok(n) => n,
+        Err(_) => return Some(Err("invalid request".to_owned())),
+    };
+    if read == 0 || line.trim().is_empty() {
         return None;
     }
-    serde_json::from_str(&line).ok()
+    if read as u64 > MAX_REQUEST_BYTES {
+        return Some(Err("request exceeds maximum size".to_owned()));
+    }
+    Some(serde_json::from_str(&line).map_err(|_| "invalid request".to_owned()))
 }
 
 fn write_response(mut stream: &UnixStream, resp: &PlayResponse) {
@@ -976,6 +1046,9 @@ pub fn start_session(mut cfg: StartConfig) -> Result<SessionStatus, String> {
         thread::sleep(Duration::from_millis(100));
     }
     if !sock.exists() {
+        kill_process_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
         return Err("timed out waiting for krait-play control socket".to_owned());
     }
 
@@ -1002,12 +1075,53 @@ mod tests {
             prefix_rel: "runtime_data/prefixes/12345678".to_owned(),
             game_pid: Some(42),
             bridge_pid: Some(43),
+            daemon_pid: Some(41),
             started_epoch: 1000,
         };
         let json = serde_json::to_string(&meta).unwrap();
         assert!(json.contains("\"title_id\":\"12345678\""));
         assert!(!json.contains("SampleGame"));
         assert!(!json.contains("/root"));
+        let legacy: SessionMeta = serde_json::from_str(
+            r#"{"title_id":"12345678","runtime":"proton","prefix_rel":"runtime_data/prefixes/12345678","game_pid":42,"bridge_pid":null,"started_epoch":1000}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.daemon_pid, None);
+    }
+
+    #[test]
+    fn validates_kill_pids_and_sanitizes_title_ids() {
+        assert_eq!(validate_kill_pid(0), None);
+        assert_eq!(validate_kill_pid(1), None);
+        assert_eq!(validate_kill_pid(u32::MAX), None);
+        assert_eq!(validate_kill_pid((i32::MAX as u32) + 1), None);
+        assert_eq!(validate_kill_pid(42), Some(42));
+        assert_eq!(parse_net_wm_pid("_NET_WM_PID(CARDINAL) = 1\n"), None);
+        assert_eq!(
+            parse_net_wm_pid("_NET_WM_PID(CARDINAL) = 4294967295\n"),
+            None
+        );
+
+        assert_eq!(sanitize_title_id("../../etc"), "etc");
+        assert_eq!(sanitize_title_id(".."), "00000000");
+        assert_eq!(sanitize_title_id("."), "00000000");
+        assert_eq!(sanitize_title_id("///"), "00000000");
+        assert_eq!(sanitize_title_id("4B52-4149_a"), "4B52-4149_a");
+    }
+
+    #[test]
+    fn read_request_rejects_invalid_and_oversized_payloads() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(b"{bad json\n").unwrap();
+        drop(b);
+        assert!(matches!(read_request(&a), Some(Err(m)) if m == "invalid request"));
+
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let big = vec![b'x'; (MAX_REQUEST_BYTES as usize) + 16];
+        thread::spawn(move || {
+            let _ = b.write_all(&big);
+        });
+        assert!(matches!(read_request(&a), Some(Err(m)) if m.contains("maximum size")));
     }
 
     #[test]

@@ -91,6 +91,14 @@ fn parse_start_config(args: &[String]) -> Result<StartConfig, String> {
     })
 }
 
+fn parse_finite_f32(raw: &str, label: &str) -> Result<f32, String> {
+    let val: f32 = raw.parse().map_err(|_| format!("invalid {label}"))?;
+    if !val.is_finite() {
+        return Err(format!("{label} must be finite"));
+    }
+    Ok(val)
+}
+
 fn extract_state_and_json(args: &[String]) -> Result<(PathBuf, bool, Vec<String>), String> {
     let mut state_dir = default_state_dir();
     let mut json = false;
@@ -364,8 +372,8 @@ fn run() -> Result<i32, String> {
             if rest.len() < 3 {
                 return Err("pad-stick requires <left|right> <x> <y>".to_owned());
             }
-            let x: f32 = rest[1].parse().map_err(|_| "invalid x coordinate")?;
-            let y: f32 = rest[2].parse().map_err(|_| "invalid y coordinate")?;
+            let x = parse_finite_f32(&rest[1], "x coordinate")?;
+            let y = parse_finite_f32(&rest[2], "y coordinate")?;
             let resp = send_request(
                 &socket_path(&state_dir),
                 &PlayRequest::PadStick {
@@ -382,7 +390,7 @@ fn run() -> Result<i32, String> {
             if rest.len() < 2 {
                 return Err("pad-trigger requires <left|right|lt|rt> <value>".to_owned());
             }
-            let value: f32 = rest[1].parse().map_err(|_| "invalid trigger value")?;
+            let value = parse_finite_f32(&rest[1], "trigger value")?;
             let resp = send_request(
                 &socket_path(&state_dir),
                 &PlayRequest::PadTrigger {
@@ -453,8 +461,8 @@ fn run() -> Result<i32, String> {
             if rest.len() < 2 {
                 return Err("mouse-move requires <x> <y>".to_owned());
             }
-            let x: f32 = rest[0].parse().map_err(|_| "invalid x coordinate")?;
-            let y: f32 = rest[1].parse().map_err(|_| "invalid y coordinate")?;
+            let x = parse_finite_f32(&rest[0], "x coordinate")?;
+            let y = parse_finite_f32(&rest[1], "y coordinate")?;
             let resp = send_request(&socket_path(&state_dir), &PlayRequest::MouseMove { x, y })?;
             println!("{}", resp.message.unwrap_or_default());
             Ok(if resp.ok { 0 } else { 1 })
@@ -494,8 +502,8 @@ fn run() -> Result<i32, String> {
             if coords.len() < 2 {
                 return Err("mouse-click requires <x> <y>".to_owned());
             }
-            let x: f32 = coords[0].parse().map_err(|_| "invalid x coordinate")?;
-            let y: f32 = coords[1].parse().map_err(|_| "invalid y coordinate")?;
+            let x = parse_finite_f32(&coords[0], "x coordinate")?;
+            let y = parse_finite_f32(&coords[1], "y coordinate")?;
             let resp = send_request(
                 &socket_path(&state_dir),
                 &PlayRequest::MouseClick {
@@ -601,5 +609,13 @@ mod tests {
             "--offline".to_owned(),
         ];
         assert!(!parse_start_config(&override_args).unwrap().online);
+    }
+
+    #[test]
+    fn rejects_non_finite_floats() {
+        assert!(parse_finite_f32("NaN", "x").is_err());
+        assert!(parse_finite_f32("inf", "x").is_err());
+        assert!(parse_finite_f32("-inf", "x").is_err());
+        assert_eq!(parse_finite_f32("0.25", "x").unwrap(), 0.25);
     }
 }
