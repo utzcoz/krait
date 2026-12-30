@@ -84,7 +84,7 @@ pub enum ConflictPolicy {
 impl ConflictPolicy {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "newest" | "latest" => Some(Self::Newest),
+            "newest" | "newer" | "latest" => Some(Self::Newest),
             "local" | "keep-local" | "keep_local" => Some(Self::KeepLocal),
             "remote" | "keep-remote" | "keep_remote" => Some(Self::KeepRemote),
             "both" | "keep-both" | "keep_both" => Some(Self::KeepBoth),

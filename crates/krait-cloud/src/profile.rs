@@ -4,11 +4,14 @@ use crate::atomic_write;
 use crate::http::{send, HttpRequest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 const MAX_GAMERPIC_BYTES: usize = 2 * 1024 * 1024;
 const PROFILE_FILENAME: &str = "profile.json";
+const TITLE_METADATA_CACHE_FILE: &str = "title_metadata.json";
+pub const DEFAULT_TITLE_METADATA_TTL_SECS: u64 = 7 * 86_400;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -243,6 +246,69 @@ pub fn fetch_title_metadata(
     Ok(parse_titlehub_metadata_json(title_id, text))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CachedTitleMetadata {
+    pub scid: String,
+    pub pfn: String,
+    pub cached_at_epoch: u64,
+}
+
+pub fn load_cached_title_metadata(
+    cache_dir: &Path,
+    title_id: &str,
+    now_epoch: u64,
+    ttl_secs: u64,
+) -> Option<XboxTitleMetadata> {
+    let key = title_id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let raw = fs::read_to_string(cache_dir.join(TITLE_METADATA_CACHE_FILE)).ok()?;
+    let map: BTreeMap<String, CachedTitleMetadata> = serde_json::from_str(&raw).ok()?;
+    let entry = map.get(&key)?;
+    if now_epoch.saturating_sub(entry.cached_at_epoch) > ttl_secs {
+        return None;
+    }
+    if entry.scid.is_empty() && entry.pfn.is_empty() {
+        return None;
+    }
+    Some(XboxTitleMetadata {
+        title_id: crate::title_id_to_u32(title_id).unwrap_or(0),
+        scid: entry.scid.clone(),
+        pfn: entry.pfn.clone(),
+    })
+}
+
+pub fn save_cached_title_metadata(
+    cache_dir: &Path,
+    title_id: &str,
+    meta: &XboxTitleMetadata,
+    now_epoch: u64,
+) -> Result<(), String> {
+    let key = title_id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Ok(());
+    }
+    let cache_path = cache_dir.join(TITLE_METADATA_CACHE_FILE);
+    let mut map: BTreeMap<String, CachedTitleMetadata> = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    map.insert(
+        key,
+        CachedTitleMetadata {
+            scid: meta.scid.clone(),
+            pfn: meta.pfn.clone(),
+            cached_at_epoch: now_epoch,
+        },
+    );
+    let json = serde_json::to_vec_pretty(&map)
+        .map_err(|e| format!("failed to serialize title metadata cache: {e}"))?;
+    atomic_write(&cache_path, &json)
+        .map_err(|e| format!("failed to write title metadata cache: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +417,35 @@ mod tests {
         assert_eq!(meta.scid, "00000000-0000-0000-0000-000012345678");
         assert_eq!(meta.pfn, "SamplePublisher.SampleTitle_abc123def4567");
         assert!(parse_titlehub_metadata_json(0xDEAD_BEEF, json).is_none());
+    }
+
+    #[test]
+    fn caches_and_expires_titlehub_metadata() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("krait_title_meta_cache_{stamp}"));
+        let meta = XboxTitleMetadata {
+            title_id: 0x1234_5678,
+            scid: "00000000-0000-0000-0000-000012345678".to_owned(),
+            pfn: "SamplePublisher.SampleTitle_abc123def4567".to_owned(),
+        };
+        save_cached_title_metadata(&dir, "12345678", &meta, 1_000).unwrap();
+
+        let hit = load_cached_title_metadata(&dir, "12345678", 1_500, 600).unwrap();
+        assert_eq!(hit, meta);
+        let hit_upper = load_cached_title_metadata(&dir, "1234ABCD", 1_500, 600);
+        assert!(hit_upper.is_none());
+
+        save_cached_title_metadata(&dir, "00AA11BB", &meta, 1_000).unwrap();
+        let hit_case = load_cached_title_metadata(&dir, "00aa11bb", 1_200, 600).unwrap();
+        assert_eq!(hit_case.scid, meta.scid);
+        assert_eq!(hit_case.pfn, meta.pfn);
+
+        let expired = load_cached_title_metadata(&dir, "12345678", 1_601, 600);
+        assert!(expired.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

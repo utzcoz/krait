@@ -138,7 +138,7 @@ impl Default for PerGameConfig {
             offline: true,
             cloud_sync: false,
             cloud_remote: String::new(),
-            sync_conflict: "newer".to_owned(),
+            sync_conflict: "newest".to_owned(),
             override_bundled: false,
             no_media_codec: false,
             no_notifications: false,
@@ -191,15 +191,28 @@ impl Default for GlobalSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct AccountState {
     pub signed_in: bool,
     pub gamertag: String,
+    pub modern_gamertag: String,
+    pub unique_modern_gamertag: String,
+    pub gamerpic_path: Option<PathBuf>,
     pub xuid: u64,
     pub token_expires_epoch: Option<u64>,
     pub xodus_available: bool,
     pub xodus_has_xsts: bool,
     pub last_error: Option<String>,
     pub syncing: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalSaveSummary {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub last_sync_epoch: Option<u64>,
+    pub remote_id: Option<String>,
+    pub synced_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

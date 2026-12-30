@@ -6,13 +6,13 @@ use crate::library::{
 use crate::lifecycle::{
     clear_game_prefix, list_checkpoints, load_local_achievements, open_path_in_file_manager,
     parse_axel_progress, probe_account, refresh_account_session, run_krait_subcommand,
-    run_xodus_login, run_xodus_logout, spawn_download, spawn_game, stop_game, uninstall_game,
-    unix_now, verify_game_files,
+    run_xodus_login, run_xodus_logout, spawn_download, spawn_game, stop_game,
+    summarize_local_saves, uninstall_game, unix_now, verify_game_files,
 };
 use crate::models::{
     format_bytes, AccountState, AchievementView, CheckpointInfo, DetailTab, DownloadJob,
-    DownloadState, FilterMode, GameEntry, GameSource, GameStatus, GlobalSettings, NavTab,
-    PerGameConfig, PlaytimeMap, PlaytimeRecord, SortMode, ViewMode,
+    DownloadState, FilterMode, GameEntry, GameSource, GameStatus, GlobalSettings, LocalSaveSummary,
+    NavTab, PerGameConfig, PlaytimeMap, PlaytimeRecord, SortMode, ViewMode,
 };
 use crate::storage::{
     load_favorites, load_game_config_for_session, load_library_cache, load_playtime, load_settings,
@@ -74,7 +74,8 @@ enum BgEvent {
 enum ToolKind {
     Audit,
     Verify,
-    CloudSync,
+    CloudPull,
+    CloudStatus,
     Checkpoint,
     Bake,
     ClearPrefix,
@@ -103,6 +104,8 @@ pub struct KraitGuiApp {
     logs: Vec<String>,
     game_logs: HashMap<String, Vec<String>>,
     audit_outputs: HashMap<String, String>,
+    cloud_status_outputs: HashMap<String, String>,
+    save_summaries: HashMap<String, LocalSaveSummary>,
     checkpoints_cache: HashMap<String, Vec<CheckpointInfo>>,
     achievements_cache: HashMap<String, Vec<AchievementView>>,
     game_configs: HashMap<String, PerGameConfig>,
@@ -213,6 +216,8 @@ impl KraitGuiApp {
             logs: vec!["Krait Launcher initialized.".to_owned()],
             game_logs: HashMap::new(),
             audit_outputs: HashMap::new(),
+            cloud_status_outputs: HashMap::new(),
+            save_summaries: HashMap::new(),
             checkpoints_cache: HashMap::new(),
             achievements_cache: HashMap::new(),
             game_configs: HashMap::new(),
@@ -518,12 +523,24 @@ impl KraitGuiApp {
                                 self.audit_outputs.insert(game_id, text);
                                 self.detail_tab = DetailTab::Audit;
                             }
-                            ToolKind::CloudSync | ToolKind::Checkpoint => {
-                                self.toast = Some(format!("{kind:?} completed."));
+                            ToolKind::CloudPull | ToolKind::CloudStatus | ToolKind::Checkpoint => {
+                                if matches!(kind, ToolKind::CloudPull | ToolKind::CloudStatus) {
+                                    self.cloud_status_outputs.insert(game_id.clone(), text);
+                                    self.detail_tab = DetailTab::Saves;
+                                }
+                                let label = match kind {
+                                    ToolKind::CloudPull => "Cloud save pull completed.",
+                                    ToolKind::CloudStatus => "Cloud save status updated.",
+                                    _ => "Checkpoint saved.",
+                                };
+                                self.toast = Some(label.to_owned());
                                 if let Some(g) = self.games.iter().find(|g| g.id == game_id) {
                                     let cps =
                                         list_checkpoints(&g.title_id, &self.settings.data_dir);
-                                    self.checkpoints_cache.insert(game_id, cps);
+                                    let sum =
+                                        summarize_local_saves(&g.title_id, &self.settings.data_dir);
+                                    self.checkpoints_cache.insert(game_id.clone(), cps);
+                                    self.save_summaries.insert(game_id, sum);
                                 }
                             }
                             ToolKind::ClearPrefix => {
@@ -545,6 +562,10 @@ impl KraitGuiApp {
                         self.toast = Some(format!("{kind:?} failed: {e}"));
                         if matches!(kind, ToolKind::Audit | ToolKind::Verify | ToolKind::Bake) {
                             self.audit_outputs.insert(game_id, format!("ERROR:\n{e}"));
+                        } else if matches!(kind, ToolKind::CloudPull | ToolKind::CloudStatus) {
+                            self.cloud_status_outputs
+                                .insert(game_id, format!("ERROR:\n{e}"));
+                            self.detail_tab = DetailTab::Saves;
                         }
                     }
                 },
@@ -600,8 +621,10 @@ impl KraitGuiApp {
         if let Some(g) = self.games.iter().find(|g| g.id == game_id) {
             let tid = g.title_id.clone();
             let cps = list_checkpoints(&tid, &self.settings.data_dir);
+            let sum = summarize_local_saves(&tid, &self.settings.data_dir);
             let achs = load_local_achievements(&tid, &self.settings.data_dir);
             self.checkpoints_cache.insert(game_id.clone(), cps);
+            self.save_summaries.insert(game_id.clone(), sum);
             self.achievements_cache.insert(game_id.clone(), achs);
         }
         self.selected_game_id = Some(game_id);
@@ -993,7 +1016,32 @@ impl KraitGuiApp {
                     ]),
                     None => Err("game not installed".to_owned()),
                 },
-                ToolKind::CloudSync => {
+                ToolKind::CloudPull => {
+                    let target = entry
+                        .install_dir
+                        .as_ref()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| entry.title_id.clone());
+                    let policy = if cfg.sync_conflict.trim().eq_ignore_ascii_case("newer") {
+                        "newest"
+                    } else {
+                        cfg.sync_conflict.trim()
+                    };
+                    let mut args = vec![
+                        "sync".to_owned(),
+                        target,
+                        "--pull".to_owned(),
+                        "--data-dir".to_owned(),
+                        data_dir.to_string_lossy().into_owned(),
+                        format!("--conflict={policy}"),
+                    ];
+                    if !cfg.cloud_remote.trim().is_empty() {
+                        args.push("--remote".to_owned());
+                        args.push(cfg.cloud_remote.trim().to_owned());
+                    }
+                    run_krait_subcommand(&args)
+                }
+                ToolKind::CloudStatus => {
                     let target = entry
                         .install_dir
                         .as_ref()
@@ -1002,6 +1050,7 @@ impl KraitGuiApp {
                     let mut args = vec![
                         "sync".to_owned(),
                         target,
+                        "--status".to_owned(),
                         "--data-dir".to_owned(),
                         data_dir.to_string_lossy().into_owned(),
                     ];
@@ -1015,8 +1064,9 @@ impl KraitGuiApp {
                     let snap = format!("snap_{}", unix_now());
                     run_krait_subcommand(&[
                         "checkpoint".to_owned(),
-                        "create".to_owned(),
                         entry.title_id.clone(),
+                        "--save".to_owned(),
+                        "--name".to_owned(),
                         snap,
                         "--data-dir".to_owned(),
                         data_dir.to_string_lossy().into_owned(),
@@ -1209,11 +1259,23 @@ impl KraitGuiApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme::text_primary())
-                                    .child(self.account.gamertag.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .child(self.render_avatar(30.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_xs()
+                                            .text_color(theme::text_primary())
+                                            .child(self.account_display_tag()),
+                                    ),
                             )
                             .child(theme::badge_pill(
                                 if self.account.signed_in {
@@ -1259,6 +1321,53 @@ impl KraitGuiApp {
                         )
                     }),
             )
+    }
+
+    fn account_display_tag(&self) -> String {
+        if !self.account.unique_modern_gamertag.is_empty() {
+            self.account.unique_modern_gamertag.clone()
+        } else {
+            self.account.gamertag.clone()
+        }
+    }
+
+    fn render_avatar(&self, size: f32) -> impl IntoElement {
+        if let Some(ref p) = self.account.gamerpic_path {
+            if p.is_file() {
+                return div()
+                    .w(px(size))
+                    .h(px(size))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme::border_color())
+                    .bg(rgb(0x101520))
+                    .child(img(p.clone()).size_full().object_fit(ObjectFit::Cover));
+            }
+        }
+        let initial = self
+            .account
+            .gamertag
+            .chars()
+            .next()
+            .unwrap_or('K')
+            .to_ascii_uppercase()
+            .to_string();
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(size))
+            .h(px(size))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgba((ACCENT_EMERALD << 8) | 0x33))
+            .border_1()
+            .border_color(rgba((ACCENT_EMERALD << 8) | 0x88))
+            .text_sm()
+            .text_color(rgb(ACCENT_EMERALD))
+            .child(initial)
     }
 
     fn render_cover(entry: &GameEntry, height: f32) -> impl IntoElement {
@@ -1855,16 +1964,19 @@ impl KraitGuiApp {
                                                 let g_uni = gid.clone();
                                                 let open_dir = install_dir_opt.clone();
                                                 d.child(
-                                                    theme::secondary_button("dt-sync", "Cloud Sync")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.run_game_tool(
-                                                                    g_syn.clone(),
-                                                                    ToolKind::CloudSync,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
+                                                    theme::secondary_button(
+                                                        "dt-sync",
+                                                        "Pull Cloud Saves",
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.run_game_tool(
+                                                                g_syn.clone(),
+                                                                ToolKind::CloudPull,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                                 )
                                                 .child(
                                                     theme::secondary_button(
@@ -2236,43 +2348,162 @@ impl KraitGuiApp {
                             ),
                         )
                 }
-                DetailTab::Saves => theme::section_card()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::text_primary())
-                            .child(format!("Checkpoints ({})", checkpoints.len())),
-                    )
-                    .child(if checkpoints.is_empty() {
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("No checkpoints created yet. Click 'Checkpoint' above to snapshot saves, achievements, and profile.")
+                DetailTab::Saves => {
+                    let save_sum = self
+                        .save_summaries
+                        .get(&entry.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let cloud_out = self.cloud_status_outputs.get(&entry.id).cloned();
+                    let saves_dir = self.settings.data_dir.join("saves").join(&entry.title_id);
+                    let g_pull = gid.clone();
+                    let g_stat = gid.clone();
+                    let sync_badge = if save_sum.synced_count > 0 {
+                        format!("Synced ({})", save_sum.synced_count)
                     } else {
-                        div().flex().flex_col().gap_2().children(
-                            checkpoints.into_iter().map(|cp| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(theme::bg_card())
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme::text_primary())
-                                            .child(cp.name),
-                                    )
-                                    .child(
+                        "Not synced yet".to_owned()
+                    };
+                    let sync_color = if save_sum.synced_count > 0 {
+                        ACCENT_EMERALD
+                    } else {
+                        ACCENT_AMBER
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(
+                            theme::section_card()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text_primary())
+                                        .child("Cloud Saves"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(theme::badge_pill(
+                                            format!("{} local save file(s)", save_sum.file_count),
+                                            ACCENT_CYAN,
+                                        ))
+                                        .child(theme::badge_pill(
+                                            format_bytes(save_sum.total_bytes),
+                                            ACCENT_INDIGO,
+                                        ))
+                                        .child(theme::badge_pill(sync_badge, sync_color)),
+                                )
+                                .when_some(save_sum.remote_id.clone(), |d, rid| {
+                                    d.child(
                                         div()
                                             .text_xs()
                                             .text_color(theme::text_muted())
-                                            .child(format_bytes(cp.size_bytes)),
+                                            .child(format!("Remote: {rid}")),
                                     )
-                            }),
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            theme::primary_button(
+                                                "sv-pull",
+                                                "Pull Cloud Saves",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.run_game_tool(
+                                                    g_pull.clone(),
+                                                    ToolKind::CloudPull,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            theme::secondary_button(
+                                                "sv-status",
+                                                "Check Cloud Status",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.run_game_tool(
+                                                    g_stat.clone(),
+                                                    ToolKind::CloudStatus,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            theme::secondary_button(
+                                                "sv-open",
+                                                "Open Saves Folder",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = std::fs::create_dir_all(&saves_dir);
+                                                if let Err(e) =
+                                                    open_path_in_file_manager(&saves_dir)
+                                                {
+                                                    this.toast = Some(e);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                        ),
+                                )
+                                .when_some(cloud_out, |d, out| {
+                                    d.child(
+                                        div()
+                                            .p_3()
+                                            .rounded_md()
+                                            .bg(rgb(theme::BG_INPUT))
+                                            .border_1()
+                                            .border_color(theme::border_color())
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(out),
+                                    )
+                                }),
                         )
-                    }),
+                        .child(
+                            theme::section_card()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text_primary())
+                                        .child(format!("Checkpoints ({})", checkpoints.len())),
+                                )
+                                .child(if checkpoints.is_empty() {
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("No checkpoints created yet. Click 'Checkpoint' above to snapshot saves, achievements, and profile.")
+                                } else {
+                                    div().flex().flex_col().gap_2().children(
+                                        checkpoints.into_iter().map(|cp| {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .p_2()
+                                                .rounded_md()
+                                                .bg(theme::bg_card())
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(theme::text_primary())
+                                                        .child(cp.name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::text_muted())
+                                                        .child(format_bytes(cp.size_bytes)),
+                                                )
+                                        }),
+                                    )
+                                }),
+                        )
+                }
                 DetailTab::Achievements => theme::section_card()
                     .child(
                         div()
@@ -2734,21 +2965,48 @@ impl KraitGuiApp {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(self.render_avatar(56.0))
                                     .child(
                                         div()
-                                            .text_lg()
-                                            .text_color(theme::text_primary())
-                                            .child(self.account.gamertag.clone()),
-                                    )
-                                    .child(div().text_xs().text_color(theme::text_muted()).child(
-                                        if self.account.xuid != 0 {
-                                            format!("XUID: {}", self.account.xuid)
-                                        } else {
-                                            "Local offline profile".to_owned()
-                                        },
-                                    )),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .text_color(theme::text_primary())
+                                                    .child(self.account.gamertag.clone()),
+                                            )
+                                            .when(
+                                                !self.account.unique_modern_gamertag.is_empty()
+                                                    && self.account.unique_modern_gamertag
+                                                        != self.account.gamertag,
+                                                |d| {
+                                                    d.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::text_secondary())
+                                                            .child(
+                                                                self.account
+                                                                    .unique_modern_gamertag
+                                                                    .clone(),
+                                                            ),
+                                                    )
+                                                },
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child(if self.account.xuid != 0 {
+                                                        format!("XUID: {}", self.account.xuid)
+                                                    } else {
+                                                        "Local offline profile".to_owned()
+                                                    }),
+                                            ),
+                                    ),
                             )
                             .child(theme::badge_pill(
                                 if self.account.signed_in {

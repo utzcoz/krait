@@ -202,9 +202,7 @@ fn json_field_u64(text: &str, key: &str) -> Option<u64> {
     num_str.parse().ok()
 }
 
-pub fn save_xodus_session(data_dir: &Path, session: &XodusSession) -> io::Result<PathBuf> {
-    let profile_dir = ensure_default_profile(data_dir)?;
-    let path = profile_dir.join("xodus_session.json");
+fn save_session_file(path: &Path, session: &XodusSession) -> io::Result<PathBuf> {
     let exp_field = match session.not_after_epoch {
         Some(exp) => format!(",\n  \"not_after_epoch\": {exp}"),
         None => String::new(),
@@ -213,20 +211,16 @@ pub fn save_xodus_session(data_dir: &Path, session: &XodusSession) -> io::Result
         "{{\n  \"gamertag\": \"{}\",\n  \"xuid\": {},\n  \"token\": \"{}\",\n  \"store_id\": \"{}\"{exp_field}\n}}\n",
         session.gamertag, session.xuid, session.token, session.store_id
     );
-    fs::write(&path, json)?;
+    fs::write(path, json)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
-    Ok(path)
+    Ok(path.to_path_buf())
 }
 
-pub fn load_xodus_session(data_dir: &Path) -> Option<XodusSession> {
-    let path = data_dir
-        .join("profiles")
-        .join("default")
-        .join("xodus_session.json");
+fn load_session_file(path: &Path) -> Option<XodusSession> {
     let text = fs::read_to_string(path).ok()?;
     Some(XodusSession {
         gamertag: json_field_str(&text, "gamertag")?,
@@ -235,6 +229,53 @@ pub fn load_xodus_session(data_dir: &Path) -> Option<XodusSession> {
         store_id: json_field_str(&text, "store_id").unwrap_or_default(),
         not_after_epoch: json_field_u64(&text, "not_after_epoch"),
     })
+}
+
+pub fn save_xodus_session(data_dir: &Path, session: &XodusSession) -> io::Result<PathBuf> {
+    let profile_dir = ensure_default_profile(data_dir)?;
+    save_session_file(&profile_dir.join("xodus_session.json"), session)
+}
+
+pub fn load_xodus_session(data_dir: &Path) -> Option<XodusSession> {
+    load_session_file(
+        &data_dir
+            .join("profiles")
+            .join("default")
+            .join("xodus_session.json"),
+    )
+}
+
+pub fn save_device_bound_session(data_dir: &Path, session: &XodusSession) -> io::Result<PathBuf> {
+    let profile_dir = ensure_default_profile(data_dir)?;
+    save_session_file(&profile_dir.join("xodus_device_session.json"), session)
+}
+
+pub fn load_device_bound_session(data_dir: &Path) -> Option<XodusSession> {
+    load_session_file(
+        &data_dir
+            .join("profiles")
+            .join("default")
+            .join("xodus_device_session.json"),
+    )
+}
+
+pub fn resolve_device_bound_session(
+    data_dir: &Path,
+    relying_party: &str,
+) -> Result<XodusSession, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(sess) = load_device_bound_session(data_dir) {
+        if sess.store_id == relying_party && !sess.token.is_empty() && !sess.is_expired(now) {
+            return Ok(sess);
+        }
+    }
+    let mut sess = fetch_xodus_device_bound_xsts(relying_party)?;
+    sess.store_id = relying_party.to_owned();
+    let _ = save_device_bound_session(data_dir, &sess);
+    Ok(sess)
 }
 
 pub fn parse_xodus_xsts_json(raw: &str) -> Result<XodusSession, String> {
@@ -759,5 +800,37 @@ mod tests {
         assert_eq!(normalize_hex_title_id("0x0"), None);
         assert_eq!(normalize_hex_title_id(""), None);
         assert_eq!(normalize_hex_title_id("not-hex"), None);
+    }
+
+    #[test]
+    fn caches_device_bound_session_with_rp_and_expiry() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("krait_dev_sess_{stamp}"));
+        let future_exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3_600;
+        let session = XodusSession {
+            gamertag: "SampleTag".into(),
+            xuid: 99,
+            token: "XBL3.0 x=uhs;devtok".into(),
+            store_id: "http://xboxlive.com".into(),
+            not_after_epoch: Some(future_exp),
+        };
+        let path = save_device_bound_session(&data_dir, &session).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(load_device_bound_session(&data_dir), Some(session.clone()));
+        let resolved = resolve_device_bound_session(&data_dir, "http://xboxlive.com").unwrap();
+        assert_eq!(resolved, session);
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

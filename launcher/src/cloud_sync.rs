@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::config::default_data_dir;
-use crate::msixvc::{fetch_xodus_device_bound_xsts, resolve_online_session, XodusSession};
+use crate::msixvc::{resolve_device_bound_session, resolve_online_session, XodusSession};
 use krait_cloud::achievements::{
     sync_achievements_with_backend, AchievementRecord, AchievementState, AchievementStore,
     XboxAchievementsClient,
@@ -127,21 +127,36 @@ pub fn auth_from_session_with_pfn(
 }
 
 pub fn resolve_connected_storage_auth(
-    _data_dir: &Path,
+    data_dir: &Path,
     ctx: &mut TitleSyncContext,
     fallback_session: Option<&XodusSession>,
 ) -> Option<XboxAuthContext> {
-    let sess = fetch_xodus_device_bound_xsts("http://xboxlive.com")
+    let sess = resolve_device_bound_session(data_dir, "http://xboxlive.com")
         .ok()
         .or_else(|| fallback_session.cloned())?;
-    if let Some(tid_u32) = krait_cloud::title_id_to_u32(&ctx.title_id) {
+    let cache_dir = data_dir.join("cache");
+    let now = krait_cloud::unix_now_secs();
+    if let Some(meta) = krait_cloud::load_cached_title_metadata(
+        &cache_dir,
+        &ctx.title_id,
+        now,
+        krait_cloud::DEFAULT_TITLE_METADATA_TTL_SECS,
+    ) {
+        if !meta.scid.is_empty() {
+            ctx.scid = meta.scid;
+        }
+        if !meta.pfn.is_empty() {
+            ctx.pfn = Some(meta.pfn);
+        }
+    } else if let Some(tid_u32) = krait_cloud::title_id_to_u32(&ctx.title_id) {
         if let Ok(Some(meta)) = krait_cloud::fetch_title_metadata(sess.xuid, tid_u32, &sess.token) {
             if !meta.scid.is_empty() {
-                ctx.scid = meta.scid;
+                ctx.scid = meta.scid.clone();
             }
             if !meta.pfn.is_empty() {
-                ctx.pfn = Some(meta.pfn);
+                ctx.pfn = Some(meta.pfn.clone());
             }
+            let _ = krait_cloud::save_cached_title_metadata(&cache_dir, &ctx.title_id, &meta, now);
         }
     }
     Some(auth_from_session_with_pfn(

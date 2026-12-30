@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::models::{
-    AccountState, AchievementView, CheckpointInfo, GameEntry, GlobalSettings, PerGameConfig,
+    AccountState, AchievementView, CheckpointInfo, GameEntry, GlobalSettings, LocalSaveSummary,
+    PerGameConfig,
 };
 use krait_run::msixvc::{
     find_xodus_binary, load_xodus_session, parse_xodus_xsts_json, save_xodus_session, XodusSession,
@@ -76,12 +77,45 @@ pub fn probe_account(data_dir: &Path) -> AccountState {
     let xodus = find_xodus_binary();
     let xodus_available = xodus.is_some();
     let xodus_has_xsts = xodus.as_deref().is_some_and(xodus_supports_xsts);
+    let profile_dir = data_dir.join("profiles").join("default");
+    let saved = krait_cloud::load_saved_profile(&profile_dir);
+    let gamerpic_path = {
+        let p = profile_dir.join("gamerpic.png");
+        p.is_file().then_some(p)
+    };
+    let saved_gt = saved
+        .as_ref()
+        .map(|p| p.gamertag.clone())
+        .filter(|s| !s.is_empty());
+    let modern_gt = saved
+        .as_ref()
+        .map(|p| p.modern_gamertag.clone())
+        .unwrap_or_default();
+    let unique_modern_gt = saved
+        .as_ref()
+        .map(|p| p.unique_modern_gamertag.clone())
+        .unwrap_or_default();
+    let saved_xuid = saved.as_ref().map(|p| p.xuid).unwrap_or(0);
+
     if let Some(sess) = load_xodus_session(data_dir) {
         let expired = sess.is_expired(unix_now());
+        let gamertag = if !sess.gamertag.is_empty() {
+            sess.gamertag
+        } else {
+            saved_gt.unwrap_or_else(|| "KraitPlayer".to_owned())
+        };
+        let xuid = if sess.xuid != 0 {
+            sess.xuid
+        } else {
+            saved_xuid
+        };
         AccountState {
             signed_in: !expired,
-            gamertag: sess.gamertag,
-            xuid: sess.xuid,
+            gamertag,
+            modern_gamertag: modern_gt,
+            unique_modern_gamertag: unique_modern_gt,
+            gamerpic_path,
+            xuid,
             token_expires_epoch: sess.not_after_epoch,
             xodus_available,
             xodus_has_xsts,
@@ -92,14 +126,45 @@ pub fn probe_account(data_dir: &Path) -> AccountState {
     } else {
         AccountState {
             signed_in: false,
-            gamertag: "KraitPlayer".to_owned(),
-            xuid: 0,
+            gamertag: saved_gt.unwrap_or_else(|| "KraitPlayer".to_owned()),
+            modern_gamertag: modern_gt,
+            unique_modern_gamertag: unique_modern_gt,
+            gamerpic_path,
+            xuid: saved_xuid,
             token_expires_epoch: None,
             xodus_available,
             xodus_has_xsts,
             last_error: None,
             syncing: false,
         }
+    }
+}
+
+fn sync_profile_and_gamerpic(data_dir: &Path, sess: &XodusSession) {
+    if sess.xuid == 0 || sess.token.is_empty() {
+        return;
+    }
+    let profile_dir = data_dir.join("profiles").join("default");
+    let prev = krait_cloud::load_saved_profile(&profile_dir);
+    let gamerpic_path = profile_dir.join("gamerpic.png");
+    if let Ok(mut prof) = krait_cloud::fetch_xbox_profile(sess.xuid, &sess.token) {
+        let prev_url = prev
+            .as_ref()
+            .map(|p| p.gamerpic_url.clone())
+            .unwrap_or_default();
+        if let Some(prev_locale) = prev
+            .as_ref()
+            .map(|p| p.locale.trim())
+            .filter(|l| !l.is_empty())
+        {
+            prof.locale = prev_locale.to_owned();
+        }
+        if !prof.gamerpic_url.is_empty()
+            && (!gamerpic_path.is_file() || prof.gamerpic_url != prev_url)
+        {
+            let _ = krait_cloud::download_gamerpic(&prof.gamerpic_url, &gamerpic_path);
+        }
+        let _ = krait_cloud::save_profile(&profile_dir, &prof);
     }
 }
 
@@ -137,6 +202,7 @@ pub fn run_xodus_login(data_dir: &Path) -> Result<XodusSession, String> {
     }
     let sess = fetch_xsts_for_party("http://xboxlive.com")?;
     let _ = save_xodus_session(data_dir, &sess);
+    sync_profile_and_gamerpic(data_dir, &sess);
     Ok(sess)
 }
 
@@ -144,6 +210,7 @@ pub fn refresh_account_session(data_dir: &Path) -> Result<XodusSession, String> 
     let sess = fetch_xsts_for_party("http://xboxlive.com")?;
     save_xodus_session(data_dir, &sess)
         .map_err(|e| format!("failed to save refreshed session: {e}"))?;
+    sync_profile_and_gamerpic(data_dir, &sess);
     Ok(sess)
 }
 
@@ -151,11 +218,9 @@ pub fn run_xodus_logout(data_dir: &Path) -> Result<(), String> {
     if let Some(xodus) = find_xodus_binary() {
         let _ = Command::new(&xodus).arg("logout").status();
     }
-    let sess_file = data_dir
-        .join("profiles")
-        .join("default")
-        .join("xodus_session.json");
-    let _ = fs::remove_file(sess_file);
+    let profile_dir = data_dir.join("profiles").join("default");
+    let _ = fs::remove_file(profile_dir.join("xodus_session.json"));
+    let _ = fs::remove_file(profile_dir.join("xodus_device_session.json"));
     Ok(())
 }
 
@@ -505,6 +570,27 @@ pub fn uninstall_game(
     })
 }
 
+pub fn summarize_local_saves(title_id: &str, data_dir: &Path) -> LocalSaveSummary {
+    let save_dir = data_dir.join("saves").join(title_id);
+    let (file_count, total_bytes) = krait_cloud::scan_local_saves(&save_dir)
+        .map(|blobs| {
+            let count = blobs.len();
+            let bytes = blobs
+                .values()
+                .fold(0u64, |acc, b| acc.saturating_add(b.size));
+            (count, bytes)
+        })
+        .unwrap_or((0, 0));
+    let sync_state = krait_cloud::SyncState::load(&save_dir);
+    LocalSaveSummary {
+        file_count,
+        total_bytes,
+        last_sync_epoch: sync_state.as_ref().map(|s| s.last_sync_epoch),
+        remote_id: sync_state.as_ref().map(|s| s.remote_id.clone()),
+        synced_count: sync_state.as_ref().map(|s| s.baseline.len()).unwrap_or(0),
+    }
+}
+
 pub fn list_checkpoints(title_id: &str, data_dir: &Path) -> Vec<CheckpointInfo> {
     let dir = data_dir.join("checkpoints").join(title_id);
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -662,5 +748,74 @@ mod tests {
         assert!(data.join("saves/12345678").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probes_saved_profile_gamerpic_and_local_save_summary() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data = std::env::temp_dir().join(format!("krait_gui_prof_save_{nanos}"));
+        let profile_dir = data.join("profiles/default");
+        let save_dir = data.join("saves/12345678/World1");
+        fs::create_dir_all(&profile_dir).unwrap();
+        fs::create_dir_all(&save_dir).unwrap();
+
+        let prof = krait_cloud::XboxUserProfile {
+            xuid: 12345,
+            gamertag: "SampleLegacy".to_owned(),
+            modern_gamertag: "SampleModern".to_owned(),
+            modern_gamertag_suffix: "42".to_owned(),
+            unique_modern_gamertag: "SampleModern#42".to_owned(),
+            display_name: "Sample Player".to_owned(),
+            gamerpic_url: "https://images.example.org/pic.png".to_owned(),
+            locale: "en-US".to_owned(),
+        };
+        krait_cloud::save_profile(&profile_dir, &prof).unwrap();
+        let pic_path = profile_dir.join("gamerpic.png");
+        fs::write(&pic_path, b"PNG").unwrap();
+
+        let acc = probe_account(&data);
+        assert!(!acc.signed_in);
+        assert_eq!(acc.gamertag, "SampleLegacy");
+        assert_eq!(acc.modern_gamertag, "SampleModern");
+        assert_eq!(acc.unique_modern_gamertag, "SampleModern#42");
+        assert_eq!(acc.xuid, 12345);
+        assert_eq!(acc.gamerpic_path, Some(pic_path));
+
+        fs::write(save_dir.join("Data"), b"world-save").unwrap();
+        let mut baseline = std::collections::BTreeMap::new();
+        baseline.insert(
+            "World1/Data".to_owned(),
+            krait_cloud::BlobMeta {
+                rel_path: "World1/Data".to_owned(),
+                sha256: "abc".to_owned(),
+                size: 10,
+                mtime_secs: 100,
+                etag: Some("\"e1\"|spec".to_owned()),
+            },
+        );
+        let state = krait_cloud::SyncState {
+            schema_version: 1,
+            title_id: "12345678".to_owned(),
+            scid: "00000000-0000-0000-0000-000012345678".to_owned(),
+            remote_id: "xbox:12345:00000000-0000-0000-0000-000012345678".to_owned(),
+            last_sync_epoch: 1_700_000_000,
+            baseline,
+        };
+        state.save(&data.join("saves/12345678")).unwrap();
+
+        let summary = summarize_local_saves("12345678", &data);
+        assert_eq!(summary.file_count, 1);
+        assert_eq!(summary.total_bytes, 10);
+        assert_eq!(summary.synced_count, 1);
+        assert_eq!(summary.last_sync_epoch, Some(1_700_000_000));
+        assert_eq!(
+            summary.remote_id.as_deref(),
+            Some("xbox:12345:00000000-0000-0000-0000-000012345678")
+        );
+
+        let _ = fs::remove_dir_all(&data);
     }
 }
