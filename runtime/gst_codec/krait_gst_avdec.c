@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -403,7 +404,8 @@ static int krait_load_sym(void* handle, const char* name, void** out) {
     do {                                                                                                               \
         void* _p = NULL;                                                                                               \
         if (krait_load_sym((handle), #field, &_p) != 0) {                                                              \
-            return -1;                                                                                                 \
+            rc = -1;                                                                                                   \
+            break;                                                                                                     \
         }                                                                                                              \
         memcpy(&(tbl).field, &_p, sizeof(_p));                                                                         \
     } while (0)
@@ -645,6 +647,9 @@ static int krait_pack_frame_nv12(const AVFrame* frame, uint8_t* dst, size_t dst_
 
     switch (frame->format) {
     case AV_PIX_FMT_NV12: {
+        if (!frame->data[0] || !frame->data[1]) {
+            return -1;
+        }
         for (int row = 0; row < h; ++row) {
             memcpy(y_dst + (size_t)row * stride, frame->data[0] + row * frame->linesize[0], (size_t)w);
         }
@@ -655,6 +660,9 @@ static int krait_pack_frame_nv12(const AVFrame* frame, uint8_t* dst, size_t dst_
     }
     case AV_PIX_FMT_YUV420P:
     case AV_PIX_FMT_YUVJ420P: {
+        if (!frame->data[0] || !frame->data[1] || !frame->data[2]) {
+            return -1;
+        }
         for (int row = 0; row < h; ++row) {
             memcpy(y_dst + (size_t)row * stride, frame->data[0] + row * frame->linesize[0], (size_t)w);
         }
@@ -670,6 +678,9 @@ static int krait_pack_frame_nv12(const AVFrame* frame, uint8_t* dst, size_t dst_
         break;
     }
     case AV_PIX_FMT_YUV420P10LE: {
+        if (!frame->data[0] || !frame->data[1] || !frame->data[2]) {
+            return -1;
+        }
         for (int row = 0; row < h; ++row) {
             const uint16_t* y_src = (const uint16_t*)(frame->data[0] + row * frame->linesize[0]);
             uint8_t* y_row = y_dst + (size_t)row * stride;
@@ -688,7 +699,11 @@ static int krait_pack_frame_nv12(const AVFrame* frame, uint8_t* dst, size_t dst_
         }
         break;
     }
-    case AV_PIX_FMT_YUV422P: {
+    case AV_PIX_FMT_YUV422P:
+    case AV_PIX_FMT_YUVJ422P: {
+        if (!frame->data[0] || !frame->data[1] || !frame->data[2]) {
+            return -1;
+        }
         for (int row = 0; row < h; ++row) {
             memcpy(y_dst + (size_t)row * stride, frame->data[0] + row * frame->linesize[0], (size_t)w);
         }
@@ -704,7 +719,11 @@ static int krait_pack_frame_nv12(const AVFrame* frame, uint8_t* dst, size_t dst_
         }
         break;
     }
-    case AV_PIX_FMT_YUV444P: {
+    case AV_PIX_FMT_YUV444P:
+    case AV_PIX_FMT_YUVJ444P: {
+        if (!frame->data[0] || !frame->data[1] || !frame->data[2]) {
+            return -1;
+        }
         for (int row = 0; row < h; ++row) {
             memcpy(y_dst + (size_t)row * stride, frame->data[0] + row * frame->linesize[0], (size_t)w);
         }
@@ -844,21 +863,20 @@ static int krait_drain_frames(KraitAvDecState* st) {
 
         int w = st->frame->width;
         int h = st->frame->height;
+        if (w <= 0 || h <= 0) {
+            g_ff.av_frame_unref(st->frame);
+            pthread_mutex_unlock(&st->lock);
+            return KRAIT_GST_FLOW_ERROR;
+        }
         int fps_num = st->fps_num > 0 ? st->fps_num : 30;
         int fps_den = st->fps_den > 0 ? st->fps_den : 1;
         int par_num = st->par_num > 0 ? st->par_num : 1;
         int par_den = st->par_den > 0 ? st->par_den : 1;
         srcpad = st->srcpad;
 
-        if (!st->src_caps_sent || w != st->out_width || h != st->out_height) {
+        int need_caps = (!st->src_caps_sent || w != st->out_width || h != st->out_height);
+        if (need_caps) {
             out_caps = krait_make_nv12_caps(w, h, fps_num, fps_den, par_num, par_den);
-            st->out_width = w;
-            st->out_height = h;
-            st->src_caps_sent = 1;
-            if (st->pending_segment) {
-                pending_seg = st->pending_segment;
-                st->pending_segment = NULL;
-            }
         }
 
         size_t total = krait_nv12_total_size(w, h);
@@ -869,9 +887,6 @@ static int krait_drain_frames(KraitAvDecState* st) {
             if (out_caps) {
                 g_gst.gst_mini_object_unref(out_caps);
             }
-            if (pending_seg) {
-                g_gst.gst_mini_object_unref(pending_seg);
-            }
             return KRAIT_GST_FLOW_ERROR;
         }
 
@@ -881,6 +896,26 @@ static int krait_drain_frames(KraitAvDecState* st) {
         if (g_gst.gst_buffer_map(out_buf, &out_map, KRAIT_GST_MAP_WRITE)) {
             pack_ok = krait_pack_frame_nv12(st->frame, out_map.data, out_map.size);
             g_gst.gst_buffer_unmap(out_buf, &out_map);
+        }
+
+        if (pack_ok != 0) {
+            g_ff.av_frame_unref(st->frame);
+            pthread_mutex_unlock(&st->lock);
+            g_gst.gst_mini_object_unref(out_buf);
+            if (out_caps) {
+                g_gst.gst_mini_object_unref(out_caps);
+            }
+            return KRAIT_GST_FLOW_ERROR;
+        }
+
+        if (need_caps && out_caps) {
+            st->out_width = w;
+            st->out_height = h;
+            st->src_caps_sent = 1;
+            if (st->pending_segment) {
+                pending_seg = st->pending_segment;
+                st->pending_segment = NULL;
+            }
         }
 
         uint64_t pts = KRAIT_GST_CLOCK_TIME_NONE;
@@ -901,17 +936,6 @@ static int krait_drain_frames(KraitAvDecState* st) {
 
         g_ff.av_frame_unref(st->frame);
         pthread_mutex_unlock(&st->lock);
-
-        if (pack_ok != 0) {
-            g_gst.gst_mini_object_unref(out_buf);
-            if (out_caps) {
-                g_gst.gst_mini_object_unref(out_caps);
-            }
-            if (pending_seg) {
-                g_gst.gst_mini_object_unref(pending_seg);
-            }
-            return KRAIT_GST_FLOW_ERROR;
-        }
 
         if (out_caps || pending_seg) {
             krait_push_caps_and_segment(srcpad, out_caps, pending_seg);
@@ -934,6 +958,12 @@ static int krait_sink_chain_impl(KraitAvDecState* st, void* buffer) {
     KraitGstMapInfo in_map;
     memset(&in_map, 0, sizeof(in_map));
     if (!g_gst.gst_buffer_map(buffer, &in_map, KRAIT_GST_MAP_READ)) {
+        g_gst.gst_mini_object_unref(buffer);
+        return KRAIT_GST_FLOW_ERROR;
+    }
+
+    if (in_map.size > (size_t)INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE || (in_map.size > 0 && !in_map.data)) {
+        g_gst.gst_buffer_unmap(buffer, &in_map);
         g_gst.gst_mini_object_unref(buffer);
         return KRAIT_GST_FLOW_ERROR;
     }
@@ -966,20 +996,37 @@ static int krait_sink_chain_impl(KraitAvDecState* st, void* buffer) {
         memcpy(st->in_buf, in_map.data, in_map.size);
     }
     memset(st->in_buf + in_map.size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
-
-    g_ff.av_packet_unref(st->pkt);
-    st->pkt->data = st->in_buf;
-    st->pkt->size = (int)in_map.size;
-    st->pkt->pts = (pts != KRAIT_GST_CLOCK_TIME_NONE) ? (int64_t)pts : AV_NOPTS_VALUE;
-    st->pkt->dts = (dts != KRAIT_GST_CLOCK_TIME_NONE) ? (int64_t)dts : AV_NOPTS_VALUE;
-    st->pkt->duration = (dur != KRAIT_GST_CLOCK_TIME_NONE) ? (int64_t)dur : 0;
-
-    int send_rc = g_ff.avcodec_send_packet(st->ctx, st->pkt);
-    g_ff.av_packet_unref(st->pkt);
     pthread_mutex_unlock(&st->lock);
 
     g_gst.gst_buffer_unmap(buffer, &in_map);
     g_gst.gst_mini_object_unref(buffer);
+
+    int send_rc = 0;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        pthread_mutex_lock(&st->lock);
+        if (!st->ctx || !st->pkt || !st->in_buf) {
+            pthread_mutex_unlock(&st->lock);
+            return KRAIT_GST_FLOW_ERROR;
+        }
+        g_ff.av_packet_unref(st->pkt);
+        st->pkt->data = st->in_buf;
+        st->pkt->size = (int)in_map.size;
+        st->pkt->pts = (pts != KRAIT_GST_CLOCK_TIME_NONE) ? (int64_t)pts : AV_NOPTS_VALUE;
+        st->pkt->dts = (dts != KRAIT_GST_CLOCK_TIME_NONE) ? (int64_t)dts : AV_NOPTS_VALUE;
+        st->pkt->duration = (dur != KRAIT_GST_CLOCK_TIME_NONE) ? (int64_t)dur : 0;
+
+        send_rc = g_ff.avcodec_send_packet(st->ctx, st->pkt);
+        g_ff.av_packet_unref(st->pkt);
+        pthread_mutex_unlock(&st->lock);
+
+        if (send_rc != AVERROR(EAGAIN)) {
+            break;
+        }
+        int drain_flow = krait_drain_frames(st);
+        if (drain_flow != KRAIT_GST_FLOW_OK) {
+            return drain_flow;
+        }
+    }
 
     if (send_rc < 0 && send_rc != AVERROR(EAGAIN) && send_rc != AVERROR_EOF) {
         return KRAIT_GST_FLOW_OK;
@@ -1031,6 +1078,10 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
         pthread_mutex_lock(&st->lock);
         st->width = 0;
         st->height = 0;
+        st->out_width = 0;
+        st->out_height = 0;
+        st->src_caps_sent = 0;
+        st->last_pts = KRAIT_GST_CLOCK_TIME_NONE;
         st->fps_num = 30;
         st->fps_den = 1;
         st->par_num = 1;
@@ -1132,12 +1183,14 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
         open_ok = (krait_open_codec_locked(st) == 0);
         if (open_ok && st->width > 0 && st->height > 0) {
             out_caps = krait_make_nv12_caps(st->width, st->height, st->fps_num, st->fps_den, st->par_num, st->par_den);
-            st->out_width = st->width;
-            st->out_height = st->height;
-            st->src_caps_sent = 1;
-            if (st->pending_segment) {
-                pending_seg = st->pending_segment;
-                st->pending_segment = NULL;
+            if (out_caps) {
+                st->out_width = st->width;
+                st->out_height = st->height;
+                st->src_caps_sent = 1;
+                if (st->pending_segment) {
+                    pending_seg = st->pending_segment;
+                    st->pending_segment = NULL;
+                }
             }
         }
         pthread_mutex_unlock(&st->lock);
@@ -1537,6 +1590,50 @@ KRAIT_EXPORT int krait_avdec_self_test(void) {
         free(nv12);
         if (!ok) {
             return 13;
+        }
+    }
+
+    /* Verify MJPEG YUVJ422P/YUVJ444P packing and NULL plane rejection. */
+    {
+        uint8_t y[16];
+        uint8_t u[16];
+        uint8_t v[16];
+        uint8_t nv12[24];
+        memset(y, 0x70, sizeof(y));
+        memset(u, 0x22, sizeof(u));
+        memset(v, 0xdd, sizeof(v));
+
+        AVFrame f;
+        memset(&f, 0, sizeof(f));
+        f.format = AV_PIX_FMT_YUVJ422P;
+        f.width = 4;
+        f.height = 4;
+        f.data[0] = y;
+        f.data[1] = u;
+        f.data[2] = v;
+        f.linesize[0] = 4;
+        f.linesize[1] = 2;
+        f.linesize[2] = 2;
+        if (krait_pack_frame_nv12(&f, nv12, sizeof(nv12)) != 0 || nv12[16] != 0x22 || nv12[17] != 0xdd) {
+            return 16;
+        }
+
+        f.format = AV_PIX_FMT_YUVJ444P;
+        f.linesize[1] = 4;
+        f.linesize[2] = 4;
+        if (krait_pack_frame_nv12(&f, nv12, sizeof(nv12)) != 0 || nv12[16] != 0x22 || nv12[17] != 0xdd) {
+            return 17;
+        }
+
+        f.data[2] = NULL;
+        if (krait_pack_frame_nv12(&f, nv12, sizeof(nv12)) == 0) {
+            return 18;
+        }
+
+        f.format = AV_PIX_FMT_NV12;
+        f.data[1] = NULL;
+        if (krait_pack_frame_nv12(&f, nv12, sizeof(nv12)) == 0) {
+            return 19;
         }
     }
 
