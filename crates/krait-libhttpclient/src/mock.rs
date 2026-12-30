@@ -30,7 +30,6 @@ pub struct HcMockHandle {
 }
 
 struct RegisteredMock {
-    id: usize,
     method: Option<String>,
     uri: String,
     req_body: Vec<u8>,
@@ -51,7 +50,7 @@ pub struct MatchedMockResponse {
 }
 
 pub fn try_match_mock(method: &str, uri: &str, req_body: &[u8]) -> Option<MatchedMockResponse> {
-    let found = {
+    let mock_arc = {
         let reg = mock_registry().lock().unwrap();
         reg.iter()
             .find(|m| {
@@ -63,37 +62,41 @@ pub fn try_match_mock(method: &str, uri: &str, req_body: &[u8]) -> Option<Matche
                 let body_ok = m.req_body.is_empty() || m.req_body == req_body;
                 method_ok && uri_ok && body_ok
             })
-            .map(|m| (Arc::clone(&m.mock), m.id))
+            .map(|m| Arc::clone(&m.mock))
     }?;
 
-    let (mock_arc, mock_id) = found;
-    let (resp, cb, ctx) = {
+    let (cb, ctx) = {
         let m = mock_arc.lock().unwrap();
-        (
-            MatchedMockResponse {
-                status_code: m.status_code,
-                headers: m.headers.clone(),
-                body: m.body.clone(),
-                network_error_code: m.network_error_code,
-                platform_network_error_code: m.platform_network_error_code,
-            },
-            m.matched_cb,
-            m.matched_ctx,
-        )
+        (m.matched_cb, m.matched_ctx)
     };
     if let Some(f) = cb {
         let c_method = CString::new(method).unwrap_or_default();
         let c_uri = CString::new(uri).unwrap_or_default();
+        let mut tmp_handle = HcMockHandle {
+            inner: Arc::clone(&mock_arc),
+        };
+        let body_ptr = if req_body.is_empty() {
+            ptr::null()
+        } else {
+            req_body.as_ptr()
+        };
         f(
-            mock_id as *mut c_void,
+            (&mut tmp_handle as *mut HcMockHandle).cast(),
             c_method.as_ptr(),
             c_uri.as_ptr(),
-            req_body.as_ptr(),
+            body_ptr,
             req_body.len() as u32,
             ctx as *mut c_void,
         );
     }
-    Some(resp)
+    let m = mock_arc.lock().unwrap();
+    Some(MatchedMockResponse {
+        status_code: m.status_code,
+        headers: m.headers.clone(),
+        body: m.body.clone(),
+        network_error_code: m.network_error_code,
+        platform_network_error_code: m.platform_network_error_code,
+    })
 }
 
 #[no_mangle]
@@ -162,7 +165,6 @@ pub unsafe extern "win64" fn HCMockAddMock(
     };
     let mut reg = mock_registry().lock().unwrap();
     reg.push(RegisteredMock {
-        id: call as usize,
         method: method_opt,
         uri: uri_str,
         req_body,

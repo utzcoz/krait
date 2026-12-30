@@ -2,10 +2,10 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    complete_ok, cstr_to_string, load_achievement_store, xsapi_online_auth, xsapi_state,
-    xsapi_title_id, XblContextHandle, XBL_DEFAULT_XUID,
+    achievement_io_lock, complete_ok, cstr_to_string, load_achievement_store, xsapi_online_auth,
+    xsapi_state, xsapi_title_id, XblContextHandle, XBL_DEFAULT_XUID,
 };
-use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
+use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NO_MEMORY, KRAIT_STATUS_SUCCESS};
 use krait_xgameruntime::KraitAsyncBlock;
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
@@ -13,20 +13,65 @@ use std::sync::Arc;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct XblAchievementRequirement {
+    pub id: *const c_char,
+    pub target_progress_value: *const c_char,
+    pub current_progress_value: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XblAchievementProgression {
+    pub requirements: *const XblAchievementRequirement,
+    pub requirements_count: usize,
+    pub time_unlocked: i64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XblAchievementTimeWindow {
+    pub start_date: i64,
+    pub end_date: i64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct XblAchievementRecord {
     pub id: *const c_char,
-    pub progress_percent: u32,
-    pub unlocked: u32,
+    pub service_configuration_id: *const c_char,
+    pub name: *const c_char,
+    pub title_associations: *const c_void,
+    pub title_associations_count: usize,
+    pub progress_state: u32,
+    pub _pad0: u32,
+    pub progression: XblAchievementProgression,
+    pub media_assets: *const c_void,
+    pub media_assets_count: usize,
+    pub platforms_available_on: *const *const c_char,
+    pub platforms_available_on_count: usize,
+    pub is_secret: bool,
+    pub _pad1: [u8; 7],
+    pub unlocked_description: *const c_char,
+    pub locked_description: *const c_char,
+    pub product_id: *const c_char,
+    pub achievement_type: u32,
+    pub participation_type: u32,
+    pub available: XblAchievementTimeWindow,
+    pub rewards: *const c_void,
+    pub rewards_count: usize,
+    pub estimated_unlock_time: u64,
+    pub deep_link: *const c_char,
+    pub is_revoked: bool,
+    pub _pad2: [u8; 7],
 }
 
-struct AchievementEntry {
-    id: CString,
-    progress_percent: u32,
-    unlocked: bool,
-}
+unsafe impl Send for XblAchievementRecord {}
+unsafe impl Sync for XblAchievementRecord {}
 
 struct AchievementsResultInner {
-    entries: Vec<AchievementEntry>,
+    ids: Vec<CString>,
+    scid: CString,
+    records: Vec<XblAchievementRecord>,
 }
 
 struct AchievementsResultObj {
@@ -37,17 +82,47 @@ struct AchievementsResultObj {
 #[derive(Debug, Clone, Copy)]
 pub struct XblUserProfile {
     pub xbox_user_id: u64,
+    pub app_display_name: [c_char; 256],
+    pub app_display_picture_resize_uri: [c_char; 256],
+    pub game_display_name: [c_char; 256],
+    pub game_display_picture_resize_uri: [c_char; 256],
     pub gamerscore: [c_char; 16],
-    pub gamertag: [c_char; 64],
+    pub gamertag: [c_char; 16],
+    pub modern_gamertag: [c_char; 16],
+    pub modern_gamertag_suffix: [c_char; 16],
+    pub unique_modern_gamertag: [c_char; 16],
+    pub xbox_one_rep: [c_char; 256],
 }
+
+const _: () = assert!(core::mem::size_of::<XblAchievementRecord>() >= 176);
+const _: () = assert!(core::mem::size_of::<XblUserProfile>() == 1368);
 
 impl Default for XblUserProfile {
     fn default() -> Self {
         Self {
             xbox_user_id: XBL_DEFAULT_XUID,
+            app_display_name: [0; 256],
+            app_display_picture_resize_uri: [0; 256],
+            game_display_name: [0; 256],
+            game_display_picture_resize_uri: [0; 256],
             gamerscore: [0; 16],
-            gamertag: [0; 64],
+            gamertag: [0; 16],
+            modern_gamertag: [0; 16],
+            modern_gamertag_suffix: [0; 16],
+            unique_modern_gamertag: [0; 16],
+            xbox_one_rep: [0; 256],
         }
+    }
+}
+
+fn copy_str_to_fixed<const N: usize>(dst: &mut [c_char; N], s: &str) {
+    let bytes = s.as_bytes();
+    let take = bytes.len().min(N.saturating_sub(1));
+    for (slot, &b) in dst.iter_mut().take(take).zip(bytes) {
+        *slot = b as c_char;
+    }
+    if N > 0 {
+        dst[take] = 0;
     }
 }
 
@@ -69,37 +144,83 @@ fn build_profile(xuid: u64) -> XblUserProfile {
     let earned_gs = load_achievement_store(&scid)
         .map(|s| s.summary().earned_gamerscore)
         .unwrap_or(0);
-    let gs_str = format!("{earned_gs}\0");
-    for (dst, b) in p.gamerscore.iter_mut().zip(gs_str.bytes()) {
-        *dst = b as c_char;
-    }
+    copy_str_to_fixed(&mut p.gamerscore, &earned_gs.to_string());
     let gt_owned = std::env::var("KRAIT_GAMERTAG")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "KraitPlayer".to_owned());
-    let mut gt_bytes = gt_owned.into_bytes();
-    gt_bytes.truncate(63);
-    gt_bytes.push(0);
-    for (dst, b) in p.gamertag.iter_mut().zip(gt_bytes) {
-        *dst = b as c_char;
-    }
+    copy_str_to_fixed(&mut p.app_display_name, &gt_owned);
+    copy_str_to_fixed(&mut p.game_display_name, &gt_owned);
+    copy_str_to_fixed(&mut p.gamertag, &gt_owned);
+    copy_str_to_fixed(&mut p.modern_gamertag, &gt_owned);
+    copy_str_to_fixed(&mut p.unique_modern_gamertag, &gt_owned);
     p
 }
 
 fn snapshot_achievements(filter_id: Option<&str>) -> *mut c_void {
-    let st = xsapi_state().lock().unwrap();
-    let mut entries = Vec::new();
-    for (k, (pct, state)) in &st.achievements {
-        if filter_id.is_none_or(|fid| fid == k) {
-            entries.push(AchievementEntry {
-                id: CString::new(k.as_str()).unwrap_or_else(|_| CString::new("").unwrap()),
-                progress_percent: *pct,
-                unlocked: state == "Achieved" || *pct >= 100,
-            });
-        }
+    let (scid_str, items): (String, Vec<(String, u32, bool)>) = {
+        let st = xsapi_state().lock().unwrap();
+        let list = st
+            .achievements
+            .iter()
+            .filter(|(k, _)| filter_id.is_none_or(|fid| fid == k.as_str()))
+            .map(|(k, (pct, state))| (k.clone(), *pct, state == "Achieved" || *pct >= 100))
+            .collect();
+        (st.scid.clone(), list)
+    };
+    let scid = CString::new(scid_str).unwrap_or_default();
+    let mut ids = Vec::with_capacity(items.len());
+    for (k, _, _) in &items {
+        ids.push(CString::new(k.as_str()).unwrap_or_default());
+    }
+    let scid_ptr = scid.as_ptr();
+    let mut records = Vec::with_capacity(items.len());
+    for (id_c, (_, pct, unlocked)) in ids.iter().zip(items.iter()) {
+        let progress_state = if *unlocked {
+            1 // Achieved
+        } else if *pct > 0 {
+            3 // InProgress
+        } else {
+            2 // NotStarted
+        };
+        records.push(XblAchievementRecord {
+            id: id_c.as_ptr(),
+            service_configuration_id: scid_ptr,
+            name: id_c.as_ptr(),
+            title_associations: ptr::null(),
+            title_associations_count: 0,
+            progress_state,
+            _pad0: 0,
+            progression: XblAchievementProgression {
+                requirements: ptr::null(),
+                requirements_count: 0,
+                time_unlocked: 0,
+            },
+            media_assets: ptr::null(),
+            media_assets_count: 0,
+            platforms_available_on: ptr::null(),
+            platforms_available_on_count: 0,
+            is_secret: false,
+            _pad1: [0; 7],
+            unlocked_description: id_c.as_ptr(),
+            locked_description: id_c.as_ptr(),
+            product_id: scid_ptr,
+            achievement_type: 1,
+            participation_type: 1,
+            available: XblAchievementTimeWindow {
+                start_date: 0,
+                end_date: 0,
+            },
+            rewards: ptr::null(),
+            rewards_count: 0,
+            estimated_unlock_time: 0,
+            deep_link: id_c.as_ptr(),
+            is_revoked: false,
+            _pad2: [0; 7],
+        });
     }
     Box::into_raw(Box::new(AchievementsResultObj {
-        inner: Arc::new(AchievementsResultInner { entries }),
+        inner: Arc::new(AchievementsResultInner { ids, scid, records }),
     }))
     .cast()
 }
@@ -203,24 +324,14 @@ pub unsafe extern "win64" fn XblAchievementsResultGetAchievements(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let res = &*result.cast::<AchievementsResultObj>();
-    *out_count = res.inner.entries.len();
+    let _ = (&res.inner.ids, &res.inner.scid);
+    *out_count = res.inner.records.len();
     if !out_achievements.is_null() {
-        if res.inner.entries.is_empty() {
-            *out_achievements = ptr::null();
+        *out_achievements = if res.inner.records.is_empty() {
+            ptr::null()
         } else {
-            let recs: Vec<XblAchievementRecord> = res
-                .inner
-                .entries
-                .iter()
-                .map(|e| XblAchievementRecord {
-                    id: e.id.as_ptr(),
-                    progress_percent: e.progress_percent,
-                    unlocked: u32::from(e.unlocked),
-                })
-                .collect();
-            let leaked = Box::leak(recs.into_boxed_slice());
-            *out_achievements = leaked.as_ptr();
-        }
+            res.inner.records.as_ptr()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -274,44 +385,52 @@ pub unsafe extern "win64" fn XblAchievementsUpdateAchievementAsync(
     let scid = xsapi_state().lock().unwrap().scid.clone();
     let tid = xsapi_title_id();
 
-    let (final_pct, final_state, notify_rec, title_name) = if let Ok(mut store) =
-        load_achievement_store(&scid)
-    {
-        let outcome = store.update_progress(&id, pct);
-        if outcome.progress_changed {
-            if let Some(auth) = xsapi_online_auth(&scid, &tid) {
-                let client = krait_cloud::XboxAchievementsClient::new(auth, None);
-                if client
-                    .push_achievement_progress(&tid, &scid, &id, outcome.record.progress_percent)
-                    .is_ok()
-                {
-                    if let Some(entry) = store.data.achievements.get_mut(&id) {
-                        entry.pending_cloud_sync = false;
-                        entry.synced_at_epoch = Some(krait_cloud::unix_now_secs());
+    let (final_pct, final_state, notify_rec, title_name) = {
+        let _io = achievement_io_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut store) = load_achievement_store(&scid) {
+            let outcome = store.update_progress(&id, pct);
+            if outcome.progress_changed {
+                if let Some(auth) = xsapi_online_auth(&scid, &tid) {
+                    let client = krait_cloud::XboxAchievementsClient::new(auth, None);
+                    if client
+                        .push_achievement_progress(
+                            &tid,
+                            &scid,
+                            &id,
+                            outcome.record.progress_percent,
+                        )
+                        .is_ok()
+                    {
+                        if let Some(entry) = store.data.achievements.get_mut(&id) {
+                            entry.pending_cloud_sync = false;
+                            entry.synced_at_epoch = Some(krait_cloud::unix_now_secs());
+                        }
                     }
                 }
+                let _ = store.save();
             }
-            let _ = store.save();
-        }
-        let st_str = match outcome.record.state {
-            krait_cloud::AchievementState::Achieved => "Achieved",
-            krait_cloud::AchievementState::InProgress => "InProgress",
-            krait_cloud::AchievementState::NotStarted => "NotStarted",
-        };
-        let nrec = if outcome.newly_unlocked {
-            Some(outcome.record.clone())
+            let st_str = match outcome.record.state {
+                krait_cloud::AchievementState::Achieved => "Achieved",
+                krait_cloud::AchievementState::InProgress => "InProgress",
+                krait_cloud::AchievementState::NotStarted => "NotStarted",
+            };
+            let nrec = if outcome.newly_unlocked {
+                Some(outcome.record.clone())
+            } else {
+                None
+            };
+            (
+                outcome.record.progress_percent,
+                st_str.to_owned(),
+                nrec,
+                store.data.title_name.clone(),
+            )
         } else {
-            None
-        };
-        (
-            outcome.record.progress_percent,
-            st_str.to_owned(),
-            nrec,
-            store.data.title_name.clone(),
-        )
-    } else {
-        let st_str = if pct >= 100 { "Achieved" } else { "InProgress" };
-        (pct, st_str.to_owned(), None, String::new())
+            let st_str = if pct >= 100 { "Achieved" } else { "InProgress" };
+            (pct, st_str.to_owned(), None, String::new())
+        }
     };
 
     {
@@ -432,11 +551,14 @@ pub unsafe extern "win64" fn XblProfileGetUserProfilesResult(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     if !(*async_blk).result_ptr.is_null() {
+        let list = &*(*async_blk).result_ptr.cast::<Vec<XblUserProfile>>();
+        if profile_count < list.len() || (!list.is_empty() && out_profiles.is_null()) {
+            return KRAIT_STATUS_NO_MEMORY;
+        }
         let list = Box::from_raw((*async_blk).result_ptr.cast::<Vec<XblUserProfile>>());
         (*async_blk).result_ptr = ptr::null_mut();
-        if !out_profiles.is_null() && profile_count > 0 {
-            let n = list.len().min(profile_count);
-            ptr::copy_nonoverlapping(list.as_ptr(), out_profiles, n);
+        if !list.is_empty() {
+            ptr::copy_nonoverlapping(list.as_ptr(), out_profiles, list.len());
         }
     }
     KRAIT_STATUS_SUCCESS

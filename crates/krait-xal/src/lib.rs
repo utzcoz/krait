@@ -24,9 +24,41 @@ pub type XalMemFreeFunction = unsafe extern "win64" fn(pointer: *mut c_void, mem
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct XalInitArgs {
+    pub client_id: *const c_char,
     pub title_id: u32,
     pub sandbox: *const c_char,
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XalHttpHeader {
+    pub name: *const c_char,
+    pub value: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XalUserGetTokenAndSignatureArgs {
+    pub options: u32,
+    pub method: *const c_char,
+    pub url: *const c_char,
+    pub header_count: usize,
+    pub headers: *const XalHttpHeader,
+    pub body_size: usize,
+    pub body: *const u8,
+    pub all_users: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XalUserGetTokenAndSignatureData {
+    pub token_size: usize,
+    pub signature_size: usize,
+    pub token: *const c_char,
+    pub signature: *const c_char,
+}
+
+const E_INSUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -238,7 +270,8 @@ pub unsafe extern "win64" fn XalUserCompare(user1: XalUserHandle, user2: XalUser
 
 #[no_mangle]
 pub unsafe extern "win64" fn XalUserIsDevice(user: XalUserHandle) -> u8 {
-    u8::from(user.is_null())
+    let _ = user;
+    0
 }
 
 #[no_mangle]
@@ -259,12 +292,29 @@ pub unsafe extern "win64" fn XalUserGetGamertag(
     buf: *mut c_char,
     out_used: *mut usize,
 ) -> i32 {
-    let mut used_u64 = 0u64;
-    let hr = XUserGetGamertag(user, buf, buf_size as u64, &mut used_u64);
-    if !out_used.is_null() {
-        *out_used = used_u64 as usize;
+    if user.is_null() || buf.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    hr
+    let mut probe = [0 as c_char; 256];
+    let mut needed_u64 = 0u64;
+    let probe_hr = XUserGetGamertag(
+        user,
+        probe.as_mut_ptr(),
+        probe.len() as u64,
+        &mut needed_u64,
+    );
+    if probe_hr != KRAIT_STATUS_SUCCESS {
+        return probe_hr;
+    }
+    let needed = (needed_u64 as usize).max(1);
+    if !out_used.is_null() {
+        *out_used = needed;
+    }
+    if buf_size < needed {
+        return E_INSUFFICIENT_BUFFER;
+    }
+    let mut used_u64 = 0u64;
+    XUserGetGamertag(user, buf, buf_size as u64, &mut used_u64)
 }
 
 #[no_mangle]
@@ -338,12 +388,14 @@ pub unsafe extern "win64" fn XalUserResolveIssueWithUiResult(
 #[no_mangle]
 pub unsafe extern "win64" fn XalUserGetTokenAndSignatureSilentlyAsync(
     user: XalUserHandle,
-    _options: u32,
-    http_method: *const c_char,
-    url: *const c_char,
+    args: *const XalUserGetTokenAndSignatureArgs,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
-    XUserGetTokenAndSignatureAsync(user, http_method, url, async_blk)
+    if user.is_null() || args.is_null() || async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let a = &*args;
+    XUserGetTokenAndSignatureAsync(user, a.method, a.url, async_blk)
 }
 
 #[no_mangle]
@@ -351,28 +403,70 @@ pub unsafe extern "win64" fn XalUserGetTokenAndSignatureSilentlyResultSize(
     async_blk: *mut KraitAsyncBlock,
     out_size: *mut usize,
 ) -> i32 {
-    XUserGetTokenAndSignatureResultSize(async_blk, out_size)
+    if async_blk.is_null() || out_size.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let mut tok_sz = 0usize;
+    let hr = XUserGetTokenAndSignatureResultSize(async_blk, &mut tok_sz);
+    if hr != KRAIT_STATUS_SUCCESS {
+        return hr;
+    }
+    // Pack XalUserGetTokenAndSignatureData + NUL-terminated token + empty signature NUL.
+    *out_size = core::mem::size_of::<XalUserGetTokenAndSignatureData>() + tok_sz.max(1) + 1;
+    KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XalUserGetTokenAndSignatureSilentlyResult(
     async_blk: *mut KraitAsyncBlock,
     buf_size: usize,
-    buf: *mut c_char,
+    buf: *mut c_void,
+    out_result: *mut *mut XalUserGetTokenAndSignatureData,
     out_used: *mut usize,
 ) -> i32 {
-    if async_blk.is_null() || buf.is_null() || buf_size == 0 {
+    if async_blk.is_null() || buf.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut used_u64 = 0u64;
-    let hr = XUserGetTokenAndSignatureResult(async_blk, buf, buf_size as u64, &mut used_u64);
-    if !out_used.is_null() {
-        *out_used = used_u64 as usize;
+    let mut tok_sz = 0usize;
+    let sz_hr = XUserGetTokenAndSignatureResultSize(async_blk, &mut tok_sz);
+    if sz_hr != KRAIT_STATUS_SUCCESS {
+        return sz_hr;
     }
-    if hr == KRAIT_STATUS_SUCCESS && used_u64 as usize > buf_size {
+    let hdr_sz = core::mem::size_of::<XalUserGetTokenAndSignatureData>();
+    let tok_cap = tok_sz.max(1);
+    let total = hdr_sz + tok_cap + 1;
+    if !out_used.is_null() {
+        *out_used = total;
+    }
+    if buf_size < total {
         return KRAIT_STATUS_NO_MEMORY;
     }
-    hr
+    let tok_dst = buf.cast::<u8>().add(hdr_sz).cast::<c_char>();
+    let mut used_u64 = 0u64;
+    let hr = XUserGetTokenAndSignatureResult(async_blk, tok_dst, tok_cap as u64, &mut used_u64);
+    if hr != KRAIT_STATUS_SUCCESS {
+        return hr;
+    }
+    let actual_tok_len = (used_u64 as usize).min(tok_cap);
+    let sig_dst = buf
+        .cast::<u8>()
+        .add(hdr_sz + actual_tok_len)
+        .cast::<c_char>();
+    *sig_dst = 0;
+    let data = buf.cast::<XalUserGetTokenAndSignatureData>();
+    *data = XalUserGetTokenAndSignatureData {
+        token_size: actual_tok_len,
+        signature_size: 1,
+        token: tok_dst,
+        signature: sig_dst,
+    };
+    if !out_result.is_null() {
+        *out_result = data;
+    }
+    if !out_used.is_null() {
+        *out_used = hdr_sz + actual_tok_len + 1;
+    }
+    KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]

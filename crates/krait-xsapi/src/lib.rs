@@ -26,11 +26,11 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub type XblContextHandle = *mut c_void;
-pub type XblFunctionContext = u64;
+pub type XblFunctionContext = i32;
 pub type XblMemAllocFunction =
     unsafe extern "win64" fn(size: usize, memory_type: u32) -> *mut c_void;
 pub type XblMemFreeFunction = unsafe extern "win64" fn(pointer: *mut c_void, memory_type: u32);
@@ -57,6 +57,17 @@ pub(crate) struct ContextInner {
 
 unsafe impl Send for ContextInner {}
 
+impl Drop for ContextInner {
+    fn drop(&mut self) {
+        if !self.user.is_null() {
+            unsafe {
+                XUserCloseHandle(self.user);
+            }
+            self.user = ptr::null_mut();
+        }
+    }
+}
+
 pub(crate) struct XblContextObj {
     pub(crate) inner: Arc<Mutex<ContextInner>>,
 }
@@ -68,16 +79,16 @@ pub(crate) struct XblGlobalState {
     pub(crate) mem_alloc: Option<XblMemAllocFunction>,
     pub(crate) mem_free: Option<XblMemFreeFunction>,
     pub(crate) override_config: Option<String>,
-    pub(crate) service_call_handlers: Vec<(u64, usize, usize)>,
+    pub(crate) service_call_handlers: Vec<(XblFunctionContext, usize, usize)>,
     pub(crate) events: Vec<(String, String, String)>,
     pub(crate) achievements: HashMap<String, (u32, String)>,
     pub(crate) stats: HashMap<String, String>,
     pub(crate) presence_state: HashMap<u64, u32>,
-    pub(crate) social_local_users: Vec<u64>,
+    pub(crate) social_local_users: Vec<(u64, usize)>,
     pub(crate) rta_active: bool,
-    pub(crate) rta_conn_handlers: Vec<(u64, usize, usize)>,
-    pub(crate) rta_resync_handlers: Vec<(u64, usize, usize)>,
-    pub(crate) rta_sub_err_handlers: Vec<(u64, usize, usize)>,
+    pub(crate) rta_conn_handlers: Vec<(XblFunctionContext, usize, usize)>,
+    pub(crate) rta_resync_handlers: Vec<(XblFunctionContext, usize, usize)>,
+    pub(crate) rta_sub_err_handlers: Vec<(XblFunctionContext, usize, usize)>,
     pub(crate) rta_events: Vec<(String, String)>,
 }
 
@@ -108,9 +119,14 @@ pub(crate) fn xsapi_state() -> &'static Mutex<XblGlobalState> {
     })
 }
 
-pub(crate) fn alloc_fn_ctx() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0x5000);
+pub(crate) fn alloc_fn_ctx() -> XblFunctionContext {
+    static NEXT: AtomicI32 = AtomicI32::new(0x5000);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn achievement_io_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 static THROTTLE_ASSERTS_DISABLED: AtomicBool = AtomicBool::new(false);
@@ -182,6 +198,12 @@ pub(crate) unsafe fn cstr_to_string(ptr_val: *const c_char) -> String {
     CStr::from_ptr(ptr_val).to_string_lossy().into_owned()
 }
 
+pub(crate) unsafe fn cstr_from_fixed(arr: &[c_char]) -> String {
+    let bytes = std::slice::from_raw_parts(arr.as_ptr().cast::<u8>(), arr.len());
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
 pub(crate) unsafe fn copy_cstr(dst: *mut c_char, dst_size: usize, src: &str) -> i32 {
     if dst.is_null() || dst_size == 0 {
         return KRAIT_STATUS_INVALID_PARAMETER;
@@ -207,37 +229,12 @@ pub(crate) unsafe fn complete_ok(async_blk: *mut KraitAsyncBlock, result_size: u
     KRAIT_STATUS_SUCCESS
 }
 
-pub(crate) fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-pub(crate) fn save_kv_json(filename: &str, map: &HashMap<String, String>) {
+pub(crate) fn save_kv_json(filename: &str, map: &HashMap<String, String>) -> Result<(), String> {
     let path = xsapi_save_dir().join(filename);
-    let mut buf = String::from("{\n");
-    let mut keys: Vec<&String> = map.keys().collect();
-    keys.sort();
-    for (idx, k) in keys.iter().enumerate() {
-        let v = &map[*k];
-        let comma = if idx + 1 < keys.len() { "," } else { "" };
-        buf.push_str(&format!(
-            "  \"{}\": \"{}\"{}\n",
-            json_escape(k),
-            json_escape(v),
-            comma
-        ));
-    }
-    buf.push_str("}\n");
-    let _ = fs::write(path, buf);
+    let ordered: std::collections::BTreeMap<&str, &str> =
+        map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let json = serde_json::to_string_pretty(&ordered).map_err(|e| e.to_string())?;
+    krait_cloud::atomic_write(&path, format!("{json}\n").as_bytes()).map_err(|e| e.to_string())
 }
 
 pub(crate) fn load_kv_json(filename: &str) -> HashMap<String, String> {
@@ -245,21 +242,13 @@ pub(crate) fn load_kv_json(filename: &str) -> HashMap<String, String> {
     let Ok(text) = fs::read_to_string(path) else {
         return HashMap::new();
     };
-    let mut map = HashMap::new();
-    for line in text.lines() {
-        let t = line.trim().trim_end_matches(',');
-        if let Some((k_raw, v_raw)) = t.split_once(':') {
-            let k = k_raw.trim().trim_matches('"');
-            let v = v_raw.trim().trim_matches('"');
-            if !k.is_empty() {
-                map.insert(k.to_owned(), v.to_owned());
-            }
-        }
-    }
-    map
+    serde_json::from_str::<HashMap<String, String>>(&text).unwrap_or_default()
 }
 
 pub(crate) fn load_achievements_json() -> HashMap<String, (u32, String)> {
+    let _io = achievement_io_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let scid = xsapi_state().lock().unwrap().scid.clone();
     if let Ok(store) = load_achievement_store(&scid) {
         if !store.data.achievements.is_empty() {
@@ -291,7 +280,7 @@ pub(crate) fn load_achievements_json() -> HashMap<String, (u32, String)> {
 }
 
 pub(crate) fn save_stats_json(map: &HashMap<String, String>) {
-    save_kv_json("stats.json", map);
+    let _ = save_kv_json("stats.json", map);
 }
 
 pub(crate) fn load_stats_json() -> HashMap<String, String> {
@@ -356,12 +345,14 @@ pub unsafe extern "win64" fn XblGetScid(out_scid: *mut *const c_char) -> i32 {
     if out_scid.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    static SCID_CACHE: OnceLock<Mutex<CString>> = OnceLock::new();
+    static SCID_CACHE: OnceLock<Mutex<HashMap<String, &'static CStr>>> = OnceLock::new();
     let scid = xsapi_state().lock().unwrap().scid.clone();
-    let cache = SCID_CACHE.get_or_init(|| Mutex::new(make_c_string(XBL_DEFAULT_SCID)));
+    let cache = SCID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap();
-    *guard = make_c_string(&scid);
-    *out_scid = guard.as_ptr();
+    let interned = *guard
+        .entry(scid.clone())
+        .or_insert_with(|| Box::leak(make_c_string(&scid).into_boxed_c_str()));
+    *out_scid = interned.as_ptr();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -488,30 +479,42 @@ pub unsafe extern "win64" fn XblEventsWriteInGameEvent(
         ));
         st.scid.clone()
     };
-    if let Ok(mut store) = load_achievement_store(&scid) {
-        let outcomes = store.record_game_event(&ev_name, 1);
-        if !outcomes.is_empty() {
-            let title_name = store.data.title_name.clone();
-            let _ = store.save();
-            let notify_cfg = krait_cloud::NotificationConfig::from_env();
-            let mut st = xsapi_state().lock().unwrap();
-            for outcome in outcomes {
-                let state_str = match outcome.record.state {
-                    krait_cloud::AchievementState::Achieved => "Achieved",
-                    krait_cloud::AchievementState::InProgress => "InProgress",
-                    krait_cloud::AchievementState::NotStarted => "NotStarted",
-                };
-                st.achievements.insert(
-                    outcome.record.id.clone(),
-                    (outcome.record.progress_percent, state_str.to_owned()),
+    let outcomes_opt = {
+        let _io = achievement_io_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut store) = load_achievement_store(&scid) {
+            let outcomes = store.record_game_event(&ev_name, 1);
+            if !outcomes.is_empty() {
+                let title_name = store.data.title_name.clone();
+                let _ = store.save();
+                Some((title_name, outcomes))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((title_name, outcomes)) = outcomes_opt {
+        let notify_cfg = krait_cloud::NotificationConfig::from_env();
+        let mut st = xsapi_state().lock().unwrap();
+        for outcome in outcomes {
+            let state_str = match outcome.record.state {
+                krait_cloud::AchievementState::Achieved => "Achieved",
+                krait_cloud::AchievementState::InProgress => "InProgress",
+                krait_cloud::AchievementState::NotStarted => "NotStarted",
+            };
+            st.achievements.insert(
+                outcome.record.id.clone(),
+                (outcome.record.progress_percent, state_str.to_owned()),
+            );
+            if outcome.newly_unlocked {
+                let _ = krait_cloud::notify_achievement_unlocked(
+                    &notify_cfg,
+                    &title_name,
+                    &outcome.record,
                 );
-                if outcome.newly_unlocked {
-                    let _ = krait_cloud::notify_achievement_unlocked(
-                        &notify_cfg,
-                        &title_name,
-                        &outcome.record,
-                    );
-                }
             }
         }
     }
@@ -566,13 +569,7 @@ pub unsafe extern "win64" fn XblContextCloseHandle(context: XblContextHandle) {
     if context.is_null() {
         return;
     }
-    let obj = Box::from_raw(context.cast::<XblContextObj>());
-    if Arc::strong_count(&obj.inner) == 1 {
-        let u = obj.inner.lock().unwrap().user;
-        if !u.is_null() {
-            XUserCloseHandle(u);
-        }
-    }
+    drop(Box::from_raw(context.cast::<XblContextObj>()));
 }
 
 #[no_mangle]

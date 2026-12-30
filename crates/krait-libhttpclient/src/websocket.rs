@@ -4,10 +4,10 @@ use crate::{complete_async_block, E_FAIL, E_INVALIDARG, S_OK};
 use krait_xgameruntime::KraitAsyncBlock;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -196,6 +196,12 @@ fn encode_client_frame(opcode: u8, payload: &[u8], mask_key: [u8; 4]) -> Vec<u8>
 }
 
 fn next_random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut out).is_ok() {
+            return out;
+        }
+    }
     static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
     let mut state = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -203,7 +209,6 @@ fn next_random_bytes<const N: usize>() -> [u8; N] {
         .unwrap_or(0)
         ^ (u64::from(std::process::id()) << 32)
         ^ COUNTER.fetch_add(0xBF58_476D_1CE4_E5B9, Ordering::Relaxed);
-    let mut out = [0u8; N];
     for chunk in out.chunks_mut(8) {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = state;
@@ -215,6 +220,20 @@ fn next_random_bytes<const N: usize>() -> [u8; N] {
         chunk[..take].copy_from_slice(&bytes[..take]);
     }
     out
+}
+
+fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+fn ws_text_cstring(payload: &[u8]) -> CString {
+    let text = String::from_utf8_lossy(payload);
+    if text.as_bytes().contains(&0) {
+        let cleaned = text.replace('\0', "\u{FFFD}");
+        CString::new(cleaned).unwrap_or_default()
+    } else {
+        CString::new(text.as_bytes()).unwrap_or_default()
+    }
 }
 
 fn generate_ws_key() -> String {
@@ -443,10 +462,16 @@ fn read_ws_frame(
 }
 
 fn parse_ws_uri(uri: &str) -> Option<(bool, String, u16, String)> {
-    let (is_tls, default_port, rest) = if let Some(r) = uri.strip_prefix("ws://") {
-        (false, 80u16, r)
+    let uri = uri.split_once('#').map_or(uri, |(before, _)| before);
+    if has_crlf_or_nul(uri) {
+        return None;
+    }
+    let (is_tls, default_port, rest) = if uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("ws://") {
+        (false, 80u16, &uri[5..])
+    } else if uri.len() >= 6 && uri[..6].eq_ignore_ascii_case("wss://") {
+        (true, 443u16, &uri[6..])
     } else {
-        (true, 443u16, uri.strip_prefix("wss://")?)
+        return None;
     };
     let (hostport, path) = match rest.find(['/', '?']) {
         Some(i) => {
@@ -460,23 +485,27 @@ fn parse_ws_uri(uri: &str) -> Option<(bool, String, u16, String)> {
         }
         None => (rest, "/".to_owned()),
     };
+    if hostport.contains('@') || hostport.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
     let (host, port) = if hostport.starts_with('[') {
         let close = hostport.find(']')?;
         let inner = hostport[1..close].to_owned();
         let after = &hostport[close + 1..];
-        let port = if let Some(ps) = after.strip_prefix(':') {
-            ps.parse::<u16>().ok()?
-        } else {
+        let port = if after.is_empty() {
             default_port
+        } else {
+            let ps = after.strip_prefix(':')?;
+            ps.parse::<u16>().ok().filter(|&p| p > 0)?
         };
         (inner, port)
     } else {
         match hostport.rsplit_once(':') {
-            Some((h, ps)) => (h.to_owned(), ps.parse::<u16>().ok()?),
+            Some((h, ps)) => (h.to_owned(), ps.parse::<u16>().ok().filter(|&p| p > 0)?),
             None => (hostport.to_owned(), default_port),
         }
     };
-    if host.is_empty() {
+    if host.is_empty() || path.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
     Some((is_tls, host, port, path))
@@ -526,43 +555,99 @@ pub struct HcWebSocketHandle {
     pub inner: Arc<Mutex<HcWebSocketObj>>,
 }
 
-impl HcWebSocketObj {
-    fn disconnect_internal(&mut self, close_status: u32, emit_close: bool) {
+impl Drop for HcWebSocketObj {
+    fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(writer) = self.writer.take() {
-            let payload = (close_status as u16).to_be_bytes();
+            let payload = 1000u16.to_be_bytes();
             let frame = encode_client_frame(0x8, &payload, generate_mask_key());
             let _ = writer.write_all(&frame);
             writer.shutdown();
         }
         if let Some(jh) = self.reader_thread.take() {
-            let _ = jh.join();
-        }
-        if emit_close {
-            if let Some(cb) = self.close_fn {
-                cb(
-                    self.id as *mut c_void,
-                    close_status,
-                    self.ctx as *mut c_void,
-                );
+            if jh.thread().id() != thread::current().id() {
+                let _ = jh.join();
             }
         }
     }
 }
 
+fn disconnect_handle(handle: &HcWebSocketHandle, close_status: u32, emit_close: bool) {
+    let (stop, writer, reader_thread, close_fn, ctx) = {
+        let mut ws = handle.inner.lock().unwrap();
+        ws.stop.store(true, Ordering::Release);
+        (
+            Arc::clone(&ws.stop),
+            ws.writer.take(),
+            ws.reader_thread.take(),
+            ws.close_fn,
+            ws.ctx,
+        )
+    };
+    stop.store(true, Ordering::Release);
+    if let Some(writer) = writer {
+        let payload = (close_status as u16).to_be_bytes();
+        let frame = encode_client_frame(0x8, &payload, generate_mask_key());
+        let _ = writer.write_all(&frame);
+        writer.shutdown();
+    }
+    if let Some(jh) = reader_thread {
+        if jh.thread().id() != thread::current().id() {
+            let _ = jh.join();
+        }
+    }
+    if emit_close {
+        if let Some(cb) = close_fn {
+            let mut tmp = HcWebSocketHandle {
+                inner: Arc::clone(&handle.inner),
+            };
+            cb(
+                (&mut tmp as *mut HcWebSocketHandle).cast(),
+                close_status,
+                ctx as *mut c_void,
+            );
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct HCWebSocketConnectResult {
+    pub websocket: *mut c_void,
     pub error_code: i32,
     pub platform_error_code: u32,
 }
 
+impl Default for HCWebSocketConnectResult {
+    fn default() -> Self {
+        Self {
+            websocket: ptr::null_mut(),
+            error_code: 0,
+            platform_error_code: 0,
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct HCWebSocketSendMessageResult {
+    pub websocket: *mut c_void,
     pub error_code: i32,
     pub platform_error_code: u32,
 }
+
+impl Default for HCWebSocketSendMessageResult {
+    fn default() -> Self {
+        Self {
+            websocket: ptr::null_mut(),
+            error_code: 0,
+            platform_error_code: 0,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<HCWebSocketConnectResult>() == 16);
+const _: () = assert!(core::mem::size_of::<HCWebSocketSendMessageResult>() == 16);
 
 #[no_mangle]
 pub unsafe extern "win64" fn HCAddWebSocketRoutedHandler(
@@ -646,11 +731,21 @@ pub unsafe extern "win64" fn HCWebSocketCreate(
         return E_INVALIDARG;
     }
     let obj = HcWebSocketObj {
+        id: NEXT_WS_ID.fetch_add(1, Ordering::Relaxed),
+        headers: Vec::new(),
+        proxy_uri: CString::default(),
+        max_recv_buf: 64 * 1024,
         msg_fn: message_func,
         bin_fn: binary_message_func,
+        bin_frag_fn: None,
         close_fn: close_func,
         ctx: function_context as usize,
-        ..Default::default()
+        writer: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        reader_thread: None,
+        last_connect_hr: S_OK,
+        last_send_hr: S_OK,
+        last_platform_err: 0,
     };
     *websocket = Box::into_raw(Box::new(HcWebSocketHandle {
         inner: Arc::new(Mutex::new(obj)),
@@ -676,14 +771,7 @@ pub unsafe extern "win64" fn HCWebSocketCloseHandle(websocket: *mut c_void) -> i
     if websocket.is_null() {
         return E_INVALIDARG;
     }
-    let handle = Box::from_raw(websocket.cast::<HcWebSocketHandle>());
-    if Arc::strong_count(&handle.inner) == 1 {
-        handle
-            .inner
-            .lock()
-            .unwrap()
-            .disconnect_internal(1000, false);
-    }
+    drop(Box::from_raw(websocket.cast::<HcWebSocketHandle>()));
     S_OK
 }
 
@@ -902,11 +990,22 @@ pub unsafe extern "win64" fn HCWebSocketConnectAsync(
     };
 
     let h = &*websocket.cast::<HcWebSocketHandle>();
+    // Cleanly stop any prior connection before reconnecting.
+    disconnect_handle(h, 1000, false);
+
     let timeout = handshake_timeout();
     let deadline = Instant::now() + timeout;
     let connect_res = (|| -> Result<WsStream, i32> {
+        if has_crlf_or_nul(&sub_str) {
+            return Err(E_INVALIDARG);
+        }
         let (is_tls, host, port, path) = parse_ws_uri(&uri_str).ok_or(E_INVALIDARG)?;
-        let tcp = TcpStream::connect(format!("{host}:{port}")).map_err(|_| E_FAIL)?;
+        let addr = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|_| E_FAIL)?
+            .next()
+            .ok_or(E_FAIL)?;
+        let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|_| E_FAIL)?;
         let _ = tcp.set_read_timeout(Some(Duration::from_millis(20)));
         let _ = tcp.set_write_timeout(Some(timeout.min(Duration::from_secs(5))));
         let mut stream = if is_tls {
@@ -920,10 +1019,15 @@ pub unsafe extern "win64" fn HCWebSocketConnectAsync(
         let client_key = generate_ws_key();
         let expected_accept = compute_ws_accept_key(&client_key);
         let default_port = if is_tls { 443 } else { 80 };
-        let host_hdr = if port == default_port {
-            host.clone()
+        let host_disp = if host.contains(':') {
+            format!("[{host}]")
         } else {
-            format!("{host}:{port}")
+            host.clone()
+        };
+        let host_hdr = if port == default_port {
+            host_disp
+        } else {
+            format!("{host_disp}:{port}")
         };
         let mut req = format!(
             "GET {path} HTTP/1.1\r\n\
@@ -939,11 +1043,12 @@ Sec-WebSocket-Version: 13\r\n"
         {
             let ws = h.inner.lock().unwrap();
             for (k, v) in &ws.headers {
-                req.push_str(&format!(
-                    "{}: {}\r\n",
-                    k.to_string_lossy(),
-                    v.to_string_lossy()
-                ));
+                let ks = k.to_string_lossy();
+                let vs = v.to_string_lossy();
+                if has_crlf_or_nul(&ks) || has_crlf_or_nul(&vs) {
+                    return Err(E_INVALIDARG);
+                }
+                req.push_str(&format!("{ks}: {vs}\r\n"));
             }
         }
         req.push_str("\r\n");
@@ -1012,7 +1117,7 @@ Sec-WebSocket-Version: 13\r\n"
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
             let writer_bg = writer.clone();
-            let (msg_fn, bin_fn, bin_frag_fn, close_fn, ctx, ws_id, max_frame) = {
+            let (msg_fn, bin_fn, bin_frag_fn, close_fn, ctx, max_frame) = {
                 let mut ws = h.inner.lock().unwrap();
                 ws.stop = Arc::clone(&stop);
                 ws.writer = Some(writer);
@@ -1024,39 +1129,122 @@ Sec-WebSocket-Version: 13\r\n"
                     ws.bin_frag_fn,
                     ws.close_fn,
                     ws.ctx,
-                    ws.id,
                     ws.max_recv_buf.clamp(64 * 1024, 64 * 1024 * 1024),
                 )
             };
+            let weak_ws: Weak<Mutex<HcWebSocketObj>> = Arc::downgrade(&h.inner);
+            let with_handle = |weak: &Weak<Mutex<HcWebSocketObj>>, f: &dyn Fn(*mut c_void)| {
+                if let Some(arc) = weak.upgrade() {
+                    let mut tmp = HcWebSocketHandle { inner: arc };
+                    f((&mut tmp as *mut HcWebSocketHandle).cast());
+                }
+            };
             let jh = thread::spawn(move || {
+                let mut frag_opcode: Option<u8> = None;
+                let mut frag_buf: Vec<u8> = Vec::new();
+                let mut got_close = false;
                 while let Some((opcode, fin, payload)) =
                     read_ws_frame(&mut reader, &stop_bg, max_frame)
                 {
                     match opcode {
+                        0x0 => {
+                            if let Some(orig) = frag_opcode {
+                                if frag_buf.len().saturating_add(payload.len()) > max_frame {
+                                    break;
+                                }
+                                if orig == 0x2 {
+                                    if let Some(cb) = bin_frag_fn {
+                                        with_handle(&weak_ws, &|ws_ptr| {
+                                            cb(
+                                                ws_ptr,
+                                                payload.as_ptr(),
+                                                payload.len() as u32,
+                                                fin,
+                                                ctx as *mut c_void,
+                                            );
+                                        });
+                                    }
+                                }
+                                frag_buf.extend_from_slice(&payload);
+                                if fin {
+                                    let assembled = std::mem::take(&mut frag_buf);
+                                    frag_opcode = None;
+                                    if orig == 0x1 {
+                                        if let Some(cb) = msg_fn {
+                                            let cstr = ws_text_cstring(&assembled);
+                                            with_handle(&weak_ws, &|ws_ptr| {
+                                                cb(ws_ptr, cstr.as_ptr(), ctx as *mut c_void);
+                                            });
+                                        }
+                                    } else if orig == 0x2 {
+                                        if let Some(cb) = bin_fn {
+                                            with_handle(&weak_ws, &|ws_ptr| {
+                                                cb(
+                                                    ws_ptr,
+                                                    assembled.as_ptr(),
+                                                    assembled.len() as u32,
+                                                    ctx as *mut c_void,
+                                                );
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         0x1 => {
-                            if let Some(cb) = msg_fn {
-                                let cstr = CString::new(String::from_utf8_lossy(&payload).as_ref())
-                                    .unwrap_or_default();
-                                cb(ws_id as *mut c_void, cstr.as_ptr(), ctx as *mut c_void);
+                            if fin {
+                                frag_opcode = None;
+                                frag_buf.clear();
+                                if let Some(cb) = msg_fn {
+                                    let cstr = ws_text_cstring(&payload);
+                                    with_handle(&weak_ws, &|ws_ptr| {
+                                        cb(ws_ptr, cstr.as_ptr(), ctx as *mut c_void);
+                                    });
+                                }
+                            } else {
+                                frag_opcode = Some(0x1);
+                                frag_buf = payload;
                             }
                         }
                         0x2 => {
-                            if let Some(cb) = bin_frag_fn {
-                                cb(
-                                    ws_id as *mut c_void,
-                                    payload.as_ptr(),
-                                    payload.len() as u32,
-                                    fin,
-                                    ctx as *mut c_void,
-                                );
-                            }
-                            if let Some(cb) = bin_fn {
-                                cb(
-                                    ws_id as *mut c_void,
-                                    payload.as_ptr(),
-                                    payload.len() as u32,
-                                    ctx as *mut c_void,
-                                );
+                            if fin {
+                                frag_opcode = None;
+                                frag_buf.clear();
+                                if let Some(cb) = bin_frag_fn {
+                                    with_handle(&weak_ws, &|ws_ptr| {
+                                        cb(
+                                            ws_ptr,
+                                            payload.as_ptr(),
+                                            payload.len() as u32,
+                                            true,
+                                            ctx as *mut c_void,
+                                        );
+                                    });
+                                }
+                                if let Some(cb) = bin_fn {
+                                    with_handle(&weak_ws, &|ws_ptr| {
+                                        cb(
+                                            ws_ptr,
+                                            payload.as_ptr(),
+                                            payload.len() as u32,
+                                            ctx as *mut c_void,
+                                        );
+                                    });
+                                }
+                            } else {
+                                if let Some(cb) = bin_frag_fn {
+                                    with_handle(&weak_ws, &|ws_ptr| {
+                                        cb(
+                                            ws_ptr,
+                                            payload.as_ptr(),
+                                            payload.len() as u32,
+                                            false,
+                                            ctx as *mut c_void,
+                                        );
+                                    });
+                                }
+                                frag_opcode = Some(0x2);
+                                frag_buf = payload;
                             }
                         }
                         0x9 => {
@@ -1064,17 +1252,30 @@ Sec-WebSocket-Version: 13\r\n"
                             let _ = writer_bg.write_all(&pong);
                         }
                         0x8 => {
+                            got_close = true;
                             let close_code = if payload.len() >= 2 {
                                 u32::from(u16::from_be_bytes([payload[0], payload[1]]))
                             } else {
                                 1000
                             };
+                            let echo = (close_code as u16).to_be_bytes();
+                            let frame = encode_client_frame(0x8, &echo, generate_mask_key());
+                            let _ = writer_bg.write_all(&frame);
                             if let Some(cb) = close_fn {
-                                cb(ws_id as *mut c_void, close_code, ctx as *mut c_void);
+                                with_handle(&weak_ws, &|ws_ptr| {
+                                    cb(ws_ptr, close_code, ctx as *mut c_void);
+                                });
                             }
                             break;
                         }
                         _ => {}
+                    }
+                }
+                if !got_close && !stop_bg.load(Ordering::Acquire) {
+                    if let Some(cb) = close_fn {
+                        with_handle(&weak_ws, &|ws_ptr| {
+                            cb(ws_ptr, 1006, ctx as *mut c_void);
+                        });
                     }
                 }
             });
@@ -1091,6 +1292,9 @@ Sec-WebSocket-Version: 13\r\n"
         }
     }
 
+    if !async_block.is_null() {
+        (*async_block).result_ptr = websocket;
+    }
     complete_async_block(async_block, status);
     S_OK
 }
@@ -1105,6 +1309,7 @@ pub unsafe extern "win64" fn HCGetWebSocketConnectResult(
     }
     let hr = (*async_block).status;
     *result = HCWebSocketConnectResult {
+        websocket: (*async_block).result_ptr,
         error_code: hr,
         platform_error_code: u32::from(hr != S_OK),
     };
@@ -1144,6 +1349,9 @@ pub unsafe extern "win64" fn HCWebSocketSendMessageAsync(
     ws.last_send_hr = status;
     ws.last_platform_err = u32::from(status != S_OK);
     drop(ws);
+    if !async_block.is_null() {
+        (*async_block).result_ptr = websocket;
+    }
     complete_async_block(async_block, status);
     S_OK
 }
@@ -1192,6 +1400,9 @@ pub unsafe extern "win64" fn HCWebSocketSendBinaryMessageAsync(
     ws.last_send_hr = status;
     ws.last_platform_err = u32::from(status != S_OK);
     drop(ws);
+    if !async_block.is_null() {
+        (*async_block).result_ptr = websocket;
+    }
     complete_async_block(async_block, status);
     S_OK
 }
@@ -1206,6 +1417,7 @@ pub unsafe extern "win64" fn HCGetWebSocketSendMessageResult(
     }
     let hr = (*async_block).status;
     *result = HCWebSocketSendMessageResult {
+        websocket: (*async_block).result_ptr,
         error_code: hr,
         platform_error_code: u32::from(hr != S_OK),
     };
@@ -1213,10 +1425,7 @@ pub unsafe extern "win64" fn HCGetWebSocketSendMessageResult(
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn HCWebSocketDisconnect(
-    websocket: *mut c_void,
-    close_status: u32,
-) -> i32 {
+pub unsafe extern "win64" fn HCWebSocketDisconnect(websocket: *mut c_void) -> i32 {
     if websocket.is_null() {
         return E_INVALIDARG;
     }
@@ -1225,12 +1434,9 @@ pub unsafe extern "win64" fn HCWebSocketDisconnect(
         (g.disconnect_fn, g.custom_ctx)
     };
     if let Some(cb) = custom_cb {
-        return cb(websocket, close_status, custom_ctx as *mut c_void);
+        return cb(websocket, 1000, custom_ctx as *mut c_void);
     }
     let h = &*websocket.cast::<HcWebSocketHandle>();
-    h.inner
-        .lock()
-        .unwrap()
-        .disconnect_internal(close_status, true);
+    disconnect_handle(h, 1000, true);
     S_OK
 }

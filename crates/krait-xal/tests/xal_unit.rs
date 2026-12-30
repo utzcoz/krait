@@ -25,8 +25,10 @@ unsafe fn with_xal<F: FnOnce()>(tag: &str, f: F) {
     std::env::set_var("KRAIT_PROFILE_DIR", dir.join("profile"));
     assert_eq!(XGameRuntimeInitialize(), KRAIT_STATUS_SUCCESS);
 
+    let client_id = CString::new("00000000-0000-0000-0000-000000000000").unwrap();
     let sandbox = CString::new("RETAIL").unwrap();
     let args = XalInitArgs {
+        client_id: client_id.as_ptr(),
         title_id: 0x1234_5678,
         sandbox: sandbox.as_ptr(),
     };
@@ -140,7 +142,7 @@ fn test_xal_user_duplicate_find_and_properties() {
             assert_eq!(XalUserDuplicateHandle(u1, &mut dup), KRAIT_STATUS_SUCCESS);
             assert_eq!(XalUserCompare(u1, dup), 0);
             assert_eq!(XalUserIsDevice(u1), 0);
-            assert_eq!(XalUserIsDevice(ptr::null_mut()), 1);
+            assert_eq!(XalUserIsDevice(ptr::null_mut()), 0);
 
             let mut xuid = 0u64;
             let mut lid = 0u64;
@@ -159,6 +161,13 @@ fn test_xal_user_duplicate_find_and_properties() {
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(CStr::from_ptr(gt.as_ptr()).to_str().unwrap(), "KraitPlayer");
+            let mut tiny_gt = [0 as c_char; 4];
+            let mut needed = 0usize;
+            assert_eq!(
+                XalUserGetGamertag(dup, 0, 4, tiny_gt.as_mut_ptr(), &mut needed),
+                0x8007_007Au32 as i32
+            );
+            assert!(needed > 4);
 
             let mut st = 99u32;
             let mut age = 0u32;
@@ -230,14 +239,18 @@ fn test_xal_token_and_signature() {
 
             let get = CString::new("GET").unwrap();
             let url = CString::new("https://xal.example.org").unwrap();
+            let req_args = XalUserGetTokenAndSignatureArgs {
+                options: 0,
+                method: get.as_ptr(),
+                url: url.as_ptr(),
+                header_count: 0,
+                headers: ptr::null(),
+                body_size: 0,
+                body: ptr::null(),
+                all_users: 0,
+            };
             assert_eq!(
-                XalUserGetTokenAndSignatureSilentlyAsync(
-                    u,
-                    0,
-                    get.as_ptr(),
-                    url.as_ptr(),
-                    &mut blk
-                ),
+                XalUserGetTokenAndSignatureSilentlyAsync(u, &req_args, &mut blk),
                 KRAIT_STATUS_SUCCESS
             );
             let mut sz = 0usize;
@@ -245,18 +258,22 @@ fn test_xal_token_and_signature() {
                 XalUserGetTokenAndSignatureSilentlyResultSize(&mut blk, &mut sz),
                 KRAIT_STATUS_SUCCESS
             );
-            let mut buf = vec![0 as c_char; sz];
+            assert!(sz > core::mem::size_of::<XalUserGetTokenAndSignatureData>());
+            let mut buf = vec![0u8; sz];
+            let mut out_data: *mut XalUserGetTokenAndSignatureData = ptr::null_mut();
             let mut used = 0usize;
             assert_eq!(
                 XalUserGetTokenAndSignatureSilentlyResult(
                     &mut blk,
                     sz,
-                    buf.as_mut_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    &mut out_data,
                     &mut used
                 ),
                 KRAIT_STATUS_SUCCESS
             );
-            assert!(CStr::from_ptr(buf.as_ptr())
+            assert!(!out_data.is_null());
+            assert!(CStr::from_ptr((*out_data).token)
                 .to_str()
                 .unwrap()
                 .contains("offline"));

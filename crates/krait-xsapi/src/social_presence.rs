@@ -5,21 +5,29 @@ use crate::{
     alloc_fn_ctx, complete_ok, xsapi_online_auth, xsapi_state, xsapi_title_id, XblContextHandle,
     XblFunctionContext, XBL_DEFAULT_XUID,
 };
-use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
-use krait_xgameruntime::{KraitAsyncBlock, KraitUserHandle, XUserGetId};
+use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NO_MEMORY, KRAIT_STATUS_SUCCESS};
+use krait_xgameruntime::{
+    KraitAsyncBlock, KraitUserHandle, XUserCloseHandle, XUserDuplicateHandle, XUserGetId,
+};
 use std::ffi::{c_char, c_void};
+use std::io::Read;
 use std::ptr;
 use std::sync::Arc;
+
+const XBL_PERMISSION_CHECK_RESULT_SIZE: usize = 40;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct XblSocialRelationship {
     pub xbox_user_id: u64,
     pub is_favorite: bool,
+    pub is_friend: bool,
     pub is_following_caller: bool,
     pub social_networks: *const *const c_char,
     pub social_networks_count: usize,
 }
+
+const _: () = assert!(core::mem::size_of::<XblSocialRelationship>() == 32);
 
 unsafe impl Send for XblSocialRelationship {}
 unsafe impl Sync for XblSocialRelationship {}
@@ -42,6 +50,17 @@ struct SocialGroupObj {
     group_type: u32,
     filters: u32,
     xuids: Vec<u64>,
+}
+
+impl Drop for SocialGroupObj {
+    fn drop(&mut self) {
+        if !self.user.is_null() {
+            unsafe {
+                XUserCloseHandle(self.user);
+            }
+            self.user = ptr::null_mut();
+        }
+    }
 }
 
 struct SocialRelResultInner {
@@ -71,7 +90,8 @@ pub unsafe extern "win64" fn XblPresenceAddDevicePresenceChangedHandler(
 pub unsafe extern "win64" fn XblPresenceRemoveDevicePresenceChangedHandler(
     _context: XblContextHandle,
     _token: XblFunctionContext,
-) {
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
@@ -87,7 +107,8 @@ pub unsafe extern "win64" fn XblPresenceAddTitlePresenceChangedHandler(
 pub unsafe extern "win64" fn XblPresenceRemoveTitlePresenceChangedHandler(
     _context: XblContextHandle,
     _token: XblFunctionContext,
-) {
+) -> i32 {
+    KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
@@ -411,7 +432,7 @@ pub unsafe extern "win64" fn XblPrivacyCheckPermissionAsync(
     _target_xuid: u64,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
-    complete_ok(async_blk, 16)
+    complete_ok(async_blk, XBL_PERMISSION_CHECK_RESULT_SIZE)
 }
 
 #[no_mangle]
@@ -420,7 +441,7 @@ pub unsafe extern "win64" fn XblPrivacyCheckPermissionResultSize(
     out_size: *mut usize,
 ) -> i32 {
     if !out_size.is_null() {
-        *out_size = 16;
+        *out_size = XBL_PERMISSION_CHECK_RESULT_SIZE;
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -434,12 +455,13 @@ pub unsafe extern "win64" fn XblPrivacyCheckPermissionResult(
     out_used: *mut usize,
 ) -> i32 {
     if !out_used.is_null() {
-        *out_used = 16;
+        *out_used = XBL_PERMISSION_CHECK_RESULT_SIZE;
     }
-    if !buf.is_null() && buf_size >= 16 {
-        ptr::write_bytes(buf, 0, 16);
-        *buf = 1; // isAllowed = true
+    if buf.is_null() || buf_size < XBL_PERMISSION_CHECK_RESULT_SIZE {
+        return KRAIT_STATUS_NO_MEMORY;
     }
+    ptr::write_bytes(buf, 0, XBL_PERMISSION_CHECK_RESULT_SIZE);
+    *buf = 1; // isAllowed = true
     if !out_res.is_null() {
         *out_res = buf.cast();
     }
@@ -579,25 +601,44 @@ pub const XBL_RTA_STATE_DISCONNECTED: u32 = 2;
 type RtaConnCallback = unsafe extern "win64" fn(ctx: *mut c_void, state: u32);
 type RtaResyncCallback = unsafe extern "win64" fn(ctx: *mut c_void);
 
-fn try_rta_ws_handshake() {
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn generate_rta_ws_key() -> Option<String> {
+    let mut raw = [0u8; 16];
+    let mut f = std::fs::File::open("/dev/urandom").ok()?;
+    f.read_exact(&mut raw).ok()?;
+    Some(krait_cloud::base64_encode(&raw))
+}
+
+fn try_rta_ws_handshake() -> bool {
     let Ok(url) = std::env::var("KRAIT_XBL_RTA_URL") else {
-        return;
+        return true;
     };
     let trimmed = url.trim();
     if trimmed.is_empty() {
-        return;
+        return true;
     }
-    let (is_tls, default_port, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
-        (true, 443u16, r)
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, 443u16, r)
-    } else if let Some(r) = trimmed.strip_prefix("ws://") {
-        (false, 80u16, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, 80u16, r)
-    } else {
-        (false, 80u16, trimmed)
-    };
+    if trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return false;
+    }
+    let (is_tls, default_port, rest) =
+        if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("wss://") {
+            (true, 443u16, &trimmed[6..])
+        } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+            (true, 443u16, &trimmed[8..])
+        } else if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("ws://") {
+            (false, 80u16, &trimmed[5..])
+        } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+            (false, 80u16, &trimmed[7..])
+        } else {
+            (false, 80u16, trimmed)
+        };
     let (host_port, path) = match rest.find(['/', '?']) {
         Some(idx) => {
             let tail = &rest[idx..];
@@ -610,70 +651,145 @@ fn try_rta_ws_handshake() {
         }
         None => (rest, "/".to_owned()),
     };
+    if host_port.contains('@') || host_port.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
     let (host, port) = if host_port.starts_with('[') {
         let Some(close) = host_port.find(']') else {
-            return;
+            return false;
         };
         let inner = &host_port[1..close];
         let after = &host_port[close + 1..];
-        let port = if let Some(ps) = after.strip_prefix(':') {
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(ps) = after.strip_prefix(':') {
             let Ok(p) = ps.parse::<u16>() else {
-                return;
+                return false;
             };
+            if p == 0 {
+                return false;
+            }
             p
         } else {
-            default_port
+            return false;
         };
         (inner.to_owned(), port)
     } else if let Some((h, ps)) = host_port.rsplit_once(':') {
         let Ok(p) = ps.parse::<u16>() else {
-            return;
+            return false;
         };
+        if p == 0 {
+            return false;
+        }
         (h.to_owned(), p)
     } else {
         (host_port.to_owned(), default_port)
     };
     if host.is_empty() {
-        return;
+        return false;
     }
     let Ok(mut addr_iter) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)) else {
-        return;
+        return false;
     };
     let Some(addr) = addr_iter.next() else {
-        return;
+        return false;
     };
     let timeout = std::time::Duration::from_millis(1500);
     let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
-        return;
+        return false;
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let scid = xsapi_state().lock().unwrap().scid.clone();
     let tid = xsapi_title_id();
-    let auth_line = xsapi_online_auth(&scid, &tid)
-        .map(|a| format!("Authorization: {}\r\n", a.authorization))
-        .unwrap_or_default();
-    let key = krait_cloud::base64_encode(&std::process::id().to_le_bytes().repeat(4));
+    let allow_auth = is_tls || is_loopback_host(&host);
+    let auth_line = if allow_auth {
+        xsapi_online_auth(&scid, &tid)
+            .filter(|a| !a.authorization.bytes().any(|b| b == b'\r' || b == b'\n'))
+            .map(|a| format!("Authorization: {}\r\n", a.authorization))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let Some(key) = generate_rta_ws_key() else {
+        return false;
+    };
+    let expected_accept = krait_libhttpclient::websocket::compute_ws_accept_key(&key);
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{auth_line}\r\n"
     );
-    let mut resp = [0u8; 256];
-    if is_tls {
+    let mut resp = Vec::with_capacity(256);
+    let mut tmp = [0u8; 256];
+    let ok_io = if is_tls {
         if let Ok(mut tls) = krait_cloud::connect_tls(&host, stream) {
-            let _ = std::io::Write::write_all(&mut tls, req.as_bytes());
-            let _ = std::io::Write::flush(&mut tls);
-            let _ = std::io::Read::read(&mut tls, &mut resp);
+            std::io::Write::write_all(&mut tls, req.as_bytes()).is_ok()
+                && std::io::Write::flush(&mut tls).is_ok()
+                && loop {
+                    match std::io::Read::read(&mut tls, &mut tmp) {
+                        Ok(0) => break !resp.is_empty(),
+                        Ok(n) => {
+                            resp.extend_from_slice(&tmp[..n]);
+                            if resp.windows(4).any(|w| w == b"\r\n\r\n") || resp.len() > 8192 {
+                                break true;
+                            }
+                        }
+                        Err(_) => break false,
+                    }
+                }
+        } else {
+            false
         }
     } else {
-        let _ = std::io::Write::write_all(&mut stream, req.as_bytes());
-        let _ = std::io::Write::flush(&mut stream);
-        let _ = std::io::Read::read(&mut stream, &mut resp);
+        std::io::Write::write_all(&mut stream, req.as_bytes()).is_ok()
+            && std::io::Write::flush(&mut stream).is_ok()
+            && loop {
+                match std::io::Read::read(&mut stream, &mut tmp) {
+                    Ok(0) => break !resp.is_empty(),
+                    Ok(n) => {
+                        resp.extend_from_slice(&tmp[..n]);
+                        if resp.windows(4).any(|w| w == b"\r\n\r\n") || resp.len() > 8192 {
+                            break true;
+                        }
+                    }
+                    Err(_) => break false,
+                }
+            }
+    };
+    if !ok_io {
+        return false;
     }
+    let resp_str = String::from_utf8_lossy(&resp);
+    let mut lines = resp_str.split("\r\n");
+    let Some(status) = lines.next() else {
+        return false;
+    };
+    if !(status.starts_with("HTTP/1.1 101") || status.starts_with("HTTP/1.0 101")) {
+        return false;
+    }
+    lines.any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == expected_accept
+        })
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblRealTimeActivityActivate(_context: XblContextHandle) -> i32 {
-    try_rta_ws_handshake();
+    if !try_rta_ws_handshake() {
+        let handlers: Vec<(usize, usize)> = {
+            let mut st = xsapi_state().lock().unwrap();
+            st.rta_active = false;
+            st.rta_conn_handlers
+                .iter()
+                .map(|&(_, f, c)| (f, c))
+                .collect()
+        };
+        for (fp, ctx) in handlers {
+            let cb: RtaConnCallback = std::mem::transmute(fp);
+            cb(ctx as *mut c_void, XBL_RTA_STATE_DISCONNECTED);
+        }
+        return 0x8000_4005u32 as i32;
+    }
     let handlers: Vec<(usize, usize)> = {
         let mut st = xsapi_state().lock().unwrap();
         st.rta_active = true;
@@ -727,12 +843,13 @@ pub unsafe extern "win64" fn XblRealTimeActivityAddConnectionStateChangeHandler(
 pub unsafe extern "win64" fn XblRealTimeActivityRemoveConnectionStateChangeHandler(
     _context: XblContextHandle,
     token: XblFunctionContext,
-) {
+) -> i32 {
     xsapi_state()
         .lock()
         .unwrap()
         .rta_conn_handlers
         .retain(|&(t, _, _)| t != token);
+    KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
@@ -756,12 +873,13 @@ pub unsafe extern "win64" fn XblRealTimeActivityAddResyncHandler(
 pub unsafe extern "win64" fn XblRealTimeActivityRemoveResyncHandler(
     _context: XblContextHandle,
     token: XblFunctionContext,
-) {
+) -> i32 {
     xsapi_state()
         .lock()
         .unwrap()
         .rta_resync_handlers
         .retain(|&(t, _, _)| t != token);
+    KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
@@ -785,12 +903,13 @@ pub unsafe extern "win64" fn XblRealTimeActivityAddSubscriptionErrorHandler(
 pub unsafe extern "win64" fn XblRealTimeActivityRemoveSubscriptionErrorHandler(
     _context: XblContextHandle,
     token: XblFunctionContext,
-) {
+) -> i32 {
     xsapi_state()
         .lock()
         .unwrap()
         .rta_sub_err_handlers
         .retain(|&(t, _, _)| t != token);
+    KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
@@ -913,6 +1032,7 @@ pub unsafe extern "win64" fn XblSocialGetSocialRelationshipsAsync(
                 .map(|f| XblSocialRelationship {
                     xbox_user_id: f.xuid,
                     is_favorite: f.is_favorite,
+                    is_friend: true,
                     is_following_caller: f.is_following_caller,
                     social_networks: ptr::null(),
                     social_networks_count: 0,
@@ -1123,8 +1243,13 @@ pub unsafe extern "win64" fn XblSocialManagerAddLocalUser(
     let mut xuid = XBL_DEFAULT_XUID;
     let _ = XUserGetId(user, &mut xuid);
     let mut st = xsapi_state().lock().unwrap();
-    if !st.social_local_users.contains(&xuid) {
-        st.social_local_users.push(xuid);
+    if !st.social_local_users.iter().any(|&(id, _)| id == xuid) {
+        let mut dup: KraitUserHandle = ptr::null_mut();
+        let hr = XUserDuplicateHandle(user, &mut dup);
+        if hr != KRAIT_STATUS_SUCCESS {
+            return hr;
+        }
+        st.social_local_users.push((xuid, dup as usize));
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -1139,11 +1264,24 @@ pub unsafe extern "win64" fn XblSocialManagerRemoveLocalUser(
     }
     let mut xuid = XBL_DEFAULT_XUID;
     let _ = XUserGetId(user, &mut xuid);
-    xsapi_state()
-        .lock()
-        .unwrap()
-        .social_local_users
-        .retain(|&id| id != xuid);
+    let removed: Vec<usize> = {
+        let mut st = xsapi_state().lock().unwrap();
+        let mut to_close = Vec::new();
+        st.social_local_users.retain(|&(id, ptr_val)| {
+            if id == xuid {
+                to_close.push(ptr_val);
+                false
+            } else {
+                true
+            }
+        });
+        to_close
+    };
+    for ptr_val in removed {
+        if ptr_val != 0 {
+            XUserCloseHandle(ptr_val as KraitUserHandle);
+        }
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1154,9 +1292,19 @@ pub unsafe extern "win64" fn XblSocialManagerGetLocalUserCount() -> usize {
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblSocialManagerGetLocalUsers(
-    _size: usize,
-    _out_users: *mut KraitUserHandle,
+    size: usize,
+    out_users: *mut KraitUserHandle,
 ) -> i32 {
+    let st = xsapi_state().lock().unwrap();
+    if st.social_local_users.is_empty() {
+        return KRAIT_STATUS_SUCCESS;
+    }
+    if out_users.is_null() || size < st.social_local_users.len() {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    for (i, &(_, ptr_val)) in st.social_local_users.iter().enumerate() {
+        *out_users.add(i) = ptr_val as KraitUserHandle;
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1170,8 +1318,13 @@ pub unsafe extern "win64" fn XblSocialManagerCreateSocialUserGroupFromFilters(
     if user.is_null() || out_group.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let mut dup: KraitUserHandle = ptr::null_mut();
+    let hr = XUserDuplicateHandle(user, &mut dup);
+    if hr != KRAIT_STATUS_SUCCESS {
+        return hr;
+    }
     *out_group = Box::into_raw(Box::new(SocialGroupObj {
-        user,
+        user: dup,
         group_type: 0,
         filters: relationship_filter,
         xuids: Vec::new(),
@@ -1190,13 +1343,18 @@ pub unsafe extern "win64" fn XblSocialManagerCreateSocialUserGroupFromList(
     if user.is_null() || out_group.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let mut dup: KraitUserHandle = ptr::null_mut();
+    let hr = XUserDuplicateHandle(user, &mut dup);
+    if hr != KRAIT_STATUS_SUCCESS {
+        return hr;
+    }
     let list = if !xuids.is_null() && xuids_count > 0 {
         std::slice::from_raw_parts(xuids, xuids_count).to_vec()
     } else {
         Vec::new()
     };
     *out_group = Box::into_raw(Box::new(SocialGroupObj {
-        user,
+        user: dup,
         group_type: 1,
         filters: 0,
         xuids: list,

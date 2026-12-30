@@ -10,3 +10,4 @@ krait-abi = { path = "../krait-abi" }
 krait-cloud = { path = "../krait-cloud" }
 krait-libhttpclient = { path = "../krait-libhttpclient" }
 krait-xgameruntime = { path = "../krait-xgameruntime" }
+serde_json = "1"

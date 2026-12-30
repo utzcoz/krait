@@ -249,8 +249,11 @@ fn test_xbl_achievements_persistence_and_paging() {
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(count, 1);
-            assert_eq!((*recs).progress_percent, 100);
-            assert_eq!((*recs).unlocked, 1);
+            assert_eq!((*recs).progress_state, 1);
+            assert_eq!(
+                CStr::from_ptr((*recs).id).to_str().unwrap(),
+                "ach_first_win"
+            );
 
             let mut has_next = 1u8;
             assert_eq!(
@@ -351,15 +354,16 @@ fn test_xbl_user_statistics_and_title_managed_stats() {
         with_xbl("stats", |ctx, _user| {
             let name = CString::new("score").unwrap();
             let val = CString::new("4200").unwrap();
+            let stat = XblTitleManagedStatistic {
+                statistic_name: name.as_ptr(),
+                statistic_type: XBL_TITLE_MANAGED_STAT_TYPE_STRING,
+                _pad: 0,
+                number_value: 0.0,
+                string_value: val.as_ptr(),
+            };
             let mut blk = KraitAsyncBlock::default();
             assert_eq!(
-                XblTitleManagedStatsWriteAsync(
-                    ctx,
-                    XBL_DEFAULT_XUID,
-                    name.as_ptr(),
-                    val.as_ptr(),
-                    &mut blk
-                ),
+                XblTitleManagedStatsWriteAsync(ctx, XBL_DEFAULT_XUID, &stat, 1, &mut blk),
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(
@@ -377,6 +381,7 @@ fn test_xbl_user_statistics_and_title_managed_stats() {
                 XblUserStatisticsGetSingleUserStatisticResultSize(&mut blk, &mut sz),
                 KRAIT_STATUS_SUCCESS
             );
+            assert!(sz >= std::mem::size_of::<XblUserStatisticsResult>());
             let mut buf = vec![0u8; sz];
             let mut ptr_out: *mut c_void = ptr::null_mut();
             let mut used = 0usize;
@@ -390,17 +395,17 @@ fn test_xbl_user_statistics_and_title_managed_stats() {
                 ),
                 KRAIT_STATUS_SUCCESS
             );
-            assert_eq!(
-                CStr::from_ptr(buf.as_ptr().cast()).to_str().unwrap(),
-                "4200"
-            );
+            assert!(!ptr_out.is_null());
+            let stat_res = &*ptr_out.cast::<XblUserStatisticsResult>();
+            assert_eq!(stat_res.xbox_user_id, XBL_DEFAULT_XUID);
 
+            let name_ptr = name.as_ptr();
             assert_eq!(
-                XblTitleManagedStatsUpdateStatsAsync(ctx, name.as_ptr(), val.as_ptr(), &mut blk),
+                XblTitleManagedStatsUpdateStatsAsync(ctx, &stat, 1, &mut blk),
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(
-                XblTitleManagedStatsDeleteStatsAsync(ctx, name.as_ptr(), &mut blk),
+                XblTitleManagedStatsDeleteStatsAsync(ctx, &name_ptr, 1, &mut blk),
                 KRAIT_STATUS_SUCCESS
             );
 
@@ -508,7 +513,7 @@ fn test_xbl_leaderboards() {
             let mut blk = KraitAsyncBlock::default();
             let mut sz = 0usize;
             let mut used = 0usize;
-            let mut buf = [0u8; 64];
+            let mut buf = [0u8; 128];
             let mut res: *mut c_void = ptr::null_mut();
             assert_eq!(
                 XblLeaderboardGetLeaderboardAsync(ctx, ptr::null(), &mut blk),
@@ -518,10 +523,11 @@ fn test_xbl_leaderboards() {
                 XblLeaderboardGetLeaderboardResultSize(&mut blk, &mut sz),
                 KRAIT_STATUS_SUCCESS
             );
+            assert_eq!(sz, 96);
             assert_eq!(
                 XblLeaderboardGetLeaderboardResult(
                     &mut blk,
-                    64,
+                    128,
                     buf.as_mut_ptr(),
                     &mut res,
                     &mut used
@@ -539,7 +545,7 @@ fn test_xbl_leaderboards() {
             assert_eq!(
                 XblLeaderboardResultGetNextResult(
                     &mut blk,
-                    64,
+                    128,
                     buf.as_mut_ptr(),
                     &mut res,
                     &mut used
@@ -787,6 +793,12 @@ fn test_xbl_social_and_social_manager_groups() {
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(XblSocialManagerGetLocalUserCount(), 1);
+            let mut local_users = [ptr::null_mut(); 1];
+            assert_eq!(
+                XblSocialManagerGetLocalUsers(1, local_users.as_mut_ptr()),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert!(!local_users[0].is_null());
             let mut grp: *mut c_void = ptr::null_mut();
             let list = [1u64, 2u64, 3u64];
             assert_eq!(
@@ -827,7 +839,7 @@ fn test_xbl_privacy_and_string_verify() {
     unsafe {
         with_xbl("priv", |ctx, _user| {
             let mut blk = KraitAsyncBlock::default();
-            let mut buf = [0u8; 32];
+            let mut buf = [0u8; 64];
             let mut sz = 0usize;
             let mut used = 0usize;
             let mut res: *mut c_void = ptr::null_mut();
@@ -839,10 +851,11 @@ fn test_xbl_privacy_and_string_verify() {
                 XblPrivacyCheckPermissionResultSize(&mut blk, &mut sz),
                 KRAIT_STATUS_SUCCESS
             );
+            assert_eq!(sz, 40);
             assert_eq!(
                 XblPrivacyCheckPermissionResult(
                     &mut blk,
-                    32,
+                    64,
                     buf.as_mut_ptr(),
                     &mut res,
                     &mut used
@@ -930,16 +943,27 @@ fn test_xbl_real_time_activity() {
             let got_c = Arc::clone(&got_upgrade);
             let srv = thread::spawn(move || {
                 if let Ok((mut sock, _)) = listener.accept() {
-                    let mut buf = [0u8; 512];
+                    let mut buf = [0u8; 1024];
                     if let Ok(n) = sock.read(&mut buf) {
                         let req = String::from_utf8_lossy(&buf[..n]);
                         if req.to_ascii_lowercase().contains("upgrade: websocket") {
                             *got_c.lock().unwrap() = true;
                         }
+                        let key = req
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("sec-websocket-key")
+                                    .then(|| v.trim().to_owned())
+                            })
+                            .unwrap_or_default();
+                        let accept = krait_libhttpclient::websocket::compute_ws_accept_key(&key);
+                        let resp = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
                     }
-                    let _ = sock.write_all(
-                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-                    );
                 }
             });
             std::env::set_var("KRAIT_XBL_RTA_URL", format!("ws://{addr}/connect"));
@@ -973,9 +997,18 @@ fn test_xbl_real_time_activity() {
                 states,
                 vec![XBL_RTA_STATE_CONNECTED, XBL_RTA_STATE_DISCONNECTED]
             );
-            XblRealTimeActivityRemoveConnectionStateChangeHandler(ctx, t1);
-            XblRealTimeActivityRemoveResyncHandler(ctx, t2);
-            XblRealTimeActivityRemoveSubscriptionErrorHandler(ctx, t3);
+            assert_eq!(
+                XblRealTimeActivityRemoveConnectionStateChangeHandler(ctx, t1),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblRealTimeActivityRemoveResyncHandler(ctx, t2),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblRealTimeActivityRemoveSubscriptionErrorHandler(ctx, t3),
+                KRAIT_STATUS_SUCCESS
+            );
         });
     }
 }
@@ -1061,6 +1094,21 @@ fn test_xbl_multiplayer_session_lifecycle() {
 
             let sess = XblMultiplayerSessionCreateHandle(XBL_DEFAULT_XUID, &sref, ptr::null());
             assert!(!sess.is_null());
+            let mut dup_sess: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                XblMultiplayerSessionDuplicateHandle(sess, &mut dup_sess),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(XblMultiplayerSessionCompare(sess, dup_sess), 0);
+            let stored_ref = XblMultiplayerSessionSessionReference(sess);
+            assert_eq!(*stored_ref, sref);
+            let p1 = XblMultiplayerSessionRawServersJson(sess);
+            assert_eq!(
+                XblMultiplayerSessionSetRawServersJson(sess, c"{\"a\":1}".as_ptr()),
+                KRAIT_STATUS_SUCCESS
+            );
+            let _ = CStr::from_ptr(p1).to_str().unwrap();
+            XblMultiplayerSessionCloseHandle(dup_sess);
             assert_eq!(
                 XblMultiplayerSessionJoin(sess, ptr::null(), 1, 0),
                 KRAIT_STATUS_SUCCESS
@@ -1180,6 +1228,21 @@ fn test_xbl_multiplayer_activity_and_matchmaking() {
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(sz, 32);
+            assert_eq!(
+                XblMatchmakingGetMatchTicketDetailsAsync(
+                    ctx,
+                    ptr::null(),
+                    ptr::null(),
+                    ticket.as_ptr(),
+                    &mut blk
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblMatchmakingGetMatchTicketDetailsResultSize(&mut blk, &mut sz),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(sz, 512);
         });
     }
 }

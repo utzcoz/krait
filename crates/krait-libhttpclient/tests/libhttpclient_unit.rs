@@ -853,7 +853,7 @@ fn websocket_properties_hooks_and_rfc6455_loopback() {
         assert_eq!(cap.frags.lock().unwrap().len(), 1);
         assert!(cap.frags.lock().unwrap()[0].1);
 
-        assert_eq!(HCWebSocketDisconnect(ws, 1000), S_OK);
+        assert_eq!(HCWebSocketDisconnect(ws), S_OK);
         assert!(cap.closed.load(Ordering::Acquire));
         HCRemoveWebSocketRoutedHandler(rtok);
         assert_eq!(HCWebSocketCloseHandle(ws_dup), S_OK);
@@ -880,7 +880,7 @@ fn defensive_null_args_and_invalid_handles() {
             HCWebSocketCreate(ptr::null_mut(), None, None, None, ptr::null_mut()),
             E_INVALIDARG
         );
-        assert_eq!(HCWebSocketDisconnect(ptr::null_mut(), 1000), E_INVALIDARG);
+        assert_eq!(HCWebSocketDisconnect(ptr::null_mut()), E_INVALIDARG);
         assert_eq!(HCGetLibVersion(ptr::null_mut()), E_INVALIDARG);
         assert_eq!(HCSettingsGetTraceLevel(ptr::null_mut()), E_INVALIDARG);
     }
@@ -964,6 +964,93 @@ fn websocket_rejects_non_101_response_containing_101_in_header() {
         assert_eq!(HCWebSocketCloseHandle(ws), S_OK);
     }
     srv.join().unwrap();
+}
+
+extern "win64" fn mock_mutate_cb(
+    mock: *mut c_void,
+    _method: *const c_char,
+    _uri: *const c_char,
+    _body: *const u8,
+    _size: u32,
+    _ctx: *mut c_void,
+) {
+    unsafe {
+        HCMockResponseSetStatusCode(mock, 209);
+        let msg = b"mutated";
+        HCMockResponseSetResponseBodyBytes(mock, msg.as_ptr(), msg.len() as u32);
+    }
+}
+
+#[test]
+fn libhttpclient_hardening_regressions() {
+    let _g = global_lock().lock().unwrap();
+    assert_eq!(std::mem::size_of::<HCWebSocketConnectResult>(), 16);
+    assert_eq!(std::mem::size_of::<HCWebSocketSendMessageResult>(), 16);
+
+    unsafe {
+        assert_eq!(HCInitialize(ptr::null()), S_OK);
+        let mut call = ptr::null_mut();
+        assert_eq!(HCHttpCallCreate(&mut call), S_OK);
+        // Empty request body returns NULL rather than non-null dangling pointer.
+        let mut rbp: *const u8 = std::ptr::dangling();
+        let mut rbl = 99u32;
+        assert_eq!(
+            HCHttpCallRequestGetRequestBodyBytes(call, &mut rbp, &mut rbl),
+            S_OK
+        );
+        assert!(rbp.is_null());
+        assert_eq!(rbl, 0);
+
+        // Short response buffer returns E_INVALIDARG and reports required size.
+        assert_eq!(
+            HCHttpCallResponseSetResponseBodyBytes(call, b"abcdef".as_ptr(), 6),
+            S_OK
+        );
+        let mut small = [0u8; 2];
+        let mut used = 0usize;
+        assert_eq!(
+            HCHttpCallResponseGetResponseBodyBytes(call, 2, small.as_mut_ptr(), &mut used),
+            E_INVALIDARG
+        );
+        assert_eq!(used, 6);
+
+        // Mock matched callback receives a live handle even after caller closes handle.
+        let mut mock = ptr::null_mut();
+        assert_eq!(HCMockCallCreate(&mut mock), S_OK);
+        assert_eq!(HCMockResponseSetStatusCode(mock, 500), S_OK);
+        assert_eq!(
+            HCMockSetMockMatchedCallback(mock, Some(mock_mutate_cb), ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(
+            HCMockAddMock(
+                mock,
+                c"GET".as_ptr(),
+                c"https://mock.local/live".as_ptr(),
+                ptr::null(),
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(HCMockCallCloseHandle(mock), S_OK);
+
+        assert_eq!(
+            HCHttpCallRequestSetUrl(call, c"GET".as_ptr(), c"https://mock.local/live".as_ptr()),
+            S_OK
+        );
+        let mut blk = KraitAsyncBlock::default();
+        assert_eq!(HCHttpCallPerformAsync(call, &mut blk), S_OK);
+        let mut sc = 0u32;
+        assert_eq!(HCHttpCallResponseGetStatusCode(call, &mut sc), S_OK);
+        assert_eq!(sc, 209);
+        let mut rs: *const c_char = ptr::null();
+        assert_eq!(HCHttpCallResponseGetResponseString(call, &mut rs), S_OK);
+        assert_eq!(CStr::from_ptr(rs).to_str().unwrap(), "mutated");
+
+        HCMockClearMocks();
+        HCHttpCallCloseHandle(call);
+        HCCleanup();
+    }
 }
 
 #[test]

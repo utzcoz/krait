@@ -2,37 +2,43 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    alloc_fn_ctx, complete_ok, copy_cstr, cstr_to_string, make_c_string, XblContextHandle,
-    XblFunctionContext, XBL_DEFAULT_SCID,
+    alloc_fn_ctx, complete_ok, copy_cstr, cstr_from_fixed, cstr_to_string, make_c_string,
+    XblContextHandle, XblFunctionContext, XBL_DEFAULT_SCID,
 };
-use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
+use krait_abi::{
+    KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NOT_FOUND, KRAIT_STATUS_NO_MEMORY,
+    KRAIT_STATUS_SUCCESS,
+};
 use krait_xgameruntime::{KraitAsyncBlock, KraitUserHandle};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
+const XBL_MATCH_TICKET_DETAILS_RESPONSE_SIZE: usize = 512;
+
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XblMultiplayerSessionReference {
-    pub scid: [c_char; 64],
-    pub session_template_name: [c_char; 64],
-    pub session_name: [c_char; 64],
+    pub scid: [c_char; 40],
+    pub session_template_name: [c_char; 100],
+    pub session_name: [c_char; 100],
 }
+
+const _: () = assert!(core::mem::size_of::<XblMultiplayerSessionReference>() == 240);
 
 impl Default for XblMultiplayerSessionReference {
     fn default() -> Self {
         Self {
-            scid: [0; 64],
-            session_template_name: [0; 64],
-            session_name: [0; 64],
+            scid: [0; 40],
+            session_template_name: [0; 100],
+            session_name: [0; 100],
         }
     }
 }
 
 #[derive(Default)]
 struct SessionInner {
-    _session_ref: XblMultiplayerSessionReference,
     closed: bool,
     locked: bool,
     max_members: u32,
@@ -41,6 +47,7 @@ struct SessionInner {
     read_restriction: u32,
     properties: HashMap<String, String>,
     raw_servers_json: CString,
+    retained_raw_servers_json: Vec<CString>,
     host_device_token: CString,
     _correlation_id: CString,
     etag: CString,
@@ -52,6 +59,7 @@ struct SessionInner {
 }
 
 struct SessionObj {
+    session_ref: XblMultiplayerSessionReference,
     inner: Arc<Mutex<SessionInner>>,
 }
 
@@ -114,8 +122,8 @@ fn new_session_ptr(
 ) -> *mut c_void {
     let _ = xuid;
     let obj = SessionObj {
+        session_ref,
         inner: Arc::new(Mutex::new(SessionInner {
-            _session_ref: session_ref,
             max_members,
             etag: make_c_string("1"),
             _correlation_id: make_c_string("krait-session-corr"),
@@ -125,6 +133,30 @@ fn new_session_ptr(
         })),
     };
     Box::into_raw(Box::new(obj)).cast()
+}
+
+fn stable_session_ref_ptr(
+    sref: XblMultiplayerSessionReference,
+    is_game: bool,
+) -> *const XblMultiplayerSessionReference {
+    // Box each entry so returned pointers stay valid even when the Vec reallocates.
+    #[allow(clippy::vec_box)]
+    static GAME_REFS: OnceLock<Mutex<Vec<Box<XblMultiplayerSessionReference>>>> = OnceLock::new();
+    #[allow(clippy::vec_box)]
+    static LOBBY_REFS: OnceLock<Mutex<Vec<Box<XblMultiplayerSessionReference>>>> = OnceLock::new();
+    let pool = if is_game {
+        GAME_REFS.get_or_init(|| Mutex::new(Vec::new()))
+    } else {
+        LOBBY_REFS.get_or_init(|| Mutex::new(Vec::new()))
+    };
+    let mut guard = pool.lock().unwrap();
+    if let Some(existing) = guard.iter().find(|r| ***r == sref) {
+        return existing.as_ref();
+    }
+    let boxed = Box::new(sref);
+    let ptr: *const XblMultiplayerSessionReference = boxed.as_ref();
+    guard.push(boxed);
+    ptr
 }
 
 fn new_search_handle_ptr() -> *mut c_void {
@@ -234,7 +266,7 @@ pub unsafe extern "win64" fn XblMatchmakingGetMatchTicketDetailsAsync(
     _ticket_id: *const c_char,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
-    complete_ok(async_blk, 32)
+    complete_ok(async_blk, XBL_MATCH_TICKET_DETAILS_RESPONSE_SIZE)
 }
 
 #[no_mangle]
@@ -243,7 +275,7 @@ pub unsafe extern "win64" fn XblMatchmakingGetMatchTicketDetailsResultSize(
     out_size: *mut usize,
 ) -> i32 {
     if !out_size.is_null() {
-        *out_size = 32;
+        *out_size = XBL_MATCH_TICKET_DETAILS_RESPONSE_SIZE;
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -256,7 +288,17 @@ pub unsafe extern "win64" fn XblMatchmakingGetMatchTicketDetailsResult(
     out_res: *mut *mut c_void,
     out_used: *mut usize,
 ) -> i32 {
-    XblMatchmakingGetHopperStatisticsResult(_async_blk, buf_size, buf, out_res, out_used)
+    if !out_used.is_null() {
+        *out_used = XBL_MATCH_TICKET_DETAILS_RESPONSE_SIZE;
+    }
+    if buf.is_null() || buf_size < XBL_MATCH_TICKET_DETAILS_RESPONSE_SIZE {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    ptr::write_bytes(buf, 0, XBL_MATCH_TICKET_DETAILS_RESPONSE_SIZE);
+    if !out_res.is_null() {
+        *out_res = buf.cast();
+    }
+    KRAIT_STATUS_SUCCESS
 }
 
 // ============================================================================
@@ -892,6 +934,7 @@ pub unsafe extern "win64" fn XblMultiplayerWriteSessionAsync(
         let s = &*session.cast::<SessionObj>();
         s.inner.lock().unwrap().write_status = 0;
         (*async_blk).result_ptr = Box::into_raw(Box::new(SessionObj {
+            session_ref: s.session_ref,
             inner: Arc::clone(&s.inner),
         }))
         .cast();
@@ -1257,7 +1300,7 @@ pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionCorrelationId() -> 
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionHost(_out_host: *mut c_void) -> i32 {
-    KRAIT_STATUS_SUCCESS
+    KRAIT_STATUS_NOT_FOUND
 }
 
 #[no_mangle]
@@ -1272,9 +1315,15 @@ pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionMembersCount() -> u
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionMembers(
-    _count: usize,
-    _out: *mut c_void,
+    count: usize,
+    out: *mut c_void,
 ) -> i32 {
+    if count > 0 && out.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if manager_state().lock().unwrap().game_members > 0 && count > 0 {
+        return KRAIT_STATUS_NOT_FOUND;
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1286,9 +1335,8 @@ pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionPropertiesJson() ->
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionSessionReference(
 ) -> *const XblMultiplayerSessionReference {
-    static REF: OnceLock<XblMultiplayerSessionReference> = OnceLock::new();
-    let _ = manager_state().lock().unwrap().game_ref;
-    REF.get_or_init(XblMultiplayerSessionReference::default)
+    let sref = manager_state().lock().unwrap().game_ref;
+    stable_session_ref_ptr(sref, true)
 }
 
 #[no_mangle]
@@ -1366,7 +1414,7 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionDeleteLocalMemberP
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionHost(_out_host: *mut c_void) -> i32 {
-    KRAIT_STATUS_SUCCESS
+    KRAIT_STATUS_NOT_FOUND
 }
 
 #[no_mangle]
@@ -1407,9 +1455,15 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionLocalMembersCount(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionLocalMembers(
-    _count: usize,
-    _out: *mut c_void,
+    count: usize,
+    out: *mut c_void,
 ) -> i32 {
+    if count > 0 && out.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if manager_state().lock().unwrap().lobby_members > 0 && count > 0 {
+        return KRAIT_STATUS_NOT_FOUND;
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1420,9 +1474,15 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionMembersCount() -> 
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionMembers(
-    _count: usize,
-    _out: *mut c_void,
+    count: usize,
+    out: *mut c_void,
 ) -> i32 {
+    if count > 0 && out.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if manager_state().lock().unwrap().lobby_members > 0 && count > 0 {
+        return KRAIT_STATUS_NOT_FOUND;
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1434,9 +1494,8 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionPropertiesJson() -
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionSessionReference(
 ) -> *const XblMultiplayerSessionReference {
-    static REF: OnceLock<XblMultiplayerSessionReference> = OnceLock::new();
-    let _ = manager_state().lock().unwrap().lobby_ref;
-    REF.get_or_init(XblMultiplayerSessionReference::default)
+    let sref = manager_state().lock().unwrap().lobby_ref;
+    stable_session_ref_ptr(sref, false)
 }
 
 #[no_mangle]
@@ -1520,6 +1579,7 @@ pub unsafe extern "win64" fn XblMultiplayerSessionDuplicateHandle(
     }
     let src = &*session.cast::<SessionObj>();
     *out_dup = Box::into_raw(Box::new(SessionObj {
+        session_ref: src.session_ref,
         inner: Arc::clone(&src.inner),
     }))
     .cast();
@@ -1568,7 +1628,12 @@ pub unsafe extern "win64" fn XblMultiplayerSessionCompare(
     first: *mut c_void,
     second: *mut c_void,
 ) -> u32 {
-    u32::from(!std::ptr::eq(first, second))
+    if first.is_null() || second.is_null() {
+        return u32::from(first != second);
+    }
+    let a = &*first.cast::<SessionObj>();
+    let b = &*second.cast::<SessionObj>();
+    u32::from(!Arc::ptr_eq(&a.inner, &b.inner))
 }
 
 #[no_mangle]
@@ -2042,9 +2107,9 @@ pub unsafe extern "win64" fn XblMultiplayerSessionReferenceToUriPath(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let r = &*session_ref;
-    let scid = cstr_to_string(r.scid.as_ptr());
-    let tmpl = cstr_to_string(r.session_template_name.as_ptr());
-    let name = cstr_to_string(r.session_name.as_ptr());
+    let scid = cstr_from_fixed(&r.scid);
+    let tmpl = cstr_from_fixed(&r.session_template_name);
+    let name = cstr_from_fixed(&r.session_name);
     let uri = format!("/serviceconfigs/{scid}/sessiontemplates/{tmpl}/sessions/{name}");
     copy_cstr(out_path, out_size, &uri)
 }
@@ -2083,8 +2148,10 @@ pub unsafe extern "win64" fn XblMultiplayerSessionSessionReference(
     session: *mut c_void,
 ) -> *const XblMultiplayerSessionReference {
     static DEF: OnceLock<XblMultiplayerSessionReference> = OnceLock::new();
-    let _ = session;
-    DEF.get_or_init(XblMultiplayerSessionReference::default)
+    if session.is_null() {
+        return DEF.get_or_init(XblMultiplayerSessionReference::default);
+    }
+    &(*session.cast::<SessionObj>()).session_ref
 }
 
 #[no_mangle]
@@ -2203,11 +2270,12 @@ pub unsafe extern "win64" fn XblMultiplayerSessionSetRawServersJson(
     if session.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    (&*session.cast::<SessionObj>())
-        .inner
-        .lock()
-        .unwrap()
-        .raw_servers_json = make_c_string(&cstr_to_string(json));
+    let mut guard = (&*session.cast::<SessionObj>()).inner.lock().unwrap();
+    let prev = std::mem::replace(
+        &mut guard.raw_servers_json,
+        make_c_string(&cstr_to_string(json)),
+    );
+    guard.retained_raw_servers_json.push(prev);
     KRAIT_STATUS_SUCCESS
 }
 

@@ -109,7 +109,15 @@ extern "win64" fn curl_header_cb(
     nmemb: u64,
     userdata: *mut c_void,
 ) -> u64 {
-    let total = (size * nmemb) as usize;
+    let Some(total) = size
+        .checked_mul(nmemb)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return 0;
+    };
+    if total == 0 || data.is_null() || userdata.is_null() {
+        return 0;
+    }
     unsafe {
         let ctx = &mut *userdata.cast::<CurlWriteCtx>();
         let line = String::from_utf8_lossy(core::slice::from_raw_parts(data.cast::<u8>(), total))
@@ -127,7 +135,15 @@ extern "win64" fn curl_body_cb(
     nmemb: u64,
     userdata: *mut c_void,
 ) -> u64 {
-    let total = (size * nmemb) as usize;
+    let Some(total) = size
+        .checked_mul(nmemb)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return 0;
+    };
+    if total == 0 || data.is_null() || userdata.is_null() {
+        return 0;
+    }
     unsafe {
         let ctx = &mut *userdata.cast::<CurlWriteCtx>();
         ctx.body
@@ -309,16 +325,10 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
         let mut gathered = Vec::new();
         let mut offset = 0usize;
         let mut tmp = [0u8; 4096];
-        loop {
+        let mut read_err: Option<i32> = None;
+        while req_body_size > 0 && offset < req_body_size {
             let mut written = 0usize;
-            let remain = if req_body_size > 0 {
-                req_body_size.saturating_sub(offset).min(tmp.len())
-            } else {
-                tmp.len()
-            };
-            if remain == 0 {
-                break;
-            }
+            let remain = req_body_size.saturating_sub(offset).min(tmp.len());
             let hr = rfn(
                 call,
                 offset,
@@ -327,12 +337,25 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
                 tmp.as_mut_ptr(),
                 &mut written,
             );
-            if hr != S_OK || written == 0 {
+            if hr != S_OK {
+                read_err = Some(hr);
+                break;
+            }
+            if written == 0 {
                 break;
             }
             let take = written.min(remain);
             gathered.extend_from_slice(&tmp[..take]);
             offset += take;
+        }
+        if let Some(hr) = read_err {
+            let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+            obj.network_error_code = hr;
+            obj.platform_network_error_code = 1;
+            *obj.platform_error_msg = CString::new("request body read failed").unwrap();
+            drop(obj);
+            complete_async_block(async_block, hr);
+            return S_OK;
         }
         req_body = gathered;
     }
@@ -353,12 +376,14 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
             (obj.resp_write_fn, obj.resp_write_ctx)
         };
         if let Some(wfn) = write_fn_info.0 {
-            wfn(
-                call,
-                mock_resp.body.as_ptr(),
-                mock_resp.body.len(),
-                write_fn_info.1 as *mut c_void,
-            );
+            if !mock_resp.body.is_empty() {
+                wfn(
+                    call,
+                    mock_resp.body.as_ptr(),
+                    mock_resp.body.len(),
+                    write_fn_info.1 as *mut c_void,
+                );
+            }
         }
         invoke_call_routed_handlers(call);
         complete_async_block(async_block, S_OK);
@@ -437,11 +462,11 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
         (&mut ctx as *mut CurlWriteCtx) as usize,
     );
     let rc = krait_xcurl::curl_easy_perform(easy);
-    let mut http_code: std::ffi::c_long = 0;
+    let mut http_code: i32 = 0;
     krait_xcurl::curl_easy_getinfo(
         easy,
         krait_xcurl::CURLINFO_RESPONSE_CODE,
-        (&mut http_code as *mut std::ffi::c_long).cast(),
+        (&mut http_code as *mut i32).cast(),
     );
     if !slist.is_null() {
         krait_xcurl::curl_slist_free_all(slist);
@@ -639,7 +664,11 @@ pub unsafe extern "win64" fn HCHttpCallRequestGetRequestBodyBytes(
         return E_INVALIDARG;
     }
     let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
-    *request_body_bytes = obj.req_body.as_ptr();
+    *request_body_bytes = if obj.req_body.is_empty() {
+        ptr::null()
+    } else {
+        obj.req_body.as_ptr()
+    };
     *request_body_size = obj.req_body.len() as u32;
     S_OK
 }
@@ -1146,7 +1175,13 @@ pub unsafe extern "win64" fn HCHttpCallResponseGetResponseBodyBytes(
         return E_INVALIDARG;
     }
     let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
-    let copy_len = obj.resp_body.len().min(buffer_size);
+    if buffer_size < obj.resp_body.len() {
+        if !buffer_used.is_null() {
+            *buffer_used = obj.resp_body.len();
+        }
+        return E_INVALIDARG;
+    }
+    let copy_len = obj.resp_body.len();
     if copy_len > 0 {
         ptr::copy_nonoverlapping(obj.resp_body.as_ptr(), buffer, copy_len);
     }
