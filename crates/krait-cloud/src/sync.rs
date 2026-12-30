@@ -1289,6 +1289,14 @@ impl XboxConnectedStorageBackend {
                 .or_else(|| val.get("containers"))
                 .and_then(|v| v.as_array());
             if let Some(items) = containers {
+                struct ContainerQuery {
+                    container_name: String,
+                    container_etag: Option<String>,
+                    container_size: u64,
+                    container_mtime: u64,
+                    cpath: String,
+                }
+                let mut pending_queries: Vec<ContainerQuery> = Vec::new();
                 for item in items {
                     let Some(container_file) = item
                         .get("fileName")
@@ -1379,7 +1387,55 @@ impl XboxConnectedStorageBackend {
                             percent_encode_segment(container_file)
                         )
                     };
-                    let cresp = send(&self.request("GET", cpath))?;
+                    pending_queries.push(ContainerQuery {
+                        container_name: container_name.to_owned(),
+                        container_etag: container_etag.map(str::to_owned),
+                        container_size,
+                        container_mtime,
+                        cpath,
+                    });
+                }
+
+                let responses: Vec<Result<HttpResponse, String>> = if pending_queries.len() <= 1 {
+                    pending_queries
+                        .iter()
+                        .map(|q| send(&self.request("GET", q.cpath.clone())))
+                        .collect()
+                } else {
+                    use std::sync::atomic::AtomicUsize;
+                    let cursor = AtomicUsize::new(0);
+                    let slots: Mutex<Vec<Option<Result<HttpResponse, String>>>> =
+                        Mutex::new((0..pending_queries.len()).map(|_| None).collect());
+                    let workers = pending_queries.len().min(8);
+                    std::thread::scope(|s| {
+                        for _ in 0..workers {
+                            s.spawn(|| loop {
+                                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                                if idx >= pending_queries.len() {
+                                    break;
+                                }
+                                let res =
+                                    send(&self.request("GET", pending_queries[idx].cpath.clone()));
+                                slots.lock().unwrap()[idx] = Some(res);
+                            });
+                        }
+                    });
+                    slots
+                        .into_inner()
+                        .unwrap()
+                        .into_iter()
+                        .map(|entry| {
+                            entry.unwrap_or_else(|| Err("missing container response".to_owned()))
+                        })
+                        .collect()
+                };
+
+                for (q, res) in pending_queries.into_iter().zip(responses) {
+                    let container_name = q.container_name.as_str();
+                    let container_etag = q.container_etag.as_deref();
+                    let container_size = q.container_size;
+                    let container_mtime = q.container_mtime;
+                    let cresp = res?;
                     if cresp.status == 404 {
                         continue;
                     }
