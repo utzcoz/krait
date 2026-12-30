@@ -206,6 +206,14 @@ pub struct AccountState {
     pub building_xodus: bool,
     pub last_error: Option<String>,
     pub syncing: bool,
+    #[serde(skip)]
+    pub social_summary: Option<krait_cloud::XboxSocialSummary>,
+    #[serde(skip)]
+    pub presence: Option<krait_cloud::XboxPresenceRecord>,
+    #[serde(skip)]
+    pub friends: Vec<krait_cloud::XboxFriendEntry>,
+    #[serde(skip)]
+    pub loading_social: bool,
 }
 
 #[derive(Debug, Clone, Default)]

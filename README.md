@@ -311,7 +311,9 @@ cargo build -p krait-gui --features x11
 | `KRAIT_XBL_SOCIAL_URL` | `https://social.xboxlive.com` | Override Xbox Live Social summary endpoint |
 | `KRAIT_XBL_PEOPLEHUB_URL` | `https://peoplehub.xboxlive.com` | Override Xbox Live PeopleHub friends endpoint |
 | `KRAIT_XBL_PRESENCE_URL` | `https://userpresence.xboxlive.com` | Override Xbox Live User Presence endpoint |
-| `KRAIT_XBL_RTA_URL` | *(optional)* | Optional WebSocket endpoint (`ws://host:port/...`) for `XblRealTimeActivityActivate` |
+| `KRAIT_XBL_RTA_URL` | *(optional)* | Optional WebSocket endpoint (`ws://` or `wss://`) for `XblRealTimeActivityActivate` |
+| `KRAIT_WS_HANDSHAKE_TIMEOUT_MS` | `5000` | WebSocket handshake timeout in milliseconds for `krait-libhttpclient` |
+| `KRAIT_ALLOW_XODUS_LOG` | *(unset)* | Set to `1` to allow `krait-gui` to forward `XODUS_LOG` when invoking `xodus-cli` |
 
 ## Repository Layout
 

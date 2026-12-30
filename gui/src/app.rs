@@ -4,12 +4,12 @@ use crate::library::{
     discover_partial_archives, filter_and_sort, merge_libraries, scan_local_games,
 };
 use crate::lifecycle::{
-    build_xodus_cli, clear_game_prefix, download_achievement_icon, list_checkpoints,
-    list_save_backups, load_local_achievements, open_path_in_file_manager, parse_axel_progress,
-    probe_account, refresh_account_session, restore_save_backup, run_krait_subcommand,
-    run_xodus_login, run_xodus_logout, spawn_download, spawn_game, stop_game,
+    build_xodus_cli, clear_game_prefix, download_achievement_icon, fetch_account_social,
+    list_checkpoints, list_save_backups, load_local_achievements, open_path_in_file_manager,
+    parse_axel_progress, probe_account, refresh_account_session, restore_save_backup,
+    run_krait_subcommand, run_xodus_login, run_xodus_logout, spawn_download, spawn_game, stop_game,
     summarize_local_achievements, summarize_local_saves, uninstall_game, unix_now,
-    verify_game_files,
+    verify_game_files, AccountSocialSnapshot,
 };
 use crate::models::{
     format_bytes, AccountState, AchievementView, CheckpointInfo, DetailTab, DownloadJob,
@@ -27,16 +27,18 @@ use crate::xbox_api::{
 };
 use gpui::{div, img, prelude::*, px, rgb, rgba, Context, Entity, ObjectFit, SharedString, Window};
 use krait_run::proton::find_proton_dir;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 enum BgEvent {
     Toast(String),
     AccountUpdated(AccountState),
+    SocialLoaded(Result<AccountSocialSnapshot, String>),
     RemoteLibraryLoaded(Result<Vec<GameEntry>, String>),
     CoverDownloaded {
         game_id: String,
@@ -264,6 +266,9 @@ impl KraitGuiApp {
 
         app.refresh_local_library();
         app.seed_partial_downloads();
+        if app.account.signed_in {
+            app.spawn_account_social_fetch();
+        }
 
         let poller = cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -393,14 +398,40 @@ impl KraitGuiApp {
                     self.push_log(msg.clone());
                     self.toast = Some(msg);
                 }
-                BgEvent::AccountUpdated(acc) => {
+                BgEvent::AccountUpdated(mut acc) => {
                     let was_signed_in = self.account.signed_in;
+                    if acc.signed_in && was_signed_in && acc.xuid == self.account.xuid {
+                        acc.social_summary = self.account.social_summary.clone();
+                        acc.presence = self.account.presence.clone();
+                        acc.friends = self.account.friends.clone();
+                        acc.loading_social = self.account.loading_social;
+                    }
                     self.account = acc;
                     if self.account.signed_in && !was_signed_in {
                         for (id, cfg) in &mut self.game_configs {
                             if !self.paths.game_config_file(id).is_file() {
                                 cfg.offline = false;
                             }
+                        }
+                    }
+                    if self.account.signed_in
+                        && (!was_signed_in
+                            || (self.account.social_summary.is_none()
+                                && !self.account.loading_social))
+                    {
+                        self.spawn_account_social_fetch();
+                    }
+                }
+                BgEvent::SocialLoaded(res) => {
+                    self.account.loading_social = false;
+                    match res {
+                        Ok((summary, presence, friends)) => {
+                            self.account.social_summary = Some(summary);
+                            self.account.presence = Some(presence);
+                            self.account.friends = friends;
+                        }
+                        Err(e) => {
+                            self.push_log(format!("Social refresh failed: {e}"));
                         }
                     }
                 }
@@ -447,7 +478,14 @@ impl KraitGuiApp {
                 }
                 BgEvent::XodusBuildFinished(res) => {
                     self.account.building_xodus = false;
-                    self.account = probe_account(&self.settings.data_dir);
+                    let mut acc = probe_account(&self.settings.data_dir);
+                    if acc.signed_in && self.account.signed_in && acc.xuid == self.account.xuid {
+                        acc.social_summary = self.account.social_summary.clone();
+                        acc.presence = self.account.presence.clone();
+                        acc.friends = self.account.friends.clone();
+                        acc.loading_social = self.account.loading_social;
+                    }
+                    self.account = acc;
                     match res {
                         Ok(out) => {
                             self.push_log(out);
@@ -703,22 +741,48 @@ impl KraitGuiApp {
         });
     }
 
+    fn spawn_account_social_fetch(&mut self) {
+        if !self.account.signed_in || self.account.loading_social {
+            return;
+        }
+        self.account.loading_social = true;
+        let data_dir = self.settings.data_dir.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = fetch_account_social(&data_dir);
+            let _ = tx.send(BgEvent::SocialLoaded(res));
+        });
+    }
+
     fn spawn_missing_cover_fetches(&self) {
+        let pending: VecDeque<(String, String)> = self
+            .remote_games
+            .iter()
+            .filter(|g| g.cover_path.is_none())
+            .filter_map(|g| g.cover_url.as_ref().map(|u| (g.id.clone(), u.clone())))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let worker_count = pending.len().min(6);
+        let queue = Arc::new(Mutex::new(pending));
         let covers_dir = self.paths.covers_dir.clone();
-        for g in &self.remote_games {
-            if g.cover_path.is_none() {
-                if let Some(ref url) = g.cover_url {
-                    let url_c = url.clone();
-                    let dir_c = covers_dir.clone();
-                    let gid = g.id.clone();
-                    let tx = self.tx.clone();
-                    thread::spawn(move || {
-                        if let Ok(path) = download_cover_art(&url_c, &dir_c, &gid) {
-                            let _ = tx.send(BgEvent::CoverDownloaded { game_id: gid, path });
-                        }
-                    });
+        for _ in 0..worker_count {
+            let q = Arc::clone(&queue);
+            let dir_c = covers_dir.clone();
+            let tx = self.tx.clone();
+            thread::spawn(move || loop {
+                let item = match q.lock() {
+                    Ok(mut guard) => guard.pop_front(),
+                    Err(_) => None,
+                };
+                let Some((gid, url_c)) = item else {
+                    break;
+                };
+                if let Ok(path) = download_cover_art(&url_c, &dir_c, &gid) {
+                    let _ = tx.send(BgEvent::CoverDownloaded { game_id: gid, path });
                 }
-            }
+            });
         }
     }
 
@@ -3421,12 +3485,43 @@ impl KraitGuiApp {
     }
 
     fn render_accounts_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let presence_state = self
+            .account
+            .presence
+            .as_ref()
+            .map(|p| p.state.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown");
+        let presence_color = match presence_state.to_ascii_lowercase().as_str() {
+            "online" => ACCENT_EMERALD,
+            "away" => ACCENT_AMBER,
+            _ => theme::TEXT_MUTED,
+        };
+        let active_title_line = self.account.presence.as_ref().and_then(|p| {
+            if let Some(t) = p.active_titles.first() {
+                let name = if t.title_name.is_empty() {
+                    format!("Title {}", t.title_id)
+                } else {
+                    t.title_name.clone()
+                };
+                Some(format!("Active: {name}"))
+            } else {
+                p.last_seen_title_name
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .map(|n| format!("Last seen: {n}"))
+            }
+        });
+        let friends_preview: Vec<_> = self.account.friends.iter().take(20).cloned().collect();
+
         div()
+            .id("accounts-scroll")
             .flex()
             .flex_col()
             .gap_4()
             .size_full()
             .p_5()
+            .overflow_y_scroll()
             .child(
                 div()
                     .text_xl()
@@ -3586,6 +3681,141 @@ impl KraitGuiApp {
                                     this.logout_account(cx);
                                 }),
                             )),
+                    ),
+            )
+            .child(
+                theme::section_card()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .text_color(theme::text_primary())
+                                            .child("Social & Presence"),
+                                    )
+                                    .when(self.account.presence.is_some(), |d| {
+                                        d.child(theme::badge_pill(
+                                            presence_state.to_owned(),
+                                            presence_color,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                theme::secondary_button(
+                                    "acc-refresh-social",
+                                    if self.account.loading_social {
+                                        "Refreshing..."
+                                    } else {
+                                        "Refresh Social"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if this.account.signed_in {
+                                            this.spawn_account_social_fetch();
+                                            cx.notify();
+                                        } else {
+                                            this.toast = Some(
+                                                "Sign in to load Xbox Live social data.".to_owned(),
+                                            );
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                    )
+                    .when(!self.account.signed_in, |d| {
+                        d.child(
+                            div().text_xs().text_color(theme::text_muted()).child(
+                                "Sign in with Xbox to view presence, followers, and friends.",
+                            ),
+                        )
+                    })
+                    .when_some(self.account.social_summary.as_ref(), |d, sum| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_4()
+                                .text_sm()
+                                .text_color(theme::text_secondary())
+                                .child(format!("Following: {}", sum.following_count))
+                                .child(format!("Followers: {}", sum.follower_count))
+                                .child(format!("Friends: {}", self.account.friends.len())),
+                        )
+                    })
+                    .when_some(active_title_line, |d, line| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(line),
+                        )
+                    })
+                    .when(self.account.signed_in && !friends_preview.is_empty(), |d| {
+                        d.child(div().flex().flex_col().gap_2().pt_1().children(
+                            friends_preview.into_iter().map(|f| {
+                                let name = if !f.unique_modern_gamertag.is_empty() {
+                                    f.unique_modern_gamertag
+                                } else {
+                                    f.gamertag
+                                };
+                                let st = if f.presence_state.is_empty() {
+                                    "Offline".to_owned()
+                                } else {
+                                    f.presence_state
+                                };
+                                let col = match st.to_ascii_lowercase().as_str() {
+                                    "online" => ACCENT_EMERALD,
+                                    "away" => ACCENT_AMBER,
+                                    _ => theme::TEXT_MUTED,
+                                };
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div().text_color(theme::text_primary()).child(name),
+                                            )
+                                            .when(!f.presence_text.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_color(theme::text_muted())
+                                                        .child(f.presence_text),
+                                                )
+                                            }),
+                                    )
+                                    .child(theme::badge_pill(st, col))
+                            }),
+                        ))
+                    })
+                    .when(
+                        self.account.signed_in
+                            && self.account.social_summary.is_some()
+                            && self.account.friends.is_empty(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("No friends returned by PeopleHub."),
+                            )
+                        },
                     ),
             )
     }

@@ -293,13 +293,18 @@ pub fn fetch_display_catalog(
 pub fn download_cover_art(url: &str, covers_dir: &Path, key: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(covers_dir)
         .map_err(|e| format!("failed to create cover cache {}: {e}", covers_dir.display()))?;
-    let safe_key: String = key
+    let mut safe_key: String = key
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    let dst = covers_dir.join(format!("{safe_key}.img"));
-    if dst.is_file() {
-        return Ok(dst);
+    if safe_key.is_empty() {
+        safe_key = "cover".to_owned();
+    }
+    for ext in ["png", "jpg", "webp", "img"] {
+        let cached = covers_dir.join(format!("{safe_key}.{ext}"));
+        if cached.is_file() {
+            return Ok(cached);
+        }
     }
     let req = HttpRequest::new("GET", url);
     let resp = send(&req)?;
@@ -316,7 +321,7 @@ pub fn download_cover_art(url: &str, covers_dir: &Path, key: &str) -> Result<Pat
         "img"
     };
     let final_path = covers_dir.join(format!("{safe_key}.{ext}"));
-    fs::write(&final_path, &resp.body)
+    krait_cloud::atomic_write(&final_path, &resp.body)
         .map_err(|e| format!("failed to write cover {}: {e}", final_path.display()))?;
     Ok(final_path)
 }
@@ -389,5 +394,21 @@ mod tests {
             dc[0].cover_url.as_deref(),
             Some("https://example.org/poster.jpg")
         );
+    }
+
+    #[test]
+    fn download_cover_art_reuses_cached_png_without_network() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("krait_gui_cover_cache_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let expected = dir.join("12345678.png");
+        fs::write(&expected, b"\x89PNG").unwrap();
+        let got = download_cover_art("http://127.0.0.1:1/unreachable.png", &dir, "12345678")
+            .expect("cached cover must avoid network");
+        assert_eq!(got, expected);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

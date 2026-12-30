@@ -63,8 +63,21 @@ pub fn find_download_script() -> Option<PathBuf> {
     None
 }
 
+fn configure_xodus_command(cmd: &mut Command, allow_log: bool) {
+    if !allow_log {
+        cmd.env_remove("XODUS_LOG");
+    }
+}
+
+pub fn xodus_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    let allow_log = env::var("KRAIT_ALLOW_XODUS_LOG").ok().as_deref() == Some("1");
+    configure_xodus_command(&mut cmd, allow_log);
+    cmd
+}
+
 pub fn xodus_supports_xsts(bin: &Path) -> bool {
-    Command::new(bin)
+    xodus_command(bin)
         .args(["xsts", "--help"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -130,6 +143,7 @@ pub fn probe_account(data_dir: &Path) -> AccountState {
             last_error: expired
                 .then(|| "Saved XSTS token expired; refresh to reconnect".to_owned()),
             syncing: false,
+            ..Default::default()
         }
     } else {
         AccountState {
@@ -146,6 +160,7 @@ pub fn probe_account(data_dir: &Path) -> AccountState {
             building_xodus: false,
             last_error: None,
             syncing: false,
+            ..Default::default()
         }
     }
 }
@@ -184,7 +199,7 @@ pub fn fetch_xsts_for_party(relying_party: &str) -> Result<XodusSession, String>
     if !xodus_supports_xsts(&xodus) {
         return Err("installed xodus-cli lacks 'xsts' subcommand; rebuild with scripts/build_xodus.sh --cli-only".to_owned());
     }
-    let out = Command::new(&xodus)
+    let out = xodus_command(&xodus)
         .args(["xsts", "--relying-party", relying_party, "--json"])
         .output()
         .map_err(|e| format!("failed to run xodus-cli xsts: {e}"))?;
@@ -203,7 +218,7 @@ pub fn fetch_xsts_for_party(relying_party: &str) -> Result<XodusSession, String>
 pub fn run_xodus_login(data_dir: &Path) -> Result<XodusSession, String> {
     let xodus =
         find_xodus_binary().ok_or("xodus-cli not found (run scripts/build_xodus.sh --cli-only)")?;
-    let status = Command::new(&xodus)
+    let status = xodus_command(&xodus)
         .arg("login")
         .status()
         .map_err(|e| format!("failed to launch xodus-cli login: {e}"))?;
@@ -224,9 +239,36 @@ pub fn refresh_account_session(data_dir: &Path) -> Result<XodusSession, String> 
     Ok(sess)
 }
 
+pub type AccountSocialSnapshot = (
+    krait_cloud::XboxSocialSummary,
+    krait_cloud::XboxPresenceRecord,
+    Vec<krait_cloud::XboxFriendEntry>,
+);
+
+pub fn fetch_account_social(data_dir: &Path) -> Result<AccountSocialSnapshot, String> {
+    let sess = load_xodus_session(data_dir)
+        .ok_or_else(|| "No saved Xbox session found; sign in first.".to_owned())?;
+    if sess.is_expired(unix_now()) {
+        return Err("Saved Xbox XSTS token expired; refresh to reconnect.".to_owned());
+    }
+    if sess.xuid == 0 || sess.token.is_empty() {
+        return Err("Saved Xbox session is missing XUID or token.".to_owned());
+    }
+    let summary = krait_cloud::fetch_xbox_social_summary(sess.xuid, &sess.token)?;
+    let presence = krait_cloud::fetch_xbox_presence(sess.xuid, &sess.token).unwrap_or_else(|_| {
+        krait_cloud::XboxPresenceRecord {
+            xuid: sess.xuid,
+            state: "Unknown".to_owned(),
+            ..Default::default()
+        }
+    });
+    let friends = krait_cloud::fetch_xbox_friends(sess.xuid, &sess.token).unwrap_or_default();
+    Ok((summary, presence, friends))
+}
+
 pub fn run_xodus_logout(data_dir: &Path) -> Result<(), String> {
     if let Some(xodus) = find_xodus_binary() {
-        let _ = Command::new(&xodus).arg("logout").status();
+        let _ = xodus_command(&xodus).arg("logout").status();
     }
     let profile_dir = data_dir.join("profiles").join("default");
     let _ = fs::remove_file(profile_dir.join("xodus_session.json"));
@@ -611,7 +653,11 @@ pub fn list_checkpoints(title_id: &str, data_dir: &Path) -> Vec<CheckpointInfo> 
         let path = entry.path();
         if path.is_file() || path.is_dir() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let size_bytes = if path.is_dir() {
+                dir_file_stats(&path).1
+            } else {
+                fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            };
             out.push(CheckpointInfo { name, size_bytes });
         }
     }
@@ -753,7 +799,13 @@ pub fn restore_save_backup(
         );
     }
 
-    let snapshot_dir = allowed_backups.join(format!("pre_restore_{}", unix_now()));
+    let epoch = unix_now();
+    let mut snapshot_dir = allowed_backups.join(format!("pre_restore_{epoch}"));
+    let mut suffix = 1u32;
+    while snapshot_dir.exists() {
+        snapshot_dir = allowed_backups.join(format!("pre_restore_{epoch}_{suffix}"));
+        suffix += 1;
+    }
     fs::create_dir_all(&snapshot_dir)
         .map_err(|e| format!("failed to create pre-restore snapshot dir: {e}"))?;
     copy_dir_recursive_filtered(&canon_save, &snapshot_dir, true)
@@ -1255,5 +1307,68 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn lists_checkpoints_with_recursive_directory_size() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data = std::env::temp_dir().join(format!("krait_gui_cp_size_{nanos}"));
+        let cp_dir = data.join("checkpoints/12345678/cp_one");
+        fs::create_dir_all(cp_dir.join("nested")).unwrap();
+        fs::write(cp_dir.join("nested/save.bin"), vec![1u8; 123]).unwrap();
+        fs::write(cp_dir.join("profile.json"), vec![2u8; 45]).unwrap();
+
+        let cps = list_checkpoints("12345678", &data);
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0].name, "cp_one");
+        assert_eq!(cps[0].size_bytes, 168);
+
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn restore_save_backup_avoids_same_second_collision() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data = std::env::temp_dir().join(format!("krait_gui_bkp_col_{nanos}"));
+        let save_dir = data.join("saves/12345678");
+        let bkp1 = save_dir.join(".krait_backups/pre_push_1");
+        let bkp2 = save_dir.join(".krait_backups/pre_push_2");
+        fs::create_dir_all(&bkp1).unwrap();
+        fs::create_dir_all(&bkp2).unwrap();
+        fs::write(save_dir.join("slot.sav"), b"v0").unwrap();
+        fs::write(bkp1.join("slot.sav"), b"v1").unwrap();
+        fs::write(bkp2.join("slot.sav"), b"v2").unwrap();
+
+        restore_save_backup(&bkp1, "12345678", &data).unwrap();
+        restore_save_backup(&bkp2, "12345678", &data).unwrap();
+
+        let pre_restores: Vec<_> = list_save_backups("12345678", &data)
+            .into_iter()
+            .filter(|e| e.name.starts_with("pre_restore_"))
+            .collect();
+        assert_eq!(pre_restores.len(), 2);
+        assert_ne!(pre_restores[0].name, pre_restores[1].name);
+        assert_eq!(fs::read(save_dir.join("slot.sav")).unwrap(), b"v2");
+
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn configure_xodus_command_scrubs_xodus_log_by_default() {
+        let mut scrubbed = Command::new("xodus-cli");
+        configure_xodus_command(&mut scrubbed, false);
+        assert!(scrubbed
+            .get_envs()
+            .any(|(k, v)| k == "XODUS_LOG" && v.is_none()));
+
+        let mut allowed = Command::new("xodus-cli");
+        configure_xodus_command(&mut allowed, true);
+        assert!(!allowed.get_envs().any(|(k, _)| k == "XODUS_LOG"));
     }
 }
