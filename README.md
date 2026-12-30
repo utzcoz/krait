@@ -315,6 +315,7 @@ cargo build -p krait-gui --features x11
 | `KRAIT_WS_HANDSHAKE_TIMEOUT_MS` | `5000` | WebSocket handshake timeout in milliseconds for `krait-libhttpclient` |
 | `KRAIT_ALLOW_XODUS_LOG` | *(unset)* | Set to `1` to allow `krait-gui` to forward `XODUS_LOG` when invoking `xodus-cli` |
 | `KRAIT_GUI_START_VIEW` | `home` | Optional initial view for `krait-gui` (`home`, `guide`, `library`, `store`, `downloads`, `accounts`, `settings`, `logs`) |
+| `KRAIT_GUI_SKIP_DESKTOP_INSTALL` | *(unset)* | Set to `1` to skip auto-installing the user XDG desktop entry and hicolor icon on `krait-gui` startup |
 
 ## Repository Layout
 

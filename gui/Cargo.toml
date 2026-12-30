@@ -13,6 +13,7 @@ x11 = ["gpui/x11", "gpui_platform/x11"]
 [dependencies]
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "0.3.0", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
 krait-cloud = { path = "../crates/krait-cloud" }
 krait-inspect = { path = "../tools/krait-inspect" }
 krait-run = { path = "../launcher" }

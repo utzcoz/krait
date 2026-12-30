@@ -3,10 +3,14 @@
 Type=Application
 Name=Krait
 GenericName=Xbox / GDK Compatibility Launcher
+GenericName[zh_CN]=Xbox / GDK 兼容启动器
+GenericName[zh_TW]=Xbox / GDK 相容啟動器
 Comment=Run Xbox Series X|S and GDK software on Linux with Wine/Proton and Vulkan
+Comment[zh_CN]=在 Linux 上通过 Wine/Proton 和 Vulkan 运行 Xbox Series X|S 与 GDK 软件
+Comment[zh_TW]=在 Linux 上透過 Wine/Proton 與 Vulkan 執行 Xbox Series X|S 與 GDK 軟體
 Exec=krait-gui
 Icon=krait-icon
 Terminal=false
 Categories=Game;Emulator;Utility;
 Keywords=Xbox;GDK;GameCore;Proton;Wine;Vulkan;Launcher;
-StartupWMClass=krait-gui
+StartupWMClass=io.github.krait.Krait

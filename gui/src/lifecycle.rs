@@ -13,7 +13,131 @@ use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const APP_ID: &str = "io.github.krait.Krait";
+pub const KRAIT_ICON_PNG: &[u8] = include_bytes!("../../assets/krait-icon.png");
+pub const KRAIT_ICON_SVG: &[u8] = include_bytes!("../../assets/krait-icon.svg");
+
+pub fn load_window_icon_rgba() -> Option<Arc<image::RgbaImage>> {
+    let img = image::load_from_memory(KRAIT_ICON_PNG).ok()?;
+    let rgba = img.to_rgba8();
+    let resized = image::imageops::resize(&rgba, 128, 128, image::imageops::FilterType::Lanczos3);
+    Some(Arc::new(resized))
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == bytes {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    krait_cloud::atomic_write(path, bytes)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+pub fn ensure_xdg_desktop_icon(
+    xdg_data_dir: &Path,
+    exe_path: Option<&Path>,
+) -> Result<bool, String> {
+    let mut changed = false;
+    let png_path = xdg_data_dir.join("icons/hicolor/512x512/apps/krait-icon.png");
+    let svg_path = xdg_data_dir.join("icons/hicolor/scalable/apps/krait-icon.svg");
+    changed |= write_if_changed(&png_path, KRAIT_ICON_PNG)?;
+    changed |= write_if_changed(&svg_path, KRAIT_ICON_SVG)?;
+
+    let desktop_path = xdg_data_dir.join(format!("applications/{APP_ID}.desktop"));
+    let needs_desktop = match fs::read_to_string(&desktop_path) {
+        Ok(existing) => {
+            !existing.contains(&format!("StartupWMClass={APP_ID}"))
+                || !existing.contains("Icon=krait-icon")
+        }
+        Err(_) => true,
+    };
+    if needs_desktop {
+        let exec_str = exe_path
+            .map(|p| {
+                let s = p.to_string_lossy();
+                if s.contains(' ') {
+                    format!("\"{s}\"")
+                } else {
+                    s.into_owned()
+                }
+            })
+            .unwrap_or_else(|| "krait-gui".to_owned());
+        let desktop = format!(
+            "# SPDX-License-Identifier: GPL-3.0-only\n\
+[Desktop Entry]\n\
+Type=Application\n\
+Name=Krait\n\
+GenericName=Xbox / GDK Compatibility Launcher\n\
+GenericName[zh_CN]=Xbox / GDK 兼容启动器\n\
+GenericName[zh_TW]=Xbox / GDK 相容啟動器\n\
+Comment=Run Xbox Series X|S and GDK software on Linux with Wine/Proton and Vulkan\n\
+Comment[zh_CN]=在 Linux 上通过 Wine/Proton 和 Vulkan 运行 Xbox Series X|S 与 GDK 软件\n\
+Comment[zh_TW]=在 Linux 上透過 Wine/Proton 與 Vulkan 執行 Xbox Series X|S 與 GDK 軟體\n\
+Exec={exec_str}\n\
+Icon=krait-icon\n\
+Terminal=false\n\
+Categories=Game;Emulator;Utility;\n\
+Keywords=Xbox;GDK;GameCore;Proton;Wine;Vulkan;Launcher;\n\
+StartupWMClass={APP_ID}\n"
+        );
+        changed |= write_if_changed(&desktop_path, desktop.as_bytes())?;
+    }
+    Ok(changed)
+}
+
+pub fn install_user_desktop_icon_best_effort() {
+    if env::var("KRAIT_GUI_SKIP_DESKTOP_INSTALL").ok().as_deref() == Some("1") {
+        return;
+    }
+    let Some(xdg_data) = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    else {
+        return;
+    };
+    let exe_path = env::current_exe().ok();
+    let Ok(true) = ensure_xdg_desktop_icon(&xdg_data, exe_path.as_deref()) else {
+        return;
+    };
+    let icon_root = xdg_data.join("icons/hicolor");
+    let apps_root = xdg_data.join("applications");
+    let _ = Command::new("gtk-update-icon-cache")
+        .args(["-q", "-t", "-f"])
+        .arg(&icon_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("update-desktop-database")
+        .arg("-q")
+        .arg(&apps_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let sycoca = Command::new("kbuildsycoca6")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if sycoca.is_err() {
+        let _ = Command::new("kbuildsycoca5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
 
 pub fn find_krait_run_bin() -> Option<PathBuf> {
     if let Some(v) = env::var_os("KRAIT_RUN_BIN") {
@@ -1370,5 +1494,42 @@ mod tests {
         let mut allowed = Command::new("xodus-cli");
         configure_xodus_command(&mut allowed, true);
         assert!(!allowed.get_envs().any(|(k, _)| k == "XODUS_LOG"));
+    }
+
+    #[test]
+    fn loads_embedded_window_icon_rgba_128() {
+        let icon = load_window_icon_rgba().expect("embedded PNG icon must decode");
+        assert_eq!(icon.width(), 128);
+        assert_eq!(icon.height(), 128);
+    }
+
+    #[test]
+    fn ensures_xdg_desktop_icon_idempotently() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let xdg = std::env::temp_dir().join(format!("krait_gui_xdg_icon_{nanos}"));
+        let exe = Path::new("/usr/local/bin/krait-gui");
+
+        let first = ensure_xdg_desktop_icon(&xdg, Some(exe)).unwrap();
+        assert!(first);
+        assert!(xdg
+            .join("icons/hicolor/512x512/apps/krait-icon.png")
+            .is_file());
+        assert!(xdg
+            .join("icons/hicolor/scalable/apps/krait-icon.svg")
+            .is_file());
+        let desktop = fs::read_to_string(xdg.join(format!("applications/{APP_ID}.desktop")))
+            .expect("desktop entry written");
+        assert!(desktop.contains(&format!("StartupWMClass={APP_ID}")));
+        assert!(desktop.contains("Icon=krait-icon"));
+        assert!(desktop.contains("GenericName[zh_CN]="));
+        assert!(desktop.contains("GenericName[zh_TW]="));
+
+        let second = ensure_xdg_desktop_icon(&xdg, Some(exe)).unwrap();
+        assert!(!second);
+
+        let _ = fs::remove_dir_all(&xdg);
     }
 }

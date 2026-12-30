@@ -1673,11 +1673,11 @@ impl KraitGuiApp {
             (NavTab::Logs, "top-logs", "Logs", None),
         ];
 
-        let icon_bytes = include_bytes!("../../assets/krait-icon.png");
         let icon_img = Arc::new(gpui::Image::from_bytes(
             gpui::ImageFormat::Png,
-            icon_bytes.to_vec(),
+            crate::lifecycle::KRAIT_ICON_PNG.to_vec(),
         ));
+        let brand_img = Arc::clone(&icon_img);
 
         div()
             .flex()
@@ -1692,59 +1692,90 @@ impl KraitGuiApp {
             .border_color(rgba(0xffffff16))
             .child(
                 div()
-                    .id("top-profile-guide")
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_full()
-                    .bg(rgba(0xffffff0d))
-                    .hover(|s| s.bg(rgba(0xffffff1a)))
-                    .border_1()
-                    .border_color(if self.show_guide {
-                        rgb(theme::XBOX_GREEN_GLOW)
-                    } else {
-                        rgba(0xffffff1a)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_guide = !this.show_guide;
-                        cx.notify();
-                    }))
-                    .child(self.render_avatar(32.0))
                     .child(
                         div()
+                            .id("top-brand-logo")
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .w(px(34.0))
+                            .h(px(34.0))
+                            .rounded_lg()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_guide = false;
+                                this.selected_game_id = None;
+                                this.nav_tab = NavTab::Home;
+                                cx.notify();
+                            }))
+                            .child(
+                                img(brand_img)
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded_md()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("top-profile-guide")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_full()
+                            .bg(rgba(0xffffff0d))
+                            .hover(|s| s.bg(rgba(0xffffff1a)))
+                            .border_1()
+                            .border_color(if self.show_guide {
+                                rgb(theme::XBOX_GREEN_GLOW)
+                            } else {
+                                rgba(0xffffff1a)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_guide = !this.show_guide;
+                                cx.notify();
+                            }))
+                            .child(self.render_avatar(32.0))
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap_2()
+                                    .flex_col()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme::text_primary())
-                                            .child(self.account_display_tag()),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_primary())
+                                                    .child(self.account_display_tag()),
+                                            )
+                                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(
+                                                if self.account.signed_in {
+                                                    rgb(theme::XBOX_GREEN_GLOW)
+                                                } else {
+                                                    rgb(ACCENT_AMBER)
+                                                },
+                                            )),
                                     )
-                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(
-                                        if self.account.signed_in {
-                                            rgb(theme::XBOX_GREEN_GLOW)
-                                        } else {
-                                            rgb(ACCENT_AMBER)
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(format!("G {total_gs}"))
-                                    .child(format!("· {profile_label}")),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(format!("G {total_gs}"))
+                                            .child(format!("· {profile_label}")),
+                                    ),
                             ),
                     ),
             )
@@ -3100,6 +3131,16 @@ impl KraitGuiApp {
                                     .flex()
                                     .items_center()
                                     .gap_3()
+                                    .child(
+                                        img(Arc::new(gpui::Image::from_bytes(
+                                            gpui::ImageFormat::Png,
+                                            crate::lifecycle::KRAIT_ICON_PNG.to_vec(),
+                                        )))
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded_md()
+                                        .object_fit(ObjectFit::Contain),
+                                    )
                                     .child(self.render_avatar(40.0))
                                     .child(
                                         div()
