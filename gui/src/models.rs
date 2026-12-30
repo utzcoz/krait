@@ -202,6 +202,8 @@ pub struct AccountState {
     pub token_expires_epoch: Option<u64>,
     pub xodus_available: bool,
     pub xodus_has_xsts: bool,
+    pub xodus_path: Option<PathBuf>,
+    pub building_xodus: bool,
     pub last_error: Option<String>,
     pub syncing: bool,
 }
@@ -351,6 +353,15 @@ pub struct CheckpointInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct SaveBackupEntry {
+    pub kind: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct AchievementView {
     pub id: String,
     pub name: String,
@@ -358,4 +369,6 @@ pub struct AchievementView {
     pub unlocked: bool,
     pub gamerscore: u32,
     pub progress_pct: u32,
+    pub icon_url: Option<String>,
+    pub icon_path: Option<PathBuf>,
 }

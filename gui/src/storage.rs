@@ -57,6 +57,10 @@ impl GuiPaths {
         self.cache_dir.join("library_cache.json")
     }
 
+    pub fn achievement_icons_dir(&self) -> PathBuf {
+        self.cache_dir.join("achievements")
+    }
+
     pub fn game_config_file(&self, game_id: &str) -> PathBuf {
         let safe: String = game_id
             .chars()

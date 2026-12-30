@@ -2,7 +2,7 @@
 
 use crate::models::{
     AccountState, AchievementView, CheckpointInfo, GameEntry, GlobalSettings, LocalSaveSummary,
-    PerGameConfig,
+    PerGameConfig, SaveBackupEntry,
 };
 use krait_run::msixvc::{
     find_xodus_binary, load_xodus_session, parse_xodus_xsts_json, save_xodus_session, XodusSession,
@@ -125,6 +125,8 @@ pub fn probe_account(data_dir: &Path) -> AccountState {
             token_expires_epoch: sess.not_after_epoch,
             xodus_available,
             xodus_has_xsts,
+            xodus_path: xodus.clone(),
+            building_xodus: false,
             last_error: expired
                 .then(|| "Saved XSTS token expired; refresh to reconnect".to_owned()),
             syncing: false,
@@ -140,6 +142,8 @@ pub fn probe_account(data_dir: &Path) -> AccountState {
             token_expires_epoch: None,
             xodus_available,
             xodus_has_xsts,
+            xodus_path: xodus,
+            building_xodus: false,
             last_error: None,
             syncing: false,
         }
@@ -615,7 +619,252 @@ pub fn list_checkpoints(title_id: &str, data_dir: &Path) -> Vec<CheckpointInfo> 
     out
 }
 
-pub fn load_local_achievements(title_id: &str, data_dir: &Path) -> Vec<AchievementView> {
+fn sanitize_path_token(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean.is_empty() {
+        "item".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn dir_file_stats(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    fn walk(d: &Path, files: &mut usize, bytes: &mut u64) {
+        let Ok(entries) = fs::read_dir(d) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&p, files, bytes);
+            } else if meta.is_file() {
+                *files += 1;
+                *bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    walk(dir, &mut files, &mut bytes);
+    (files, bytes)
+}
+
+fn copy_dir_recursive_filtered(
+    src: &Path,
+    dst: &Path,
+    skip_krait_meta: bool,
+) -> std::io::Result<usize> {
+    let mut copied = 0usize;
+    let Ok(entries) = fs::read_dir(src) else {
+        return Ok(0);
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        if skip_krait_meta && name.starts_with(".krait_") {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst.join(&fname);
+        let meta = fs::symlink_metadata(&sp)?;
+        if meta.is_dir() {
+            fs::create_dir_all(&dp)?;
+            copied += copy_dir_recursive_filtered(&sp, &dp, skip_krait_meta)?;
+        } else if meta.is_file() {
+            if let Some(parent) = dp.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&sp, &dp)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+pub fn list_save_backups(title_id: &str, data_dir: &Path) -> Vec<SaveBackupEntry> {
+    let save_dir = data_dir.join("saves").join(title_id);
+    let mut out = Vec::new();
+    for (folder, kind) in [
+        (".krait_backups", "Pre-Push Backup"),
+        (".krait_conflicts", "Conflict Backup"),
+    ] {
+        let base = save_dir.join(folder);
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (file_count, total_bytes) = dir_file_stats(&path);
+            if file_count == 0 {
+                continue;
+            }
+            let label = if name.starts_with("pre_restore_") {
+                "Pre-Restore Backup"
+            } else {
+                kind
+            };
+            out.push(SaveBackupEntry {
+                kind: label.to_owned(),
+                name,
+                path,
+                file_count,
+                total_bytes,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.name.cmp(&a.name));
+    out
+}
+
+pub fn restore_save_backup(
+    backup_dir: &Path,
+    title_id: &str,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let save_dir = data_dir.join("saves").join(title_id);
+    if !save_dir.is_dir() {
+        return Err(format!("save directory not found: {}", save_dir.display()));
+    }
+    let canon_save = fs::canonicalize(&save_dir)
+        .map_err(|e| format!("failed to resolve save directory: {e}"))?;
+    let canon_backup = fs::canonicalize(backup_dir)
+        .map_err(|e| format!("failed to resolve backup directory: {e}"))?;
+    if !canon_backup.is_dir() {
+        return Err("backup path is not a directory".to_owned());
+    }
+    let allowed_backups = canon_save.join(".krait_backups");
+    let allowed_conflicts = canon_save.join(".krait_conflicts");
+    let in_allowed = (canon_backup.starts_with(&allowed_backups)
+        && canon_backup != allowed_backups)
+        || (canon_backup.starts_with(&allowed_conflicts) && canon_backup != allowed_conflicts);
+    if !in_allowed {
+        return Err(
+            "refusing to restore from outside .krait_backups or .krait_conflicts".to_owned(),
+        );
+    }
+
+    let snapshot_dir = allowed_backups.join(format!("pre_restore_{}", unix_now()));
+    fs::create_dir_all(&snapshot_dir)
+        .map_err(|e| format!("failed to create pre-restore snapshot dir: {e}"))?;
+    copy_dir_recursive_filtered(&canon_save, &snapshot_dir, true)
+        .map_err(|e| format!("failed to snapshot current saves before restore: {e}"))?;
+
+    let restored = copy_dir_recursive_filtered(&canon_backup, &canon_save, true)
+        .map_err(|e| format!("failed to restore backup files: {e}"))?;
+    let name = canon_backup
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup");
+    Ok(format!(
+        "Restored {restored} save file(s) from {name} (previous saves backed up)."
+    ))
+}
+
+pub fn find_build_xodus_script() -> Option<PathBuf> {
+    let local = PathBuf::from("scripts/build_xodus.sh");
+    if local.is_file() {
+        return Some(local);
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(prefix) = exe.parent().and_then(Path::parent) {
+            let installed = prefix.join("share/krait/scripts/build_xodus.sh");
+            if installed.is_file() {
+                return Some(installed);
+            }
+        }
+        for anc in exe.ancestors().skip(1).take(4) {
+            let cand = anc.join("scripts/build_xodus.sh");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn build_xodus_cli() -> Result<String, String> {
+    let script = find_build_xodus_script().ok_or("scripts/build_xodus.sh not found")?;
+    let out = Command::new("bash")
+        .arg(&script)
+        .arg("--cli-only")
+        .output()
+        .map_err(|e| format!("failed to run build_xodus.sh: {e}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    if out.status.success() {
+        Ok(if text.trim().is_empty() {
+            "Built and installed xodus-cli.".to_owned()
+        } else {
+            text
+        })
+    } else {
+        Err(format!("build_xodus.sh exited with {}: {text}", out.status))
+    }
+}
+
+pub fn download_achievement_icon(
+    url: &str,
+    icons_dir: &Path,
+    title_id: &str,
+    ach_id: &str,
+) -> Result<PathBuf, String> {
+    let path = icons_dir
+        .join(sanitize_path_token(title_id))
+        .join(format!("{}.png", sanitize_path_token(ach_id)));
+    if path.is_file() {
+        return Ok(path);
+    }
+    krait_cloud::download_gamerpic(url, &path)?;
+    Ok(path)
+}
+
+pub fn summarize_local_achievements(title_id: &str, data_dir: &Path) -> (u32, u32, u32) {
+    let path = data_dir
+        .join("achievements")
+        .join(title_id)
+        .join("achievements.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (0, 0, 0);
+    };
+    if let Ok(store_data) = serde_json::from_str::<krait_cloud::AchievementStoreData>(&raw) {
+        if !store_data.achievements.is_empty() {
+            let mut unlocked = 0u32;
+            let mut gs = 0u32;
+            for rec in store_data.achievements.values() {
+                if rec.state == krait_cloud::AchievementState::Achieved
+                    || rec.progress_percent >= 100
+                {
+                    unlocked += 1;
+                    gs = gs.saturating_add(rec.gamerscore);
+                }
+            }
+            return (unlocked, store_data.achievements.len() as u32, gs);
+        }
+    }
+    (0, 0, 0)
+}
+
+pub fn load_local_achievements(
+    title_id: &str,
+    data_dir: &Path,
+    icons_dir: Option<&Path>,
+) -> Vec<AchievementView> {
     let path = data_dir
         .join("achievements")
         .join(title_id)
@@ -623,6 +872,59 @@ pub fn load_local_achievements(title_id: &str, data_dir: &Path) -> Vec<Achieveme
     let Ok(raw) = fs::read_to_string(&path) else {
         return Vec::new();
     };
+    let icon_for = |ach_id: &str| -> Option<PathBuf> {
+        icons_dir
+            .map(|d| {
+                d.join(sanitize_path_token(title_id))
+                    .join(format!("{}.png", sanitize_path_token(ach_id)))
+            })
+            .filter(|p| p.is_file())
+    };
+
+    if let Ok(store_data) = serde_json::from_str::<krait_cloud::AchievementStoreData>(&raw) {
+        if !store_data.achievements.is_empty() {
+            let mut list: Vec<AchievementView> = store_data
+                .achievements
+                .into_values()
+                .map(|rec| {
+                    let unlocked = rec.state == krait_cloud::AchievementState::Achieved
+                        || rec.progress_percent >= 100;
+                    let description = if !unlocked && !rec.locked_description.is_empty() {
+                        rec.locked_description
+                    } else {
+                        rec.description
+                    };
+                    let icon_path = icon_for(&rec.id);
+                    let name = if rec.name.trim().is_empty() {
+                        format!("Achievement {}", rec.id)
+                    } else {
+                        rec.name
+                    };
+                    AchievementView {
+                        id: rec.id,
+                        name,
+                        description,
+                        unlocked,
+                        gamerscore: rec.gamerscore,
+                        progress_pct: rec.progress_percent.min(100),
+                        icon_url: rec.icon_url.filter(|s| !s.trim().is_empty()),
+                        icon_path,
+                    }
+                })
+                .collect();
+            list.sort_by(|a, b| {
+                b.unlocked
+                    .cmp(&a.unlocked)
+                    .then_with(|| b.progress_pct.cmp(&a.progress_pct))
+                    .then_with(|| match (a.id.parse::<u64>(), b.id.parse::<u64>()) {
+                        (Ok(an), Ok(bn)) => an.cmp(&bn),
+                        _ => a.id.cmp(&b.id),
+                    })
+            });
+            return list;
+        }
+    }
+
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return Vec::new();
     };
@@ -634,38 +936,50 @@ pub fn load_local_achievements(title_id: &str, data_dir: &Path) -> Vec<Achieveme
         return Vec::new();
     };
     arr.iter()
-        .map(|a| AchievementView {
-            id: a
+        .map(|a| {
+            let id = a
                 .get("id")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
-                .to_owned(),
-            name: a
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("Achievement")
-                .to_owned(),
-            description: a
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            unlocked: a
-                .get("unlocked")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or_else(|| {
-                    a.get("state").and_then(serde_json::Value::as_str) == Some("Unlocked")
-                }),
-            gamerscore: a
-                .get("gamerscore")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as u32,
-            progress_pct: a
-                .get("progress_percent")
-                .or_else(|| a.get("progress"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0)
-                .min(100) as u32,
+                .to_owned();
+            let icon_path = icon_for(&id);
+            AchievementView {
+                id,
+                name: a
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Achievement")
+                    .to_owned(),
+                description: a
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                unlocked: a
+                    .get("unlocked")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or_else(|| {
+                        matches!(
+                            a.get("state").and_then(serde_json::Value::as_str),
+                            Some("Unlocked" | "Achieved")
+                        )
+                    }),
+                gamerscore: a
+                    .get("gamerscore")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32,
+                progress_pct: a
+                    .get("progress_percent")
+                    .or_else(|| a.get("progress"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    .min(100) as u32,
+                icon_url: a
+                    .get("icon_url")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                icon_path,
+            }
         })
         .collect()
 }
@@ -820,6 +1134,124 @@ mod tests {
         assert_eq!(
             summary.remote_id.as_deref(),
             Some("xbox:12345:00000000-0000-0000-0000-000012345678")
+        );
+
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn loads_real_achievement_store_map_and_sorts() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data = std::env::temp_dir().join(format!("krait_gui_ach_map_{nanos}"));
+        let ach_dir = data.join("achievements/12345678");
+        fs::create_dir_all(&ach_dir).unwrap();
+        let json = serde_json::json!({
+            "schema_version": 1,
+            "title_id": "12345678",
+            "scid": "00000000-0000-0000-0000-000012345678",
+            "title_name": "SampleTitle",
+            "updated_at_epoch": 1700000000,
+            "achievements": {
+                "10": {
+                    "id": "10",
+                    "name": "Locked One",
+                    "description": "Done desc",
+                    "locked_description": "Locked hint",
+                    "gamerscore": 30,
+                    "progress_percent": 0,
+                    "state": "NotStarted",
+                    "icon_url": "https://images.example.org/10.png"
+                },
+                "2": {
+                    "id": "2",
+                    "name": "Halfway",
+                    "description": "Done desc",
+                    "locked_description": "Keep going",
+                    "gamerscore": 20,
+                    "progress_percent": 50,
+                    "state": "InProgress"
+                },
+                "1": {
+                    "id": "1",
+                    "name": "First Win",
+                    "description": "Won a match",
+                    "locked_description": "Win a match",
+                    "gamerscore": 50,
+                    "progress_percent": 100,
+                    "state": "Achieved",
+                    "icon_url": "https://images.example.org/1.png"
+                }
+            }
+        });
+        fs::write(ach_dir.join("achievements.json"), json.to_string()).unwrap();
+
+        let icons = data.join("icons");
+        let cached_icon = icons.join("12345678/1.png");
+        fs::create_dir_all(cached_icon.parent().unwrap()).unwrap();
+        fs::write(&cached_icon, b"PNG").unwrap();
+
+        let list = load_local_achievements("12345678", &data, Some(&icons));
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].id, "1");
+        assert!(list[0].unlocked);
+        assert_eq!(list[0].description, "Won a match");
+        assert_eq!(list[0].icon_path, Some(cached_icon));
+        assert_eq!(list[1].id, "2");
+        assert_eq!(list[1].description, "Keep going");
+        assert_eq!(list[2].id, "10");
+        assert_eq!(list[2].description, "Locked hint");
+        assert_eq!(summarize_local_achievements("12345678", &data), (1, 3, 50));
+
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn lists_and_restores_save_backups_with_safety_snapshot() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data = std::env::temp_dir().join(format!("krait_gui_bkp_{nanos}"));
+        let save_dir = data.join("saves/12345678");
+        let push_bkp = save_dir.join(".krait_backups/pre_push_100");
+        let conflict_bkp = save_dir.join(".krait_conflicts/200");
+        let outside = data.join("outside");
+        fs::create_dir_all(save_dir.join("World1")).unwrap();
+        fs::create_dir_all(push_bkp.join("World1")).unwrap();
+        fs::create_dir_all(conflict_bkp.join("World1")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(save_dir.join("World1/Data"), b"current").unwrap();
+        fs::write(push_bkp.join("World1/Data"), b"from-push").unwrap();
+        fs::write(conflict_bkp.join("World1/Data"), b"from-conflict").unwrap();
+
+        let entries = list_save_backups("12345678", &data);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "pre_push_100");
+        assert_eq!(entries[0].file_count, 1);
+
+        // Reject restoration from outside .krait_backups / .krait_conflicts.
+        assert!(restore_save_backup(&outside, "12345678", &data).is_err());
+
+        let msg = restore_save_backup(&push_bkp, "12345678", &data).unwrap();
+        assert!(msg.contains("Restored 1 save file(s)"));
+        assert_eq!(
+            fs::read(save_dir.join("World1/Data")).unwrap(),
+            b"from-push"
+        );
+
+        let after = list_save_backups("12345678", &data);
+        let pre_restore = after
+            .iter()
+            .find(|e| e.name.starts_with("pre_restore_"))
+            .expect("pre_restore snapshot missing");
+        assert_eq!(pre_restore.kind, "Pre-Restore Backup");
+        assert_eq!(
+            fs::read(pre_restore.path.join("World1/Data")).unwrap(),
+            b"current"
         );
 
         let _ = fs::remove_dir_all(&data);

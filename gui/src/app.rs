@@ -4,15 +4,17 @@ use crate::library::{
     discover_partial_archives, filter_and_sort, merge_libraries, scan_local_games,
 };
 use crate::lifecycle::{
-    clear_game_prefix, list_checkpoints, load_local_achievements, open_path_in_file_manager,
-    parse_axel_progress, probe_account, refresh_account_session, run_krait_subcommand,
+    build_xodus_cli, clear_game_prefix, download_achievement_icon, list_checkpoints,
+    list_save_backups, load_local_achievements, open_path_in_file_manager, parse_axel_progress,
+    probe_account, refresh_account_session, restore_save_backup, run_krait_subcommand,
     run_xodus_login, run_xodus_logout, spawn_download, spawn_game, stop_game,
-    summarize_local_saves, uninstall_game, unix_now, verify_game_files,
+    summarize_local_achievements, summarize_local_saves, uninstall_game, unix_now,
+    verify_game_files,
 };
 use crate::models::{
     format_bytes, AccountState, AchievementView, CheckpointInfo, DetailTab, DownloadJob,
     DownloadState, FilterMode, GameEntry, GameSource, GameStatus, GlobalSettings, LocalSaveSummary,
-    NavTab, PerGameConfig, PlaytimeMap, PlaytimeRecord, SortMode, ViewMode,
+    NavTab, PerGameConfig, PlaytimeMap, PlaytimeRecord, SaveBackupEntry, SortMode, ViewMode,
 };
 use crate::storage::{
     load_favorites, load_game_config_for_session, load_library_cache, load_playtime, load_settings,
@@ -40,6 +42,12 @@ enum BgEvent {
         game_id: String,
         path: PathBuf,
     },
+    AchievementIconDownloaded {
+        game_id: String,
+        ach_id: String,
+        path: PathBuf,
+    },
+    XodusBuildFinished(Result<String, String>),
     CatalogLookup(Result<Vec<GameEntry>, String>),
     DownloadSpawned {
         job_id: String,
@@ -78,6 +86,9 @@ enum ToolKind {
     CloudPush,
     CloudStatus,
     Checkpoint,
+    CheckpointRestore,
+    BackupRestore,
+    AchievementSync,
     Bake,
     ClearPrefix,
     Uninstall,
@@ -107,6 +118,7 @@ pub struct KraitGuiApp {
     audit_outputs: HashMap<String, String>,
     cloud_status_outputs: HashMap<String, String>,
     save_summaries: HashMap<String, LocalSaveSummary>,
+    backups_cache: HashMap<String, Vec<SaveBackupEntry>>,
     checkpoints_cache: HashMap<String, Vec<CheckpointInfo>>,
     achievements_cache: HashMap<String, Vec<AchievementView>>,
     game_configs: HashMap<String, PerGameConfig>,
@@ -220,6 +232,7 @@ impl KraitGuiApp {
             audit_outputs: HashMap::new(),
             cloud_status_outputs: HashMap::new(),
             save_summaries: HashMap::new(),
+            backups_cache: HashMap::new(),
             checkpoints_cache: HashMap::new(),
             achievements_cache: HashMap::new(),
             game_configs: HashMap::new(),
@@ -294,6 +307,16 @@ impl KraitGuiApp {
             &self.playtime,
             running_id,
         );
+        // Populate local achievement summaries and active download badges.
+        for g in &mut self.games {
+            let (unlocked, total, gs) =
+                summarize_local_achievements(&g.title_id, &self.settings.data_dir);
+            if total > 0 {
+                g.achievements_unlocked = unlocked;
+                g.achievements_total = total;
+                g.gamerscore = gs;
+            }
+        }
         // Apply active download state badges.
         for job in &self.downloads {
             if let Some(g) = self.games.iter_mut().find(|g| {
@@ -408,6 +431,33 @@ impl KraitGuiApp {
                     }
                     let _ = save_library_cache(&self.paths, &self.remote_games);
                     self.rebuild_merged();
+                }
+                BgEvent::AchievementIconDownloaded {
+                    game_id,
+                    ach_id,
+                    path,
+                } => {
+                    if let Some(list) = self.achievements_cache.get_mut(&game_id) {
+                        for a in list.iter_mut() {
+                            if a.id == ach_id {
+                                a.icon_path = Some(path.clone());
+                            }
+                        }
+                    }
+                }
+                BgEvent::XodusBuildFinished(res) => {
+                    self.account.building_xodus = false;
+                    self.account = probe_account(&self.settings.data_dir);
+                    match res {
+                        Ok(out) => {
+                            self.push_log(out);
+                            self.toast = Some("Built and installed xodus-cli.".to_owned());
+                        }
+                        Err(e) => {
+                            self.push_log(format!("xodus-cli build error: {e}"));
+                            self.toast = Some(format!("xodus-cli build failed: {e}"));
+                        }
+                    }
                 }
                 BgEvent::CatalogLookup(res) => match res {
                     Ok(entries) => {
@@ -529,12 +579,16 @@ impl KraitGuiApp {
                             ToolKind::CloudPull
                             | ToolKind::CloudPush
                             | ToolKind::CloudStatus
-                            | ToolKind::Checkpoint => {
+                            | ToolKind::Checkpoint
+                            | ToolKind::CheckpointRestore
+                            | ToolKind::BackupRestore => {
                                 if matches!(
                                     kind,
                                     ToolKind::CloudPull
                                         | ToolKind::CloudPush
                                         | ToolKind::CloudStatus
+                                        | ToolKind::CheckpointRestore
+                                        | ToolKind::BackupRestore
                                 ) {
                                     self.cloud_status_outputs.insert(game_id.clone(), text);
                                     self.detail_tab = DetailTab::Saves;
@@ -546,6 +600,8 @@ impl KraitGuiApp {
                                     ToolKind::CloudPull => "Cloud save pull completed.",
                                     ToolKind::CloudPush => "Cloud save push completed.",
                                     ToolKind::CloudStatus => "Cloud save status updated.",
+                                    ToolKind::CheckpointRestore => "Checkpoint restored.",
+                                    ToolKind::BackupRestore => "Backup restored.",
                                     _ => "Checkpoint saved.",
                                 };
                                 self.toast = Some(label.to_owned());
@@ -554,9 +610,31 @@ impl KraitGuiApp {
                                         list_checkpoints(&g.title_id, &self.settings.data_dir);
                                     let sum =
                                         summarize_local_saves(&g.title_id, &self.settings.data_dir);
+                                    let bkps =
+                                        list_save_backups(&g.title_id, &self.settings.data_dir);
                                     self.checkpoints_cache.insert(game_id.clone(), cps);
-                                    self.save_summaries.insert(game_id, sum);
+                                    self.save_summaries.insert(game_id.clone(), sum);
+                                    self.backups_cache.insert(game_id, bkps);
                                 }
+                            }
+                            ToolKind::AchievementSync => {
+                                if let Some(g) = self.games.iter().find(|g| g.id == game_id) {
+                                    let tid = g.title_id.clone();
+                                    let achs = load_local_achievements(
+                                        &tid,
+                                        &self.settings.data_dir,
+                                        Some(&self.paths.achievement_icons_dir()),
+                                    );
+                                    self.spawn_achievement_icon_fetches(
+                                        game_id.clone(),
+                                        tid,
+                                        &achs,
+                                    );
+                                    self.achievements_cache.insert(game_id, achs);
+                                }
+                                self.rebuild_merged();
+                                self.detail_tab = DetailTab::Achievements;
+                                self.toast = Some("Xbox achievements synced.".to_owned());
                             }
                             ToolKind::ClearPrefix => {
                                 self.toast = Some(text);
@@ -593,6 +671,36 @@ impl KraitGuiApp {
             }
         }
         changed
+    }
+
+    fn spawn_achievement_icon_fetches(
+        &self,
+        game_id: String,
+        title_id: String,
+        achs: &[AchievementView],
+    ) {
+        let missing: Vec<(String, String)> = achs
+            .iter()
+            .filter(|a| a.icon_path.is_none())
+            .filter_map(|a| a.icon_url.as_ref().map(|u| (a.id.clone(), u.clone())))
+            .take(24)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let icons_dir = self.paths.achievement_icons_dir();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            for (ach_id, url) in missing {
+                if let Ok(path) = download_achievement_icon(&url, &icons_dir, &title_id, &ach_id) {
+                    let _ = tx.send(BgEvent::AchievementIconDownloaded {
+                        game_id: game_id.clone(),
+                        ach_id,
+                        path,
+                    });
+                }
+            }
+        });
     }
 
     fn spawn_missing_cover_fetches(&self) {
@@ -643,9 +751,16 @@ impl KraitGuiApp {
             let tid = g.title_id.clone();
             let cps = list_checkpoints(&tid, &self.settings.data_dir);
             let sum = summarize_local_saves(&tid, &self.settings.data_dir);
-            let achs = load_local_achievements(&tid, &self.settings.data_dir);
+            let bkps = list_save_backups(&tid, &self.settings.data_dir);
+            let achs = load_local_achievements(
+                &tid,
+                &self.settings.data_dir,
+                Some(&self.paths.achievement_icons_dir()),
+            );
+            self.spawn_achievement_icon_fetches(game_id.clone(), tid, &achs);
             self.checkpoints_cache.insert(game_id.clone(), cps);
             self.save_summaries.insert(game_id.clone(), sum);
+            self.backups_cache.insert(game_id.clone(), bkps);
             self.achievements_cache.insert(game_id.clone(), achs);
         }
         self.selected_game_id = Some(game_id);
@@ -711,6 +826,64 @@ impl KraitGuiApp {
         let _ = save_library_cache(&self.paths, &self.remote_games);
         self.rebuild_merged();
         self.toast = Some("Signed out of Xbox account.".to_owned());
+        cx.notify();
+    }
+
+    fn trigger_build_xodus(&mut self, cx: &mut Context<Self>) {
+        if self.account.building_xodus {
+            return;
+        }
+        self.account.building_xodus = true;
+        self.toast = Some("Building xodus-cli from submodule...".to_owned());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = build_xodus_cli();
+            let _ = tx.send(BgEvent::XodusBuildFinished(res));
+        });
+        cx.notify();
+    }
+
+    fn restore_checkpoint(&mut self, game_id: String, name: String, cx: &mut Context<Self>) {
+        let Some(entry) = self.games.iter().find(|g| g.id == game_id).cloned() else {
+            return;
+        };
+        let data_dir = self.settings.data_dir.clone();
+        let tx = self.tx.clone();
+        self.toast = Some(format!("Restoring checkpoint {name}..."));
+        thread::spawn(move || {
+            let output = run_krait_subcommand(&[
+                "checkpoint".to_owned(),
+                entry.title_id,
+                "--restore".to_owned(),
+                "--name".to_owned(),
+                name,
+                "--data-dir".to_owned(),
+                data_dir.to_string_lossy().into_owned(),
+            ]);
+            let _ = tx.send(BgEvent::ToolOutput {
+                game_id,
+                kind: ToolKind::CheckpointRestore,
+                output,
+            });
+        });
+        cx.notify();
+    }
+
+    fn restore_backup(&mut self, game_id: String, backup_path: PathBuf, cx: &mut Context<Self>) {
+        let Some(entry) = self.games.iter().find(|g| g.id == game_id).cloned() else {
+            return;
+        };
+        let data_dir = self.settings.data_dir.clone();
+        let tx = self.tx.clone();
+        self.toast = Some("Restoring save backup...".to_owned());
+        thread::spawn(move || {
+            let output = restore_save_backup(&backup_path, &entry.title_id, &data_dir);
+            let _ = tx.send(BgEvent::ToolOutput {
+                game_id,
+                kind: ToolKind::BackupRestore,
+                output,
+            });
+        });
         cx.notify();
     }
 
@@ -1119,6 +1292,24 @@ impl KraitGuiApp {
                         "--data-dir".to_owned(),
                         data_dir.to_string_lossy().into_owned(),
                     ])
+                }
+                ToolKind::AchievementSync => {
+                    let target = entry
+                        .install_dir
+                        .as_ref()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| entry.title_id.clone());
+                    run_krait_subcommand(&[
+                        "achievements".to_owned(),
+                        target,
+                        "--sync".to_owned(),
+                        "--no-notifications".to_owned(),
+                        "--data-dir".to_owned(),
+                        data_dir.to_string_lossy().into_owned(),
+                    ])
+                }
+                ToolKind::CheckpointRestore | ToolKind::BackupRestore => {
+                    Err("use the Restore button in the Saves tab".to_owned())
                 }
                 ToolKind::ClearPrefix => clear_game_prefix(&entry.title_id, &data_dir),
                 ToolKind::Uninstall => match entry.install_dir {
@@ -2554,6 +2745,10 @@ impl KraitGuiApp {
                                 } else {
                                     div().flex().flex_col().gap_2().children(
                                         checkpoints.into_iter().map(|cp| {
+                                            let g_cp = gid.clone();
+                                            let cp_name = cp.name.clone();
+                                            let btn_id: SharedString =
+                                                format!("cp-res-{}", cp.name).into();
                                             div()
                                                 .flex()
                                                 .items_center()
@@ -2569,74 +2764,283 @@ impl KraitGuiApp {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .text_color(theme::text_muted())
-                                                        .child(format_bytes(cp.size_bytes)),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme::text_muted())
+                                                                .child(format_bytes(cp.size_bytes)),
+                                                        )
+                                                        .child(
+                                                            theme::secondary_button(
+                                                                btn_id, "Restore",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.restore_checkpoint(
+                                                                        g_cp.clone(),
+                                                                        cp_name.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        ),
                                                 )
                                         }),
                                     )
                                 }),
                         )
+                        .child({
+                            let backups = self
+                                .backups_cache
+                                .get(&entry.id)
+                                .cloned()
+                                .unwrap_or_default();
+                            theme::section_card()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text_primary())
+                                        .child(format!(
+                                            "Backups & Conflicts ({})",
+                                            backups.len()
+                                        )),
+                                )
+                                .child(if backups.is_empty() {
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("No pre-push, pre-restore, or conflict backups recorded yet.")
+                                } else {
+                                    div().flex().flex_col().gap_2().children(
+                                        backups.into_iter().map(|bk| {
+                                            let g_bk = gid.clone();
+                                            let bk_path = bk.path.clone();
+                                            let btn_id: SharedString =
+                                                format!("bk-res-{}", bk.name).into();
+                                            let badge_color = if bk.kind.contains("Conflict") {
+                                                ACCENT_AMBER
+                                            } else {
+                                                ACCENT_CYAN
+                                            };
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .p_2()
+                                                .rounded_md()
+                                                .bg(theme::bg_card())
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .text_color(theme::text_primary())
+                                                                .child(bk.name),
+                                                        )
+                                                        .child(theme::badge_pill(
+                                                            bk.kind,
+                                                            badge_color,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme::text_muted())
+                                                                .child(format!(
+                                                                    "{} file(s), {}",
+                                                                    bk.file_count,
+                                                                    format_bytes(bk.total_bytes)
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            theme::secondary_button(
+                                                                btn_id, "Restore",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.restore_backup(
+                                                                        g_bk.clone(),
+                                                                        bk_path.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                        }),
+                                    )
+                                })
+                        })
                 }
-                DetailTab::Achievements => theme::section_card()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::text_primary())
-                            .child(format!(
-                                "Achievements ({} / {}, {} G)",
-                                entry.achievements_unlocked,
-                                entry.achievements_total,
-                                entry.gamerscore
-                            )),
-                    )
-                    .child(if achievements.is_empty() {
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("No local achievement records stored for this title yet.")
+                DetailTab::Achievements => {
+                    let g_ach = gid.clone();
+                    let total_count = achievements.len();
+                    let unlocked_count = achievements.iter().filter(|a| a.unlocked).count();
+                    let earned_gs: u32 = achievements
+                        .iter()
+                        .filter(|a| a.unlocked)
+                        .map(|a| a.gamerscore)
+                        .sum();
+                    let total_gs: u32 = achievements.iter().map(|a| a.gamerscore).sum();
+                    let header_text = if total_count > 0 {
+                        format!(
+                            "Achievements ({unlocked_count} / {total_count}, {earned_gs} / {total_gs} G)"
+                        )
                     } else {
-                        div().flex().flex_col().gap_2().children(
-                            achievements.into_iter().map(|a| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(theme::bg_card())
-                                    .child(
+                        format!(
+                            "Achievements ({} / {}, {} G)",
+                            entry.achievements_unlocked,
+                            entry.achievements_total,
+                            entry.gamerscore
+                        )
+                    };
+                    theme::section_card()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text_primary())
+                                        .child(header_text),
+                                )
+                                .child(
+                                    theme::primary_button(
+                                        "ach-sync",
+                                        "Sync Xbox Achievements",
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_game_tool(
+                                            g_ach.clone(),
+                                            ToolKind::AchievementSync,
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        )
+                        .child(if achievements.is_empty() {
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("No local achievement records stored yet. Click 'Sync Xbox Achievements' to pull from Xbox Live.")
+                        } else {
+                            div().flex().flex_col().gap_2().children(
+                                achievements.into_iter().map(|a| {
+                                    let icon_el = if let Some(ref ip) = a.icon_path {
+                                        if ip.is_file() {
+                                            div()
+                                                .w(px(40.0))
+                                                .h(px(40.0))
+                                                .flex_shrink_0()
+                                                .rounded_md()
+                                                .overflow_hidden()
+                                                .bg(rgb(0x101520))
+                                                .child(
+                                                    img(ip.clone())
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                )
+                                        } else {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(40.0))
+                                                .h(px(40.0))
+                                                .flex_shrink_0()
+                                                .rounded_md()
+                                                .bg(rgba((ACCENT_INDIGO << 8) | 0x2a))
+                                                .text_xs()
+                                                .text_color(rgb(ACCENT_INDIGO))
+                                                .child(format!("{}G", a.gamerscore))
+                                        }
+                                    } else {
                                         div()
                                             .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(theme::text_primary())
-                                                    .child(a.name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::text_muted())
-                                                    .child(a.description),
-                                            ),
-                                    )
-                                    .child(theme::badge_pill(
-                                        if a.unlocked {
-                                            format!("Unlocked {}G", a.gamerscore)
-                                        } else {
-                                            format!("{}%", a.progress_pct)
-                                        },
-                                        if a.unlocked {
-                                            ACCENT_EMERALD
-                                        } else {
-                                            ACCENT_INDIGO
-                                        },
-                                    ))
-                            }),
-                        )
-                    }),
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(40.0))
+                                            .h(px(40.0))
+                                            .flex_shrink_0()
+                                            .rounded_md()
+                                            .bg(rgba((if a.unlocked {
+                                                ACCENT_EMERALD
+                                            } else {
+                                                ACCENT_INDIGO
+                                            } << 8)
+                                                | 0x2a))
+                                            .text_xs()
+                                            .text_color(rgb(if a.unlocked {
+                                                ACCENT_EMERALD
+                                            } else {
+                                                ACCENT_INDIGO
+                                            }))
+                                            .child(format!("{}G", a.gamerscore))
+                                    };
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme::bg_card())
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_3()
+                                                .flex_1()
+                                                .child(icon_el)
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .text_color(theme::text_primary())
+                                                                .child(a.name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme::text_muted())
+                                                                .child(a.description),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(theme::badge_pill(
+                                            if a.unlocked {
+                                                format!("Unlocked {}G", a.gamerscore)
+                                            } else {
+                                                format!("{}%", a.progress_pct)
+                                            },
+                                            if a.unlocked {
+                                                ACCENT_EMERALD
+                                            } else {
+                                                ACCENT_INDIGO
+                                            },
+                                        ))
+                                }),
+                            )
+                        })
+                }
                 DetailTab::Audit => theme::section_card()
                     .child(
                         div()
@@ -3124,12 +3528,21 @@ impl KraitGuiApp {
                                 },
                             )),
                     )
+                    .when_some(self.account.xodus_path.as_ref(), |d, xp| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(format!("Binary: {}", xp.display())),
+                        )
+                    })
                     .when_some(self.account.last_error.clone(), |d, err| {
                         d.child(div().text_xs().text_color(rgb(ACCENT_RED)).child(err))
                     })
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .pt_2()
                             .child(
@@ -3152,6 +3565,21 @@ impl KraitGuiApp {
                                         this.sync_account_library(cx);
                                     }),
                                 ),
+                            )
+                            .child(
+                                theme::secondary_button(
+                                    "acc-build-xodus",
+                                    if self.account.building_xodus {
+                                        "Building xodus-cli..."
+                                    } else {
+                                        "Build / Update xodus-cli"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.trigger_build_xodus(cx);
+                                    },
+                                )),
                             )
                             .child(theme::danger_button("acc-logout", "Sign Out").on_click(
                                 cx.listener(|this, _, _, cx| {
