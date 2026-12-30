@@ -772,47 +772,84 @@ fn sync_saves_locked(
                         };
                         if effective_policy == ConflictPolicy::KeepBoth {
                             let rm_etag = rm.etag.clone();
-                            let backup = backup_local_file(save_dir, &rel, now)?;
                             let copy_rel = conflict_copy_rel_path(&rel, now);
                             let local_bytes = fs::read(save_dir.join(&rel))
                                 .map_err(|e| format!("failed to read conflict copy {rel}: {e}"))?;
-                            let copy_meta = write_local_blob(save_dir, &copy_rel, &local_bytes)?;
-                            if direction != SyncDirection::PullOnly {
+                            if direction == SyncDirection::PushOnly {
                                 let up =
                                     backend.upload_blob(title_id, scid, &copy_rel, &local_bytes)?;
                                 remote_manifest.blobs.insert(copy_rel.clone(), up.clone());
                                 new_baseline.insert(copy_rel.clone(), up);
                                 report.uploaded.push(copy_rel);
+                                new_baseline.insert(rel.clone(), b.unwrap_or(lm).clone());
                                 remote_dirty = true;
+                                report.conflicts.push(SyncConflict {
+                                    rel_path: rel,
+                                    resolution: "keep_both_push_only".to_owned(),
+                                    backup_path: None,
+                                });
                             } else {
-                                new_baseline.insert(copy_rel, copy_meta);
+                                let backup = backup_local_file(save_dir, &rel, now)?;
+                                let copy_meta =
+                                    write_local_blob(save_dir, &copy_rel, &local_bytes)?;
+                                if direction != SyncDirection::PullOnly {
+                                    let up = backend.upload_blob(
+                                        title_id,
+                                        scid,
+                                        &copy_rel,
+                                        &local_bytes,
+                                    )?;
+                                    remote_manifest.blobs.insert(copy_rel.clone(), up.clone());
+                                    new_baseline.insert(copy_rel.clone(), up);
+                                    report.uploaded.push(copy_rel);
+                                    remote_dirty = true;
+                                } else {
+                                    new_baseline.insert(copy_rel, copy_meta);
+                                }
+                                let remote_bytes = match prefetched.remove(&rel) {
+                                    Some(bytes) => bytes,
+                                    None => backend.download_blob(title_id, scid, &rel)?,
+                                };
+                                let mut written = write_local_blob(save_dir, &rel, &remote_bytes)?;
+                                written.etag = rm_etag;
+                                new_baseline.insert(rel.clone(), written);
+                                report.downloaded.push(rel.clone());
+                                report.conflicts.push(SyncConflict {
+                                    rel_path: rel,
+                                    resolution: "keep_both".to_owned(),
+                                    backup_path: backup,
+                                });
                             }
-                            let remote_bytes = match prefetched.remove(&rel) {
-                                Some(bytes) => bytes,
-                                None => backend.download_blob(title_id, scid, &rel)?,
-                            };
-                            let mut written = write_local_blob(save_dir, &rel, &remote_bytes)?;
-                            written.etag = rm_etag;
-                            new_baseline.insert(rel.clone(), written);
-                            report.downloaded.push(rel.clone());
-                            report.conflicts.push(SyncConflict {
-                                rel_path: rel,
-                                resolution: "keep_both".to_owned(),
-                                backup_path: backup,
-                            });
                         } else if pick_local {
-                            let data = fs::read(save_dir.join(&rel))
-                                .map_err(|e| format!("failed to read local conflict {rel}: {e}"))?;
-                            let up = backend.upload_blob(title_id, scid, &rel, &data)?;
-                            remote_manifest.blobs.insert(rel.clone(), up.clone());
-                            new_baseline.insert(rel.clone(), up);
-                            report.uploaded.push(rel.clone());
+                            if direction == SyncDirection::PullOnly {
+                                new_baseline.insert(rel.clone(), b.unwrap_or(rm).clone());
+                                report.conflicts.push(SyncConflict {
+                                    rel_path: rel,
+                                    resolution: "skipped_local_wins".to_owned(),
+                                    backup_path: None,
+                                });
+                            } else {
+                                let data = fs::read(save_dir.join(&rel)).map_err(|e| {
+                                    format!("failed to read local conflict {rel}: {e}")
+                                })?;
+                                let up = backend.upload_blob(title_id, scid, &rel, &data)?;
+                                remote_manifest.blobs.insert(rel.clone(), up.clone());
+                                new_baseline.insert(rel.clone(), up);
+                                report.uploaded.push(rel.clone());
+                                report.conflicts.push(SyncConflict {
+                                    rel_path: rel,
+                                    resolution: "keep_local".to_owned(),
+                                    backup_path: None,
+                                });
+                                remote_dirty = true;
+                            }
+                        } else if direction == SyncDirection::PushOnly {
+                            new_baseline.insert(rel.clone(), b.unwrap_or(lm).clone());
                             report.conflicts.push(SyncConflict {
                                 rel_path: rel,
-                                resolution: "keep_local".to_owned(),
+                                resolution: "skipped_remote_wins".to_owned(),
                                 backup_path: None,
                             });
-                            remote_dirty = true;
                         } else {
                             let backup = backup_local_file(save_dir, &rel, now)?;
                             let remote_bytes = match prefetched.remove(&rel) {
@@ -830,21 +867,40 @@ fn sync_saves_locked(
                             });
                         }
                     }
-                    (Some(_), None) => {
+                    (Some(lm), None) => {
                         let keep_local = !matches!(effective_policy, ConflictPolicy::KeepRemote);
-                        if keep_local && direction != SyncDirection::PullOnly {
-                            let data = fs::read(save_dir.join(&rel))
-                                .map_err(|e| format!("failed to read local conflict {rel}: {e}"))?;
-                            let up = backend.upload_blob(title_id, scid, &rel, &data)?;
-                            remote_manifest.blobs.insert(rel.clone(), up.clone());
-                            new_baseline.insert(rel.clone(), up);
-                            report.uploaded.push(rel.clone());
+                        if keep_local {
+                            if direction == SyncDirection::PullOnly {
+                                if let Some(base) = b {
+                                    new_baseline.insert(rel.clone(), base.clone());
+                                }
+                                report.conflicts.push(SyncConflict {
+                                    rel_path: rel,
+                                    resolution: "kept_local_pull_only".to_owned(),
+                                    backup_path: None,
+                                });
+                            } else {
+                                let data = fs::read(save_dir.join(&rel)).map_err(|e| {
+                                    format!("failed to read local conflict {rel}: {e}")
+                                })?;
+                                let up = backend.upload_blob(title_id, scid, &rel, &data)?;
+                                remote_manifest.blobs.insert(rel.clone(), up.clone());
+                                new_baseline.insert(rel.clone(), up);
+                                report.uploaded.push(rel.clone());
+                                report.conflicts.push(SyncConflict {
+                                    rel_path: rel,
+                                    resolution: "keep_local".to_owned(),
+                                    backup_path: None,
+                                });
+                                remote_dirty = true;
+                            }
+                        } else if direction == SyncDirection::PushOnly {
+                            new_baseline.insert(rel.clone(), b.unwrap_or(lm).clone());
                             report.conflicts.push(SyncConflict {
                                 rel_path: rel,
-                                resolution: "keep_local".to_owned(),
+                                resolution: "skipped_remote_delete".to_owned(),
                                 backup_path: None,
                             });
-                            remote_dirty = true;
                         } else {
                             let backup = backup_local_file(save_dir, &rel, now)?;
                             remove_local_blob(save_dir, &rel)?;
@@ -858,18 +914,38 @@ fn sync_saves_locked(
                     }
                     (None, Some(rm)) => {
                         let keep_remote = !matches!(effective_policy, ConflictPolicy::KeepLocal);
-                        if keep_remote && direction != SyncDirection::PushOnly {
-                            let remote_bytes = match prefetched.remove(&rel) {
-                                Some(bytes) => bytes,
-                                None => backend.download_blob(title_id, scid, &rel)?,
-                            };
-                            let mut written = write_local_blob(save_dir, &rel, &remote_bytes)?;
-                            written.etag = rm.etag.clone();
-                            new_baseline.insert(rel.clone(), written);
-                            report.downloaded.push(rel.clone());
+                        if keep_remote {
+                            if direction == SyncDirection::PushOnly {
+                                if let Some(base) = b {
+                                    new_baseline.insert(rel.clone(), base.clone());
+                                }
+                                report.conflicts.push(SyncConflict {
+                                    rel_path: rel,
+                                    resolution: "kept_remote_push_only".to_owned(),
+                                    backup_path: None,
+                                });
+                            } else {
+                                let remote_bytes = match prefetched.remove(&rel) {
+                                    Some(bytes) => bytes,
+                                    None => backend.download_blob(title_id, scid, &rel)?,
+                                };
+                                let mut written = write_local_blob(save_dir, &rel, &remote_bytes)?;
+                                written.etag = rm.etag.clone();
+                                new_baseline.insert(rel.clone(), written);
+                                report.downloaded.push(rel.clone());
+                                report.conflicts.push(SyncConflict {
+                                    rel_path: rel,
+                                    resolution: "keep_remote".to_owned(),
+                                    backup_path: None,
+                                });
+                            }
+                        } else if direction == SyncDirection::PullOnly {
+                            if let Some(base) = b {
+                                new_baseline.insert(rel.clone(), base.clone());
+                            }
                             report.conflicts.push(SyncConflict {
                                 rel_path: rel,
-                                resolution: "keep_remote".to_owned(),
+                                resolution: "skipped_local_delete".to_owned(),
                                 backup_path: None,
                             });
                         } else {

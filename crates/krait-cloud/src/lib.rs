@@ -16,7 +16,9 @@ pub use achievements::{
     AchievementStore, AchievementStoreData, AchievementSummary, AchievementSyncReport,
     UnlockOutcome, XboxAchievementsClient,
 };
-pub use http::{base64_encode, percent_encode_segment, send, HttpRequest, HttpResponse};
+pub use http::{
+    base64_encode, connect_tls, percent_encode_segment, send, HttpRequest, HttpResponse,
+};
 pub use notify::{notify_achievement_unlocked, notify_achievements_summary, NotificationConfig};
 pub use nsal::{NsalDocument, NsalEndpoint, NsalTable};
 pub use profile::{

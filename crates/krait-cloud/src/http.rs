@@ -164,31 +164,89 @@ fn tls_config() -> Arc<ClientConfig> {
     }))
 }
 
-fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+pub fn connect_tls(
+    host: &str,
+    tcp: TcpStream,
+) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+    let server_name = ServerName::try_from(host.to_owned())
+        .map_err(|_| format!("invalid TLS server name: {host}"))?;
+    let conn = ClientConnection::new(tls_config(), server_name)
+        .map_err(|e| format!("TLS initialization failed: {e}"))?;
+    Ok(StreamOwned::new(conn, tcp))
+}
+
+fn read_more<S: Read>(stream: &mut S, buf: &mut Vec<u8>) -> Result<usize, String> {
+    let mut tmp = [0u8; 4096];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                return Ok(n);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("HTTP read error: {e}")),
+        }
+    }
+}
+
+fn read_chunked_body<S: Read>(stream: &mut S, initial: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut raw = initial;
     let mut pos = 0usize;
-    while pos < raw.len() {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err("truncated chunked transfer header".to_owned());
+    let mut out = Vec::new();
+
+    loop {
+        let line_end = loop {
+            if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                break pos + rel;
+            }
+            if read_more(stream, &mut raw)? == 0 {
+                return Err("truncated chunked transfer header".to_owned());
+            }
         };
-        let line = String::from_utf8_lossy(&raw[pos..pos + rel_end]);
+        let line = String::from_utf8_lossy(&raw[pos..line_end]);
         let size_token = line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_token, 16)
             .map_err(|_| format!("invalid chunk length: {size_token}"))?;
-        pos += rel_end + 2;
+        pos = line_end + 2;
+
         if chunk_len == 0 {
-            break;
+            // Read optional trailer headers until the empty CRLF terminator line.
+            loop {
+                let tr_end = loop {
+                    if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                        break pos + rel;
+                    }
+                    if read_more(stream, &mut raw)? == 0 {
+                        return Ok(out);
+                    }
+                };
+                if tr_end == pos {
+                    return Ok(out);
+                }
+                pos = tr_end + 2;
+            }
         }
-        if pos + chunk_len > raw.len() {
-            return Err("truncated chunked transfer body".to_owned());
+
+        let needed = pos
+            .checked_add(chunk_len)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| "chunked transfer length overflow".to_owned())?;
+        while raw.len() < needed {
+            if read_more(stream, &mut raw)? == 0 {
+                return Err("truncated chunked transfer body".to_owned());
+            }
         }
         out.extend_from_slice(&raw[pos..pos + chunk_len]);
         pos += chunk_len;
-        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
-            pos += 2;
+        if &raw[pos..pos + 2] != b"\r\n" {
+            return Err("missing CRLF terminator after chunk data".to_owned());
+        }
+        pos += 2;
+        if pos > 65_536 && pos * 2 >= raw.len() {
+            raw.drain(..pos);
+            pos = 0;
         }
     }
-    Ok(out)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -223,21 +281,28 @@ fn parse_status_and_headers(raw_head: &[u8]) -> Result<(u16, Vec<(String, String
 fn read_http_response<S: Read>(stream: &mut S, method: &str) -> Result<HttpResponse, String> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
-        }
-        match stream.read(&mut tmp) {
-            Ok(0) => return Err("connection closed before HTTP headers completed".to_owned()),
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("HTTP read error: {e}")),
-        }
-    };
+    let (status, headers, body_already) = loop {
+        let header_end = loop {
+            if let Some(pos) = find_header_end(&buf) {
+                break pos;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) => return Err("connection closed before HTTP headers completed".to_owned()),
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("HTTP read error: {e}")),
+            }
+        };
 
-    let (status, headers) = parse_status_and_headers(&buf[..header_end])?;
-    let body_start = header_end + 4;
-    let body_already = buf[body_start..].to_vec();
+        let (status, headers) = parse_status_and_headers(&buf[..header_end])?;
+        let rest = buf[header_end + 4..].to_vec();
+        // Skip interim 1xx responses (e.g., 100 Continue) except 101 Switching Protocols.
+        if (100..200).contains(&status) && status != 101 {
+            buf = rest;
+            continue;
+        }
+        break (status, headers, rest);
+    };
 
     if method.eq_ignore_ascii_case("HEAD")
         || status == 204
@@ -260,16 +325,7 @@ fn read_http_response<S: Read>(stream: &mut S, method: &str) -> Result<HttpRespo
         .and_then(|(_, v)| v.trim().parse::<usize>().ok());
 
     let body = if is_chunked {
-        let mut raw = body_already;
-        while !raw.windows(5).any(|w| w == b"0\r\n\r\n") && !raw.starts_with(b"0\r\n\r\n") {
-            match stream.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => raw.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("HTTP chunked read error: {e}")),
-            }
-        }
-        decode_chunked(&raw)?
+        read_chunked_body(stream, body_already)?
     } else if let Some(expected) = content_length {
         let mut raw = body_already;
         while raw.len() < expected {
@@ -393,11 +449,7 @@ fn send_once(
     let _ = tcp.set_write_timeout(Some(timeout));
 
     if parsed.scheme == "https" {
-        let server_name = ServerName::try_from(parsed.host.clone())
-            .map_err(|_| format!("invalid TLS server name: {}", parsed.host))?;
-        let conn = ClientConnection::new(tls_config(), server_name)
-            .map_err(|e| format!("TLS initialization failed: {e}"))?;
-        let mut tls = StreamOwned::new(conn, tcp);
+        let mut tls = connect_tls(&parsed.host, tcp)?;
         write_http_request(&mut tls, parsed, method, headers, body)?;
         read_http_response(&mut tls, method)
     } else {
@@ -407,10 +459,25 @@ fn send_once(
     }
 }
 
+fn same_origin(a: &ParsedUrl, b: &ParsedUrl) -> bool {
+    a.scheme == b.scheme && a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port
+}
+
+fn retry_after_delay(resp: &HttpResponse, attempt: u32) -> Duration {
+    if let Some(secs) = resp
+        .header("retry-after")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(secs.min(3));
+    }
+    Duration::from_millis(150 * u64::from(attempt + 1))
+}
+
 pub fn send(req: &HttpRequest) -> Result<HttpResponse, String> {
     let mut url = req.url.clone();
     let mut method = req.method.clone();
     let mut body = req.body.clone();
+    let mut active_headers = req.headers.clone();
 
     for _ in 0..=MAX_REDIRECTS {
         let parsed = parse_url(&url)?;
@@ -420,8 +487,15 @@ pub fn send(req: &HttpRequest) -> Result<HttpResponse, String> {
         let mut last_err = None;
         let mut maybe_resp = None;
         for attempt in 0..max_attempts {
-            match send_once(&parsed, &method, &req.headers, &body, req.timeout_ms) {
+            match send_once(&parsed, &method, &active_headers, &body, req.timeout_ms) {
                 Ok(resp) => {
+                    if is_idempotent
+                        && matches!(resp.status, 429 | 503)
+                        && attempt + 1 < max_attempts
+                    {
+                        std::thread::sleep(retry_after_delay(&resp, attempt));
+                        continue;
+                    }
                     maybe_resp = Some(resp);
                     break;
                 }
@@ -439,7 +513,18 @@ pub fn send(req: &HttpRequest) -> Result<HttpResponse, String> {
         };
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
-                url = resolve_redirect(&parsed, loc);
+                let next_url = resolve_redirect(&parsed, loc);
+                if let Ok(next_parsed) = parse_url(&next_url) {
+                    if !same_origin(&parsed, &next_parsed) {
+                        active_headers.retain(|(k, _)| {
+                            !matches!(
+                                k.to_ascii_lowercase().as_str(),
+                                "authorization" | "cookie" | "proxy-authorization" | "signature"
+                            )
+                        });
+                    }
+                }
+                url = next_url;
                 if resp.status == 303 {
                     method = "GET".to_owned();
                     body.clear();

@@ -9,8 +9,8 @@ use krait_cloud::notify::{
 };
 use krait_cloud::spool::{append_spool_event, SpoolEvent, SpoolReader};
 use krait_cloud::sync::{
-    compute_sync_status, sync_saves, ConflictPolicy, LocalDirBackend, RemoteSpec, SyncDirection,
-    WebDavBackend, XboxConnectedStorageBackend,
+    compute_sync_status, sync_saves, CloudSaveBackend, ConflictPolicy, LocalDirBackend, RemoteSpec,
+    SyncDirection, WebDavBackend, XboxConnectedStorageBackend,
 };
 use krait_cloud::XboxAuthContext;
 use std::collections::HashMap;
@@ -1257,4 +1257,245 @@ fn social_peoplehub_and_presence_clients_use_expected_headers() {
     );
 
     stop_server(&base_url, server);
+}
+
+#[test]
+fn http_chunked_binary_embedded_terminator_and_trailers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload = b"prefix0\r\n\r\nsuffix-binary\x00\xff";
+    let handle = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf);
+        let chunk_hex = format!("{:x};ext=val\r\n", payload.len());
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        raw.extend_from_slice(chunk_hex.as_bytes());
+        raw.extend_from_slice(payload);
+        raw.extend_from_slice(b"\r\n0\r\nX-Trailer: done\r\n\r\n");
+        sock.write_all(&raw).unwrap();
+        sock.flush().unwrap();
+    });
+
+    let req = krait_cloud::HttpRequest::new("GET", format!("http://{addr}/bin"));
+    let resp = krait_cloud::send(&req).unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, payload);
+    handle.join().unwrap();
+}
+
+#[test]
+fn http_redirect_strips_auth_cross_origin_and_keeps_same_origin() {
+    let target_seen = Arc::new(Mutex::new(
+        Vec::<(String, Option<String>, Option<String>)>::new(),
+    ));
+    let target_cb = Arc::clone(&target_seen);
+    let (s2_url, s2_handle) = spawn_mock_server(move |req| {
+        target_cb.lock().unwrap().push((
+            req.path.clone(),
+            req.headers.get("authorization").cloned(),
+            req.headers.get("signature").cloned(),
+        ));
+        (200, vec![], b"from-s2".to_vec())
+    });
+
+    let s2_url_clone = s2_url.clone();
+    let s1_seen = Arc::new(Mutex::new(
+        Vec::<(String, Option<String>, Option<String>)>::new(),
+    ));
+    let s1_cb = Arc::clone(&s1_seen);
+    let (s1_url, s1_handle) = spawn_mock_server(move |req| {
+        if req.path == "/redir-cross" {
+            return (
+                302,
+                vec![("Location".into(), format!("{s2_url_clone}/dest"))],
+                Vec::new(),
+            );
+        }
+        if req.path == "/redir-same" {
+            return (302, vec![("Location".into(), "/final".into())], Vec::new());
+        }
+        s1_cb.lock().unwrap().push((
+            req.path.clone(),
+            req.headers.get("authorization").cloned(),
+            req.headers.get("signature").cloned(),
+        ));
+        (200, vec![], b"from-s1".to_vec())
+    });
+
+    let cross = krait_cloud::HttpRequest::new("GET", format!("{s1_url}/redir-cross"))
+        .header("Authorization", "XBL3.0 x=u;secret")
+        .header("Signature", "sig-val");
+    let r_cross = krait_cloud::send(&cross).unwrap();
+    assert_eq!(r_cross.body, b"from-s2");
+    let s2_rec = target_seen.lock().unwrap();
+    assert_eq!(s2_rec.len(), 1);
+    assert_eq!(s2_rec[0].1, None);
+    assert_eq!(s2_rec[0].2, None);
+
+    let same = krait_cloud::HttpRequest::new("GET", format!("{s1_url}/redir-same"))
+        .header("Authorization", "XBL3.0 x=u;secret")
+        .header("Signature", "sig-val");
+    let r_same = krait_cloud::send(&same).unwrap();
+    assert_eq!(r_same.body, b"from-s1");
+    let s1_rec = s1_seen.lock().unwrap();
+    assert_eq!(s1_rec.len(), 1);
+    assert_eq!(s1_rec[0].1.as_deref(), Some("XBL3.0 x=u;secret"));
+    assert_eq!(s1_rec[0].2.as_deref(), Some("sig-val"));
+
+    stop_server(&s1_url, s1_handle);
+    stop_server(&s2_url, s2_handle);
+}
+
+#[test]
+fn http_skips_100_continue_and_retries_429() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        // 1st connection: PUT with 100 Continue + 200 OK.
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut b = [0u8; 1024];
+        let _ = s1.read(&mut b);
+        s1.write_all(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        )
+        .unwrap();
+        s1.flush().unwrap();
+
+        // 2nd connection: GET -> 429 Retry-After: 0.
+        let (mut s2, _) = listener.accept().unwrap();
+        let _ = s2.read(&mut b);
+        s2.write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        s2.flush().unwrap();
+
+        // 3rd connection: GET retry -> 200 OK.
+        let (mut s3, _) = listener.accept().unwrap();
+        let _ = s3.read(&mut b);
+        s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone")
+            .unwrap();
+        s3.flush().unwrap();
+    });
+
+    let put =
+        krait_cloud::HttpRequest::new("PUT", format!("http://{addr}/up")).body(b"hi".to_vec());
+    let put_resp = krait_cloud::send(&put).unwrap();
+    assert_eq!(put_resp.status, 200);
+    assert_eq!(put_resp.body, b"ok");
+
+    let get = krait_cloud::HttpRequest::new("GET", format!("http://{addr}/poll"));
+    let get_resp = krait_cloud::send(&get).unwrap();
+    assert_eq!(get_resp.status, 200);
+    assert_eq!(get_resp.body, b"done");
+
+    handle.join().unwrap();
+}
+
+#[test]
+fn sync_direction_invariants_prevent_cross_direction_mutations() {
+    let root = temp_dir("dir_invariants");
+    let save_a = root.join("client_a");
+    let save_b = root.join("client_b");
+    let remote = root.join("remote");
+    let backend = LocalDirBackend::new(remote);
+    let tid = "12345678";
+    let scid = "00000000-0000-0000-0000-000012345678";
+
+    // Seed common baseline on both clients.
+    fs::create_dir_all(&save_a).unwrap();
+    fs::write(save_a.join("both.dat"), b"base").unwrap();
+    fs::write(save_a.join("del_rem.dat"), b"base").unwrap();
+    fs::write(save_a.join("del_loc.dat"), b"base").unwrap();
+    sync_saves(
+        &save_a,
+        tid,
+        scid,
+        &backend,
+        SyncDirection::PushOnly,
+        ConflictPolicy::KeepLocal,
+    )
+    .unwrap();
+    sync_saves(
+        &save_b,
+        tid,
+        scid,
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+
+    // Mutate remote (A): edit both.dat, delete del_rem.dat, edit del_loc.dat.
+    fs::write(save_a.join("both.dat"), b"remote-v2").unwrap();
+    fs::remove_file(save_a.join("del_rem.dat")).unwrap();
+    fs::write(save_a.join("del_loc.dat"), b"remote-v2").unwrap();
+    sync_saves(
+        &save_a,
+        tid,
+        scid,
+        &backend,
+        SyncDirection::PushOnly,
+        ConflictPolicy::KeepLocal,
+    )
+    .unwrap();
+
+    // Mutate local (B): edit both.dat, edit del_rem.dat, delete del_loc.dat.
+    fs::write(save_b.join("both.dat"), b"local-v2").unwrap();
+    fs::write(save_b.join("del_rem.dat"), b"local-v2").unwrap();
+    fs::remove_file(save_b.join("del_loc.dat")).unwrap();
+
+    // PullOnly + KeepLocal must NEVER delete local or mutate remote.
+    let rep_pull = sync_saves(
+        &save_b,
+        tid,
+        scid,
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepLocal,
+    )
+    .unwrap();
+    assert!(rep_pull.uploaded.is_empty());
+    assert!(rep_pull.deleted_remote.is_empty());
+    assert!(rep_pull.deleted_local.is_empty());
+    assert_eq!(fs::read(save_b.join("both.dat")).unwrap(), b"local-v2");
+    assert_eq!(fs::read(save_b.join("del_rem.dat")).unwrap(), b"local-v2");
+    assert_eq!(
+        backend.download_blob(tid, scid, "both.dat").unwrap(),
+        b"remote-v2"
+    );
+    assert_eq!(
+        backend.download_blob(tid, scid, "del_loc.dat").unwrap(),
+        b"remote-v2"
+    );
+
+    // PushOnly + KeepRemote must NEVER overwrite/delete local or delete remote.
+    let rep_push = sync_saves(
+        &save_b,
+        tid,
+        scid,
+        &backend,
+        SyncDirection::PushOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert!(rep_push.downloaded.is_empty());
+    assert!(rep_push.deleted_local.is_empty());
+    assert!(rep_push.deleted_remote.is_empty());
+    assert_eq!(fs::read(save_b.join("both.dat")).unwrap(), b"local-v2");
+    assert_eq!(fs::read(save_b.join("del_rem.dat")).unwrap(), b"local-v2");
+    assert_eq!(
+        backend.download_blob(tid, scid, "both.dat").unwrap(),
+        b"remote-v2"
+    );
+    assert_eq!(
+        backend.download_blob(tid, scid, "del_loc.dat").unwrap(),
+        b"remote-v2"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }
