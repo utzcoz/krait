@@ -49,9 +49,10 @@ pub use xbl_sign::{
 pub use xbox_auth::XboxAuthContext;
 
 use sha2::{Digest, Sha256};
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn is_safe_rel_path(rel: &str) -> bool {
@@ -112,15 +113,24 @@ pub fn unix_now_secs() -> u64 {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let pid = std::process::id();
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = parent.join(format!("{fname}.krait_tmp.{}.{stamp}", std::process::id()));
-    fs::write(&tmp, bytes)?;
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!("{fname}.krait_tmp.{pid}.{stamp}.{seq}"));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);

@@ -746,7 +746,7 @@ fn sync_saves_locked(
             }
             SyncAction::DeleteRemote => {
                 if direction == SyncDirection::PullOnly {
-                    if let Some(meta) = r {
+                    if let Some(meta) = b {
                         new_baseline.insert(rel, meta.clone());
                     }
                     continue;
@@ -790,7 +790,7 @@ fn sync_saves_locked(
                                 });
                             } else {
                                 let backup = backup_local_file(save_dir, &rel, now)?;
-                                let copy_meta =
+                                let _copy_meta =
                                     write_local_blob(save_dir, &copy_rel, &local_bytes)?;
                                 if direction != SyncDirection::PullOnly {
                                     let up = backend.upload_blob(
@@ -803,8 +803,6 @@ fn sync_saves_locked(
                                     new_baseline.insert(copy_rel.clone(), up);
                                     report.uploaded.push(copy_rel);
                                     remote_dirty = true;
-                                } else {
-                                    new_baseline.insert(copy_rel, copy_meta);
                                 }
                                 let remote_bytes = match prefetched.remove(&rel) {
                                     Some(bytes) => bytes,
@@ -995,18 +993,31 @@ impl LocalDirBackend {
         Self { root }
     }
 
-    fn title_dir(&self, title_id: &str) -> PathBuf {
-        self.root.join(title_id)
+    fn validate_title_id(title_id: &str) -> Result<&str, String> {
+        let trimmed = title_id.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains(['/', '\\', '\0'])
+            || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+        {
+            return Err(format!("unsafe title_id for local cloud store: {title_id}"));
+        }
+        Ok(trimmed)
     }
 
-    fn manifest_path(&self, title_id: &str) -> PathBuf {
-        self.title_dir(title_id).join(MANIFEST_FILE)
+    fn title_dir(&self, title_id: &str) -> Result<PathBuf, String> {
+        Ok(self.root.join(Self::validate_title_id(title_id)?))
+    }
+
+    fn manifest_path(&self, title_id: &str) -> Result<PathBuf, String> {
+        Ok(self.title_dir(title_id)?.join(MANIFEST_FILE))
     }
 
     fn blob_path(&self, title_id: &str, rel_path: &str) -> Result<PathBuf, String> {
         let norm = normalize_rel_path(rel_path)
             .ok_or_else(|| format!("unsafe relative save path: {rel_path}"))?;
-        Ok(self.title_dir(title_id).join("blobs").join(norm))
+        Ok(self.title_dir(title_id)?.join("blobs").join(norm))
     }
 }
 
@@ -1016,7 +1027,7 @@ impl CloudSaveBackend for LocalDirBackend {
     }
 
     fn fetch_manifest(&self, title_id: &str, _scid: &str) -> Result<Option<SaveManifest>, String> {
-        let path = self.manifest_path(title_id);
+        let path = self.manifest_path(title_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -1073,7 +1084,7 @@ impl CloudSaveBackend for LocalDirBackend {
     ) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(manifest)
             .map_err(|e| format!("failed to serialize remote manifest: {e}"))?;
-        atomic_write(&self.manifest_path(title_id), &json)
+        atomic_write(&self.manifest_path(title_id)?, &json)
             .map_err(|e| format!("failed to write remote manifest: {e}"))
     }
 }
@@ -1215,8 +1226,10 @@ impl CloudSaveBackend for WebDavBackend {
         rel_path: &str,
         data: &[u8],
     ) -> Result<BlobMeta, String> {
-        self.ensure_parent_collections(title_id, rel_path)?;
-        let url = self.blob_url(title_id, rel_path)?;
+        let norm = normalize_rel_path(rel_path)
+            .ok_or_else(|| format!("unsafe relative save path: {rel_path}"))?;
+        self.ensure_parent_collections(title_id, &norm)?;
+        let url = self.blob_url(title_id, &norm)?;
         let req = self
             .request("PUT", url.clone())
             .header("Content-Type", "application/octet-stream")
@@ -1360,6 +1373,7 @@ pub struct XboxConnectedStorageBackend {
     uses_atom_protocol: AtomicBool,
     allow_retail_write: bool,
     container_etags: Mutex<HashMap<String, String>>,
+    container_files: Mutex<HashMap<String, String>>,
     container_atoms: Mutex<HashMap<String, BTreeMap<String, String>>>,
     pending_writes: Mutex<HashMap<String, BTreeMap<String, Option<String>>>>,
 }
@@ -1379,9 +1393,18 @@ impl XboxConnectedStorageBackend {
             uses_atom_protocol: AtomicBool::new(false),
             allow_retail_write: false,
             container_etags: Mutex::new(HashMap::new()),
+            container_files: Mutex::new(HashMap::new()),
             container_atoms: Mutex::new(HashMap::new()),
             pending_writes: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn is_safe_atom_spec(spec: &str) -> bool {
+        !spec.is_empty()
+            && !spec.contains("..")
+            && spec
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b','))
     }
 
     pub fn with_retail_write(mut self, allow: bool) -> Self {
@@ -1511,6 +1534,13 @@ impl XboxConnectedStorageBackend {
                         .unwrap_or_else(|| {
                             container_file.split(',').next().unwrap_or(container_file)
                         });
+                    if container_name.contains(['/', '\\']) {
+                        continue;
+                    }
+                    self.container_files
+                        .lock()
+                        .unwrap()
+                        .insert(container_name.to_owned(), container_file.to_owned());
                     let container_etag = item
                         .get("etag")
                         .or_else(|| item.get("eTag"))
@@ -1653,7 +1683,8 @@ impl XboxConnectedStorageBackend {
                         let mut spec_map = self.atom_specs.lock().unwrap();
                         let mut c_atoms = BTreeMap::new();
                         for (atom_name, atom_val) in atoms {
-                            let Some(atom_spec) = atom_val.as_str().filter(|s| !s.is_empty())
+                            let Some(atom_spec) =
+                                atom_val.as_str().filter(|s| Self::is_safe_atom_spec(s))
                             else {
                                 continue;
                             };
@@ -1784,6 +1815,9 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
     ) -> Result<Vec<u8>, String> {
         let atom_spec = self.atom_specs.lock().unwrap().get(rel_path).cloned();
         let path = if let Some(spec) = atom_spec {
+            if !Self::is_safe_atom_spec(&spec) {
+                return Err(format!("unsafe Connected Storage atom spec: {spec}"));
+            }
             format!("{}/{}", self.root_path(scid), spec)
         } else {
             let (container, blob) = Self::split_container_blob(rel_path)?;
@@ -1949,7 +1983,13 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
                 .unwrap()
                 .get(&container)
                 .cloned();
-            let container_file = format!("{container},savedgame");
+            let container_file = self
+                .container_files
+                .lock()
+                .unwrap()
+                .get(&container)
+                .cloned()
+                .unwrap_or_else(|| format!("{container},savedgame"));
             if atoms.is_empty() {
                 let path = format!(
                     "{}/{}",
@@ -2005,6 +2045,8 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
                         .lock()
                         .unwrap()
                         .insert(container, new_etag.to_owned());
+                } else {
+                    self.container_etags.lock().unwrap().remove(&container);
                 }
             }
         }

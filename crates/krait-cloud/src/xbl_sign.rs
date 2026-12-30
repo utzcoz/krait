@@ -9,6 +9,7 @@ use ring::signature::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const XBL_SIGNATURE_POLICY_VERSION: u32 = 1;
+const XBL_POLICY_V1_MAX_BODY_BYTES: usize = 8192;
 const WINDOWS_EPOCH_OFFSET_SECS: u64 = 11_644_473_600;
 const FILETIME_TICKS_PER_SEC: u64 = 10_000_000;
 
@@ -35,6 +36,11 @@ pub fn canonical_signing_buffer(
     body: &[u8],
 ) -> Vec<u8> {
     let upper = method.to_ascii_uppercase();
+    let hashed_body = if policy_version == XBL_SIGNATURE_POLICY_VERSION {
+        &body[..body.len().min(XBL_POLICY_V1_MAX_BODY_BYTES)]
+    } else {
+        body
+    };
     let cap = 4
         + 1
         + 8
@@ -45,7 +51,7 @@ pub fn canonical_signing_buffer(
         + 1
         + authorization.len()
         + 1
-        + body.len()
+        + hashed_body.len()
         + 1;
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&policy_version.to_be_bytes());
@@ -58,7 +64,7 @@ pub fn canonical_signing_buffer(
     out.push(0);
     out.extend_from_slice(authorization.as_bytes());
     out.push(0);
-    out.extend_from_slice(body);
+    out.extend_from_slice(hashed_body);
     out.push(0);
     out
 }

@@ -1499,3 +1499,184 @@ fn sync_direction_invariants_prevent_cross_direction_mutations() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cloud_hardening_regressions() {
+    use krait_cloud::{
+        canonical_signing_buffer, parse_titlehub_metadata_json, BlobMeta, HttpRequest,
+        SaveManifest, XBL_SIGNATURE_POLICY_VERSION,
+    };
+
+    // 1. NSAL rejects userinfo@, malformed ports, and normalizes dot segments.
+    let ep = krait_cloud::NsalEndpoint {
+        protocol: "https".to_owned(),
+        host: "api.xboxlive.com".to_owned(),
+        path: Some("/upsell".to_owned()),
+        relying_party: Some("http://xboxlive.com".to_owned()),
+        ..Default::default()
+    };
+    let table = krait_cloud::NsalTable::from_endpoints(vec![ep], vec![]);
+    let spoofed = format!("https://api.xboxlive.com:{}{}evil.example/steal", "x", '@');
+    assert!(table.resolve_relying_party(&spoofed).is_none());
+    assert!(table
+        .resolve_relying_party("https://api.xboxlive.com:notaport/upsell")
+        .is_none());
+    assert!(table
+        .resolve_relying_party("https://api.xboxlive.com/upsell/../other")
+        .is_none());
+    assert_eq!(
+        table.resolve_relying_party("https://api.xboxlive.com/upsell/check"),
+        Some("http://xboxlive.com")
+    );
+
+    // 2. Truncated Content-Length response returns Err instead of silent partial body.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let trunc_srv = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort");
+        }
+    });
+    let trunc_req = HttpRequest::new("GET", format!("http://{addr}/file"));
+    assert!(krait_cloud::send(&trunc_req).is_err());
+    let _ = trunc_srv.join();
+
+    // 3. CRLF header injection is rejected.
+    let crlf_req =
+        HttpRequest::new("GET", format!("http://{addr}/x")).header("X-Test", "ok\r\nInjected: bad");
+    assert!(krait_cloud::send(&crlf_req).is_err());
+
+    // 4. KeepBoth + PullOnly preserves local conflict copy across subsequent syncs.
+    let root = temp_dir("keepboth_pull");
+    let save_dir = root.join("save");
+    let remote_dir = root.join("remote");
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+    let backend = LocalDirBackend::new(remote_dir);
+    let tid = "12345678";
+    let scid = "00000000-0000-0000-0000-000012345678";
+    fs::write(save_dir.join("slot.dat"), b"base").unwrap();
+    sync_saves(
+        &save_dir,
+        tid,
+        scid,
+        &backend,
+        SyncDirection::Bidirectional,
+        ConflictPolicy::Newest,
+    )
+    .unwrap();
+    fs::write(save_dir.join("slot.dat"), b"local-edit").unwrap();
+    let up = backend
+        .upload_blob(tid, scid, "slot.dat", b"remote-edit")
+        .unwrap();
+    let mut rm = backend.fetch_manifest(tid, scid).unwrap().unwrap();
+    rm.blobs.insert("slot.dat".to_owned(), up);
+    backend.commit_manifest(tid, scid, &rm).unwrap();
+
+    let r1 = sync_saves(
+        &save_dir,
+        tid,
+        scid,
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepBoth,
+    )
+    .unwrap();
+    assert_eq!(r1.conflicts.len(), 1);
+    let r2 = sync_saves(
+        &save_dir,
+        tid,
+        scid,
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepBoth,
+    )
+    .unwrap();
+    assert!(r2.deleted_local.is_empty());
+    let conflict_files: Vec<_> = fs::read_dir(&save_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".conflict-"))
+        .collect();
+    assert_eq!(conflict_files.len(), 1);
+
+    // 5. sync_achievements_with_backend keeps pending_cloud_sync=true on upload error.
+    struct FailingUploadBackend;
+    impl CloudSaveBackend for FailingUploadBackend {
+        fn remote_id(&self) -> String {
+            "fail".to_owned()
+        }
+        fn fetch_manifest(&self, _: &str, _: &str) -> Result<Option<SaveManifest>, String> {
+            Ok(None)
+        }
+        fn download_blob(&self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, String> {
+            Err("unused".to_owned())
+        }
+        fn upload_blob(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<BlobMeta, String> {
+            Err("simulated upload failure".to_owned())
+        }
+        fn delete_blob(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn commit_manifest(&self, _: &str, _: &str, _: &SaveManifest) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let ach_dir = root.join("ach");
+    let mut store = AchievementStore::load_or_create(&ach_dir, tid, scid, "SampleTitle").unwrap();
+    store.upsert_metadata(AchievementRecord {
+        id: "a1".to_owned(),
+        title_id: tid.to_owned(),
+        scid: scid.to_owned(),
+        name: "One".to_owned(),
+        description: "First".to_owned(),
+        gamerscore: 10,
+        ..Default::default()
+    });
+    store
+        .data
+        .achievements
+        .get_mut("a1")
+        .unwrap()
+        .pending_cloud_sync = true;
+    store.save().unwrap();
+    assert!(sync_achievements_with_backend(&mut store, &FailingUploadBackend, tid, scid).is_err());
+    let reloaded = AchievementStore::load_or_create(&ach_dir, tid, scid, "SampleTitle").unwrap();
+    assert!(reloaded.data.achievements["a1"].pending_cloud_sync);
+
+    // 6. LocalDirBackend rejects traversal title_id.
+    assert!(backend.fetch_manifest("../escape", scid).is_err());
+
+    // 7. Policy v1 body signing cap at 8192 bytes.
+    let big_a = vec![b'A'; 9000];
+    let mut big_b = big_a.clone();
+    big_b[8500] = b'B';
+    let buf_a =
+        canonical_signing_buffer(XBL_SIGNATURE_POLICY_VERSION, 1, "POST", "/p", "a", &big_a);
+    let buf_b =
+        canonical_signing_buffer(XBL_SIGNATURE_POLICY_VERSION, 1, "POST", "/p", "a", &big_b);
+    assert_eq!(buf_a, buf_b);
+
+    // 8. parse_titlehub_metadata_json skips entries missing titleId.
+    let json = r#"{"titles":[{"name":"NoId"},{"titleId":null},{"titleId":"305419896","serviceConfigId":"00000000-0000-0000-0000-000012345678","pfn":"Sample_abc"}]}"#;
+    let meta = parse_titlehub_metadata_json(0x1234_5678, json).unwrap();
+    assert_eq!(meta.pfn, "Sample_abc");
+
+    // 9. Concurrent atomic_write succeeds cleanly.
+    let aw_path = root.join("atomic.txt");
+    std::thread::scope(|s| {
+        for i in 0..8u8 {
+            let p = aw_path.clone();
+            s.spawn(move || {
+                krait_cloud::atomic_write(&p, &[i; 64]).unwrap();
+            });
+        }
+    });
+    assert_eq!(fs::read(&aw_path).unwrap().len(), 64);
+
+    let _ = fs::remove_dir_all(&root);
+}

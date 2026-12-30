@@ -64,6 +64,44 @@ struct ParsedUrl {
     target: String,
 }
 
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn validate_token(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || !value.bytes().all(is_http_tchar) {
+        return Err(format!("invalid HTTP {label}"));
+    }
+    Ok(())
+}
+
+fn validate_header_value(value: &str) -> Result<(), String> {
+    if value
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F)
+    {
+        return Err("invalid control character in HTTP header value".to_owned());
+    }
+    Ok(())
+}
+
 fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
     let (scheme, rest) = raw
         .split_once("://")
@@ -79,6 +117,9 @@ fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
+    if authority.contains('@') || authority.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(format!("invalid authority in URL: {raw}"));
+    }
     let path_clean = path_and_query.split('#').next().unwrap_or("/").to_owned();
     let target = if path_clean.is_empty() {
         "/".to_owned()
@@ -87,6 +128,9 @@ fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
     } else {
         path_clean
     };
+    if target.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(format!("invalid characters in URL target: {raw}"));
+    }
 
     let (host, port) = if authority.starts_with('[') {
         let close = authority
@@ -94,11 +138,13 @@ fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
             .ok_or_else(|| format!("invalid IPv6 host in URL: {raw}"))?;
         let host_inner = authority[1..close].to_owned();
         let after = &authority[close + 1..];
-        let port = if let Some(pstr) = after.strip_prefix(':') {
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(pstr) = after.strip_prefix(':') {
             pstr.parse::<u16>()
                 .map_err(|_| format!("invalid port in URL: {raw}"))?
         } else {
-            default_port
+            return Err(format!("invalid IPv6 authority suffix in URL: {raw}"));
         };
         (host_inner, port)
     } else if let Some((h, pstr)) = authority.rsplit_once(':') {
@@ -110,8 +156,8 @@ fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
         (authority.to_owned(), default_port)
     };
 
-    if host.is_empty() {
-        return Err(format!("empty host in URL: {raw}"));
+    if host.is_empty() || port == 0 {
+        return Err(format!("invalid host or port in URL: {raw}"));
     }
 
     Ok(ParsedUrl {
@@ -137,14 +183,20 @@ fn format_host_header(parsed: &ParsedUrl) -> String {
 }
 
 fn resolve_redirect(base: &ParsedUrl, location: &str) -> String {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return location.to_owned();
+    let trimmed = location.trim();
+    if (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+    {
+        return trimmed.to_owned();
+    }
+    if trimmed.starts_with("//") {
+        return format!("{}:{trimmed}", base.scheme);
     }
     let origin = format!("{}://{}", base.scheme, format_host_header(base));
-    if location.starts_with('/') {
-        format!("{origin}{location}")
+    if trimmed.starts_with('/') {
+        format!("{origin}{trimmed}")
     } else {
-        format!("{origin}/{location}")
+        format!("{origin}/{trimmed}")
     }
 }
 
@@ -329,7 +381,12 @@ fn read_http_response<S: Read>(stream: &mut S, method: &str) -> Result<HttpRespo
         let mut raw = body_already;
         while raw.len() < expected {
             match stream.read(&mut tmp) {
-                Ok(0) => break,
+                Ok(0) => {
+                    return Err(format!(
+                        "truncated HTTP body: expected {expected} bytes, got {}",
+                        raw.len()
+                    ));
+                }
                 Ok(n) => raw.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(format!("HTTP body read error: {e}")),
@@ -364,6 +421,18 @@ fn write_http_request<S: Write>(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<(), String> {
+    validate_token("method", method)?;
+    if parsed.target.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("invalid control character in HTTP target".to_owned());
+    }
+    if parsed.host.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("invalid control character in HTTP host".to_owned());
+    }
+    for (k, v) in headers {
+        validate_token("header name", k)?;
+        validate_header_value(v)?;
+    }
+
     let mut head = String::new();
     head.push_str(&format!("{method} {} HTTP/1.1\r\n", parsed.target));
 
@@ -513,20 +582,34 @@ pub fn send(req: &HttpRequest) -> Result<HttpResponse, String> {
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
                 let next_url = resolve_redirect(&parsed, loc);
-                if let Ok(next_parsed) = parse_url(&next_url) {
-                    if !same_origin(&parsed, &next_parsed) {
-                        active_headers.retain(|(k, _)| {
-                            !matches!(
-                                k.to_ascii_lowercase().as_str(),
-                                "authorization" | "cookie" | "proxy-authorization" | "signature"
-                            )
-                        });
-                    }
+                let next_parsed = parse_url(&next_url)?;
+                if parsed.scheme == "https" && next_parsed.scheme == "http" {
+                    return Err("refusing HTTPS to HTTP redirect downgrade".to_owned());
                 }
+                let cross_origin = !same_origin(&parsed, &next_parsed);
+                active_headers.retain(|(k, _)| {
+                    !(cross_origin
+                        && matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "authorization"
+                                | "cookie"
+                                | "proxy-authorization"
+                                | "signature"
+                                | "host"
+                        ))
+                });
                 url = next_url;
-                if resp.status == 303 {
+                let convert_to_get = resp.status == 303
+                    || (matches!(resp.status, 301 | 302) && method.eq_ignore_ascii_case("POST"));
+                if convert_to_get {
                     method = "GET".to_owned();
                     body.clear();
+                    active_headers.retain(|(k, _)| {
+                        !matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "content-length" | "content-type" | "transfer-encoding"
+                        )
+                    });
                 }
                 continue;
             }

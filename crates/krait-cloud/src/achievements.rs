@@ -422,8 +422,9 @@ impl XboxAchievementsClient {
         let tid_dec = title_id_to_u32(title_id).unwrap_or(0);
         let mut results = Vec::new();
         let mut token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::<String>::new();
 
-        loop {
+        for _page in 0..50 {
             let mut path = format!(
                 "/users/xuid({})/achievements?titleId={tid_dec}&maxItems=100",
                 percent_encode_segment(&self.auth.xuid)
@@ -456,10 +457,14 @@ impl XboxAchievementsClient {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            if next.is_none() {
-                break;
+            match next {
+                Some(nt)
+                    if token.as_deref() != Some(nt.as_str()) && seen_tokens.insert(nt.clone()) =>
+                {
+                    token = Some(nt);
+                }
+                _ => break,
             }
-            token = next;
         }
         Ok(results)
     }
@@ -685,16 +690,20 @@ pub fn sync_achievements_with_backend(
     }
 
     let now = unix_now_secs();
-    for entry in store.data.achievements.values_mut() {
+    let mut staged = store.data.clone();
+    let mut pushed_count = 0usize;
+    for entry in staged.achievements.values_mut() {
         if entry.pending_cloud_sync {
             entry.pending_cloud_sync = false;
             entry.synced_at_epoch = Some(now);
-            report.pushed_count += 1;
+            pushed_count += 1;
         }
     }
-    store.save()?;
-    let payload = serde_json::to_vec_pretty(&store.data)
+    let payload = serde_json::to_vec_pretty(&staged)
         .map_err(|e| format!("failed to serialize synced achievements: {e}"))?;
     backend.upload_blob(title_id, scid, ACHIEVEMENTS_SYNC_REL, &payload)?;
+    store.data = staged;
+    report.pushed_count += pushed_count;
+    store.save()?;
     Ok(report)
 }

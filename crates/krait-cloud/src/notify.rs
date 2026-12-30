@@ -75,12 +75,16 @@ fn spawn_toast(cfg: &NotificationConfig, summary: &str, body: &str) -> bool {
     if let Some(ref icon) = cfg.icon_path {
         ns.arg(format!("--icon={}", icon.display()));
     }
-    ns.arg(summary)
+    ns.arg("--")
+        .arg(summary)
         .arg(body)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if ns.spawn().is_ok() {
+    if let Ok(mut child) = ns.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         return true;
     }
 
@@ -97,6 +101,7 @@ fn spawn_toast(cfg: &NotificationConfig, summary: &str, body: &str) -> bool {
             "--dest=org.freedesktop.Notifications",
             "--object-path=/org/freedesktop/Notifications",
             "--method=org.freedesktop.Notifications.Notify",
+            "--",
             "Krait",
             "0",
             &icon_str,
@@ -109,7 +114,13 @@ fn spawn_toast(cfg: &NotificationConfig, summary: &str, body: &str) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    gdbus.spawn().is_ok()
+    if let Ok(mut child) = gdbus.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return true;
+    }
+    false
 }
 
 pub fn notify_achievement_unlocked(

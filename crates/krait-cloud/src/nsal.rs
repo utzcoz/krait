@@ -60,26 +60,35 @@ fn parse_nsal_url(url: &str) -> Option<ParsedNsalUrl> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let (host_raw, port) = if let Some(bracket_end) = authority
-        .starts_with('[')
-        .then(|| authority.find(']'))
-        .flatten()
-    {
+    if authority.contains('@') || authority.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return None;
+    }
+    let (host_raw, port) = if authority.starts_with('[') {
+        let bracket_end = authority.find(']')?;
         let host_part = &authority[..=bracket_end];
         let after = &authority[bracket_end + 1..];
-        let parsed_port = after
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(default_port);
+        let parsed_port = if after.is_empty() {
+            default_port
+        } else {
+            let pstr = after.strip_prefix(':')?;
+            let p = pstr.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            p
+        };
         (host_part, parsed_port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        let parsed_port = p.parse::<u16>().unwrap_or(default_port);
-        (h, parsed_port)
+    } else if let Some((h, pstr)) = authority.rsplit_once(':') {
+        let p = pstr.parse::<u16>().ok()?;
+        if p == 0 {
+            return None;
+        }
+        (h, p)
     } else {
         (authority, default_port)
     };
-    let host = host_raw.trim().to_ascii_lowercase();
-    if host.is_empty() {
+    let host = host_raw.to_ascii_lowercase();
+    if host.is_empty() || host.contains(':') && !host.starts_with('[') {
         return None;
     }
 
@@ -149,6 +158,27 @@ fn host_matches(rule: &NsalEndpoint, url_host: &str) -> bool {
     rule_host == url_host
 }
 
+fn normalize_url_path(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') && path.len() > 1;
+    let mut stack = Vec::<&str>::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_owned()
+    } else if trailing_slash {
+        format!("/{}/", stack.join("/"))
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
 fn path_matches(rule_path: Option<&str>, url_path: &str) -> bool {
     let Some(raw) = rule_path.map(str::trim).filter(|p| !p.is_empty()) else {
         return true;
@@ -156,9 +186,9 @@ fn path_matches(rule_path: Option<&str>, url_path: &str) -> bool {
     if raw == "/" {
         return true;
     }
-    let rule_lc = raw.to_ascii_lowercase();
-    let url_lc = url_path.to_ascii_lowercase();
-    if url_lc == rule_lc {
+    let rule_lc = normalize_url_path(&raw.to_ascii_lowercase());
+    let url_lc = normalize_url_path(&url_path.to_ascii_lowercase());
+    if url_lc == rule_lc || rule_lc == "/" {
         return true;
     }
     if rule_lc.ends_with('/') {

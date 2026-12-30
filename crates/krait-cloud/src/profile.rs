@@ -188,11 +188,13 @@ pub fn parse_titlehub_metadata_json(title_id: u32, json: &str) -> Option<XboxTit
     let val: serde_json::Value = serde_json::from_str(json).ok()?;
     let titles = val.get("titles")?.as_array()?;
     for item in titles {
-        let raw_tid = item.get("titleId").and_then(|v| {
+        let Some(raw_tid) = item.get("titleId").and_then(|v| {
             v.as_str()
                 .map(str::to_owned)
                 .or_else(|| v.as_u64().map(|n| n.to_string()))
-        })?;
+        }) else {
+            continue;
+        };
         let parsed_tid = raw_tid
             .trim()
             .parse::<u32>()
