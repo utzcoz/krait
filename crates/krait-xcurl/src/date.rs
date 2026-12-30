@@ -75,18 +75,21 @@ fn parse_tz_offset_secs(token: &str) -> Option<i64> {
     if bytes.len() >= 5 && (bytes[0] == b'+' || bytes[0] == b'-') {
         let sign: i64 = if bytes[0] == b'+' { 1 } else { -1 };
         let rest = &upper[1..];
+        if !rest.is_ascii() {
+            return None;
+        }
         let (hh, mm) = if let Some((h_s, m_s)) = rest.split_once(':') {
-            (h_s.parse::<i64>().ok()?, m_s.parse::<i64>().ok()?)
+            (h_s.parse::<u32>().ok()?, m_s.parse::<u32>().ok()?)
         } else if rest.len() == 4 {
             (
-                rest[..2].parse::<i64>().ok()?,
-                rest[2..].parse::<i64>().ok()?,
+                rest[..2].parse::<u32>().ok()?,
+                rest[2..].parse::<u32>().ok()?,
             )
         } else {
             return None;
         };
         if hh <= 23 && mm <= 59 {
-            return Some(sign * (hh * 3600 + mm * 60));
+            return Some(sign * (i64::from(hh) * 3600 + i64::from(mm) * 60));
         }
     }
     None
@@ -103,7 +106,11 @@ fn normalize_two_digit_year(y: i64) -> i64 {
 }
 
 fn build_epoch(year: i64, month: u32, day: u32, h: u32, m: u32, s: u32, tz_offset: i64) -> i64 {
-    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+    if !(-9999..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+    {
         return -1;
     }
     let days = days_from_civil(year, month, day);

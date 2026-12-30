@@ -155,7 +155,7 @@ pub struct CurlVersionInfoData {
     pub host: *const c_char,
     pub features: c_int,
     pub ssl_version: *const c_char,
-    pub ssl_version_num: c_long,
+    pub ssl_version_num: i32,
     pub libz_version: *const c_char,
     pub protocols: *const *const c_char,
 }
@@ -280,6 +280,7 @@ impl CurlEasyObj {
 struct ParsedUrl {
     is_https: bool,
     host: String,
+    host_header: String,
     port: u16,
     path: String,
 }
@@ -290,33 +291,70 @@ fn parse_http_url(url: &str, port_override: Option<u16>) -> Option<ParsedUrl> {
     } else {
         (false, url.strip_prefix("http://")?)
     };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
-        None => (rest, "/".to_owned()),
+    let (authority, raw_tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
     };
     if authority.is_empty() {
         return None;
     }
+    let no_frag = raw_tail.split('#').next().unwrap_or("");
+    let path = if no_frag.is_empty() {
+        "/".to_owned()
+    } else if no_frag.starts_with('?') {
+        format!("/{no_frag}")
+    } else {
+        no_frag.to_owned()
+    };
     let hostport = match authority.rsplit_once('@') {
         Some((_, hp)) => hp,
         None => authority,
     };
-    let (host, parsed_port) = match hostport.rfind(':') {
-        Some(idx) if !hostport[idx + 1..].contains(']') => {
-            let p = hostport[idx + 1..].parse::<u16>().ok()?;
-            (hostport[..idx].to_owned(), Some(p))
+    let (host, is_ipv6, parsed_port) = if let Some(after_open) = hostport.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let inside = &after_open[..close];
+        if inside.is_empty() {
+            return None;
         }
-        _ => (hostport.to_owned(), None),
+        let tail = &after_open[close + 1..];
+        let p = if tail.is_empty() {
+            None
+        } else {
+            let ps = tail.strip_prefix(':')?;
+            let port = ps.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            Some(port)
+        };
+        (inside.to_owned(), true, p)
+    } else if let Some((h, ps)) = hostport.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
+        let port = ps.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        (h.to_owned(), false, Some(port))
+    } else {
+        (hostport.to_owned(), false, None)
     };
     if host.is_empty() {
         return None;
     }
-    let port = port_override
-        .or(parsed_port)
-        .unwrap_or(if is_https { 443 } else { 80 });
+    let default_port = if is_https { 443 } else { 80 };
+    let port = port_override.or(parsed_port).unwrap_or(default_port);
+    let host_header = match (is_ipv6, port != default_port) {
+        (true, true) => format!("[{host}]:{port}"),
+        (true, false) => format!("[{host}]"),
+        (false, true) => format!("{host}:{port}"),
+        (false, false) => host.clone(),
+    };
     Some(ParsedUrl {
         is_https,
         host,
+        host_header,
         port,
         path,
     })
@@ -421,13 +459,22 @@ fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
         let Ok(chunk_len) = usize::from_str_radix(size_token, 16) else {
             break;
         };
-        pos += rel_end + 2;
-        if chunk_len == 0 || pos + chunk_len > raw.len() {
+        let Some(next_pos) = pos.checked_add(rel_end + 2) else {
+            break;
+        };
+        pos = next_pos;
+        if chunk_len == 0 {
             break;
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
+        let Some(chunk_end) = pos.checked_add(chunk_len) else {
+            break;
+        };
+        if chunk_end > raw.len() {
+            break;
+        }
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        pos = chunk_end;
+        if pos.checked_add(2).is_some_and(|e| e <= raw.len()) && &raw[pos..pos + 2] == b"\r\n" {
             pos += 2;
         }
     }
@@ -475,7 +522,7 @@ fn collect_upload_body(easy: &CurlEasyObj) -> (Vec<u8>, Option<String>) {
                 tmp.len(),
                 easy.read_data,
             );
-            if n == 0 {
+            if n == 0 || n >= 0x1000_0000 {
                 break;
             }
             body.extend_from_slice(&tmp[..n.min(tmp.len())]);
@@ -584,7 +631,7 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
 
         let mut req_head = format!(
             "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: {}\r\n",
-            parsed.path, parsed.host, easy.user_agent
+            parsed.path, parsed.host_header, easy.user_agent
         );
         if !easy.accept_encoding.is_empty() {
             req_head.push_str(&format!("Accept-Encoding: {}\r\n", easy.accept_encoding));
@@ -594,10 +641,16 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
         for h in &easy.headers {
             req_head.push_str(h);
             req_head.push_str("\r\n");
-            if h.len() >= 15 && h[..15].eq_ignore_ascii_case("content-length:") {
+            if h.as_bytes()
+                .get(..15)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"content-length:"))
+            {
                 has_content_len = true;
             }
-            if h.len() >= 13 && h[..13].eq_ignore_ascii_case("content-type:") {
+            if h.as_bytes()
+                .get(..13)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"content-type:"))
+            {
                 has_content_type = true;
             }
         }
@@ -617,7 +670,7 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
         }
 
         let mut response = Vec::new();
-        if parsed.is_https {
+        let read_res = if parsed.is_https {
             let Ok(server_name) = ServerName::try_from(parsed.host.clone()) else {
                 easy.write_error("Invalid TLS server name");
                 return CURLE_URL_MALFORMAT;
@@ -632,14 +685,28 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
                 easy.write_error("Failed sending TLS request");
                 return CURLE_SEND_ERROR;
             }
-            let _ = tls.read_to_end(&mut response);
+            tls.read_to_end(&mut response)
         } else {
             let mut sock = stream;
             if sock.write_all(&req_bytes).is_err() || sock.flush().is_err() {
                 easy.write_error("Failed sending HTTP request");
                 return CURLE_SEND_ERROR;
             }
-            let _ = sock.read_to_end(&mut response);
+            sock.read_to_end(&mut response)
+        };
+        if let Err(e) = read_res {
+            let has_headers = response.windows(4).any(|w| w == b"\r\n\r\n");
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                easy.write_error("Operation timed out");
+                return CURLE_OPERATION_TIMEDOUT;
+            }
+            if !(e.kind() == std::io::ErrorKind::UnexpectedEof && has_headers) {
+                easy.write_error("Failed receiving HTTP response");
+                return CURLE_RECV_ERROR;
+            }
         }
 
         let Some(sep) = response.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -1122,15 +1189,15 @@ pub unsafe extern "win64" fn curl_easy_getinfo(
             CURLE_OK
         }
         CURLINFO_RESPONSE_CODE => {
-            *out_ptr.cast::<c_long>() = easy.response_code as c_long;
+            *out_ptr.cast::<i32>() = easy.response_code as i32;
             CURLE_OK
         }
         CURLINFO_HEADER_SIZE => {
-            *out_ptr.cast::<c_long>() = easy.header_size as c_long;
+            *out_ptr.cast::<i32>() = easy.header_size as i32;
             CURLE_OK
         }
         CURLINFO_REDIRECT_COUNT => {
-            *out_ptr.cast::<c_long>() = easy.redirect_count as c_long;
+            *out_ptr.cast::<i32>() = easy.redirect_count as i32;
             CURLE_OK
         }
         CURLINFO_TOTAL_TIME => {
@@ -1402,10 +1469,10 @@ pub unsafe extern "win64" fn KraitCurlEasyGetInfoLong(
     if handle.is_null() || out_value.is_null() {
         return 1;
     }
-    let mut val: c_long = 0;
-    let rc = curl_easy_getinfo(handle, info, (&mut val as *mut c_long).cast());
+    let mut val: i32 = 0;
+    let rc = curl_easy_getinfo(handle, info, (&mut val as *mut i32).cast());
     if rc == CURLE_OK {
-        *out_value = val as i64;
+        *out_value = i64::from(val);
     }
     rc
 }

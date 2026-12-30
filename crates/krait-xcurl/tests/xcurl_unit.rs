@@ -47,7 +47,7 @@ use krait_xcurl::{
     CURLSSLSET_UNKNOWN_BACKEND, CURLVERSION_NOW, KRAIT_CURLINFO_RESPONSE_CODE, KRAIT_CURLOPT_URL,
     KRAIT_CURLOPT_WRITEDATA, KRAIT_CURLOPT_WRITEFUNCTION,
 };
-use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -350,16 +350,16 @@ fn http_get_and_all_curlinfo_queries() {
         assert_eq!(curl_easy_perform(h), CURLE_OK);
         assert_eq!(body, b"hello-krait");
 
-        let mut code: c_long = 0;
+        let mut code: i32 = 0;
         assert_eq!(
-            curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, (&mut code as *mut c_long).cast()),
+            curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, (&mut code as *mut i32).cast()),
             CURLE_OK
         );
         assert_eq!(code, 200);
 
-        let mut hdr_sz: c_long = 0;
+        let mut hdr_sz: i32 = 0;
         assert_eq!(
-            curl_easy_getinfo(h, CURLINFO_HEADER_SIZE, (&mut hdr_sz as *mut c_long).cast()),
+            curl_easy_getinfo(h, CURLINFO_HEADER_SIZE, (&mut hdr_sz as *mut i32).cast()),
             CURLE_OK
         );
         assert!(hdr_sz > 10);
@@ -662,13 +662,9 @@ fn redirects_and_maxredirs_limit() {
         );
         assert_eq!(curl_easy_perform(h), CURLE_OK);
         assert_eq!(body, b"done");
-        let mut rcount: c_long = 0;
+        let mut rcount: i32 = 0;
         assert_eq!(
-            curl_easy_getinfo(
-                h,
-                CURLINFO_REDIRECT_COUNT,
-                (&mut rcount as *mut c_long).cast()
-            ),
+            curl_easy_getinfo(h, CURLINFO_REDIRECT_COUNT, (&mut rcount as *mut i32).cast()),
             CURLE_OK
         );
         assert_eq!(rcount, 2);
@@ -1195,5 +1191,76 @@ fn defensive_null_handling_and_legacy_wrappers() {
         KraitCurlEasyCleanup(lh);
         KraitCurlGlobalCleanup();
         srv.join().unwrap();
+    }
+}
+
+#[test]
+fn xcurl_hardening_abi_dates_urls_and_binary_formadd() {
+    use krait_xcurl::date::parse_curl_date;
+    use krait_xcurl::mime::{
+        curl_formadd, curl_formfree, curl_formget, CurlHttpPost, CURLFORM_CONTENTSLENGTH,
+        CURLFORM_COPYCONTENTS, CURLFORM_COPYNAME, CURLFORM_END,
+    };
+    use krait_xcurl::url::{CurlUrlObj, CURLUE_MALFORMED_INPUT, CURLUE_NO_HOST};
+    use krait_xcurl::CurlVersionInfoData;
+
+    // Win64 LLP64: ssl_version_num is 32-bit long.
+    assert_eq!(
+        std::mem::size_of_val(
+            &unsafe { std::mem::zeroed::<CurlVersionInfoData>() }.ssl_version_num
+        ),
+        4
+    );
+
+    // Date parser: multi-byte UTF-8 timezone falls back to UTC without panicking, and extreme year fails.
+    assert_eq!(parse_curl_date("06 Nov 1994 08:49:37 +éa"), 784_111_777);
+    assert_eq!(parse_curl_date("06 Nov 1994 08:49:37 +-100"), 784_111_777);
+    assert_eq!(parse_curl_date("99999999-01-01T00:00:00Z"), -1);
+
+    // URL parser: reject empty IPv6 brackets, extra colons, and control/whitespace chars.
+    let mut u = CurlUrlObj::default();
+    assert_eq!(u.parse_full("http://[]/"), CURLUE_NO_HOST);
+    assert_eq!(u.parse_full("http://a:b:c/"), CURLUE_MALFORMED_INPUT);
+    assert_eq!(u.parse_full("http://bad host/"), CURLUE_MALFORMED_INPUT);
+
+    // Binary curl_formadd payload containing embedded NUL bytes regardless of arg order.
+    extern "win64" fn capture_form(arg: *mut c_void, buf: *const c_char, len: usize) -> usize {
+        unsafe {
+            let out = &mut *arg.cast::<Vec<u8>>();
+            out.extend_from_slice(std::slice::from_raw_parts(buf.cast::<u8>(), len));
+        }
+        len
+    }
+    unsafe {
+        let mut head: *mut CurlHttpPost = std::ptr::null_mut();
+        let mut last: *mut CurlHttpPost = std::ptr::null_mut();
+        let name = c"bin";
+        let payload: [u8; 4] = [0x61, 0x00, 0x62, 0x63];
+        assert_eq!(
+            curl_formadd(
+                &mut head,
+                &mut last,
+                CURLFORM_COPYNAME,
+                name.as_ptr() as usize,
+                CURLFORM_CONTENTSLENGTH,
+                payload.len(),
+                CURLFORM_COPYCONTENTS,
+                payload.as_ptr() as usize,
+                CURLFORM_END,
+                0,
+            ),
+            0
+        );
+        let mut encoded = Vec::<u8>::new();
+        assert_eq!(
+            curl_formget(
+                head,
+                (&mut encoded as *mut Vec<u8>).cast(),
+                Some(capture_form)
+            ),
+            0
+        );
+        assert!(encoded.windows(4).any(|w| w == payload));
+        curl_formfree(head);
     }
 }

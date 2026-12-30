@@ -216,6 +216,9 @@ impl CurlUrlObj {
                 return CURLUE_MALFORMED_INPUT;
             };
             let inside = &hostport[1..close];
+            if inside.is_empty() {
+                return CURLUE_NO_HOST;
+            }
             let (h, z) = match inside.split_once('%') {
                 Some((addr, zone)) => {
                     let zone = zone.strip_prefix("25").unwrap_or(zone);
@@ -241,6 +244,9 @@ impl CurlUrlObj {
         } else {
             match hostport.rsplit_once(':') {
                 Some((h, ps)) if !ps.is_empty() => {
+                    if h.contains(':') {
+                        return CURLUE_MALFORMED_INPUT;
+                    }
                     let Ok(p) = ps.parse::<u16>() else {
                         return CURLUE_BAD_PORT_NUMBER;
                     };
@@ -249,13 +255,21 @@ impl CurlUrlObj {
                     }
                     (h.to_owned(), Some(p), None)
                 }
-                Some((h, _)) => (h.to_owned(), None, None),
+                Some((h, _)) => {
+                    if h.contains(':') {
+                        return CURLUE_MALFORMED_INPUT;
+                    }
+                    (h.to_owned(), None, None)
+                }
                 None => (hostport.to_owned(), None, None),
             }
         };
 
         if host.is_empty() {
             return CURLUE_NO_HOST;
+        }
+        if host.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
+            return CURLUE_MALFORMED_INPUT;
         }
 
         self.scheme = Some(scheme);

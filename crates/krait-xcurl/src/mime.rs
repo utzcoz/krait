@@ -154,7 +154,7 @@ impl CurlMimeObj {
                         tmp.len(),
                         part.read_arg,
                     );
-                    if n == 0 {
+                    if n == 0 || n >= 0x1000_0000 {
                         break;
                     }
                     let take = n.min(tmp.len());
@@ -470,38 +470,81 @@ pub unsafe extern "win64" fn curl_formadd(
         contentlen: 0,
     });
 
-    let pairs = [(k1, v1), (k2, v2), (k3, v3), (k4, v4)];
-    for (k, v) in pairs {
+    let raw_pairs = [(k1, v1), (k2, v2), (k3, v3), (k4, v4)];
+    let mut pairs = Vec::with_capacity(4);
+    let mut name_ptr: *const c_char = ptr::null();
+    let mut name_len: Option<usize> = None;
+    let mut contents_ptr: *const c_char = ptr::null();
+    let mut contents_len: Option<usize> = None;
+    let mut content_type_ptr: *const c_char = ptr::null();
+    let mut filename_ptr: *const c_char = ptr::null();
+    let mut file_path_ptr: *const c_char = ptr::null();
+    let mut file_content_ptr: *const c_char = ptr::null();
+
+    for (k, v) in raw_pairs {
         if k == CURLFORM_END {
             break;
         }
+        pairs.push((k, v));
+    }
+    for (k, v) in pairs {
         match k {
-            CURLFORM_COPYNAME | CURLFORM_PTRNAME => {
-                if v != 0 {
-                    let s = CStr::from_ptr(v as *const c_char);
-                    node.name = crate::url::malloc_bytes_with_nul(s.to_bytes());
-                }
+            CURLFORM_COPYNAME | CURLFORM_PTRNAME if v != 0 => name_ptr = v as *const c_char,
+            CURLFORM_NAMELENGTH => name_len = Some(v),
+            CURLFORM_COPYCONTENTS | CURLFORM_PTRCONTENTS if v != 0 => {
+                contents_ptr = v as *const c_char;
             }
-            CURLFORM_NAMELENGTH => node.namelength = v as i64,
-            CURLFORM_COPYCONTENTS | CURLFORM_PTRCONTENTS => {
-                if v != 0 {
-                    let s = CStr::from_ptr(v as *const c_char);
-                    node.contents = crate::url::malloc_bytes_with_nul(s.to_bytes());
-                }
-            }
-            CURLFORM_CONTENTSLENGTH => node.contentslength = v as i64,
-            CURLFORM_CONTENTTYPE => {
-                if v != 0 {
-                    let s = CStr::from_ptr(v as *const c_char);
-                    node.contenttype = crate::url::malloc_bytes_with_nul(s.to_bytes());
-                }
-            }
-            CURLFORM_FILENAME | CURLFORM_FILE | CURLFORM_FILECONTENT if v != 0 => {
-                let s = CStr::from_ptr(v as *const c_char);
-                node.showfilename = crate::url::malloc_bytes_with_nul(s.to_bytes());
-            }
+            CURLFORM_CONTENTSLENGTH => contents_len = Some(v),
+            CURLFORM_CONTENTTYPE if v != 0 => content_type_ptr = v as *const c_char,
+            CURLFORM_FILENAME if v != 0 => filename_ptr = v as *const c_char,
+            CURLFORM_FILE if v != 0 => file_path_ptr = v as *const c_char,
+            CURLFORM_FILECONTENT if v != 0 => file_content_ptr = v as *const c_char,
             _ => {}
         }
+    }
+
+    if !name_ptr.is_null() {
+        let bytes = match name_len {
+            Some(n) => core::slice::from_raw_parts(name_ptr.cast::<u8>(), n),
+            None => CStr::from_ptr(name_ptr).to_bytes(),
+        };
+        node.name = crate::url::malloc_bytes_with_nul(bytes);
+        node.namelength = bytes.len() as i64;
+    }
+    if !contents_ptr.is_null() {
+        let bytes = match contents_len {
+            Some(n) => core::slice::from_raw_parts(contents_ptr.cast::<u8>(), n),
+            None => CStr::from_ptr(contents_ptr).to_bytes(),
+        };
+        node.contents = crate::url::malloc_bytes_with_nul(bytes);
+        node.contentslength = bytes.len() as i64;
+    } else if !file_content_ptr.is_null() {
+        let path_s = CStr::from_ptr(file_content_ptr).to_string_lossy();
+        if let Ok(data) = fs::read(path_s.as_ref()) {
+            node.contents = crate::url::malloc_bytes_with_nul(&data);
+            node.contentslength = data.len() as i64;
+        }
+    } else if !file_path_ptr.is_null() {
+        let path_s = CStr::from_ptr(file_path_ptr).to_string_lossy();
+        if let Ok(data) = fs::read(path_s.as_ref()) {
+            node.contents = crate::url::malloc_bytes_with_nul(&data);
+            node.contentslength = data.len() as i64;
+        }
+        if filename_ptr.is_null() {
+            let fname = std::path::Path::new(path_s.as_ref())
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path_s.into_owned());
+            node.showfilename = crate::url::malloc_bytes_with_nul(fname.as_bytes());
+        }
+    }
+    if !content_type_ptr.is_null() {
+        let s = CStr::from_ptr(content_type_ptr);
+        node.contenttype = crate::url::malloc_bytes_with_nul(s.to_bytes());
+    }
+    if !filename_ptr.is_null() {
+        let s = CStr::from_ptr(filename_ptr);
+        node.showfilename = crate::url::malloc_bytes_with_nul(s.to_bytes());
     }
 
     let raw = Box::into_raw(node);

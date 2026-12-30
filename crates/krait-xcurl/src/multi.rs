@@ -4,6 +4,7 @@ use crate::{perform_easy_ptr, CurlEasyObj};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -42,6 +43,7 @@ struct MultiNotify {
 struct ActiveTransfer {
     handle: usize,
     join: Option<JoinHandle<()>>,
+    done_flag: Arc<AtomicBool>,
     started: bool,
     finished: bool,
 }
@@ -49,6 +51,7 @@ struct ActiveTransfer {
 pub struct CurlMultiObj {
     transfers: Vec<ActiveTransfer>,
     notify: Arc<(Mutex<MultiNotify>, Condvar)>,
+    last_msg: Box<CurlMsg>,
     max_connections: usize,
 }
 
@@ -63,6 +66,11 @@ impl Default for CurlMultiObj {
                 }),
                 Condvar::new(),
             )),
+            last_msg: Box::new(CurlMsg {
+                msg: 0,
+                easy_handle: ptr::null_mut(),
+                result: 0,
+            }),
             max_connections: 0,
         }
     }
@@ -78,10 +86,11 @@ impl CurlMultiObj {
                 }
                 i += 1;
             } else {
-                let done = self.transfers[i]
-                    .join
-                    .as_ref()
-                    .is_some_and(JoinHandle::is_finished);
+                let done = self.transfers[i].done_flag.load(Ordering::Acquire)
+                    || self.transfers[i]
+                        .join
+                        .as_ref()
+                        .is_some_and(JoinHandle::is_finished);
                 if done {
                     if let Some(j) = self.transfers[i].join.take() {
                         let _ = j.join();
@@ -147,6 +156,7 @@ pub unsafe extern "win64" fn curl_multi_add_handle(
     m.transfers.push(ActiveTransfer {
         handle: addr,
         join: None,
+        done_flag: Arc::new(AtomicBool::new(false)),
         started: false,
         finished: false,
     });
@@ -172,6 +182,11 @@ pub unsafe extern "win64" fn curl_multi_remove_handle(
             let _ = j.join();
         }
     }
+    let (lock, _) = &*m.notify;
+    lock.lock()
+        .unwrap()
+        .done_queue
+        .retain(|msg| msg.easy_handle as usize != addr);
     CURLM_OK
 }
 
@@ -203,6 +218,7 @@ pub unsafe extern "win64" fn curl_multi_perform(
         active += 1;
         let ptr_wrap = EasyPtr(t.handle);
         let notify = Arc::clone(&m.notify);
+        let done_flag = Arc::clone(&t.done_flag);
         t.join = Some(thread::spawn(move || {
             let ep = ptr_wrap;
             let raw = ep.0 as *mut CurlEasyObj;
@@ -215,6 +231,7 @@ pub unsafe extern "win64" fn curl_multi_perform(
                 result,
             });
             st.woke = true;
+            done_flag.store(true, Ordering::Release);
             cvar.notify_all();
         }));
     }
@@ -231,11 +248,6 @@ pub unsafe extern "win64" fn curl_multi_info_read(
     multi: *mut CurlMultiObj,
     msgs_in_queue: *mut c_int,
 ) -> *mut CurlMsg {
-    static LAST_MSG: Mutex<CurlMsg> = Mutex::new(CurlMsg {
-        msg: 0,
-        easy_handle: ptr::null_mut(),
-        result: 0,
-    });
     if multi.is_null() {
         if !msgs_in_queue.is_null() {
             *msgs_in_queue = 0;
@@ -256,9 +268,8 @@ pub unsafe extern "win64" fn curl_multi_info_read(
         *msgs_in_queue = st.done_queue.len() as c_int;
     }
     drop(st);
-    let mut slot = LAST_MSG.lock().unwrap();
-    *slot = msg;
-    (&mut *slot as *mut CurlMsg).cast()
+    *m.last_msg = msg;
+    (&mut *m.last_msg as *mut CurlMsg).cast()
 }
 
 fn wait_impl(multi: *mut CurlMultiObj, timeout_ms: c_int, numfds: *mut c_int) -> c_int {
