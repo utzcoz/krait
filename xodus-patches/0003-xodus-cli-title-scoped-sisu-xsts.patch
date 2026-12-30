@@ -1,25 +1,26 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Krait Contributors <krait@example.org>
-Date: Wed, 30 Dec 2026 10:11:04 +0800
-Subject: [PATCH] xodus-cli: support title-scoped XSTS exchange
+Date: Wed, 30 Dec 2026 21:27:43 +0800
+Subject: [PATCH] xodus-cli: support title-scoped and device-bound XSTS
+ exchange
 
 SPDX-License-Identifier: GPL-3.0-only
 
 Replace opaque SISU errors with non-secret diagnostics, handle singular
 and delegated compact RPS tokens, add a Windows title-token fallback via
-get_title_token_win, and accept optional --msa-app-id and --title-id
-flags on xodus-cli xsts.
+get_title_token_win, and accept optional --msa-app-id, --title-id, and
+--device-bound flags on xodus-cli xsts.
 ---
- crates/xodus-cli/src/commands/xsts.rs | 115 +++++++-
- crates/xodus-cli/src/main.rs          |   8 +-
- crates/xodus/src/auth.rs              | 387 +++++++++++++++++++++-----
- 3 files changed, 427 insertions(+), 83 deletions(-)
+ crates/xodus-cli/src/commands/xsts.rs | 138 +++++++-
+ crates/xodus-cli/src/main.rs          |  22 +-
+ crates/xodus/src/auth.rs              | 458 ++++++++++++++++++++++----
+ 3 files changed, 535 insertions(+), 83 deletions(-)
 
 diff --git a/crates/xodus-cli/src/commands/xsts.rs b/crates/xodus-cli/src/commands/xsts.rs
-index e00ee3d..f2b832c 100644
+index e00ee3d..8783953 100644
 --- a/crates/xodus-cli/src/commands/xsts.rs
 +++ b/crates/xodus-cli/src/commands/xsts.rs
-@@ -3,12 +3,104 @@ use std::process::ExitCode;
+@@ -3,12 +3,127 @@ use std::process::ExitCode;
  use xodus::models::secrets::Token;
  use xodus::tokens::TokenManager;
  
@@ -76,6 +77,7 @@ index e00ee3d..f2b832c 100644
      relying_party: String,
 +    msa_app_id: Option<String>,
 +    title_id: Option<String>,
++    device_bound: bool,
      json: bool,
  ) -> ExitCode {
 +    let msa_clean = msa_app_id
@@ -84,6 +86,28 @@ index e00ee3d..f2b832c 100644
 +    let tid_clean = title_id
 +        .map(|s| s.trim().to_owned())
 +        .filter(|s| !s.is_empty());
++
++    if device_bound && tid_clean.is_none() {
++        let minted =
++            match xodus::auth::mint_device_bound_xsts(client, tokens, &relying_party).await {
++                Ok(t) => t,
++                Err(e) => {
++                    eprintln!("Device-bound XSTS authorization failed: {e}");
++                    return ExitCode::FAILURE;
++                }
++            };
++        let authorization = format!("XBL3.0 x={};{}", minted.uhs, minted.token);
++        print_output(
++            &authorization,
++            &minted.uhs,
++            &minted.token,
++            minted.xuid,
++            minted.gamertag,
++            minted.not_after_epoch,
++            json,
++        );
++        return ExitCode::SUCCESS;
++    }
 +
 +    if let Some(tid_raw) = tid_clean {
 +        let tid = match parse_title_id(&tid_raw) {
@@ -124,7 +148,7 @@ index e00ee3d..f2b832c 100644
      let Ok(Token::Legacy(dev_token)) = tokens.get_device_sts_token() else {
          eprintln!("Missing or unsupported device STS token; run xodus-cli login first");
          return ExitCode::FAILURE;
-@@ -27,20 +119,15 @@ pub async fn run(
+@@ -27,20 +142,15 @@ pub async fn run(
      let xuid = xsts.xuid().map(str::to_owned);
      let not_after_epoch = xsts.not_after.as_second().max(0) as u64;
      let authorization = format!("XBL3.0 x={uhs};{}", xsts.token);
@@ -155,10 +179,10 @@ index e00ee3d..f2b832c 100644
      ExitCode::SUCCESS
  }
 diff --git a/crates/xodus-cli/src/main.rs b/crates/xodus-cli/src/main.rs
-index 01fea00..6b889de 100644
+index 01fea00..664481f 100644
 --- a/crates/xodus-cli/src/main.rs
 +++ b/crates/xodus-cli/src/main.rs
-@@ -93,6 +93,10 @@ enum SubCommand {
+@@ -93,6 +93,12 @@ enum SubCommand {
      Xsts {
          #[arg(long, default_value = "http://xboxlive.com")]
          relying_party: String,
@@ -166,26 +190,40 @@ index 01fea00..6b889de 100644
 +        msa_app_id: Option<String>,
 +        #[arg(long)]
 +        title_id: Option<String>,
++        #[arg(long, default_value_t = false)]
++        device_bound: bool,
          #[arg(long, default_value_t = false)]
          json: bool,
      },
-@@ -249,8 +253,10 @@ async fn main() -> ExitCode {
+@@ -249,8 +255,22 @@ async fn main() -> ExitCode {
          SubCommand::SpLicense { block } => commands::splicense::run(block),
          SubCommand::Xsts {
              relying_party,
 +            msa_app_id,
 +            title_id,
++            device_bound,
              json,
 -        } => commands::xsts::run(&client, &tokens, relying_party, json).await,
-+        } => commands::xsts::run(&client, &tokens, relying_party, msa_app_id, title_id, json).await,
++        } => {
++            commands::xsts::run(
++                &client,
++                &tokens,
++                relying_party,
++                msa_app_id,
++                title_id,
++                device_bound,
++                json,
++            )
++            .await
++        }
      };
  
      xodus::secrets::destroy_secrets();
 diff --git a/crates/xodus/src/auth.rs b/crates/xodus/src/auth.rs
-index dff4bdb..e561052 100644
+index dff4bdb..b814ac3 100644
 --- a/crates/xodus/src/auth.rs
 +++ b/crates/xodus/src/auth.rs
-@@ -15,6 +15,197 @@ use crate::models::secrets::Token;
+@@ -15,6 +15,268 @@ use crate::models::secrets::Token;
  use crate::models::soap;
  use crate::tokens::TokenManager;
  
@@ -344,17 +382,12 @@ index dff4bdb..e561052 100644
 +async fn request_xsts_with_slash_retry(
 +    auth: &mut XalAuthenticator,
 +    device_token: &xal::response::DeviceToken,
-+    title_token: &xal::response::TitleToken,
++    title_token: Option<&xal::response::TitleToken>,
 +    user_token: &xal::response::UserToken,
 +    relying_party: &str,
 +) -> Result<xal::response::XSTSToken, Box<dyn std::error::Error>> {
 +    match auth
-+        .get_xsts_token(
-+            Some(device_token),
-+            Some(title_token),
-+            Some(user_token),
-+            relying_party,
-+        )
++        .get_xsts_token(Some(device_token), title_token, Some(user_token), relying_party)
 +        .await
 +    {
 +        Ok(t) => Ok(t),
@@ -364,26 +397,102 @@ index dff4bdb..e561052 100644
 +            } else {
 +                format!("{relying_party}/")
 +            };
-+            auth.get_xsts_token(
-+                Some(device_token),
-+                Some(title_token),
-+                Some(user_token),
-+                &alt_rp,
-+            )
-+            .await
-+            .map_err(|second_err| {
-+                io_err(format!(
-+                    "title-scoped XSTS exchange failed for {relying_party}: {}; retry {alt_rp}: {}", format_xal_error(&first_err), format_xal_error(&second_err)
-+                ))
-+            })
++            auth.get_xsts_token(Some(device_token), title_token, Some(user_token), &alt_rp)
++                .await
++                .map_err(|second_err| {
++                    io_err(format!(
++                        "XSTS exchange failed for {relying_party}: {}; retry {alt_rp}: {}",
++                        format_xal_error(&first_err),
++                        format_xal_error(&second_err)
++                    ))
++                })
 +        }
 +    }
++}
++
++pub async fn mint_device_bound_xsts(
++    client: &Client,
++    manager: &TokenManager,
++    relying_party: &str,
++) -> Result<TitleXstsToken, Box<dyn std::error::Error>> {
++    let Token::Legacy(user_sts) = manager.get_user_sts_token()? else {
++        return Err(io_err("missing legacy user STS token"));
++    };
++    let Token::Legacy(dev_sts) = manager.get_device_sts_token()? else {
++        return Err(io_err("missing legacy device STS token"));
++    };
++    let device_token_resp: soap::RequestSecurityTokenResponse =
++        crate::api::live::exchange_device_token(
++            client,
++            dev_sts.clone(),
++            "{28C08266-F973-4AE6-FFE4-409B249F138F}",
++            "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0",
++            Some(soap::PolicyReference::token_broker()),
++        )
++        .await?;
++    let ms_device_token = extract_rps_token(device_token_resp.into(), "device")?;
++    let username = manager
++        .get_user()
++        .ok()
++        .map(|u| u.username)
++        .unwrap_or_else(|| "USERNAME".to_string());
++
++    let user_token_outcome = crate::api::live::exchange_user_token(
++        client,
++        user_sts,
++        username,
++        dev_sts,
++        None,
++        Some("Silent".to_string()),
++        "000000004424da1f",
++        &[(
++            "scope=service::user.auth.xboxlive.com::mbi_ssl&api-version=2.0&clientid=000000004424da1f&ssoappgroup=none".to_owned(),
++            Some(soap::PolicyReference::token_broker()),
++        )],
++    )
++    .await?;
++    let user_rps_token = extract_user_rps_outcome(manager, user_token_outcome, false)?;
++    let xbox_user = crate::api::xbox::authenticate_xbox_user(client, user_rps_token).await?;
++    let xal_user_token: xal::response::UserToken = xbox_user.token.as_str().into();
++
++    let mut auth = XalAuthenticator::new(
++        XalAppParameters {
++            client_id: "000000004424da1f".to_owned(),
++            title_id: None,
++            auth_scopes: vec![],
++            redirect_uri: None,
++            client_secret: None,
++        },
++        xal::XalClientParameters {
++            user_agent: "XAL GRTS 2025.11.20251105.000".to_string(),
++            device_type: DeviceType::WIN32,
++            client_version: "10.0.22621".to_string(),
++            query_display: String::new(),
++        },
++        "RETAIL".to_owned(),
++    );
++    let device_token = match auth.get_device_token_rps(ms_device_token).await {
++        Ok(dt) => dt,
++        Err(rps_err) => {
++            eprintln!(
++                "device token RPS auth failed ({}); falling back to PoP device token",
++                format_xal_error(&rps_err)
++            );
++            auth.get_device_token()
++                .await
++                .map_err(|e| io_err(format!("PoP device token auth failed: {}", format_xal_error(&e))))?
++        }
++    };
++    let xsts =
++        request_xsts_with_slash_retry(&mut auth, &device_token, None, &xal_user_token, relying_party)
++            .await?;
++    token_to_title_xsts(&xsts, None)
 +}
 +
  fn get_app_params() -> XalAppParameters {
      XalAppParameters {
          client_id: "000000004424da1f".to_string(),
-@@ -81,17 +272,11 @@ pub async fn do_sisu(
+@@ -81,17 +343,11 @@ pub async fn do_sisu(
      Box<dyn std::error::Error>,
  > {
      let Token::Legacy(token) = manager.get_user_sts_token()? else {
@@ -403,7 +512,7 @@ index dff4bdb..e561052 100644
      };
      let device_token_resp: soap::RequestSecurityTokenResponse =
          crate::api::live::exchange_device_token(
-@@ -103,17 +288,17 @@ pub async fn do_sisu(
+@@ -103,17 +359,17 @@ pub async fn do_sisu(
          )
          .await?;
  
@@ -428,7 +537,7 @@ index dff4bdb..e561052 100644
          device_token,
          None,
          Some("Silent".to_string()),
-@@ -128,68 +313,134 @@ pub async fn do_sisu(
+@@ -128,68 +384,134 @@ pub async fn do_sisu(
      )
      .await?;
  
@@ -584,7 +693,7 @@ index dff4bdb..e561052 100644
 +                    request_xsts_with_slash_retry(
 +                        &mut auth,
 +                        &device_token,
-+                        &sisu.title_token,
++                        Some(&sisu.title_token),
 +                        &sisu.user_token,
 +                        relying_party,
 +                    )
@@ -605,7 +714,7 @@ index dff4bdb..e561052 100644
 +    let xsts = request_xsts_with_slash_retry(
 +        &mut auth,
 +        &device_token,
-+        &title_token,
++        Some(&title_token),
 +        &user_token,
 +        relying_party,
 +    )

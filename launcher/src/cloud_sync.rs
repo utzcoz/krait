@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::config::default_data_dir;
-use crate::msixvc::{resolve_online_session, XodusSession};
+use crate::msixvc::{fetch_xodus_device_bound_xsts, resolve_online_session, XodusSession};
 use krait_cloud::achievements::{
     sync_achievements_with_backend, AchievementRecord, AchievementState, AchievementStore,
     XboxAchievementsClient,
@@ -28,6 +28,7 @@ use std::time::Duration;
 pub struct TitleSyncContext {
     pub title_id: String,
     pub scid: String,
+    pub pfn: Option<String>,
     pub display_name: String,
     pub save_dir: PathBuf,
     pub achievements_dir: PathBuf,
@@ -41,21 +42,24 @@ impl TitleSyncContext {
         scid_override: Option<&str>,
     ) -> Result<Self, String> {
         let p = Path::new(target);
-        let (title_id, manifest_scid, display_name) = if p.is_dir() {
+        let (title_id, manifest_scid, manifest_pfn, display_name) = if p.is_dir() {
             if let Some(cfg_path) = find_game_config(p) {
                 let xml = fs::read_to_string(&cfg_path)
                     .map_err(|e| format!("failed to read {}: {e}", cfg_path.display()))?;
                 let manifest = parse_microsoft_game_config(&xml);
                 let tid = manifest.title_id.unwrap_or_else(|| "00000000".to_owned());
                 let name = manifest.display_name.unwrap_or_else(|| tid.clone());
-                (tid, manifest.scid, name)
+                let pfn = manifest.identity.as_ref().and_then(|id| {
+                    krait_cloud::derive_package_family_name(&id.name, &id.publisher)
+                });
+                (tid, manifest.scid, pfn, name)
             } else {
                 let fallback = p
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("00000000")
                     .to_owned();
-                (fallback.clone(), None, fallback)
+                (fallback.clone(), None, None, fallback)
             }
         } else if p.is_file() {
             let parent = p.parent().unwrap_or_else(|| Path::new("."));
@@ -64,16 +68,19 @@ impl TitleSyncContext {
                 let manifest = parse_microsoft_game_config(&xml);
                 let tid = manifest.title_id.unwrap_or_else(|| "00000000".to_owned());
                 let name = manifest.display_name.unwrap_or_else(|| tid.clone());
-                (tid, manifest.scid, name)
+                let pfn = manifest.identity.as_ref().and_then(|id| {
+                    krait_cloud::derive_package_family_name(&id.name, &id.publisher)
+                });
+                (tid, manifest.scid, pfn, name)
             } else {
-                ("00000000".to_owned(), None, "00000000".to_owned())
+                ("00000000".to_owned(), None, None, "00000000".to_owned())
             }
         } else {
             let tid = target.trim().to_owned();
             if tid.is_empty() {
                 return Err("target game directory or TitleId must not be empty".to_owned());
             }
-            (tid.clone(), None, tid)
+            (tid.clone(), None, None, tid)
         };
 
         let explicit_scid = scid_override
@@ -89,6 +96,7 @@ impl TitleSyncContext {
         Ok(Self {
             title_id,
             scid,
+            pfn: manifest_pfn,
             display_name,
             save_dir,
             achievements_dir,
@@ -98,6 +106,15 @@ impl TitleSyncContext {
 }
 
 pub fn auth_from_session(session: &XodusSession, title_id: &str, scid: &str) -> XboxAuthContext {
+    auth_from_session_with_pfn(session, title_id, scid, None)
+}
+
+pub fn auth_from_session_with_pfn(
+    session: &XodusSession,
+    title_id: &str,
+    scid: &str,
+    pfn: Option<String>,
+) -> XboxAuthContext {
     XboxAuthContext {
         xuid: session.xuid.to_string(),
         gamertag: session.gamertag.clone(),
@@ -105,7 +122,34 @@ pub fn auth_from_session(session: &XodusSession, title_id: &str, scid: &str) -> 
         scid: scid.to_owned(),
         title_id: title_id.to_owned(),
         not_after_epoch: session.not_after_epoch,
+        pfn: pfn.filter(|s| !s.trim().is_empty()),
     }
+}
+
+pub fn resolve_connected_storage_auth(
+    _data_dir: &Path,
+    ctx: &mut TitleSyncContext,
+    fallback_session: Option<&XodusSession>,
+) -> Option<XboxAuthContext> {
+    let sess = fetch_xodus_device_bound_xsts("http://xboxlive.com")
+        .ok()
+        .or_else(|| fallback_session.cloned())?;
+    if let Some(tid_u32) = krait_cloud::title_id_to_u32(&ctx.title_id) {
+        if let Ok(Some(meta)) = krait_cloud::fetch_title_metadata(sess.xuid, tid_u32, &sess.token) {
+            if !meta.scid.is_empty() {
+                ctx.scid = meta.scid;
+            }
+            if !meta.pfn.is_empty() {
+                ctx.pfn = Some(meta.pfn);
+            }
+        }
+    }
+    Some(auth_from_session_with_pfn(
+        &sess,
+        &ctx.title_id,
+        &ctx.scid,
+        ctx.pfn.clone(),
+    ))
 }
 
 pub fn build_backend(
@@ -346,12 +390,18 @@ pub fn handle_sync_command(args: &[String]) -> Result<i32, String> {
     }
 
     let tgt = target.ok_or("sync requires a game directory or TitleId")?;
-    let ctx = TitleSyncContext::from_target(&tgt, &data_dir, scid.as_deref())?;
+    let mut ctx = TitleSyncContext::from_target(&tgt, &data_dir, scid.as_deref())?;
     let session = resolve_online_session(&data_dir);
-    let auth = session
+    let initial_auth = session
         .as_ref()
-        .map(|s| auth_from_session(s, &ctx.title_id, &ctx.scid));
-    let remote_spec = resolve_remote_spec(remote.as_deref(), auth.as_ref())?;
+        .map(|s| auth_from_session_with_pfn(s, &ctx.title_id, &ctx.scid, ctx.pfn.clone()));
+    let remote_spec = resolve_remote_spec(remote.as_deref(), initial_auth.as_ref())?;
+    let is_xbox_remote = matches!(RemoteSpec::parse(&remote_spec), Ok(RemoteSpec::XboxLive));
+    let auth = if is_xbox_remote {
+        resolve_connected_storage_auth(&data_dir, &mut ctx, session.as_ref()).or(initial_auth)
+    } else {
+        initial_auth
+    };
     let backend = build_backend(&remote_spec, auth.as_ref())?;
 
     if status_only {

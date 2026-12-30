@@ -4,6 +4,7 @@ pub mod achievements;
 pub mod http;
 pub mod notify;
 pub mod nsal;
+pub mod profile;
 pub mod spool;
 pub mod sync;
 pub mod xbl_sign;
@@ -17,6 +18,11 @@ pub use achievements::{
 pub use http::{base64_encode, percent_encode_segment, send, HttpRequest, HttpResponse};
 pub use notify::{notify_achievement_unlocked, notify_achievements_summary, NotificationConfig};
 pub use nsal::{NsalDocument, NsalEndpoint, NsalTable};
+pub use profile::{
+    derive_package_family_name, derive_publisher_id, download_gamerpic, fetch_title_metadata,
+    fetch_xbox_profile, load_saved_profile, parse_profile_settings_json,
+    parse_titlehub_metadata_json, save_profile, XboxTitleMetadata, XboxUserProfile,
+};
 pub use spool::{append_spool_event, format_spool_line, parse_spool_line, SpoolEvent, SpoolReader};
 pub use sync::{
     compute_sync_status, scan_local_saves, sync_saves, BlobMeta, CloudSaveBackend, ConflictPolicy,

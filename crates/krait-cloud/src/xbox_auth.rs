@@ -13,9 +13,16 @@ pub struct XboxAuthContext {
     pub scid: String,
     pub title_id: String,
     pub not_after_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pfn: Option<String>,
 }
 
 impl XboxAuthContext {
+    pub fn with_pfn(mut self, pfn: Option<String>) -> Self {
+        self.pfn = pfn.filter(|s| !s.trim().is_empty());
+        self
+    }
+
     pub fn is_expired(&self) -> bool {
         self.not_after_epoch
             .is_some_and(|exp| unix_now_secs().saturating_add(EXPIRY_SKEW_SECS) >= exp)

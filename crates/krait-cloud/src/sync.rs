@@ -4,9 +4,11 @@ use crate::http::{base64_encode, percent_encode_segment, send, HttpRequest, Http
 use crate::xbox_auth::XboxAuthContext;
 use crate::{atomic_write, is_safe_rel_path, normalize_rel_path, sha256_hex, unix_now_secs};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 pub const DEFAULT_XBL_TITLESTORAGE_URL: &str = "https://titlestorage.xboxlive.com";
@@ -266,6 +268,14 @@ pub trait CloudSaveBackend {
     }
 
     fn fetch_manifest(&self, title_id: &str, scid: &str) -> Result<Option<SaveManifest>, String>;
+    fn fetch_manifest_with_baseline(
+        &self,
+        title_id: &str,
+        scid: &str,
+        _baseline: &BTreeMap<String, BlobMeta>,
+    ) -> Result<Option<SaveManifest>, String> {
+        self.fetch_manifest(title_id, scid)
+    }
     fn download_blob(&self, title_id: &str, scid: &str, rel_path: &str) -> Result<Vec<u8>, String>;
     fn upload_blob(
         &self,
@@ -290,6 +300,16 @@ enum SyncAction {
     DeleteLocal,
     DeleteRemote,
     Conflict,
+}
+
+fn remote_matches_baseline(base: &BlobMeta, remote: &BlobMeta) -> bool {
+    match (
+        base.etag.as_deref().filter(|s| !s.is_empty()),
+        remote.etag.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        (Some(be), Some(re)) => be == re,
+        _ => base.sha256 == remote.sha256,
+    }
 }
 
 fn classify_entry(
@@ -317,18 +337,18 @@ fn classify_entry(
             }
         }
         (Some(b), None, Some(r)) => {
-            if r.sha256 == b.sha256 {
+            if remote_matches_baseline(b, r) {
                 SyncAction::DeleteRemote
             } else {
                 SyncAction::Conflict
             }
         }
         (Some(b), Some(l), Some(r)) => {
-            if l.sha256 == r.sha256 {
+            if l.sha256 == r.sha256 || (l.sha256 == b.sha256 && remote_matches_baseline(b, r)) {
                 SyncAction::Unchanged
             } else if l.sha256 == b.sha256 {
                 SyncAction::Download
-            } else if r.sha256 == b.sha256 {
+            } else if remote_matches_baseline(b, r) {
                 SyncAction::Upload
             } else {
                 SyncAction::Conflict
@@ -345,13 +365,13 @@ pub fn compute_sync_status(
 ) -> Result<SyncStatus, String> {
     let remote_id = backend.remote_id();
     let local = scan_local_saves(save_dir)?;
-    let remote = backend
-        .fetch_manifest(title_id, scid)?
-        .unwrap_or_else(|| SaveManifest::empty(title_id, scid));
     let baseline = SyncState::load(save_dir)
         .filter(|s| s.remote_id == remote_id)
         .map(|s| s.baseline)
         .unwrap_or_default();
+    let remote = backend
+        .fetch_manifest_with_baseline(title_id, scid, &baseline)?
+        .unwrap_or_else(|| SaveManifest::empty(title_id, scid));
 
     let mut all_paths: BTreeSet<String> = BTreeSet::new();
     all_paths.extend(baseline.keys().cloned());
@@ -450,9 +470,13 @@ pub fn sync_saves(
             save_dir.display()
         )
     })?;
-    backend.acquire_lock(title_id, scid)?;
+    if direction != SyncDirection::PullOnly {
+        backend.acquire_lock(title_id, scid)?;
+    }
     let result = sync_saves_locked(save_dir, title_id, scid, backend, direction, policy);
-    let _ = backend.release_lock(title_id, scid);
+    if direction != SyncDirection::PullOnly {
+        let _ = backend.release_lock(title_id, scid);
+    }
     result
 }
 
@@ -467,13 +491,13 @@ fn sync_saves_locked(
     let now = unix_now_secs();
     let remote_id = backend.remote_id();
     let local = scan_local_saves(save_dir)?;
-    let mut remote_manifest = backend
-        .fetch_manifest(title_id, scid)?
-        .unwrap_or_else(|| SaveManifest::empty(title_id, scid));
     let baseline = SyncState::load(save_dir)
         .filter(|s| s.remote_id == remote_id)
         .map(|s| s.baseline)
         .unwrap_or_default();
+    let mut remote_manifest = backend
+        .fetch_manifest_with_baseline(title_id, scid, &baseline)?
+        .unwrap_or_else(|| SaveManifest::empty(title_id, scid));
 
     let mut all_paths: BTreeSet<String> = BTreeSet::new();
     all_paths.extend(baseline.keys().cloned());
@@ -496,7 +520,13 @@ fn sync_saves_locked(
         match action {
             SyncAction::Unchanged => {
                 if let Some(meta) = l.or(r) {
-                    new_baseline.insert(rel, meta.clone());
+                    let mut saved = meta.clone();
+                    if saved.etag.is_none() {
+                        saved.etag = r
+                            .and_then(|rm| rm.etag.clone())
+                            .or_else(|| b.and_then(|bm| bm.etag.clone()));
+                    }
+                    new_baseline.insert(rel, saved);
                 }
                 report.unchanged += 1;
             }
@@ -523,7 +553,8 @@ fn sync_saves_locked(
                     continue;
                 }
                 let data = backend.download_blob(title_id, scid, &rel)?;
-                let written = write_local_blob(save_dir, &rel, &data)?;
+                let mut written = write_local_blob(save_dir, &rel, &data)?;
+                written.etag = r.and_then(|meta| meta.etag.clone());
                 new_baseline.insert(rel.clone(), written);
                 report.downloaded.push(rel);
             }
@@ -565,6 +596,7 @@ fn sync_saves_locked(
                             ConflictPolicy::KeepBoth => false,
                         };
                         if effective_policy == ConflictPolicy::KeepBoth {
+                            let rm_etag = rm.etag.clone();
                             let backup = backup_local_file(save_dir, &rel, now)?;
                             let copy_rel = conflict_copy_rel_path(&rel, now);
                             let local_bytes = fs::read(save_dir.join(&rel))
@@ -581,7 +613,8 @@ fn sync_saves_locked(
                                 new_baseline.insert(copy_rel, copy_meta);
                             }
                             let remote_bytes = backend.download_blob(title_id, scid, &rel)?;
-                            let written = write_local_blob(save_dir, &rel, &remote_bytes)?;
+                            let mut written = write_local_blob(save_dir, &rel, &remote_bytes)?;
+                            written.etag = rm_etag;
                             new_baseline.insert(rel.clone(), written);
                             report.downloaded.push(rel.clone());
                             report.conflicts.push(SyncConflict {
@@ -605,7 +638,8 @@ fn sync_saves_locked(
                         } else {
                             let backup = backup_local_file(save_dir, &rel, now)?;
                             let remote_bytes = backend.download_blob(title_id, scid, &rel)?;
-                            let written = write_local_blob(save_dir, &rel, &remote_bytes)?;
+                            let mut written = write_local_blob(save_dir, &rel, &remote_bytes)?;
+                            written.etag = rm.etag.clone();
                             new_baseline.insert(rel.clone(), written);
                             report.downloaded.push(rel.clone());
                             report.conflicts.push(SyncConflict {
@@ -641,11 +675,12 @@ fn sync_saves_locked(
                             });
                         }
                     }
-                    (None, Some(_)) => {
+                    (None, Some(rm)) => {
                         let keep_remote = !matches!(effective_policy, ConflictPolicy::KeepLocal);
                         if keep_remote && direction != SyncDirection::PushOnly {
                             let remote_bytes = backend.download_blob(title_id, scid, &rel)?;
-                            let written = write_local_blob(save_dir, &rel, &remote_bytes)?;
+                            let mut written = write_local_blob(save_dir, &rel, &remote_bytes)?;
+                            written.etag = rm.etag.clone();
                             new_baseline.insert(rel.clone(), written);
                             report.downloaded.push(rel.clone());
                             report.conflicts.push(SyncConflict {
@@ -962,9 +997,43 @@ impl CloudSaveBackend for WebDavBackend {
     }
 }
 
+fn parse_iso8601_epoch(ts: &str) -> Option<u64> {
+    let trimmed = ts.trim();
+    if trimmed.len() < 19 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') {
+        return None;
+    }
+    let year: i64 = trimmed.get(0..4)?.parse().ok()?;
+    let month: u32 = trimmed.get(5..7)?.parse().ok()?;
+    let day: u32 = trimmed.get(8..10)?.parse().ok()?;
+    let hour: u64 = trimmed.get(11..13)?.parse().ok()?;
+    let min: u64 = trimmed.get(14..16)?.parse().ok()?;
+    let sec: u64 = trimmed.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
 pub struct XboxConnectedStorageBackend {
     base_url: String,
     auth: XboxAuthContext,
+    atom_specs: Mutex<HashMap<String, String>>,
+    uses_atom_protocol: AtomicBool,
 }
 
 impl XboxConnectedStorageBackend {
@@ -975,14 +1044,34 @@ impl XboxConnectedStorageBackend {
             .unwrap_or_else(|| DEFAULT_XBL_TITLESTORAGE_URL.to_owned())
             .trim_end_matches('/')
             .to_owned();
-        Self { base_url, auth }
+        Self {
+            base_url,
+            auth,
+            atom_specs: Mutex::new(HashMap::new()),
+            uses_atom_protocol: AtomicBool::new(false),
+        }
+    }
+
+    fn request_with_accept(&self, method: &str, path: String, accept: &str) -> HttpRequest {
+        let mut req = HttpRequest::new(method, format!("{}{path}", self.base_url))
+            .header("Authorization", self.auth.authorization.clone())
+            .header("x-xbl-contract-version", "107")
+            .header("Accept", accept);
+        if let Some(ref pfn) = self.auth.pfn {
+            let trimmed = pfn.trim();
+            if !trimmed.is_empty() {
+                req = req.header("x-xbl-pfn", trimmed.to_owned());
+            }
+        }
+        req
     }
 
     fn request(&self, method: &str, path: String) -> HttpRequest {
-        HttpRequest::new(method, format!("{}{path}", self.base_url))
-            .header("Authorization", self.auth.authorization.clone())
-            .header("x-xbl-contract-version", "107")
-            .header("Accept", "application/json")
+        self.request_with_accept(method, path, "application/json")
+    }
+
+    fn request_binary(&self, method: &str, path: String) -> HttpRequest {
+        self.request_with_accept(method, path, "*/*")
     }
 
     fn root_path(&self, scid: &str) -> String {
@@ -1003,6 +1092,11 @@ impl XboxConnectedStorageBackend {
         }
     }
 
+    fn is_read_only_retail(&self) -> bool {
+        self.uses_atom_protocol.load(Ordering::Acquire)
+            || (self.base_url == DEFAULT_XBL_TITLESTORAGE_URL && self.auth.pfn.is_some())
+    }
+
     fn check_status(resp: &HttpResponse, context: &str) -> Result<(), String> {
         if (200..300).contains(&resp.status) {
             Ok(())
@@ -1013,6 +1107,215 @@ impl XboxConnectedStorageBackend {
             ))
         }
     }
+
+    fn fetch_manifest_inner(
+        &self,
+        title_id: &str,
+        scid: &str,
+        baseline: Option<&BTreeMap<String, BlobMeta>>,
+    ) -> Result<Option<SaveManifest>, String> {
+        let mut manifest = SaveManifest::empty(title_id, scid);
+        let mut continuation: Option<String> = None;
+
+        for _page in 0..50 {
+            let list_path = if let Some(ref token) = continuation {
+                format!(
+                    "{}?maxItems=100&continuationToken={}",
+                    self.root_path(scid),
+                    percent_encode_segment(token)
+                )
+            } else {
+                format!("{}?maxItems=100", self.root_path(scid))
+            };
+            let resp = send(&self.request("GET", list_path))?;
+            if resp.status == 404 {
+                return if continuation.is_some() {
+                    Ok(Some(manifest))
+                } else {
+                    Ok(None)
+                };
+            }
+            Self::check_status(&resp, "list containers")?;
+            let val: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| {
+                format!("failed to parse Xbox Connected Storage container list: {e}")
+            })?;
+
+            let containers = val
+                .get("blobs")
+                .or_else(|| val.get("containers"))
+                .and_then(|v| v.as_array());
+            if let Some(items) = containers {
+                for item in items {
+                    let Some(container_file) = item
+                        .get("fileName")
+                        .or_else(|| item.get("name"))
+                        .and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    if container_file.is_empty() || container_file.contains("..") {
+                        continue;
+                    }
+                    let container_name = item
+                        .get("displayName")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            container_file.split(',').next().unwrap_or(container_file)
+                        });
+                    let container_etag = item
+                        .get("etag")
+                        .or_else(|| item.get("eTag"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let container_size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let container_mtime = item
+                        .get("clientFileTime")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_iso8601_epoch)
+                        .unwrap_or_else(unix_now_secs);
+
+                    if let (Some(base), Some(ce)) = (baseline, container_etag) {
+                        let key_prefix = format!("{container_name}/");
+                        let etag_prefix = format!("{ce}|");
+                        let matched: Vec<(&String, &BlobMeta)> = base
+                            .iter()
+                            .filter(|(k, _)| k.starts_with(&key_prefix))
+                            .collect();
+                        if !matched.is_empty()
+                            && matched.iter().all(|(_, meta)| {
+                                meta.etag
+                                    .as_deref()
+                                    .and_then(|e| e.strip_prefix(&etag_prefix))
+                                    .is_some_and(|spec| !spec.is_empty())
+                            })
+                        {
+                            self.uses_atom_protocol.store(true, Ordering::Release);
+                            let mut spec_map = self.atom_specs.lock().unwrap();
+                            for (rel, meta) in matched {
+                                if let Some(atom_spec) = meta
+                                    .etag
+                                    .as_deref()
+                                    .and_then(|e| e.strip_prefix(&etag_prefix))
+                                {
+                                    spec_map.insert(rel.clone(), atom_spec.to_owned());
+                                }
+                                let mut cached = meta.clone();
+                                cached.mtime_secs = container_mtime;
+                                manifest.blobs.insert(rel.clone(), cached);
+                            }
+                            continue;
+                        }
+                    }
+
+                    let cpath = if container_file.contains(',') {
+                        format!(
+                            "{}/{}?maxItems=100",
+                            self.root_path(scid),
+                            percent_encode_segment(container_file)
+                        )
+                    } else {
+                        format!(
+                            "{}/{}",
+                            self.root_path(scid),
+                            percent_encode_segment(container_file)
+                        )
+                    };
+                    let cresp = send(&self.request("GET", cpath))?;
+                    if cresp.status == 404 {
+                        continue;
+                    }
+                    if !(200..300).contains(&cresp.status) {
+                        return Err(format!(
+                            "Xbox Connected Storage list blobs for {container_name} returned HTTP {}",
+                            cresp.status
+                        ));
+                    }
+                    let cval: serde_json::Value =
+                        serde_json::from_slice(&cresp.body).map_err(|e| {
+                            format!(
+                                "failed to parse Connected Storage blobs for {container_name}: {e}"
+                            )
+                        })?;
+
+                    if let Some(atoms) = cval.get("atoms").and_then(|v| v.as_object()) {
+                        self.uses_atom_protocol.store(true, Ordering::Release);
+                        let mut spec_map = self.atom_specs.lock().unwrap();
+                        for (atom_name, atom_val) in atoms {
+                            let Some(atom_spec) = atom_val.as_str().filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let rel = format!("{container_name}/{atom_name}");
+                            if !is_safe_rel_path(&rel) {
+                                continue;
+                            }
+                            spec_map.insert(rel.clone(), atom_spec.to_owned());
+                            let etag = Some(match container_etag {
+                                Some(ce) => format!("{ce}|{atom_spec}"),
+                                None => atom_spec.to_owned(),
+                            });
+                            manifest.blobs.insert(
+                                rel.clone(),
+                                BlobMeta {
+                                    rel_path: rel,
+                                    sha256: atom_spec.to_owned(),
+                                    size: container_size,
+                                    mtime_secs: container_mtime,
+                                    etag,
+                                },
+                            );
+                        }
+                    } else if let Some(blobs) = cval.get("blobs").and_then(|v| v.as_array()) {
+                        for blob in blobs {
+                            let Some(bname) = blob.get("name").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let rel = format!("{container_name}/{bname}");
+                            if !is_safe_rel_path(&rel) {
+                                continue;
+                            }
+                            let size = blob.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let etag = blob
+                                .get("etag")
+                                .or_else(|| blob.get("eTag"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned);
+                            let sha = blob
+                                .get("sha256")
+                                .or_else(|| blob.get("hash"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| etag.as_deref().unwrap_or(bname).to_owned());
+                            manifest.blobs.insert(
+                                rel.clone(),
+                                BlobMeta {
+                                    rel_path: rel,
+                                    sha256: sha,
+                                    size,
+                                    mtime_secs: container_mtime,
+                                    etag,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            let next = val
+                .get("pagingInfo")
+                .and_then(|p| p.get("continuationToken"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if next.is_none() || next == continuation {
+                break;
+            }
+            continuation = next;
+        }
+        Ok(Some(manifest))
+    }
 }
 
 impl CloudSaveBackend for XboxConnectedStorageBackend {
@@ -1021,6 +1324,9 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
     }
 
     fn acquire_lock(&self, _title_id: &str, scid: &str) -> Result<(), String> {
+        if self.is_read_only_retail() {
+            return Ok(());
+        }
         let resp = send(&self.request("POST", format!("{}/lock", self.root_path(scid))))?;
         if matches!(resp.status, 200 | 201 | 204 | 404 | 405) {
             Ok(())
@@ -1030,6 +1336,9 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
     }
 
     fn release_lock(&self, _title_id: &str, scid: &str) -> Result<(), String> {
+        if self.is_read_only_retail() {
+            return Ok(());
+        }
         let resp = send(&self.request("DELETE", format!("{}/lock", self.root_path(scid))))?;
         if matches!(resp.status, 200 | 204 | 404 | 405) {
             Ok(())
@@ -1039,78 +1348,16 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
     }
 
     fn fetch_manifest(&self, title_id: &str, scid: &str) -> Result<Option<SaveManifest>, String> {
-        let list_path = format!("{}?maxItems=100", self.root_path(scid));
-        let resp = send(&self.request("GET", list_path))?;
-        if resp.status == 404 {
-            return Ok(None);
-        }
-        Self::check_status(&resp, "list containers")?;
-        let val: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("failed to parse Xbox Connected Storage container list: {e}"))?;
+        self.fetch_manifest_inner(title_id, scid, None)
+    }
 
-        let mut manifest = SaveManifest::empty(title_id, scid);
-        let containers = val
-            .get("blobs")
-            .or_else(|| val.get("containers"))
-            .and_then(|v| v.as_array());
-        if let Some(items) = containers {
-            for item in items {
-                let Some(cname) = item.get("name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if cname.is_empty() || cname.contains("..") {
-                    continue;
-                }
-                let cpath = format!("{}/{}", self.root_path(scid), percent_encode_segment(cname));
-                let cresp = send(&self.request("GET", cpath))?;
-                if cresp.status == 404 {
-                    continue;
-                }
-                if !(200..300).contains(&cresp.status) {
-                    return Err(format!(
-                        "Xbox Connected Storage list blobs for {cname} returned HTTP {}",
-                        cresp.status
-                    ));
-                }
-                let cval: serde_json::Value = serde_json::from_slice(&cresp.body).map_err(|e| {
-                    format!("failed to parse Connected Storage blobs for {cname}: {e}")
-                })?;
-                if let Some(blobs) = cval.get("blobs").and_then(|v| v.as_array()) {
-                    for blob in blobs {
-                        let Some(bname) = blob.get("name").and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        let rel = format!("{cname}/{bname}");
-                        if !is_safe_rel_path(&rel) {
-                            continue;
-                        }
-                        let size = blob.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let etag = blob
-                            .get("etag")
-                            .or_else(|| blob.get("eTag"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned);
-                        let sha = blob
-                            .get("sha256")
-                            .or_else(|| blob.get("hash"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| etag.as_deref().unwrap_or(bname).to_owned());
-                        manifest.blobs.insert(
-                            rel.clone(),
-                            BlobMeta {
-                                rel_path: rel,
-                                sha256: sha,
-                                size,
-                                mtime_secs: unix_now_secs(),
-                                etag,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        Ok(Some(manifest))
+    fn fetch_manifest_with_baseline(
+        &self,
+        title_id: &str,
+        scid: &str,
+        baseline: &BTreeMap<String, BlobMeta>,
+    ) -> Result<Option<SaveManifest>, String> {
+        self.fetch_manifest_inner(title_id, scid, Some(baseline))
     }
 
     fn download_blob(
@@ -1119,17 +1366,22 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
         scid: &str,
         rel_path: &str,
     ) -> Result<Vec<u8>, String> {
-        let (container, blob) = Self::split_container_blob(rel_path)?;
-        let path = format!(
-            "{}/{}/{}",
-            self.root_path(scid),
-            percent_encode_segment(&container),
-            blob.split('/')
-                .map(percent_encode_segment)
-                .collect::<Vec<_>>()
-                .join("/")
-        );
-        let resp = send(&self.request("GET", path))?;
+        let atom_spec = self.atom_specs.lock().unwrap().get(rel_path).cloned();
+        let path = if let Some(spec) = atom_spec {
+            format!("{}/{}", self.root_path(scid), spec)
+        } else {
+            let (container, blob) = Self::split_container_blob(rel_path)?;
+            format!(
+                "{}/{}/{}",
+                self.root_path(scid),
+                percent_encode_segment(&container),
+                blob.split('/')
+                    .map(percent_encode_segment)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            )
+        };
+        let resp = send(&self.request_binary("GET", path))?;
         Self::check_status(&resp, "download blob")?;
         Ok(resp.body)
     }
@@ -1141,6 +1393,12 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
         rel_path: &str,
         data: &[u8],
     ) -> Result<BlobMeta, String> {
+        if self.is_read_only_retail() {
+            return Err(
+                "Xbox Connected Storage upload is disabled in safe pull-only mode; local saves are preserved"
+                    .to_owned(),
+            );
+        }
         let (container, blob) = Self::split_container_blob(rel_path)?;
         let path = format!(
             "{}/{}/{}",
@@ -1167,6 +1425,12 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
     }
 
     fn delete_blob(&self, _title_id: &str, scid: &str, rel_path: &str) -> Result<(), String> {
+        if self.is_read_only_retail() {
+            return Err(
+                "Xbox Connected Storage delete is disabled in safe pull-only mode; local saves are preserved"
+                    .to_owned(),
+            );
+        }
         let (container, blob) = Self::split_container_blob(rel_path)?;
         let path = format!(
             "{}/{}/{}",

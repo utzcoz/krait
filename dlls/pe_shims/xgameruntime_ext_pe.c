@@ -6,6 +6,11 @@ extern void* GetProcessHeap(void);
 extern void* HeapAlloc(void* heap, uint32_t flags, size_t bytes);
 extern int32_t HeapFree(void* heap, uint32_t flags, void* ptr);
 extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
+extern void* CreateFileA(const char* name, uint32_t access, uint32_t share, void* sec, uint32_t disp, uint32_t flags,
+                         void* tmpl);
+extern int32_t GetFileSizeEx(void* file, int64_t* size);
+extern int32_t ReadFile(void* file, void* buf, uint32_t len, uint32_t* read_bytes, void* overlapped);
+extern int32_t CloseHandle(void* handle);
 extern int32_t CreateDirectoryA(const char* path, void* security_attrs);
 extern void OutputDebugStringA(const char* msg);
 extern uint64_t GetTickCount64(void);
@@ -2359,34 +2364,101 @@ int32_t XUserGetDefaultAudioEndpointUtf16(uint32_t role, uint32_t usage, size_t 
     return ext_copy_wstr(endpoint, size, "KraitDefaultAudio", used);
 }
 
+static uint8_t* g_gamerpic_bytes = 0;
+static size_t g_gamerpic_len = 0u;
+static int g_gamerpic_loaded = 0;
+
+static void ext_load_gamerpic(const uint8_t** out_data, size_t* out_len) {
+    static const uint32_t kExtGenericRead = 0x80000000u;
+    static const uint32_t kExtFileShareRead = 0x00000001u;
+    static const uint32_t kExtOpenExisting = 3u;
+    static const uint32_t kExtFileAttrNormal = 0x00000080u;
+    static const size_t kMaxGamerpicBytes = 2u * 1024u * 1024u;
+    static void* const kExtInvalidHandle = (void*)(intptr_t)-1;
+
+    if (!g_gamerpic_loaded) {
+        char path[512];
+        uint32_t n = GetEnvironmentVariableA("KRAIT_GAMERPIC_FILE", path, (uint32_t)sizeof(path));
+        if (n > 0u && n < (uint32_t)sizeof(path)) {
+            void* fh =
+                CreateFileA(path, kExtGenericRead, kExtFileShareRead, 0, kExtOpenExisting, kExtFileAttrNormal, 0);
+            if (fh != kExtInvalidHandle) {
+                int64_t fsz = 0;
+                if (GetFileSizeEx(fh, &fsz) && fsz > 0 && (size_t)fsz <= kMaxGamerpicBytes) {
+                    size_t total = (size_t)fsz;
+                    uint8_t* buf = (uint8_t*)ext_alloc(total);
+                    if (buf) {
+                        size_t off = 0u;
+                        int ok = 1;
+                        while (off < total) {
+                            uint32_t chunk = (total - off > 1048576u) ? 1048576u : (uint32_t)(total - off);
+                            uint32_t got = 0u;
+                            if (!ReadFile(fh, buf + off, chunk, &got, 0) || got == 0u) {
+                                ok = 0;
+                                break;
+                            }
+                            off += (size_t)got;
+                        }
+                        if (ok && off == total) {
+                            g_gamerpic_bytes = buf;
+                            g_gamerpic_len = total;
+                        } else {
+                            ext_free(buf);
+                        }
+                    }
+                }
+                CloseHandle(fh);
+            }
+        }
+        g_gamerpic_loaded = 1;
+    }
+
+    if (g_gamerpic_bytes && g_gamerpic_len > 0u) {
+        *out_data = g_gamerpic_bytes;
+        *out_len = g_gamerpic_len;
+    } else {
+        *out_data = kExtMiniPng;
+        *out_len = sizeof(kExtMiniPng);
+    }
+}
+
 int32_t XUserGetGamerPictureAsync(void* user, uint32_t picture_size, KraitAsyncBlock* async) {
+    const uint8_t* data;
+    size_t len;
     (void)user;
     (void)picture_size;
     if (!async) {
         return kExtHrInvalidArg;
     }
-    XAsyncComplete(async, kExtHrOk, sizeof(kExtMiniPng));
+    ext_load_gamerpic(&data, &len);
+    XAsyncComplete(async, kExtHrOk, len);
     return kExtHrOk;
 }
 
 int32_t XUserGetGamerPictureResultSize(KraitAsyncBlock* async, size_t* size) {
+    const uint8_t* data;
+    size_t len;
     (void)async;
     if (!size) {
         return kExtHrInvalidArg;
     }
-    *size = sizeof(kExtMiniPng);
+    ext_load_gamerpic(&data, &len);
+    *size = len;
     return kExtHrOk;
 }
 
 int32_t XUserGetGamerPictureResult(KraitAsyncBlock* async, size_t buffer_size, uint8_t* buffer, size_t* used) {
+    const uint8_t* data;
+    size_t len;
     (void)async;
+    ext_load_gamerpic(&data, &len);
     if (used) {
-        *used = sizeof(kExtMiniPng);
+        *used = len;
     }
-    if (!buffer || buffer_size < sizeof(kExtMiniPng)) {
+    if (!buffer || buffer_size < len) {
         return kExtHrInsufficientBuffer;
     }
-    ext_copy(buffer, kExtMiniPng, sizeof(kExtMiniPng));
+    ext_copy(buffer, data, len);
     return kExtHrOk;
 }
 

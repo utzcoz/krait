@@ -496,6 +496,32 @@ fn test_user_tokens_utf8_utf16_and_gamerpic_png() {
             );
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
 
+            let custom_pic = std::env::temp_dir()
+                .join(format!("krait_gamerpic_test_{}.png", std::process::id()));
+            let custom_bytes = b"\x89PNG\r\n\x1a\nCUSTOMTEST".to_vec();
+            std::fs::write(&custom_pic, &custom_bytes).unwrap();
+            std::env::set_var("KRAIT_GAMERPIC_FILE", &custom_pic);
+            let mut c_sz = 0usize;
+            assert_eq!(
+                XUserGetGamerPictureResultSize(&mut pic_blk, &mut c_sz),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(c_sz, custom_bytes.len());
+            let mut c_buf = vec![0u8; c_sz];
+            let mut c_used = 0usize;
+            assert_eq!(
+                XUserGetGamerPictureResult(
+                    &mut pic_blk,
+                    c_buf.len(),
+                    c_buf.as_mut_ptr(),
+                    &mut c_used
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(c_buf, custom_bytes);
+            std::env::remove_var("KRAIT_GAMERPIC_FILE");
+            let _ = std::fs::remove_file(&custom_pic);
+
             XUserCloseHandle(user);
         });
     }

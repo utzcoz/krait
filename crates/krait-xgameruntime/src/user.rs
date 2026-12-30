@@ -304,6 +304,21 @@ pub unsafe extern "win64" fn XUserGetDefaultAudioEndpointUtf16(
     copy_wstr_out(endpoint, buf_chars, "KraitDefaultAudio", out_used)
 }
 
+fn load_gamerpic_bytes() -> Vec<u8> {
+    const MAX_GAMERPIC_BYTES: usize = 2 * 1024 * 1024;
+    if let Ok(path) = std::env::var("KRAIT_GAMERPIC_FILE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            if let Ok(bytes) = std::fs::read(trimmed) {
+                if !bytes.is_empty() && bytes.len() <= MAX_GAMERPIC_BYTES {
+                    return bytes;
+                }
+            }
+        }
+    }
+    MINI_PNG.to_vec()
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn XUserGetGamerPictureAsync(
     user: KraitUserHandle,
@@ -325,7 +340,7 @@ pub unsafe extern "win64" fn XUserGetGamerPictureResultSize(
     if async_blk.is_null() || out_size.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_size = MINI_PNG.len();
+    *out_size = load_gamerpic_bytes().len();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -339,13 +354,14 @@ pub unsafe extern "win64" fn XUserGetGamerPictureResult(
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let data = load_gamerpic_bytes();
     if !out_used.is_null() {
-        *out_used = MINI_PNG.len();
+        *out_used = data.len();
     }
-    if buf.is_null() || buf_size < MINI_PNG.len() {
+    if buf.is_null() || buf_size < data.len() {
         return KRAIT_STATUS_NO_MEMORY;
     }
-    ptr::copy_nonoverlapping(MINI_PNG.as_ptr(), buf, MINI_PNG.len());
+    ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
     KRAIT_STATUS_SUCCESS
 }
 

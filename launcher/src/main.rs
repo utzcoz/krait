@@ -9,7 +9,7 @@ use krait_inspect::manifest::{find_game_config, parse_microsoft_game_config};
 use krait_run::auth_broker::AuthBrokerHandle;
 use krait_run::cloud_sync::{
     auth_from_session, build_backend, handle_achievements_command, handle_checkpoint_command,
-    handle_sync_command, SessionMonitor, TitleSyncContext,
+    handle_sync_command, resolve_connected_storage_auth, SessionMonitor, TitleSyncContext,
 };
 use krait_run::config::{
     default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily,
@@ -864,11 +864,55 @@ fn run() -> Result<i32, String> {
         .map_or(layout.game_drive_dir.as_path(), |o| o.path());
     let profile_dir = ensure_default_profile(&data_dir)
         .map_err(|e| format!("failed to initialize profile directory: {e}"))?;
+    let mut saved_profile = krait_cloud::load_saved_profile(&profile_dir);
     let xodus_session = if !offline {
         resolve_online_session_for_title(&data_dir, msa_app_id.as_deref(), Some(&title_id))
     } else {
         None
     };
+    let gamerpic_path = profile_dir.join("gamerpic.png");
+    if !offline {
+        if let Some(ref sess) = xodus_session {
+            if sess.xuid != 0 && !sess.token.is_empty() {
+                match krait_cloud::fetch_xbox_profile(sess.xuid, &sess.token) {
+                    Ok(mut prof) => {
+                        let prev_url = saved_profile
+                            .as_ref()
+                            .map(|p| p.gamerpic_url.clone())
+                            .unwrap_or_default();
+                        if let Some(prev_locale) = saved_profile
+                            .as_ref()
+                            .map(|p| p.locale.trim())
+                            .filter(|l| !l.is_empty())
+                        {
+                            prof.locale = prev_locale.to_owned();
+                        }
+                        if !prof.gamerpic_url.is_empty()
+                            && (!gamerpic_path.is_file() || prof.gamerpic_url != prev_url)
+                        {
+                            if let Err(e) =
+                                krait_cloud::download_gamerpic(&prof.gamerpic_url, &gamerpic_path)
+                            {
+                                eprintln!("warning: failed to download gamerpic: {e}");
+                            }
+                        }
+                        let _ = krait_cloud::save_profile(&profile_dir, &prof);
+                        saved_profile = Some(prof);
+                    }
+                    Err(e) => {
+                        eprintln!("warning: Xbox profile fetch failed: {e}");
+                        let mut prof = saved_profile.clone().unwrap_or_default();
+                        if !sess.gamertag.is_empty() {
+                            prof.gamertag = sess.gamertag.clone();
+                        }
+                        prof.xuid = sess.xuid;
+                        let _ = krait_cloud::save_profile(&profile_dir, &prof);
+                        saved_profile = Some(prof);
+                    }
+                }
+            }
+        }
+    }
     let xodus_token = xodus_session.as_ref().map(|s| s.token.clone());
     let enable_auth_sign = env::var("KRAIT_AUTH_SIGN").ok().as_deref() == Some("1");
     let mut auth_broker = if !offline {
@@ -889,7 +933,7 @@ fn run() -> Result<i32, String> {
         None
     };
     let auth_dir_env = auth_broker.as_ref().map(|b| b.auth_dir().to_path_buf());
-    let sync_ctx = TitleSyncContext::from_target(
+    let mut sync_ctx = TitleSyncContext::from_target(
         &source_dir.to_string_lossy(),
         &data_dir,
         scid_override.as_deref(),
@@ -922,6 +966,9 @@ fn run() -> Result<i32, String> {
         }
     }
 
+    let cloud_sync_disabled = env::var("KRAIT_CLOUD_SYNC")
+        .ok()
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
     let resolved_cloud_remote = if cloud_sync {
         if let Some(ref raw) = cloud_remote {
             Some(raw.clone())
@@ -934,12 +981,28 @@ fn run() -> Result<i32, String> {
                     .to_owned(),
             );
         }
+    } else if !offline && !cloud_sync_disabled && online_auth.is_some() {
+        Some("xbox".to_owned())
+    } else {
+        None
+    };
+
+    let is_xbox_cloud_remote = resolved_cloud_remote
+        .as_deref()
+        .is_some_and(|r| matches!(RemoteSpec::parse(r), Ok(RemoteSpec::XboxLive)));
+    let connected_storage_auth = if !offline && is_xbox_cloud_remote {
+        resolve_connected_storage_auth(&data_dir, &mut sync_ctx, xodus_session.as_ref())
     } else {
         None
     };
 
     if let Some(ref remote_spec) = resolved_cloud_remote {
-        let backend = build_backend(remote_spec, online_auth.as_ref()).inspect_err(|_| {
+        let pull_auth = if is_xbox_cloud_remote {
+            connected_storage_auth.as_ref().or(online_auth.as_ref())
+        } else {
+            online_auth.as_ref()
+        };
+        let backend = build_backend(remote_spec, pull_auth).inspect_err(|_| {
             cleanup_fuse_mount(&layout);
         })?;
         match sync_saves(
@@ -953,8 +1016,9 @@ fn run() -> Result<i32, String> {
             Ok(rep) => {
                 if !rep.downloaded.is_empty() || !rep.conflicts.is_empty() {
                     eprintln!(
-                        "cloud-sync pull: downloaded={} conflicts={}",
+                        "cloud-sync pull: downloaded={} unchanged={} conflicts={}",
                         rep.downloaded.len(),
+                        rep.unchanged,
                         rep.conflicts.len()
                     );
                 }
@@ -963,15 +1027,74 @@ fn run() -> Result<i32, String> {
         }
     }
 
-    let gamertag_env = xodus_session
-        .as_ref()
-        .map(|s| s.gamertag.clone())
-        .or_else(|| env::var("KRAIT_GAMERTAG").ok());
-    let xuid_env = xodus_session
-        .as_ref()
-        .filter(|s| s.xuid != 0)
-        .map(|s| s.xuid.to_string())
-        .or_else(|| env::var("KRAIT_XUID").ok());
+    let gamertag_env = env::var("KRAIT_GAMERTAG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            xodus_session
+                .as_ref()
+                .map(|s| s.gamertag.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            saved_profile
+                .as_ref()
+                .map(|p| p.gamertag.clone())
+                .filter(|s| !s.is_empty())
+        });
+    let modern_gt_env = env::var("KRAIT_MODERN_GAMERTAG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            saved_profile
+                .as_ref()
+                .map(|p| p.modern_gamertag.clone())
+                .filter(|s| !s.is_empty())
+        });
+    let modern_suffix_env = env::var("KRAIT_MODERN_GAMERTAG_SUFFIX").ok().or_else(|| {
+        saved_profile
+            .as_ref()
+            .map(|p| p.modern_gamertag_suffix.clone())
+    });
+    let unique_modern_gt_env = env::var("KRAIT_UNIQUE_MODERN_GAMERTAG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            saved_profile
+                .as_ref()
+                .map(|p| p.unique_modern_gamertag.clone())
+                .filter(|s| !s.is_empty())
+        });
+    let xuid_env = env::var("KRAIT_XUID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            xodus_session
+                .as_ref()
+                .filter(|s| s.xuid != 0)
+                .map(|s| s.xuid.to_string())
+        })
+        .or_else(|| {
+            saved_profile
+                .as_ref()
+                .filter(|p| p.xuid != 0)
+                .map(|p| p.xuid.to_string())
+        });
+    let gamerpic_native_env = env::var("KRAIT_GAMERPIC_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            gamerpic_path
+                .is_file()
+                .then(|| gamerpic_path.to_string_lossy().into_owned())
+        });
+    let gamerpic_wine_env = gamerpic_native_env.as_deref().map(|p| {
+        if p.starts_with('/') {
+            format!("Z:{}", p.replace('/', "\\"))
+        } else {
+            p.to_owned()
+        }
+    });
     let notif_env = if notify_cfg.enabled { "1" } else { "0" };
     let exe_path = effective_game_dir.join(&exe_name);
     if !exe_path.exists() {
@@ -1083,8 +1206,20 @@ fn run() -> Result<i32, String> {
             if let Some(ref gt) = gamertag_env {
                 cmd.env("KRAIT_GAMERTAG", gt);
             }
+            if let Some(ref mg) = modern_gt_env {
+                cmd.env("KRAIT_MODERN_GAMERTAG", mg);
+            }
+            if let Some(ref ms) = modern_suffix_env {
+                cmd.env("KRAIT_MODERN_GAMERTAG_SUFFIX", ms);
+            }
+            if let Some(ref um) = unique_modern_gt_env {
+                cmd.env("KRAIT_UNIQUE_MODERN_GAMERTAG", um);
+            }
             if let Some(ref xid) = xuid_env {
                 cmd.env("KRAIT_XUID", xid);
+            }
+            if let Some(ref gp) = gamerpic_native_env {
+                cmd.env("KRAIT_GAMERPIC_FILE", gp);
             }
             if let Some(ref sid) = store_id {
                 cmd.env("KRAIT_STORE_ID", sid);
@@ -1159,8 +1294,20 @@ fn run() -> Result<i32, String> {
             if let Some(ref gt) = gamertag_env {
                 cmd.env("KRAIT_GAMERTAG", gt);
             }
+            if let Some(ref mg) = modern_gt_env {
+                cmd.env("KRAIT_MODERN_GAMERTAG", mg);
+            }
+            if let Some(ref ms) = modern_suffix_env {
+                cmd.env("KRAIT_MODERN_GAMERTAG_SUFFIX", ms);
+            }
+            if let Some(ref um) = unique_modern_gt_env {
+                cmd.env("KRAIT_UNIQUE_MODERN_GAMERTAG", um);
+            }
             if let Some(ref xid) = xuid_env {
                 cmd.env("KRAIT_XUID", xid);
+            }
+            if let Some(ref gp) = gamerpic_wine_env {
+                cmd.env("KRAIT_GAMERPIC_FILE", gp);
             }
             if let Some(ref ov) = wine_overrides {
                 cmd.env("WINEDLLOVERRIDES", ov);
@@ -1336,8 +1483,20 @@ fn run() -> Result<i32, String> {
             if let Some(ref gt) = gamertag_env {
                 cmd.env("KRAIT_GAMERTAG", gt);
             }
+            if let Some(ref mg) = modern_gt_env {
+                cmd.env("KRAIT_MODERN_GAMERTAG", mg);
+            }
+            if let Some(ref ms) = modern_suffix_env {
+                cmd.env("KRAIT_MODERN_GAMERTAG_SUFFIX", ms);
+            }
+            if let Some(ref um) = unique_modern_gt_env {
+                cmd.env("KRAIT_UNIQUE_MODERN_GAMERTAG", um);
+            }
             if let Some(ref xid) = xuid_env {
                 cmd.env("KRAIT_XUID", xid);
+            }
+            if let Some(ref gp) = gamerpic_wine_env {
+                cmd.env("KRAIT_GAMERPIC_FILE", gp);
             }
             if let Some(ref ov) = proton_overrides {
                 cmd.env("WINEDLLOVERRIDES", ov);
@@ -1390,24 +1549,33 @@ fn run() -> Result<i32, String> {
     let _mon_stats = monitor.stop_and_join();
 
     if let Some(ref remote_spec) = resolved_cloud_remote {
-        if let Ok(backend) = build_backend(remote_spec, online_auth.as_ref()) {
-            match sync_saves(
-                &layout.save_dir,
-                &sync_ctx.title_id,
-                &sync_ctx.scid,
-                backend.as_ref(),
-                SyncDirection::Bidirectional,
-                sync_conflict,
-            ) {
-                Ok(rep) => {
-                    eprintln!(
-                        "cloud-sync push: uploaded={} downloaded={} conflicts={}",
-                        rep.uploaded.len(),
-                        rep.downloaded.len(),
-                        rep.conflicts.len()
-                    );
+        let push_auth = if is_xbox_cloud_remote {
+            connected_storage_auth.as_ref().or(online_auth.as_ref())
+        } else {
+            online_auth.as_ref()
+        };
+        if let Ok(backend) = build_backend(remote_spec, push_auth) {
+            if !is_xbox_cloud_remote {
+                match sync_saves(
+                    &layout.save_dir,
+                    &sync_ctx.title_id,
+                    &sync_ctx.scid,
+                    backend.as_ref(),
+                    SyncDirection::Bidirectional,
+                    sync_conflict,
+                ) {
+                    Ok(rep) => {
+                        eprintln!(
+                            "cloud-sync push: uploaded={} downloaded={} conflicts={}",
+                            rep.uploaded.len(),
+                            rep.downloaded.len(),
+                            rep.conflicts.len()
+                        );
+                    }
+                    Err(e) => eprintln!("warning: post-exit cloud save sync failed: {e}"),
                 }
-                Err(e) => eprintln!("warning: post-exit cloud save sync failed: {e}"),
+            } else if cloud_sync {
+                eprintln!("note: Xbox Connected Storage is in safe read-only pull mode; local saves are preserved");
             }
             if let Ok(mut store) = AchievementStore::load_or_create(
                 &sync_ctx.achievements_dir,
@@ -1415,8 +1583,7 @@ fn run() -> Result<i32, String> {
                 &sync_ctx.scid,
                 &sync_ctx.display_name,
             ) {
-                let sync_res = if matches!(RemoteSpec::parse(remote_spec), Ok(RemoteSpec::XboxLive))
-                {
+                let sync_res = if is_xbox_cloud_remote {
                     online_auth.as_ref().map(|a| {
                         XboxAchievementsClient::new(a.clone(), None).sync_store(&mut store)
                     })

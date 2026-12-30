@@ -411,6 +411,7 @@ fn xbox_connected_storage_mock_protocol() {
         scid: "scid-x".to_owned(),
         title_id: "12345678".to_owned(),
         not_after_epoch: None,
+        pfn: None,
     };
     let backend = XboxConnectedStorageBackend::new(auth, Some(base_url.clone()));
     let report = sync_saves(
@@ -436,6 +437,184 @@ fn xbox_connected_storage_mock_protocol() {
     assert!(log
         .iter()
         .any(|l| l.starts_with("DELETE ") && l.ends_with("/lock")));
+
+    stop_server(&base_url, server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn xbox_connected_storage_real_atoms_pfn_pagination_and_etag_skip() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_c = Arc::clone(&seen);
+    let (base_url, server) = spawn_mock_server(move |req| {
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("XBL3.0 x=uhs;devtok")
+        );
+        assert_eq!(
+            req.headers
+                .get("x-xbl-contract-version")
+                .map(String::as_str),
+            Some("107")
+        );
+        assert_eq!(
+            req.headers.get("x-xbl-pfn").map(String::as_str),
+            Some("SamplePub.SampleTitle_abc123def4567")
+        );
+        seen_c
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", req.method, req.path));
+
+        if req.path.ends_with("?maxItems=100") && req.path.contains("/scids/scid-real?") {
+            let body = br#"{"blobs":[{"fileName":"World1,savedgame","displayName":"World1","etag":"\"e1\"","clientFileTime":"2026-12-01T12:00:00Z","size":11}],"pagingInfo":{"totalItems":2,"continuationToken":"tok2"}}"#.to_vec();
+            return (200, vec![], body);
+        }
+        if req.path.contains("continuationToken=tok2") {
+            let body = br#"{"blobs":[{"fileName":"UserOption,savedgame","displayName":"UserOption","etag":"\"e2\"","clientFileTime":"2026-12-02T12:00:00Z","size":10}],"pagingInfo":{"totalItems":2,"continuationToken":null}}"#.to_vec();
+            return (200, vec![], body);
+        }
+        if req.path.contains("/World1%2Csavedgame?maxItems=100") {
+            let body =
+                br#"{"atoms":{"Data":"11111111-2222-3333-4444-555555555555,binary"}}"#.to_vec();
+            return (200, vec![], body);
+        }
+        if req.path.contains("/UserOption%2Csavedgame?maxItems=100") {
+            let body =
+                br#"{"atoms":{"Data":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee,binary"}}"#.to_vec();
+            return (200, vec![], body);
+        }
+        if req
+            .path
+            .ends_with("/scids/scid-real/11111111-2222-3333-4444-555555555555,binary")
+        {
+            assert_eq!(req.headers.get("accept").map(String::as_str), Some("*/*"));
+            return (200, vec![], b"world-bytes".to_vec());
+        }
+        if req
+            .path
+            .ends_with("/scids/scid-real/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee,binary")
+        {
+            assert_eq!(req.headers.get("accept").map(String::as_str), Some("*/*"));
+            return (200, vec![], b"opts-bytes".to_vec());
+        }
+        (404, vec![], vec![])
+    });
+
+    let root = temp_dir("xbl_cs_atoms");
+    let auth = XboxAuthContext {
+        xuid: "2533276054864201".to_owned(),
+        gamertag: "SamplePlayer".to_owned(),
+        authorization: "XBL3.0 x=uhs;devtok".to_owned(),
+        scid: "scid-real".to_owned(),
+        title_id: "12345678".to_owned(),
+        not_after_epoch: None,
+        pfn: Some("SamplePub.SampleTitle_abc123def4567".to_owned()),
+    };
+    let backend = XboxConnectedStorageBackend::new(auth, Some(base_url.clone()));
+
+    let r1 = sync_saves(
+        &root,
+        "12345678",
+        "scid-real",
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert_eq!(r1.downloaded, vec!["UserOption/Data", "World1/Data"]);
+    assert_eq!(fs::read(root.join("World1/Data")).unwrap(), b"world-bytes");
+    assert_eq!(
+        fs::read(root.join("UserOption/Data")).unwrap(),
+        b"opts-bytes"
+    );
+
+    let container_gets_after_pull1 = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("%2Csavedgame"))
+        .count();
+    assert_eq!(container_gets_after_pull1, 2);
+    let downloads_after_pull1 = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.ends_with(",binary"))
+        .count();
+    assert_eq!(downloads_after_pull1, 2);
+    assert!(!seen.lock().unwrap().iter().any(|l| l.contains("/lock")));
+
+    // Second pull with identical container ETags must skip per-container GETs and atom downloads.
+    let r2 = sync_saves(
+        &root,
+        "12345678",
+        "scid-real",
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert!(r2.downloaded.is_empty());
+    assert_eq!(r2.unchanged, 2);
+    let container_gets_after_pull2 = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("%2Csavedgame"))
+        .count();
+    assert_eq!(container_gets_after_pull2, 2);
+    let downloads_after_pull2 = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.ends_with(",binary"))
+        .count();
+    assert_eq!(downloads_after_pull2, 2);
+
+    // Third pull confirms ETags remain preserved across unchanged sync passes.
+    let r3 = sync_saves(
+        &root,
+        "12345678",
+        "scid-real",
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert!(r3.downloaded.is_empty());
+    assert_eq!(r3.unchanged, 2);
+    let container_gets_after_pull3 = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("%2Csavedgame"))
+        .count();
+    assert_eq!(container_gets_after_pull3, 2);
+    let downloads_after_pull3 = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.ends_with(",binary"))
+        .count();
+    assert_eq!(downloads_after_pull3, 2);
+
+    // Safe read-only mode refuses upload/delete on atom-protocol backends.
+    assert!(krait_cloud::CloudSaveBackend::upload_blob(
+        &backend,
+        "12345678",
+        "scid-real",
+        "World1/Data",
+        b"x"
+    )
+    .is_err());
+    assert!(krait_cloud::CloudSaveBackend::delete_blob(
+        &backend,
+        "12345678",
+        "scid-real",
+        "World1/Data"
+    )
+    .is_err());
 
     stop_server(&base_url, server);
     let _ = fs::remove_dir_all(&root);
@@ -565,6 +744,7 @@ fn xbox_achievements_v2_mock_pagination_and_push() {
         scid: "scid-ach".to_owned(),
         title_id: "12345678".to_owned(),
         not_after_epoch: None,
+        pfn: None,
     };
     let client = XboxAchievementsClient::new(auth, Some(base_url.clone()));
     let report = client.sync_store(&mut store).unwrap();

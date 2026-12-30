@@ -2267,12 +2267,33 @@ int32_t XUserGetLocalId(void* user, uint64_t* local_id) {
 
 int32_t XUserGetGamertag(void* user, uint32_t component, size_t buf_size, char* buf, size_t* used) {
     char gt[64];
+    uint32_t n;
     size_t len;
     (void)user;
-    (void)component;
-    k_resolve_gamertag(gt, sizeof(gt));
+    gt[0] = '\0';
+    if (component == 1u) { /* XUserGamertagComponent::Modern */
+        n = GetEnvironmentVariableA("KRAIT_MODERN_GAMERTAG", gt, (uint32_t)sizeof(gt));
+        if (n == 0u || n >= (uint32_t)sizeof(gt)) {
+            k_resolve_gamertag(gt, sizeof(gt));
+        }
+    } else if (component == 2u) { /* XUserGamertagComponent::ModernSuffix */
+        n = GetEnvironmentVariableA("KRAIT_MODERN_GAMERTAG_SUFFIX", gt, (uint32_t)sizeof(gt));
+        if (n >= (uint32_t)sizeof(gt)) {
+            gt[0] = '\0';
+        }
+    } else if (component == 3u) { /* XUserGamertagComponent::UniqueModern */
+        n = GetEnvironmentVariableA("KRAIT_UNIQUE_MODERN_GAMERTAG", gt, (uint32_t)sizeof(gt));
+        if (n == 0u || n >= (uint32_t)sizeof(gt)) {
+            k_resolve_gamertag(gt, sizeof(gt));
+        }
+    } else { /* XUserGamertagComponent::Classic */
+        k_resolve_gamertag(gt, sizeof(gt));
+    }
     len = k_strlen(gt);
     if (!buf || buf_size < len + 1u) {
+        if (used) {
+            *used = len + 1u;
+        }
         return kHrInvalidArg;
     }
     k_copy(buf, gt, len + 1u);
@@ -2887,7 +2908,7 @@ static void k_gs_scan_container(const char* dir, const char* name, KraitGameSave
         return;
     }
     do {
-        if ((fd.attributes & kFileAttrDirectory) != 0u) {
+        if ((fd.attributes & kFileAttrDirectory) != 0u || fd.file_name[0] == '.') {
             continue;
         }
         blob_count += 1u;
@@ -3062,7 +3083,7 @@ static int k_gs_enum_containers_recursive(const char* root_dir, const char* rel_
         return 1;
     }
     do {
-        if (k_streq(fd.file_name, ".") || k_streq(fd.file_name, "..")) {
+        if (fd.file_name[0] == '.') {
             continue;
         }
         if ((fd.attributes & kFileAttrDirectory) != 0u) {
@@ -3169,6 +3190,9 @@ int32_t XGameSaveEnumerateBlobInfoByName(void* container, const char* blob_name_
     do {
         KraitGameSaveBlobInfo info;
         if ((fd.attributes & kFileAttrDirectory) != 0u) {
+            continue;
+        }
+        if (fd.file_name[0] == '.') {
             continue;
         }
         if (!k_prefix_ci(fd.file_name, blob_name_prefix)) {

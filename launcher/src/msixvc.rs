@@ -289,6 +289,26 @@ pub fn fetch_xodus_xsts_session_for_rp(relying_party: &str) -> Result<XodusSessi
     parse_xodus_xsts_json(&stdout)
 }
 
+pub fn fetch_xodus_device_bound_xsts(relying_party: &str) -> Result<XodusSession, String> {
+    let bin = find_xodus_binary().ok_or(
+        "xodus-cli binary not found; set KRAIT_XODUS_BIN, place xodus-cli in ~/.local/bin, or build third_party/xodus",
+    )?;
+    let mut cmd = build_xodus_command(&bin, "xsts", allow_xodus_log_from_env());
+    cmd.args(["--relying-party", relying_party, "--device-bound", "--json"]);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to execute {} xsts: {e}", bin.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "xodus-cli xsts --device-bound failed: {}",
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_xodus_xsts_json(&stdout)
+}
+
 pub fn fetch_xodus_xsts_session_for_title(
     relying_party: &str,
     msa_app_id: Option<&str>,
@@ -339,11 +359,14 @@ pub fn refresh_xodus_xsts_session(
         .map_err(|e| format!("failed to save xodus session: {e}"))?;
     let profile_dir = ensure_default_profile(data_dir)
         .map_err(|e| format!("failed to update profile directory: {e}"))?;
-    let profile_json = format!(
-        "{{\n  \"gamertag\": \"{}\",\n  \"xuid\": {},\n  \"locale\": \"en-US\"\n}}\n",
-        session.gamertag, session.xuid
-    );
-    let _ = fs::write(profile_dir.join("profile.json"), profile_json);
+    let mut prof = krait_cloud::load_saved_profile(&profile_dir).unwrap_or_default();
+    if !session.gamertag.is_empty() {
+        prof.gamertag = session.gamertag.clone();
+    }
+    if session.xuid != 0 {
+        prof.xuid = session.xuid;
+    }
+    let _ = krait_cloud::save_profile(&profile_dir, &prof);
     Ok(session)
 }
 
@@ -381,11 +404,11 @@ pub fn resolve_online_session_for_title(
             }
             if let Ok(profile_dir) = ensure_default_profile(data_dir) {
                 if !session.gamertag.is_empty() && session.xuid != 0 {
-                    let profile_json = format!(
-                        "{{\n  \"gamertag\": \"{}\",\n  \"xuid\": {},\n  \"locale\": \"en-US\"\n}}\n",
-                        session.gamertag, session.xuid
-                    );
-                    let _ = fs::write(profile_dir.join("profile.json"), profile_json);
+                    let mut prof =
+                        krait_cloud::load_saved_profile(&profile_dir).unwrap_or_default();
+                    prof.gamertag = session.gamertag.clone();
+                    prof.xuid = session.xuid;
+                    let _ = krait_cloud::save_profile(&profile_dir, &prof);
                 }
             }
             return Some(session);

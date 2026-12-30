@@ -165,6 +165,7 @@ pub(crate) fn xsapi_online_auth(
         scid: scid.to_owned(),
         title_id: title_id.to_owned(),
         not_after_epoch: None,
+        pfn: None,
     })
 }
 

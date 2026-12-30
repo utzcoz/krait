@@ -414,7 +414,29 @@ pub fn send(req: &HttpRequest) -> Result<HttpResponse, String> {
 
     for _ in 0..=MAX_REDIRECTS {
         let parsed = parse_url(&url)?;
-        let resp = send_once(&parsed, &method, &req.headers, &body, req.timeout_ms)?;
+        let is_idempotent =
+            method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+        let max_attempts = if is_idempotent { 3u32 } else { 1u32 };
+        let mut last_err = None;
+        let mut maybe_resp = None;
+        for attempt in 0..max_attempts {
+            match send_once(&parsed, &method, &req.headers, &body, req.timeout_ms) {
+                Ok(resp) => {
+                    maybe_resp = Some(resp);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt + 1)));
+                    }
+                }
+            }
+        }
+        let resp = match maybe_resp {
+            Some(r) => r,
+            None => return Err(last_err.unwrap_or_else(|| "HTTP request failed".to_owned())),
+        };
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
                 url = resolve_redirect(&parsed, loc);
