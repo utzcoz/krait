@@ -2,6 +2,7 @@
 #include "krait/xaudio2_x.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -123,6 +124,7 @@ struct XAudio2Voice {
     bool running = false;
     XAudio2Voice* output_voice = nullptr;
 
+    std::mutex decode_mutex;
     std::unique_ptr<Xma2Decoder> xma2;
     std::unique_ptr<XboxOpusDecoder> opus;
 
@@ -139,7 +141,7 @@ struct XAudio2Voice {
 };
 
 struct AsyncDecodeTask {
-    XAudio2Voice* voice = nullptr;
+    std::shared_ptr<XAudio2Voice> voice;
     std::vector<uint8_t> bytes;
     uint32_t play_begin = 0;
     uint32_t play_length = 0;
@@ -164,7 +166,7 @@ struct XAudio2Engine {
     XAudio2Voice* master_voice = nullptr;
     std::vector<XAudio2Voice*> submix_voices;
     std::vector<XAudio2Voice*> source_voices;
-    std::unordered_set<XAudio2Voice*> live_voices;
+    std::unordered_map<XAudio2Voice*, std::shared_ptr<XAudio2Voice>> live_voices;
 
     std::mutex decode_mu;
     std::condition_variable decode_cv;
@@ -204,12 +206,12 @@ struct XAudio2Engine {
             bool alive = false;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                alive = live_voices.count(task.voice) > 0;
+                alive = task.voice && live_voices.count(task.voice.get()) > 0;
             }
             if (alive) {
-                (void)DecodeAndAppendBuffer(task.voice, task.bytes.data(), static_cast<uint32_t>(task.bytes.size()),
-                                            task.play_begin, task.play_length, task.loop_begin, task.loop_length,
-                                            task.loop_count);
+                (void)DecodeAndAppendBuffer(task.voice.get(), task.bytes.data(),
+                                            static_cast<uint32_t>(task.bytes.size()), task.play_begin, task.play_length,
+                                            task.loop_begin, task.loop_length, task.loop_count);
             }
             {
                 std::lock_guard<std::mutex> lock(decode_mu);
@@ -248,12 +250,14 @@ int32_t DecodeAndAppendBuffer(XAudio2Voice* v, const uint8_t* data, uint32_t dat
         raw_pcm.resize(n);
         std::memcpy(raw_pcm.data(), data, n * sizeof(float));
     } else if (v->format_tag == KRAIT_WAVE_FORMAT_XMA2 && v->xma2) {
+        std::lock_guard<std::mutex> dlock(v->decode_mutex);
         DecodedPcm dec{};
         if (!v->xma2->DecodePacket(data, data_bytes, dec)) {
             return KRAIT_STATUS_INVALID_PARAMETER;
         }
         raw_pcm = std::move(dec.samples);
     } else if (v->format_tag == KRAIT_WAVE_FORMAT_XBOX_OPUS && v->opus) {
+        std::lock_guard<std::mutex> dlock(v->decode_mutex);
         DecodedPcm dec{};
         if (!v->opus->DecodeFramedStream(data, data_bytes, dec)) {
             return KRAIT_STATUS_INVALID_PARAMETER;
@@ -373,8 +377,17 @@ KraitVec3 Norm3(KraitVec3 v) {
     if (!v || !v->engine || !buffer || !buffer->audio_data || buffer->audio_bytes == 0) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    std::shared_ptr<XAudio2Voice> sp;
+    {
+        std::lock_guard<std::mutex> lock(v->engine->mutex);
+        auto it = v->engine->live_voices.find(v);
+        if (it == v->engine->live_voices.end()) {
+            return KRAIT_STATUS_NOT_FOUND;
+        }
+        sp = it->second;
+    }
     AsyncDecodeTask task{};
-    task.voice = v;
+    task.voice = std::move(sp);
     task.bytes.assign(buffer->audio_data, buffer->audio_data + buffer->audio_bytes);
     task.play_begin = buffer->play_begin;
     task.play_length = buffer->play_length;
@@ -527,17 +540,18 @@ KRAIT_MS_ABI int32_t XAudio2CreateMasteringVoice(KraitXAudio2Handle engine, uint
     auto* eng = static_cast<krait::audio::XAudio2Engine*>(engine);
     eng->master_channels = input_channels > 0 ? input_channels : 2u;
     eng->master_sample_rate = sample_rate > 0 ? sample_rate : 48000u;
-    auto* v = new krait::audio::XAudio2Voice();
+    auto v = std::make_shared<krait::audio::XAudio2Voice>();
     v->engine = eng;
     v->kind = krait::audio::VoiceKind::Mastering;
     v->channels = eng->master_channels;
     v->sample_rate = eng->master_sample_rate;
+    auto* raw = v.get();
     {
         std::lock_guard<std::mutex> lock(eng->mutex);
-        eng->master_voice = v;
-        eng->live_voices.insert(v);
+        eng->master_voice = raw;
+        eng->live_voices.emplace(raw, std::move(v));
     }
-    *out_voice = v;
+    *out_voice = raw;
     return KRAIT_STATUS_SUCCESS;
 }
 
@@ -546,17 +560,18 @@ KRAIT_MS_ABI int32_t XAudio2CreateSubmixVoice(KraitXAudio2Handle engine, uint32_
     if (!engine || !out_voice)
         return KRAIT_STATUS_INVALID_PARAMETER;
     auto* eng = static_cast<krait::audio::XAudio2Engine*>(engine);
-    auto* v = new krait::audio::XAudio2Voice();
+    auto v = std::make_shared<krait::audio::XAudio2Voice>();
     v->engine = eng;
     v->kind = krait::audio::VoiceKind::Submix;
     v->channels = input_channels > 0 ? input_channels : 2u;
     v->sample_rate = sample_rate > 0 ? sample_rate : 48000u;
+    auto* raw = v.get();
     {
         std::lock_guard<std::mutex> lock(eng->mutex);
-        eng->submix_voices.push_back(v);
-        eng->live_voices.insert(v);
+        eng->submix_voices.push_back(raw);
+        eng->live_voices.emplace(raw, std::move(v));
     }
-    *out_voice = v;
+    *out_voice = raw;
     return KRAIT_STATUS_SUCCESS;
 }
 
@@ -567,7 +582,7 @@ KRAIT_MS_ABI int32_t XAudio2CreateSourceVoice(KraitXAudio2Handle engine, const s
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     auto* eng = static_cast<krait::audio::XAudio2Engine*>(engine);
-    auto v = std::make_unique<krait::audio::XAudio2Voice>();
+    auto v = std::make_shared<krait::audio::XAudio2Voice>();
     v->engine = eng;
     v->kind = krait::audio::VoiceKind::Source;
     v->format_tag = format->format_tag;
@@ -590,11 +605,11 @@ KRAIT_MS_ABI int32_t XAudio2CreateSourceVoice(KraitXAudio2Handle engine, const s
         return KRAIT_STATUS_NOT_SUPPORTED;
     }
 
-    auto* raw = v.release();
+    auto* raw = v.get();
     {
         std::lock_guard<std::mutex> lock(eng->mutex);
         eng->source_voices.push_back(raw);
-        eng->live_voices.insert(raw);
+        eng->live_voices.emplace(raw, std::move(v));
     }
     *out_voice = raw;
     return KRAIT_STATUS_SUCCESS;
@@ -602,11 +617,17 @@ KRAIT_MS_ABI int32_t XAudio2CreateSourceVoice(KraitXAudio2Handle engine, const s
 
 KRAIT_MS_ABI void XAudio2DestroyVoice(KraitXAudio2VoiceHandle voice) {
     auto* v = static_cast<krait::audio::XAudio2Voice*>(voice);
-    if (!v)
+    if (!v || !v->engine)
         return;
-    if (v->engine) {
+    std::shared_ptr<krait::audio::XAudio2Voice> held;
+    {
         std::lock_guard<std::mutex> lock(v->engine->mutex);
-        v->engine->live_voices.erase(v);
+        auto it = v->engine->live_voices.find(v);
+        if (it == v->engine->live_voices.end()) {
+            return;
+        }
+        held = std::move(it->second);
+        v->engine->live_voices.erase(it);
         if (v->kind == krait::audio::VoiceKind::Source) {
             auto& sv = v->engine->source_voices;
             sv.erase(std::remove(sv.begin(), sv.end(), v), sv.end());
@@ -622,7 +643,7 @@ KRAIT_MS_ABI void XAudio2DestroyVoice(KraitXAudio2VoiceHandle voice) {
             v->engine->master_voice = nullptr;
         }
     }
-    delete v;
+    held.reset();
 }
 
 KRAIT_MS_ABI int32_t XAudio2SubmitSourceBuffer(KraitXAudio2VoiceHandle voice, const struct KraitAudioBuffer* buffer) {
@@ -664,23 +685,29 @@ KRAIT_MS_ABI int32_t XAudio2GetLastVolumeMeterRms(KraitXAudio2VoiceHandle voice,
 }
 
 KRAIT_MS_ABI int32_t XAudio2StartVoice(KraitXAudio2VoiceHandle voice) {
-    if (!voice)
+    auto* v = static_cast<krait::audio::XAudio2Voice*>(voice);
+    if (!v || !v->engine)
         return KRAIT_STATUS_INVALID_PARAMETER;
-    static_cast<krait::audio::XAudio2Voice*>(voice)->running = true;
+    std::lock_guard<std::mutex> lock(v->engine->mutex);
+    v->running = true;
     return KRAIT_STATUS_SUCCESS;
 }
 
 KRAIT_MS_ABI int32_t XAudio2StopVoice(KraitXAudio2VoiceHandle voice) {
-    if (!voice)
+    auto* v = static_cast<krait::audio::XAudio2Voice*>(voice);
+    if (!v || !v->engine)
         return KRAIT_STATUS_INVALID_PARAMETER;
-    static_cast<krait::audio::XAudio2Voice*>(voice)->running = false;
+    std::lock_guard<std::mutex> lock(v->engine->mutex);
+    v->running = false;
     return KRAIT_STATUS_SUCCESS;
 }
 
 KRAIT_MS_ABI int32_t XAudio2SetVoiceVolume(KraitXAudio2VoiceHandle voice, float volume) {
-    if (!voice)
+    auto* v = static_cast<krait::audio::XAudio2Voice*>(voice);
+    if (!v || !v->engine)
         return KRAIT_STATUS_INVALID_PARAMETER;
-    static_cast<krait::audio::XAudio2Voice*>(voice)->volume = volume;
+    std::lock_guard<std::mutex> lock(v->engine->mutex);
+    v->volume = volume;
     return KRAIT_STATUS_SUCCESS;
 }
 
@@ -712,6 +739,14 @@ KRAIT_MS_ABI uint64_t XAudio2RenderFrames(KraitXAudio2Handle engine, float* out_
             tmp[f * 2u + 1u] = r * v->volume;
         }
         v->read_cursor_frame += take;
+        if (v->read_cursor_frame >= avail_frames) {
+            v->queued_pcm.clear();
+            v->read_cursor_frame = 0;
+        } else if (v->read_cursor_frame >= 4096u) {
+            const size_t consumed = static_cast<size_t>(v->read_cursor_frame) * v->channels;
+            v->queued_pcm.erase(v->queued_pcm.begin(), v->queued_pcm.begin() + static_cast<ptrdiff_t>(consumed));
+            v->read_cursor_frame = 0;
+        }
         krait::audio::ApplyEffectChain(v, tmp.data(), take);
 
         if (v->output_voice && v->output_voice->kind == krait::audio::VoiceKind::Submix) {
@@ -786,6 +821,8 @@ constexpr size_t kMaxItdDelaySamples = 32u;
 struct SpatialAudioStream;
 
 struct SpatialAudioObject {
+    std::mutex mu;
+    std::atomic<uint32_t> ref_count{1u};
     SpatialAudioStream* stream = nullptr;
     uint32_t object_type = KRAIT_AUDIO_OBJECT_TYPE_NONE;
     float pos_x = 0.0f;
@@ -940,10 +977,20 @@ KRAIT_MS_ABI void KraitSpatialAudioStreamRelease(KraitSpatialAudioStreamHandle s
     if (!s) {
         return;
     }
-    for (auto* obj : s->objects) {
-        delete obj;
+    std::vector<krait::audio::SpatialAudioObject*> objs;
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        objs.swap(s->objects);
     }
-    s->objects.clear();
+    for (auto* obj : objs) {
+        {
+            std::lock_guard<std::mutex> olock(obj->mu);
+            obj->stream = nullptr;
+        }
+        if (obj->ref_count.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            delete obj;
+        }
+    }
     delete s;
 }
 
@@ -1016,6 +1063,7 @@ KRAIT_MS_ABI int32_t KraitSpatialAudioActivateObject(KraitSpatialAudioStreamHand
         }
     }
     auto* obj = new krait::audio::SpatialAudioObject();
+    obj->ref_count.store(2u, std::memory_order_relaxed);
     obj->stream = s;
     obj->object_type = object_type;
     obj->buffer.assign(krait::audio::kSpatialBlockFrames, 0.0f);
@@ -1026,16 +1074,34 @@ KRAIT_MS_ABI int32_t KraitSpatialAudioActivateObject(KraitSpatialAudioStreamHand
 
 KRAIT_MS_ABI void KraitSpatialAudioObjectRelease(KraitSpatialAudioObjectHandle object) {
     auto* obj = static_cast<krait::audio::SpatialAudioObject*>(object);
-    if (!obj || !obj->stream) {
+    if (!obj) {
         return;
     }
-    auto* s = obj->stream;
+    krait::audio::SpatialAudioStream* s = nullptr;
     {
-        std::lock_guard<std::mutex> lock(s->mutex);
-        auto& vec = s->objects;
-        vec.erase(std::remove(vec.begin(), vec.end(), obj), vec.end());
+        std::lock_guard<std::mutex> olock(obj->mu);
+        s = obj->stream;
+        obj->stream = nullptr;
     }
-    delete obj;
+    if (s) {
+        bool removed = false;
+        {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            auto& vec = s->objects;
+            auto it = std::find(vec.begin(), vec.end(), obj);
+            if (it != vec.end()) {
+                vec.erase(it);
+                removed = true;
+            }
+        }
+        if (removed && obj->ref_count.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            delete obj;
+            return;
+        }
+    }
+    if (obj->ref_count.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+        delete obj;
+    }
 }
 
 KRAIT_MS_ABI int32_t KraitSpatialAudioObjectSetPosition(KraitSpatialAudioObjectHandle object, float x, float y,
@@ -1044,6 +1110,7 @@ KRAIT_MS_ABI int32_t KraitSpatialAudioObjectSetPosition(KraitSpatialAudioObjectH
     if (!obj) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    std::lock_guard<std::mutex> olock(obj->mu);
     obj->pos_x = x;
     obj->pos_y = y;
     obj->pos_z = z;
@@ -1055,6 +1122,7 @@ KRAIT_MS_ABI int32_t KraitSpatialAudioObjectSetVolume(KraitSpatialAudioObjectHan
     if (!obj) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    std::lock_guard<std::mutex> olock(obj->mu);
     obj->volume = std::max(0.0f, volume);
     return KRAIT_STATUS_SUCCESS;
 }
@@ -1064,6 +1132,7 @@ KRAIT_MS_ABI int32_t KraitSpatialAudioObjectSetEndOfStream(KraitSpatialAudioObje
     if (!obj) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    std::lock_guard<std::mutex> olock(obj->mu);
     obj->eos = true;
     obj->eos_frame_count = frame_count;
     return KRAIT_STATUS_SUCCESS;
@@ -1075,6 +1144,7 @@ KRAIT_MS_ABI int32_t KraitSpatialAudioObjectGetBuffer(KraitSpatialAudioObjectHan
     if (!obj || !out_buffer || !out_frame_count) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    std::lock_guard<std::mutex> olock(obj->mu);
     if (obj->buffer.size() < krait::audio::kSpatialBlockFrames) {
         obj->buffer.assign(krait::audio::kSpatialBlockFrames, 0.0f);
     }
@@ -1099,7 +1169,9 @@ KRAIT_MS_ABI uint64_t KraitSpatialAudioStreamRenderStereo(KraitSpatialAudioStrea
 
     for (auto it = s->objects.begin(); it != s->objects.end();) {
         auto* obj = *it;
-        const uint64_t obj_frames = obj->eos ? std::min<uint64_t>(frames, obj->eos_frame_count) : frames;
+        std::unique_lock<std::mutex> olock(obj->mu);
+        const bool is_eos = obj->eos;
+        const uint64_t obj_frames = is_eos ? std::min<uint64_t>(frames, obj->eos_frame_count) : frames;
         if (obj->object_type == KRAIT_AUDIO_OBJECT_TYPE_DYNAMIC) {
             const float dist = std::sqrt(obj->pos_x * obj->pos_x + obj->pos_y * obj->pos_y + obj->pos_z * obj->pos_z);
             const float atten = obj->volume / std::max(1.0f, dist);
@@ -1140,9 +1212,13 @@ KRAIT_MS_ABI uint64_t KraitSpatialAudioStreamRenderStereo(KraitSpatialAudioStrea
                 out_stereo_pcm[f * 2u + 1u] += sample * gr;
             }
         }
-        if (obj->eos) {
-            delete obj;
+        if (is_eos) {
+            obj->stream = nullptr;
+            olock.unlock();
             it = s->objects.erase(it);
+            if (obj->ref_count.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                delete obj;
+            }
         } else {
             ++it;
         }

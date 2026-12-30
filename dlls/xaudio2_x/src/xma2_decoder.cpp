@@ -7,6 +7,7 @@ extern "C" {
 #include <libavutil/samplefmt.h>
 }
 
+#include <climits>
 #include <cstring>
 
 namespace krait::audio {
@@ -65,7 +66,7 @@ bool Xma2Decoder::Initialize(uint32_t sample_rate, uint32_t channels, uint32_t b
 }
 
 bool Xma2Decoder::DecodePacket(const uint8_t* data, size_t size, DecodedPcm& out) {
-    if (!ctx_ || !data || size == 0) {
+    if (!ctx_ || !data || size == 0 || size > static_cast<size_t>(INT_MAX)) {
         return false;
     }
     auto* avctx = static_cast<AVCodecContext*>(ctx_);
@@ -95,20 +96,21 @@ bool Xma2Decoder::DecodePacket(const uint8_t* data, size_t size, DecodedPcm& out
         while (avcodec_receive_frame(avctx, frame) >= 0) {
             const int ch =
                 frame->ch_layout.nb_channels > 0 ? frame->ch_layout.nb_channels : static_cast<int>(channels_);
+            out.channels = static_cast<uint32_t>(ch);
             const int nb = frame->nb_samples;
             const size_t base = out.samples.size();
             out.samples.resize(base + static_cast<size_t>(nb) * static_cast<size_t>(ch));
-            if (frame->format == AV_SAMPLE_FMT_FLTP) {
+            if (frame->format == AV_SAMPLE_FMT_FLTP && frame->extended_data) {
                 for (int i = 0; i < nb; ++i) {
                     for (int c = 0; c < ch; ++c) {
-                        const float* plane = reinterpret_cast<const float*>(frame->data[c]);
+                        const float* plane = reinterpret_cast<const float*>(frame->extended_data[c]);
                         out.samples[base + static_cast<size_t>(i * ch + c)] = plane ? plane[i] : 0.0f;
                     }
                 }
-            } else if (frame->format == AV_SAMPLE_FMT_S16P) {
+            } else if (frame->format == AV_SAMPLE_FMT_S16P && frame->extended_data) {
                 for (int i = 0; i < nb; ++i) {
                     for (int c = 0; c < ch; ++c) {
-                        const int16_t* plane = reinterpret_cast<const int16_t*>(frame->data[c]);
+                        const int16_t* plane = reinterpret_cast<const int16_t*>(frame->extended_data[c]);
                         out.samples[base + static_cast<size_t>(i * ch + c)] =
                             plane ? (static_cast<float>(plane[i]) / 32768.0f) : 0.0f;
                     }

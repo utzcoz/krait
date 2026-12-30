@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 
 #include "bcpack_decode_spv.hpp"
@@ -111,7 +112,7 @@ bool BcpackEncode(uint32_t xg_format, uint32_t width, uint32_t height, const uin
         error = "unsupported BCPack format";
         return false;
     }
-    if (!raw_bc_blocks || raw_size == 0 || (raw_size % 4u) != 0u) {
+    if (!raw_bc_blocks || raw_size == 0 || (raw_size % 4u) != 0u || raw_size > UINT32_MAX) {
         error = "invalid BCPack input buffer size";
         return false;
     }
@@ -136,7 +137,7 @@ bool BcpackEncode(uint32_t xg_format, uint32_t width, uint32_t height, const uin
     std::vector<std::vector<uint8_t>> stream_bytes(stream_count);
 
     for (uint32_t sid = 0; sid < stream_count; ++sid) {
-        const uint32_t start_word = sid * words_per_stream;
+        const uint32_t start_word = std::min(total_words, sid * words_per_stream);
         const uint32_t end_word = std::min(total_words, start_word + words_per_stream);
         const uint32_t out_off = start_word * 4u;
         const uint32_t out_len = (end_word > start_word) ? (end_word - start_word) * 4u : 0u;
@@ -226,7 +227,7 @@ bool BcpackParseHeader(const uint8_t* packet, size_t packet_size, BcpackHeader& 
 bool BcpackDecodeCpu(const uint8_t* packet, size_t packet_size, std::vector<uint8_t>& out_raw_blocks,
                      std::string& error) {
     BcpackHeader hdr{};
-    if (!BcpackParseHeader(packet, packet_size, hdr)) {
+    if (!BcpackParseHeader(packet, packet_size, hdr) || hdr.stream_count > kMaxStreams) {
         error = "invalid BCPack header";
         return false;
     }
@@ -252,7 +253,8 @@ bool BcpackDecodeCpu(const uint8_t* packet, size_t packet_size, std::vector<uint
         const uint32_t data_len = ReadU32(e + 12);
         uint32_t state = ReadU32(e + 16);
 
-        if (out_off + out_len > hdr.raw_size || static_cast<size_t>(data_off) + data_len > packet_size) {
+        if (static_cast<uint64_t>(out_off) + static_cast<uint64_t>(out_len) > hdr.raw_size ||
+            static_cast<uint64_t>(data_off) + static_cast<uint64_t>(data_len) > packet_size) {
             error = "BCPack stream out of bounds";
             return false;
         }

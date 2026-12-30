@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -164,8 +165,8 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
     if (size == 0) {
         return true;
     }
-    if (!dst) {
-        error = "null destination buffer";
+    if (!dst || size > UINT32_MAX) {
+        error = !dst ? "null destination buffer" : "read size exceeds uint32_t limit";
         return false;
     }
 
@@ -204,7 +205,10 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
         sq_array[index] = index;
         StoreReleaseU32(sq_base + off_sq_tail_, tail + 1u);
 
-        const long ret = ::syscall(__NR_io_uring_enter, ring_fd_, 1u, 1u, IORING_ENTER_GETEVENTS, nullptr, 0);
+        long ret = 0;
+        do {
+            ret = ::syscall(__NR_io_uring_enter, ring_fd_, 1u, 1u, IORING_ENTER_GETEVENTS, nullptr, 0);
+        } while (ret < 0 && errno == EINTR);
         if (ret < 0) {
             return -errno;
         }
@@ -256,6 +260,9 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
     while (done < size) {
         const ssize_t n =
             ::pread(fd, static_cast<uint8_t*>(dst) + done, size - done, static_cast<off_t>(offset + done));
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
         if (n <= 0) {
             error = "pread failed";
             return false;
