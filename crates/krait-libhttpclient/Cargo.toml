@@ -6,5 +6,6 @@ edition = "2021"
 license = "GPL-3.0-only"
 
 [dependencies]
+krait-cloud = { path = "../krait-cloud" }
 krait-xgameruntime = { path = "../krait-xgameruntime" }
 krait-xcurl = { path = "../krait-xcurl" }

@@ -164,10 +164,9 @@ fn tls_config() -> Arc<ClientConfig> {
     }))
 }
 
-pub fn connect_tls(
-    host: &str,
-    tcp: TcpStream,
-) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+pub type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+
+pub fn connect_tls(host: &str, tcp: TcpStream) -> Result<TlsStream, String> {
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|_| format!("invalid TLS server name: {host}"))?;
     let conn = ClientConnection::new(tls_config(), server_name)

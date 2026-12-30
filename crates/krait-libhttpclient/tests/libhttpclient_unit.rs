@@ -885,3 +885,132 @@ fn defensive_null_args_and_invalid_handles() {
         assert_eq!(HCSettingsGetTraceLevel(ptr::null_mut()), E_INVALIDARG);
     }
 }
+
+#[test]
+fn websocket_handshake_timeout_does_not_hang() {
+    let _g = global_lock().lock().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        if let Ok((sock, _)) = listener.accept() {
+            thread::sleep(Duration::from_millis(600));
+            drop(sock);
+        }
+    });
+
+    std::env::set_var("KRAIT_WS_HANDSHAKE_TIMEOUT_MS", "250");
+    let start = Instant::now();
+    unsafe {
+        let mut ws = ptr::null_mut();
+        assert_eq!(
+            HCWebSocketCreate(&mut ws, None, None, None, ptr::null_mut()),
+            S_OK
+        );
+        let uri = CString::new(format!("ws://127.0.0.1:{port}/stall")).unwrap();
+        let mut blk = KraitAsyncBlock::default();
+        assert_eq!(
+            HCWebSocketConnectAsync(uri.as_ptr(), ptr::null(), ws, &mut blk),
+            S_OK
+        );
+        let mut res = HCWebSocketConnectResult::default();
+        assert_eq!(HCGetWebSocketConnectResult(&mut blk, &mut res), S_OK);
+        assert_eq!(res.error_code, E_FAIL);
+        assert_eq!(HCWebSocketCloseHandle(ws), S_OK);
+    }
+    std::env::remove_var("KRAIT_WS_HANDSHAKE_TIMEOUT_MS");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    srv.join().unwrap();
+}
+
+#[test]
+fn websocket_rejects_non_101_response_containing_101_in_header() {
+    let _g = global_lock().lock().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let req = String::from_utf8_lossy(&read_http_req(&mut sock)).into_owned();
+        let key = req
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap();
+        let accept = compute_ws_accept_key(&key);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 101\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        let _ = sock.write_all(resp.as_bytes());
+    });
+
+    unsafe {
+        let mut ws = ptr::null_mut();
+        assert_eq!(
+            HCWebSocketCreate(&mut ws, None, None, None, ptr::null_mut()),
+            S_OK
+        );
+        let uri = CString::new(format!("ws://127.0.0.1:{port}/bad")).unwrap();
+        let mut blk = KraitAsyncBlock::default();
+        assert_eq!(
+            HCWebSocketConnectAsync(uri.as_ptr(), ptr::null(), ws, &mut blk),
+            S_OK
+        );
+        let mut res = HCWebSocketConnectResult::default();
+        assert_eq!(HCGetWebSocketConnectResult(&mut blk, &mut res), S_OK);
+        assert_eq!(res.error_code, E_FAIL);
+        assert_eq!(HCWebSocketCloseHandle(ws), S_OK);
+    }
+    srv.join().unwrap();
+}
+
+#[test]
+fn websocket_rejects_oversized_frame_without_oom() {
+    let _g = global_lock().lock().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let req = String::from_utf8_lossy(&read_http_req(&mut sock)).into_owned();
+        let key = req
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap();
+        let accept = compute_ws_accept_key(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+        // Binary frame header declaring 256 MiB payload (> max_recv_buf cap).
+        let mut frame = [0u8; 10];
+        frame[0] = 0x82;
+        frame[1] = 127;
+        frame[2..10].copy_from_slice(&(0x1000_0000u64).to_be_bytes());
+        let _ = sock.write_all(&frame);
+        thread::sleep(Duration::from_millis(80));
+    });
+
+    unsafe {
+        let mut ws = ptr::null_mut();
+        assert_eq!(
+            HCWebSocketCreate(&mut ws, None, None, None, ptr::null_mut()),
+            S_OK
+        );
+        let uri = CString::new(format!("ws://127.0.0.1:{port}/huge")).unwrap();
+        let mut blk = KraitAsyncBlock::default();
+        assert_eq!(
+            HCWebSocketConnectAsync(uri.as_ptr(), ptr::null(), ws, &mut blk),
+            S_OK
+        );
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(HCWebSocketCloseHandle(ws), S_OK);
+    }
+    srv.join().unwrap();
+}

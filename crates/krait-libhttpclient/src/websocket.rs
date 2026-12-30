@@ -9,7 +9,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type HCWebSocketMessageFunction =
     extern "win64" fn(websocket: *mut c_void, incoming_message: *const c_char, ctx: *mut c_void);
@@ -195,17 +195,186 @@ fn encode_client_frame(opcode: u8, payload: &[u8], mask_key: [u8; 4]) -> Vec<u8>
     frame
 }
 
-fn read_exact_opt(stream: &mut TcpStream, buf: &mut [u8]) -> Option<()> {
+fn next_random_bytes<const N: usize>() -> [u8; N] {
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mut state = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ (u64::from(std::process::id()) << 32)
+        ^ COUNTER.fetch_add(0xBF58_476D_1CE4_E5B9, Ordering::Relaxed);
+    let mut out = [0u8; N];
+    for chunk in out.chunks_mut(8) {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let bytes = z.to_le_bytes();
+        let take = chunk.len().min(8);
+        chunk[..take].copy_from_slice(&bytes[..take]);
+    }
+    out
+}
+
+fn generate_ws_key() -> String {
+    let raw = next_random_bytes::<16>();
+    base64_encode(&raw)
+}
+
+fn generate_mask_key() -> [u8; 4] {
+    next_random_bytes::<4>()
+}
+
+fn handshake_timeout() -> Duration {
+    let ms = std::env::var("KRAIT_WS_HANDSHAKE_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(5_000);
+    Duration::from_millis(ms)
+}
+
+fn is_valid_ws_upgrade_response(resp_str: &str, expected_accept: &str) -> bool {
+    let mut lines = resp_str.split("\r\n");
+    let Some(status_line) = lines.next() else {
+        return false;
+    };
+    let status_ok =
+        status_line.starts_with("HTTP/1.1 101") || status_line.starts_with("HTTP/1.0 101");
+    if !status_ok {
+        return false;
+    }
+    lines.any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == expected_accept
+        })
+    })
+}
+
+enum WsStream {
+    Plain(TcpStream),
+    Tls(Box<krait_cloud::TlsStream>),
+}
+
+impl Read for WsStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for WsStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum WsWriter {
+    Plain(Arc<Mutex<TcpStream>>),
+    Tls(Arc<Mutex<krait_cloud::TlsStream>>),
+}
+
+impl WsWriter {
+    fn write_all(&self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => {
+                let mut sock = s
+                    .lock()
+                    .map_err(|_| std::io::Error::other("websocket lock poisoned"))?;
+                sock.write_all(data)?;
+                sock.flush()
+            }
+            Self::Tls(s) => {
+                let mut sock = s
+                    .lock()
+                    .map_err(|_| std::io::Error::other("websocket TLS lock poisoned"))?;
+                sock.write_all(data)?;
+                sock.flush()
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            Self::Plain(s) => {
+                if let Ok(sock) = s.lock() {
+                    let _ = sock.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            Self::Tls(s) => {
+                if let Ok(mut sock) = s.lock() {
+                    sock.conn.send_close_notify();
+                    let _ = sock.flush();
+                    let _ = sock.get_ref().shutdown(std::net::Shutdown::Both);
+                }
+            }
+        }
+    }
+}
+
+enum WsReader {
+    Plain(TcpStream),
+    Tls(Arc<Mutex<krait_cloud::TlsStream>>),
+}
+
+impl WsReader {
+    fn read_some(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => {
+                let mut guard = s
+                    .lock()
+                    .map_err(|_| std::io::Error::other("websocket TLS lock poisoned"))?;
+                let res = guard.read(buf);
+                drop(guard);
+                if matches!(
+                    res,
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut
+                ) {
+                    thread::yield_now();
+                }
+                res
+            }
+        }
+    }
+}
+
+fn read_exact_with_stop(
+    reader: &mut WsReader,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Option<()> {
     let mut filled = 0;
     while filled < buf.len() {
-        match stream.read(&mut buf[filled..]) {
+        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return None;
+        }
+        match reader.read_some(&mut buf[filled..]) {
             Ok(0) => return None,
             Ok(n) => filled += n,
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
             {
-                return None;
+                continue;
             }
             Err(_) => return None,
         }
@@ -213,49 +382,57 @@ fn read_exact_opt(stream: &mut TcpStream, buf: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-fn read_ws_frame(stream: &mut TcpStream, stop: &AtomicBool) -> Option<(u8, bool, Vec<u8>)> {
+fn read_ws_frame(
+    reader: &mut WsReader,
+    stop: &AtomicBool,
+    max_frame_bytes: usize,
+) -> Option<(u8, bool, Vec<u8>)> {
     let mut hdr = [0u8; 2];
     loop {
         if stop.load(Ordering::Acquire) {
             return None;
         }
-        match stream.read(&mut hdr[..1]) {
+        match reader.read_some(&mut hdr[..1]) {
             Ok(0) => return None,
-            Ok(1) => break,
             Ok(_) => break,
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
             {
                 continue;
             }
             Err(_) => return None,
         }
     }
-    read_exact_opt(stream, &mut hdr[1..2])?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    read_exact_with_stop(reader, &mut hdr[1..2], stop, deadline)?;
     let fin = (hdr[0] & 0x80) != 0;
     let opcode = hdr[0] & 0x0F;
     let masked = (hdr[1] & 0x80) != 0;
     let mut len = u64::from(hdr[1] & 0x7F);
     if len == 126 {
         let mut ext = [0u8; 2];
-        read_exact_opt(stream, &mut ext)?;
+        read_exact_with_stop(reader, &mut ext, stop, deadline)?;
         len = u64::from(u16::from_be_bytes(ext));
     } else if len == 127 {
         let mut ext = [0u8; 8];
-        read_exact_opt(stream, &mut ext)?;
+        read_exact_with_stop(reader, &mut ext, stop, deadline)?;
         len = u64::from_be_bytes(ext);
+    }
+    if len > max_frame_bytes as u64 {
+        return None;
     }
     let mask_key = if masked {
         let mut m = [0u8; 4];
-        read_exact_opt(stream, &mut m)?;
+        read_exact_with_stop(reader, &mut m, stop, deadline)?;
         Some(m)
     } else {
         None
     };
     let mut payload = vec![0u8; len as usize];
     if !payload.is_empty() {
-        read_exact_opt(stream, &mut payload)?;
+        read_exact_with_stop(reader, &mut payload, stop, deadline)?;
     }
     if let Some(m) = mask_key {
         for (i, b) in payload.iter_mut().enumerate() {
@@ -265,21 +442,44 @@ fn read_ws_frame(stream: &mut TcpStream, stop: &AtomicBool) -> Option<(u8, bool,
     Some((opcode, fin, payload))
 }
 
-fn parse_ws_uri(uri: &str) -> Option<(String, u16, String)> {
-    let (default_port, rest) = if let Some(r) = uri.strip_prefix("ws://") {
-        (80u16, r)
+fn parse_ws_uri(uri: &str) -> Option<(bool, String, u16, String)> {
+    let (is_tls, default_port, rest) = if let Some(r) = uri.strip_prefix("ws://") {
+        (false, 80u16, r)
     } else {
-        (443u16, uri.strip_prefix("wss://")?)
+        (true, 443u16, uri.strip_prefix("wss://")?)
     };
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].to_owned()),
+    let (hostport, path) = match rest.find(['/', '?']) {
+        Some(i) => {
+            let tail = &rest[i..];
+            let p = if tail.starts_with('?') {
+                format!("/{tail}")
+            } else {
+                tail.to_owned()
+            };
+            (&rest[..i], p)
+        }
         None => (rest, "/".to_owned()),
     };
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, ps)) => (h.to_owned(), ps.parse::<u16>().ok()?),
-        None => (hostport.to_owned(), default_port),
+    let (host, port) = if hostport.starts_with('[') {
+        let close = hostport.find(']')?;
+        let inner = hostport[1..close].to_owned();
+        let after = &hostport[close + 1..];
+        let port = if let Some(ps) = after.strip_prefix(':') {
+            ps.parse::<u16>().ok()?
+        } else {
+            default_port
+        };
+        (inner, port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, ps)) => (h.to_owned(), ps.parse::<u16>().ok()?),
+            None => (hostport.to_owned(), default_port),
+        }
     };
-    Some((host, port, path))
+    if host.is_empty() {
+        return None;
+    }
+    Some((is_tls, host, port, path))
 }
 
 pub struct HcWebSocketObj {
@@ -292,7 +492,7 @@ pub struct HcWebSocketObj {
     pub bin_frag_fn: Option<HCWebSocketBinaryMessageFragmentFunction>,
     pub close_fn: Option<HCWebSocketCloseEventFunction>,
     pub ctx: usize,
-    pub writer: Option<Arc<Mutex<TcpStream>>>,
+    writer: Option<WsWriter>,
     pub stop: Arc<AtomicBool>,
     pub reader_thread: Option<JoinHandle<()>>,
     pub last_connect_hr: i32,
@@ -331,11 +531,9 @@ impl HcWebSocketObj {
         self.stop.store(true, Ordering::Release);
         if let Some(writer) = self.writer.take() {
             let payload = (close_status as u16).to_be_bytes();
-            let frame = encode_client_frame(0x8, &payload, [0x11, 0x22, 0x33, 0x44]);
-            if let Ok(mut sock) = writer.lock() {
-                let _ = sock.write_all(&frame);
-                let _ = sock.shutdown(std::net::Shutdown::Both);
-            }
+            let frame = encode_client_frame(0x8, &payload, generate_mask_key());
+            let _ = writer.write_all(&frame);
+            writer.shutdown();
         }
         if let Some(jh) = self.reader_thread.take() {
             let _ = jh.join();
@@ -704,17 +902,32 @@ pub unsafe extern "win64" fn HCWebSocketConnectAsync(
     };
 
     let h = &*websocket.cast::<HcWebSocketHandle>();
-    let connect_res = (|| -> Result<TcpStream, i32> {
-        let (host, port, path) = parse_ws_uri(&uri_str).ok_or(E_INVALIDARG)?;
-        let mut stream = TcpStream::connect(format!("{host}:{port}")).map_err(|_| E_FAIL)?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let timeout = handshake_timeout();
+    let deadline = Instant::now() + timeout;
+    let connect_res = (|| -> Result<WsStream, i32> {
+        let (is_tls, host, port, path) = parse_ws_uri(&uri_str).ok_or(E_INVALIDARG)?;
+        let tcp = TcpStream::connect(format!("{host}:{port}")).map_err(|_| E_FAIL)?;
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(20)));
+        let _ = tcp.set_write_timeout(Some(timeout.min(Duration::from_secs(5))));
+        let mut stream = if is_tls {
+            WsStream::Tls(Box::new(
+                krait_cloud::connect_tls(&host, tcp).map_err(|_| E_FAIL)?,
+            ))
+        } else {
+            WsStream::Plain(tcp)
+        };
 
-        let client_key = "dGhlIHNhbXBsZSBub25jZQ==";
-        let expected_accept = compute_ws_accept_key(client_key);
+        let client_key = generate_ws_key();
+        let expected_accept = compute_ws_accept_key(&client_key);
+        let default_port = if is_tls { 443 } else { 80 };
+        let host_hdr = if port == default_port {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
         let mut req = format!(
             "GET {path} HTTP/1.1\r\n\
-Host: {host}:{port}\r\n\
+Host: {host_hdr}\r\n\
 Upgrade: websocket\r\n\
 Connection: Upgrade\r\n\
 Sec-WebSocket-Key: {client_key}\r\n\
@@ -735,10 +948,14 @@ Sec-WebSocket-Version: 13\r\n"
         }
         req.push_str("\r\n");
         stream.write_all(req.as_bytes()).map_err(|_| E_FAIL)?;
+        stream.flush().map_err(|_| E_FAIL)?;
 
         let mut resp = Vec::new();
         let mut byte = [0u8; 1];
         loop {
+            if Instant::now() >= deadline {
+                return Err(E_FAIL);
+            }
             match stream.read(&mut byte) {
                 Ok(0) => return Err(E_FAIL),
                 Ok(1) => {
@@ -753,7 +970,8 @@ Sec-WebSocket-Version: 13\r\n"
                 Ok(_) => {}
                 Err(ref e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
                 {
                     continue;
                 }
@@ -761,7 +979,7 @@ Sec-WebSocket-Version: 13\r\n"
             }
         }
         let resp_str = String::from_utf8_lossy(&resp);
-        if !resp_str.contains("101") || !resp_str.contains(&expected_accept) {
+        if !is_valid_ws_upgrade_response(&resp_str, &expected_accept) {
             return Err(E_FAIL);
         }
         Ok(stream)
@@ -770,15 +988,34 @@ Sec-WebSocket-Version: 13\r\n"
     let mut status = S_OK;
     match connect_res {
         Ok(stream) => {
-            let reader_sock = stream.try_clone().map_err(|_| E_FAIL).unwrap_or(stream);
-            let writer_sock = Arc::new(Mutex::new(reader_sock.try_clone().unwrap()));
+            let (mut reader, writer) = match stream {
+                WsStream::Plain(tcp) => match tcp.try_clone() {
+                    Ok(tx) => (
+                        WsReader::Plain(tcp),
+                        WsWriter::Plain(Arc::new(Mutex::new(tx))),
+                    ),
+                    Err(_) => {
+                        status = E_FAIL;
+                        let mut ws = h.inner.lock().unwrap();
+                        ws.last_connect_hr = E_FAIL;
+                        ws.last_platform_err = 1;
+                        drop(ws);
+                        complete_async_block(async_block, status);
+                        return S_OK;
+                    }
+                },
+                WsStream::Tls(tls) => {
+                    let shared = Arc::new(Mutex::new(*tls));
+                    (WsReader::Tls(Arc::clone(&shared)), WsWriter::Tls(shared))
+                }
+            };
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
-            let writer_bg = Arc::clone(&writer_sock);
-            let (msg_fn, bin_fn, bin_frag_fn, close_fn, ctx, ws_id) = {
+            let writer_bg = writer.clone();
+            let (msg_fn, bin_fn, bin_frag_fn, close_fn, ctx, ws_id, max_frame) = {
                 let mut ws = h.inner.lock().unwrap();
                 ws.stop = Arc::clone(&stop);
-                ws.writer = Some(writer_sock);
+                ws.writer = Some(writer);
                 ws.last_connect_hr = S_OK;
                 ws.last_platform_err = 0;
                 (
@@ -788,11 +1025,13 @@ Sec-WebSocket-Version: 13\r\n"
                     ws.close_fn,
                     ws.ctx,
                     ws.id,
+                    ws.max_recv_buf.clamp(64 * 1024, 64 * 1024 * 1024),
                 )
             };
             let jh = thread::spawn(move || {
-                let mut rx = reader_sock;
-                while let Some((opcode, fin, payload)) = read_ws_frame(&mut rx, &stop_bg) {
+                while let Some((opcode, fin, payload)) =
+                    read_ws_frame(&mut reader, &stop_bg, max_frame)
+                {
                     match opcode {
                         0x1 => {
                             if let Some(cb) = msg_fn {
@@ -821,10 +1060,8 @@ Sec-WebSocket-Version: 13\r\n"
                             }
                         }
                         0x9 => {
-                            let pong = encode_client_frame(0xA, &payload, [0x55, 0x66, 0x77, 0x88]);
-                            if let Ok(mut tx) = writer_bg.lock() {
-                                let _ = tx.write_all(&pong);
-                            }
+                            let pong = encode_client_frame(0xA, &payload, generate_mask_key());
+                            let _ = writer_bg.write_all(&pong);
                         }
                         0x8 => {
                             let close_code = if payload.len() >= 2 {
@@ -894,8 +1131,8 @@ pub unsafe extern "win64" fn HCWebSocketSendMessageAsync(
     let h = &*websocket.cast::<HcWebSocketHandle>();
     let writer_opt = h.inner.lock().unwrap().writer.clone();
     let status = if let Some(writer) = writer_opt {
-        let frame = encode_client_frame(0x1, payload, [0x12, 0x34, 0x56, 0x78]);
-        if writer.lock().unwrap().write_all(&frame).is_ok() {
+        let frame = encode_client_frame(0x1, payload, generate_mask_key());
+        if writer.write_all(&frame).is_ok() {
             S_OK
         } else {
             E_FAIL
@@ -942,8 +1179,8 @@ pub unsafe extern "win64" fn HCWebSocketSendBinaryMessageAsync(
     let h = &*websocket.cast::<HcWebSocketHandle>();
     let writer_opt = h.inner.lock().unwrap().writer.clone();
     let status = if let Some(writer) = writer_opt {
-        let frame = encode_client_frame(0x2, payload, [0x9A, 0xBC, 0xDE, 0xF0]);
-        if writer.lock().unwrap().write_all(&frame).is_ok() {
+        let frame = encode_client_frame(0x2, payload, generate_mask_key());
+        if writer.write_all(&frame).is_ok() {
             S_OK
         } else {
             E_FAIL

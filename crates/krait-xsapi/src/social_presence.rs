@@ -587,33 +587,88 @@ fn try_rta_ws_handshake() {
     if trimmed.is_empty() {
         return;
     }
-    let rest = trimmed
-        .strip_prefix("ws://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let (host_port, path) = match rest.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{p}")),
+    let (is_tls, default_port, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        (true, 443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, 443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        (false, 80u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, 80u16, r)
+    } else {
+        (false, 80u16, trimmed)
+    };
+    let (host_port, path) = match rest.find(['/', '?']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            let p = if tail.starts_with('?') {
+                format!("/{tail}")
+            } else {
+                tail.to_owned()
+            };
+            (&rest[..idx], p)
+        }
         None => (rest, "/".to_owned()),
     };
-    let Ok(mut addr_iter) = std::net::ToSocketAddrs::to_socket_addrs(&host_port) else {
+    let (host, port) = if host_port.starts_with('[') {
+        let Some(close) = host_port.find(']') else {
+            return;
+        };
+        let inner = &host_port[1..close];
+        let after = &host_port[close + 1..];
+        let port = if let Some(ps) = after.strip_prefix(':') {
+            let Ok(p) = ps.parse::<u16>() else {
+                return;
+            };
+            p
+        } else {
+            default_port
+        };
+        (inner.to_owned(), port)
+    } else if let Some((h, ps)) = host_port.rsplit_once(':') {
+        let Ok(p) = ps.parse::<u16>() else {
+            return;
+        };
+        (h.to_owned(), p)
+    } else {
+        (host_port.to_owned(), default_port)
+    };
+    if host.is_empty() {
+        return;
+    }
+    let Ok(mut addr_iter) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)) else {
         return;
     };
     let Some(addr) = addr_iter.next() else {
         return;
     };
-    let Ok(mut stream) =
-        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
-    else {
+    let timeout = std::time::Duration::from_millis(1500);
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
         return;
     };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let tid = xsapi_title_id();
+    let auth_line = xsapi_online_auth(&scid, &tid)
+        .map(|a| format!("Authorization: {}\r\n", a.authorization))
+        .unwrap_or_default();
+    let key = krait_cloud::base64_encode(&std::process::id().to_le_bytes().repeat(4));
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{auth_line}\r\n"
     );
-    let _ = std::io::Write::write_all(&mut stream, req.as_bytes());
     let mut resp = [0u8; 256];
-    let _ = std::io::Read::read(&mut stream, &mut resp);
+    if is_tls {
+        if let Ok(mut tls) = krait_cloud::connect_tls(&host, stream) {
+            let _ = std::io::Write::write_all(&mut tls, req.as_bytes());
+            let _ = std::io::Write::flush(&mut tls);
+            let _ = std::io::Read::read(&mut tls, &mut resp);
+        }
+    } else {
+        let _ = std::io::Write::write_all(&mut stream, req.as_bytes());
+        let _ = std::io::Write::flush(&mut stream);
+        let _ = std::io::Read::read(&mut stream, &mut resp);
+    }
 }
 
 #[no_mangle]
