@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include <stddef.h>
 #include <stdint.h>
 
 extern void OutputDebugStringA(const char* msg);
+extern void* CreateEventA(void* sa, int32_t manual, int32_t init, const char* name);
+extern int32_t CloseHandle(void* h);
+extern int32_t SetEvent(void* h);
+extern int32_t ResetEvent(void* h);
+extern uint32_t WaitForMultipleObjects(uint32_t count, const void* const* handles, int32_t wait_all, uint32_t ms);
 
 static int32_t g_last_err = 0;
-static uint64_t g_next_ev = 1u;
 
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
@@ -16,12 +21,20 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
 }
 
 int32_t WSAStartup(uint16_t ver, uint8_t* data) {
-    if (data) {
-        data[0] = (uint8_t)(ver & 0xFFu);
-        data[1] = (uint8_t)((ver >> 8) & 0xFFu);
-        data[2] = 2u;
-        data[3] = 2u;
+    volatile uint8_t* p;
+    size_t i;
+    if (!data) {
+        g_last_err = 10014; /* WSAEFAULT */
+        return 10014;
     }
+    p = (volatile uint8_t*)data;
+    for (i = 0u; i < 408u; ++i) { /* sizeof(WSADATA) on Win64 */
+        p[i] = 0u;
+    }
+    data[0] = (uint8_t)(ver & 0xFFu);
+    data[1] = (uint8_t)((ver >> 8) & 0xFFu);
+    data[2] = 2u;
+    data[3] = 2u;
     g_last_err = 0;
     return 0;
 }
@@ -45,7 +58,7 @@ int32_t closesocket(int64_t s) {
     (void)s;
     return 0;
 }
-int32_t ioctlsocket(int64_t s, uint64_t c, uint32_t* a) {
+int32_t ioctlsocket(int64_t s, int32_t c, uint32_t* a) {
     (void)s;
     (void)c;
     (void)a;
@@ -147,7 +160,7 @@ int32_t select(int32_t n, void* r, void* w, void* e, void* t) {
     (void)t;
     return 0;
 }
-int32_t WSAPoll(void* f, uint64_t n, int32_t t) {
+int32_t WSAPoll(void* f, uint32_t n, int32_t t) {
     (void)f;
     (void)n;
     (void)t;
@@ -187,7 +200,7 @@ int32_t inet_pton(int32_t af, const char* s, void* d) {
     (void)d;
     return 0;
 }
-const char* inet_ntop(int32_t af, const void* s, char* d, uint32_t l) {
+const char* inet_ntop(int32_t af, const void* s, char* d, size_t l) {
     (void)af;
     (void)s;
     (void)d;
@@ -207,27 +220,23 @@ uint32_t ntohl(uint32_t v) {
     return htonl(v);
 }
 void* WSACreateEvent(void) {
-    return (void*)(uintptr_t)(g_next_ev++);
+    return CreateEventA((void*)0, 1, 0, (const char*)0);
 }
 int32_t WSACloseEvent(void* e) {
-    (void)e;
-    return 1;
+    return e ? CloseHandle(e) : 0;
 }
 int32_t WSASetEvent(void* e) {
-    (void)e;
-    return 1;
+    return e ? SetEvent(e) : 0;
 }
 int32_t WSAResetEvent(void* e) {
-    (void)e;
-    return 1;
+    return e ? ResetEvent(e) : 0;
 }
 uint32_t WSAWaitForMultipleEvents(uint32_t c, const void* const* h, int32_t a, uint32_t t, int32_t al) {
-    (void)c;
-    (void)h;
-    (void)a;
-    (void)t;
     (void)al;
-    return 0x102u;
+    if (c == 0u || !h) {
+        return 0xFFFFFFFFu;
+    }
+    return WaitForMultipleObjects(c, h, a, t);
 }
 int32_t WSAAddressToStringA(const void* a, uint32_t al, void* p, char* s, uint32_t* l) {
     (void)a;

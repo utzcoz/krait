@@ -17,6 +17,16 @@ extern void* CreateFileA(const char* path, uint32_t access, uint32_t share, void
                          uint32_t flags, void* tmpl);
 extern int32_t ReadFile(void* file, void* buf, uint32_t to_read, uint32_t* read_out, void* ov);
 extern int32_t SetFilePointerEx(void* file, int64_t dist, int64_t* new_pos, uint32_t method);
+extern void* GetCurrentProcess(void);
+extern int32_t DuplicateHandle(void* src_proc, void* src_handle, void* dst_proc, void** dst_handle, uint32_t access,
+                               int32_t inherit, uint32_t options);
+typedef struct GiCriticalSection {
+    uint64_t opaque[5];
+} GiCriticalSection;
+extern void InitializeCriticalSection(GiCriticalSection* cs);
+extern void EnterCriticalSection(GiCriticalSection* cs);
+extern void LeaveCriticalSection(GiCriticalSection* cs);
+extern void DeleteCriticalSection(GiCriticalSection* cs);
 
 typedef struct GiKpgPacket {
     uint32_t magic;
@@ -88,11 +98,17 @@ typedef struct GiDeviceInfo {
     uint8_t interface_number;
     uint8_t collection_number;
     uint32_t usage;
+    uint64_t hardware_version;
+    uint64_t firmware_version;
+    uint8_t device_id[32];
+    uint8_t device_root_id[32];
     uint32_t device_family;
     uint32_t capabilities;
     uint32_t supported_input;
     uint32_t supported_rumble_motors;
+    uint8_t reserved_tail[160];
 } GiDeviceInfo;
+_Static_assert(sizeof(GiDeviceInfo) == 272u, "GameInputDeviceInfo ABI size");
 
 typedef struct GiObj {
     const void* const* vtbl;
@@ -127,10 +143,27 @@ static const GiGuid GI_IID_MAPPER = {
     0x72A19DF2u, 0x20DDu, 0x41DBu, {0xB3u, 0x99u, 0xF2u, 0xBCu, 0xA9u, 0x6Cu, 0xE2u, 0x57u}};
 
 static GiDeviceInfo g_default_dev_info = {
-    (uint32_t)sizeof(GiDeviceInfo), 0x045Eu, 0x0B12u, 0x0100u, 0u, 0u, 0u, 102u, 0u, 0x0004000Eu, 0x0Fu,
+    (uint32_t)sizeof(GiDeviceInfo),
+    0x045Eu,
+    0x0B12u,
+    0x0100u,
+    0u,
+    0u,
+    0u,
+    0u,
+    0u,
+    {1u},
+    {1u},
+    102u,
+    0u,
+    0x0004000Eu,
+    0x0Fu,
+    {0u},
 };
 
 static uint64_t g_next_token = 1u;
+static GiCriticalSection g_gi_kpg_cs;
+static int32_t g_gi_cs_init = 0;
 
 static void gi_zero(void* dst, uint64_t n) {
     volatile uint8_t* p = (volatile uint8_t*)dst;
@@ -164,7 +197,7 @@ static uint64_t gi_now_us(void) {
     if (f <= 0) {
         return (uint64_t)c;
     }
-    return (uint64_t)((c * 1000000) / f);
+    return (uint64_t)((c / f) * 1000000LL + ((c % f) * 1000000LL) / f);
 }
 
 static GiObj* gi_alloc(const void* const* vtbl, uint32_t kind) {
@@ -185,16 +218,16 @@ static uint32_t gi_add_ref(GiObj* self) {
     if (!self) {
         return 0u;
     }
-    self->ref_count += 1;
-    return (uint32_t)self->ref_count;
+    return (uint32_t)__atomic_add_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
 }
 
 static uint32_t gi_release(GiObj* self) {
+    int32_t rem;
     if (!self) {
         return 0u;
     }
-    self->ref_count -= 1;
-    if (self->ref_count <= 0) {
+    rem = __atomic_sub_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
+    if (rem <= 0) {
         if (self->event_handle) {
             CloseHandle(self->event_handle);
         }
@@ -204,7 +237,7 @@ static uint32_t gi_release(GiObj* self) {
         HeapFree(GetProcessHeap(), 0u, self);
         return 0u;
     }
-    return (uint32_t)self->ref_count;
+    return (uint32_t)rem;
 }
 
 static int32_t gi_qi_common(GiObj* self, const GiGuid* riid, void** out, const GiGuid* expected) {
@@ -487,6 +520,9 @@ static uint8_t rd_get_gamepad(GiObj* self, GiGamepadState* state) {
     }
     gi_zero(state, (uint64_t)sizeof(*state));
 
+    if (g_gi_cs_init) {
+        EnterCriticalSection(&g_gi_kpg_cs);
+    }
     if (!g_gi_kpg_env_checked) {
         uint32_t len =
             GetEnvironmentVariableA("KRAIT_GAMEPAD_STATE_FILE", g_gi_kpg_path, (uint32_t)sizeof(g_gi_kpg_path));
@@ -496,11 +532,17 @@ static uint8_t rd_get_gamepad(GiObj* self, GiGamepadState* state) {
         }
     }
     if (g_gi_kpg_path[0] == '\0') {
+        if (g_gi_cs_init) {
+            LeaveCriticalSection(&g_gi_kpg_cs);
+        }
         return 1u;
     }
     if (g_gi_kpg_handle == (void*)(intptr_t)-1) {
         g_gi_kpg_handle = CreateFileA(g_gi_kpg_path, 0x80000000u, 0x00000007u, (void*)0, 3u, 0x00000080u, (void*)0);
         if (g_gi_kpg_handle == (void*)(intptr_t)-1) {
+            if (g_gi_cs_init) {
+                LeaveCriticalSection(&g_gi_kpg_cs);
+            }
             return 1u;
         }
     }
@@ -508,6 +550,9 @@ static uint8_t rd_get_gamepad(GiObj* self, GiGamepadState* state) {
     if (!SetFilePointerEx(g_gi_kpg_handle, 0, &new_pos, 0u)) {
         CloseHandle(g_gi_kpg_handle);
         g_gi_kpg_handle = (void*)(intptr_t)-1;
+        if (g_gi_cs_init) {
+            LeaveCriticalSection(&g_gi_kpg_cs);
+        }
         return 1u;
     }
     if (ReadFile(g_gi_kpg_handle, &pkt, 64u, &got, (void*)0) && got >= 64u && pkt.magic == 0x4B504731u &&
@@ -519,6 +564,9 @@ static uint8_t rd_get_gamepad(GiObj* self, GiGamepadState* state) {
         state->left_thumbstick_y = gi_norm_i16(pkt.thumb_ly);
         state->right_thumbstick_x = gi_norm_i16(pkt.thumb_rx);
         state->right_thumbstick_y = gi_norm_i16(pkt.thumb_ry);
+    }
+    if (g_gi_cs_init) {
+        LeaveCriticalSection(&g_gi_kpg_cs);
     }
     return 1u;
 }
@@ -542,14 +590,24 @@ static uint8_t disp_dispatch(GiObj* self, uint64_t quota_us) {
 }
 
 static int32_t disp_open_wait_handle(GiObj* self, void** out_handle) {
+    void* dup = (void*)0;
+    void* proc;
     if (!out_handle) {
         return (int32_t)0x80004003u;
     }
+    *out_handle = (void*)0;
     if (!self->event_handle) {
         self->event_handle = CreateEventA((void*)0, 0, 0, (const char*)0);
     }
-    *out_handle = self->event_handle;
-    return self->event_handle ? 0 : (int32_t)0x8007000Eu;
+    if (!self->event_handle) {
+        return (int32_t)0x8007000Eu;
+    }
+    proc = GetCurrentProcess();
+    if (!DuplicateHandle(proc, self->event_handle, proc, &dup, 0u, 0, 2u /* DUPLICATE_SAME_ACCESS */)) {
+        return (int32_t)0x80004005u;
+    }
+    *out_handle = dup;
+    return 0;
 }
 
 static const void* const g_disp_vtbl[] = {
@@ -585,18 +643,76 @@ static int32_t gi_get_current_reading(GiObj* self, uint32_t kind, GiObj* dev, Gi
     return 0;
 }
 
-static int32_t gi_reg_cb(GiObj* self, void* a, uint32_t b, uint32_t c, uint32_t d, void* e, void* f, uint64_t* token) {
+static int32_t gi_get_adjacent_reading(GiObj* self, GiObj* ref_reading, uint32_t kind, GiObj* dev, GiObj** out) {
     (void)self;
-    (void)a;
-    (void)b;
-    (void)c;
-    (void)d;
-    (void)e;
-    (void)f;
+    (void)ref_reading;
+    (void)kind;
+    (void)dev;
+    if (out) {
+        *out = (GiObj*)0;
+    }
+    return (int32_t)0x838A0005u; /* GAMEINPUT_E_READING_NOT_FOUND */
+}
+
+static int32_t gi_reg_reading_cb(GiObj* self, GiObj* dev, uint32_t kind, float thresh, void* ctx, void* cb,
+                                 uint64_t* token) {
+    (void)self;
+    (void)dev;
+    (void)kind;
+    (void)thresh;
+    (void)ctx;
+    (void)cb;
     if (token) {
-        *token = g_next_token++;
+        *token = __atomic_fetch_add(&g_next_token, 1u, __ATOMIC_ACQ_REL);
     }
     return 0;
+}
+
+static int32_t gi_reg_device_cb(GiObj* self, GiObj* dev, uint32_t kind, uint32_t status_filter, uint32_t enum_kind,
+                                void* ctx, void* cb, uint64_t* token) {
+    (void)self;
+    (void)dev;
+    (void)kind;
+    (void)status_filter;
+    (void)enum_kind;
+    (void)ctx;
+    (void)cb;
+    if (token) {
+        *token = __atomic_fetch_add(&g_next_token, 1u, __ATOMIC_ACQ_REL);
+    }
+    return 0;
+}
+
+static int32_t gi_reg_sysbtn_cb(GiObj* self, GiObj* dev, uint32_t btn_filter, void* ctx, void* cb, uint64_t* token) {
+    (void)self;
+    (void)dev;
+    (void)btn_filter;
+    (void)ctx;
+    (void)cb;
+    if (token) {
+        *token = __atomic_fetch_add(&g_next_token, 1u, __ATOMIC_ACQ_REL);
+    }
+    return 0;
+}
+
+static int32_t gi_reg_kbd_cb(GiObj* self, GiObj* dev, void* ctx, void* cb, uint64_t* token) {
+    (void)self;
+    (void)dev;
+    (void)ctx;
+    (void)cb;
+    if (token) {
+        *token = __atomic_fetch_add(&g_next_token, 1u, __ATOMIC_ACQ_REL);
+    }
+    return 0;
+}
+
+static int32_t gi_create_aggregate_device(GiObj* self, uint32_t kind, GiObj** out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = gi_alloc(g_dev_vtbl, kind ? kind : 0x0004000Eu);
+    return *out ? 0 : (int32_t)0x8007000Eu;
 }
 
 static int32_t gi_create_dispatcher(GiObj* self, GiObj** out) {
@@ -629,17 +745,17 @@ static const void* const g_gi_vtbl[] = {
     (const void*)gi_release,
     (const void*)gi_get_timestamp,
     (const void*)gi_get_current_reading,
-    (const void*)stub_s_ok,
-    (const void*)stub_s_ok,
+    (const void*)gi_get_adjacent_reading,
+    (const void*)gi_get_adjacent_reading,
     (const void*)gi_get_current_reading,
-    (const void*)gi_reg_cb,
-    (const void*)gi_reg_cb,
-    (const void*)gi_reg_cb,
-    (const void*)gi_reg_cb,
+    (const void*)gi_reg_reading_cb,
+    (const void*)gi_reg_device_cb,
+    (const void*)gi_reg_sysbtn_cb,
+    (const void*)gi_reg_kbd_cb,
     (const void*)stub_void,
     (const void*)stub_u8_one,
     (const void*)gi_create_dispatcher,
-    (const void*)gi_create_dispatcher,
+    (const void*)gi_create_aggregate_device,
     (const void*)stub_void,
     (const void*)stub_void,
     (const void*)stub_void,
@@ -652,7 +768,18 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
     (void)reserved;
     if (reason == 1u) {
+        InitializeCriticalSection(&g_gi_kpg_cs);
+        g_gi_cs_init = 1;
         OutputDebugStringA("[krait:gameinput] loaded freestanding PE32+ shim\n");
+    } else if (reason == 0u && g_gi_cs_init) {
+        EnterCriticalSection(&g_gi_kpg_cs);
+        if (g_gi_kpg_handle != (void*)(intptr_t)-1) {
+            CloseHandle(g_gi_kpg_handle);
+            g_gi_kpg_handle = (void*)(intptr_t)-1;
+        }
+        LeaveCriticalSection(&g_gi_kpg_cs);
+        DeleteCriticalSection(&g_gi_kpg_cs);
+        g_gi_cs_init = 0;
     }
     return 1;
 }

@@ -11,6 +11,7 @@ extern void* CreateFileA(const char* path, uint32_t access, uint32_t share, void
                          uint32_t flags, void* tmpl);
 extern int32_t ReadFile(void* file, void* buf, uint32_t to_read, uint32_t* read_out, void* ov);
 extern int32_t WriteFile(void* file, const void* buf, uint32_t to_write, uint32_t* written_out, void* ov);
+extern int32_t GetFileSizeEx(void* file, int64_t* size_out);
 extern int32_t SetFilePointerEx(void* file, int64_t dist, int64_t* new_pos, uint32_t method);
 extern int32_t CloseHandle(void* handle);
 extern void Sleep(uint32_t ms);
@@ -446,7 +447,7 @@ static void send_mouse_btn(void* hwnd, int32_t btn, int32_t is_up, int32_t cx, i
 static int32_t parse_next_int(const char** cursor, int32_t* out) {
     const char* p = *cursor;
     int32_t neg = 0;
-    int32_t val = 0;
+    int64_t val = 0;
     int32_t digits = 0;
     while (*p == ' ' || *p == '\t') {
         p++;
@@ -456,7 +457,10 @@ static int32_t parse_next_int(const char** cursor, int32_t* out) {
         p++;
     }
     while (*p >= '0' && *p <= '9') {
-        val = val * 10 + (int32_t)(*p - '0');
+        if (val > 214748364LL) {
+            return 0;
+        }
+        val = val * 10 + (int64_t)(*p - '0');
         p++;
         digits++;
     }
@@ -464,7 +468,13 @@ static int32_t parse_next_int(const char** cursor, int32_t* out) {
     if (digits == 0) {
         return 0;
     }
-    *out = neg ? -val : val;
+    if (neg) {
+        val = -val;
+    }
+    if (val < (-2147483647LL - 1LL) || val > 2147483647LL) {
+        return 0;
+    }
+    *out = (int32_t)val;
     return 1;
 }
 
@@ -621,7 +631,12 @@ void KraitBridgeEntry(void) {
         void* fh = CreateFileA(g_cmd_path, GENERIC_READ, FILE_SHARE_ALL, (void*)0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
                                (void*)0);
         if (fh != INVALID_HANDLE) {
+            int64_t fsz = 0;
             int64_t new_pos = 0;
+            if (GetFileSizeEx(fh, &fsz) && fsz < offset) {
+                offset = 0;
+                pending_len = 0u;
+            }
             if (SetFilePointerEx(fh, offset, &new_pos, FILE_BEGIN)) {
                 char chunk[512];
                 uint32_t got = 0u;

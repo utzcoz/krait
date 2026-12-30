@@ -13,6 +13,15 @@ extern int32_t ReadFile(void* file, void* buf, uint32_t to_read, uint32_t* read_
 extern int32_t SetFilePointerEx(void* file, int64_t dist, int64_t* new_pos, uint32_t method);
 extern int32_t CloseHandle(void* handle);
 extern void OutputDebugStringA(const char* msg);
+typedef struct XiCriticalSection {
+    uint64_t opaque[5];
+} XiCriticalSection;
+extern void InitializeCriticalSection(XiCriticalSection* cs);
+extern void EnterCriticalSection(XiCriticalSection* cs);
+extern void LeaveCriticalSection(XiCriticalSection* cs);
+extern void DeleteCriticalSection(XiCriticalSection* cs);
+static XiCriticalSection g_xi_cs;
+static int32_t g_xi_cs_init = 0;
 
 #define KPG_MAGIC 0x4B504731u
 #define KPG_VERSION 1u
@@ -123,6 +132,9 @@ static int32_t xi_read_kpg(KpgGamepadPacket* out) {
     }
     xi_zero(out, (uint64_t)sizeof(*out));
 
+    if (g_xi_cs_init) {
+        EnterCriticalSection(&g_xi_cs);
+    }
     if (!g_env_checked) {
         uint32_t len =
             GetEnvironmentVariableA("KRAIT_GAMEPAD_STATE_FILE", g_state_path, (uint32_t)sizeof(g_state_path));
@@ -132,6 +144,9 @@ static int32_t xi_read_kpg(KpgGamepadPacket* out) {
         }
     }
     if (g_state_path[0] == '\0') {
+        if (g_xi_cs_init) {
+            LeaveCriticalSection(&g_xi_cs);
+        }
         return 0;
     }
 
@@ -139,6 +154,9 @@ static int32_t xi_read_kpg(KpgGamepadPacket* out) {
         void* h = CreateFileA(g_state_path, GENERIC_READ, FILE_SHARE_ALL, (void*)0, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, (void*)0);
         if (h == INVALID_HANDLE) {
+            if (g_xi_cs_init) {
+                LeaveCriticalSection(&g_xi_cs);
+            }
             return 0;
         }
         g_state_handle = h;
@@ -147,10 +165,19 @@ static int32_t xi_read_kpg(KpgGamepadPacket* out) {
     if (!SetFilePointerEx(g_state_handle, 0, &new_pos, 0u)) {
         CloseHandle(g_state_handle);
         g_state_handle = INVALID_HANDLE;
+        if (g_xi_cs_init) {
+            LeaveCriticalSection(&g_xi_cs);
+        }
         return 0;
     }
     if (!ReadFile(g_state_handle, out, KPG_FILE_SIZE, &read_bytes, (void*)0) || read_bytes < KPG_FILE_SIZE) {
+        if (g_xi_cs_init) {
+            LeaveCriticalSection(&g_xi_cs);
+        }
         return 0;
+    }
+    if (g_xi_cs_init) {
+        LeaveCriticalSection(&g_xi_cs);
     }
     if (out->magic != KPG_MAGIC || out->version != KPG_VERSION) {
         return 0;
@@ -189,10 +216,18 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
     (void)reserved;
     if (reason == 1u) {
+        InitializeCriticalSection(&g_xi_cs);
+        g_xi_cs_init = 1;
         OutputDebugStringA("[krait:xinput] loaded virtual playtest XInput shim\n");
-    } else if (reason == 0u && g_state_handle != INVALID_HANDLE) {
-        CloseHandle(g_state_handle);
-        g_state_handle = INVALID_HANDLE;
+    } else if (reason == 0u && g_xi_cs_init) {
+        EnterCriticalSection(&g_xi_cs);
+        if (g_state_handle != INVALID_HANDLE) {
+            CloseHandle(g_state_handle);
+            g_state_handle = INVALID_HANDLE;
+        }
+        LeaveCriticalSection(&g_xi_cs);
+        DeleteCriticalSection(&g_xi_cs);
+        g_xi_cs_init = 0;
     }
     return 1;
 }
@@ -207,7 +242,9 @@ uint32_t XInputGetStateEx(uint32_t user_index, XInputState* state) {
 
 uint32_t XInputSetState(uint32_t user_index, const XInputVibration* vibration) {
     KpgGamepadPacket pkt;
-    (void)vibration;
+    if (!vibration) {
+        return ERROR_BAD_ARGUMENTS;
+    }
     if (user_index >= 4u) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
@@ -288,6 +325,13 @@ uint32_t XInputGetKeystroke(uint32_t user_index, uint32_t reserved, XInputKeystr
     (void)reserved;
     if (!keystroke) {
         return ERROR_BAD_ARGUMENTS;
+    }
+    if (user_index == 0xFFu) {
+        if (!xi_read_kpg(&pkt) || pkt.connected_mask == 0u) {
+            return ERROR_DEVICE_NOT_CONNECTED;
+        }
+        xi_zero(keystroke, (uint64_t)sizeof(*keystroke));
+        return ERROR_EMPTY;
     }
     if (user_index >= 4u) {
         return ERROR_DEVICE_NOT_CONNECTED;

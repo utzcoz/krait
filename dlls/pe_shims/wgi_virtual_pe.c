@@ -20,6 +20,13 @@ extern int32_t CloseHandle(void* handle);
 extern int32_t QueryPerformanceCounter(int64_t* count);
 extern int32_t QueryPerformanceFrequency(int64_t* freq);
 extern void OutputDebugStringA(const char* msg);
+typedef struct WgiCriticalSection {
+    uint64_t opaque[5];
+} WgiCriticalSection;
+extern void InitializeCriticalSection(WgiCriticalSection* cs);
+extern void EnterCriticalSection(WgiCriticalSection* cs);
+extern void LeaveCriticalSection(WgiCriticalSection* cs);
+extern void DeleteCriticalSection(WgiCriticalSection* cs);
 
 extern int32_t WindowsCreateString(const uint16_t* source, uint32_t len, void** out_hstr);
 extern int32_t WindowsDeleteString(void* hstr);
@@ -236,11 +243,15 @@ static const WgiGuid IID_IVECTOR_VIEW_FFMOTOR = {
     0x5BFC5070u, 0x101Du, 0x5FBBu, {0x8Du, 0x5Fu, 0xCEu, 0x5Cu, 0x23u, 0xBEu, 0xCDu, 0xD9u}};
 static const WgiGuid IID_IVECTOR_VIEW_HAPTICS = {
     0xE4CA9193u, 0xC656u, 0x5C9Au, {0xBBu, 0xAAu, 0xEBu, 0xE8u, 0xEDu, 0xC0u, 0x31u, 0x74u}};
+static const WgiGuid IID_IITERABLE_HAPTICS = {
+    0x71A1C4C8u, 0xDC82u, 0x5261u, {0xB3u, 0xC1u, 0x2Fu, 0xE3u, 0xF0u, 0xE9u, 0xC3u, 0x08u}};
 
 static void* g_state_handle = INVALID_HANDLE;
 static int32_t g_env_checked = 0;
 static char g_state_path[512];
 static int64_t g_next_token = 1;
+static WgiCriticalSection g_wgi_cs;
+static int32_t g_wgi_cs_init = 0;
 
 static WgiHandlerSlot g_gp_added[MAX_HANDLERS];
 static WgiHandlerSlot g_gp_removed[MAX_HANDLERS];
@@ -383,6 +394,9 @@ static int32_t wgi_read_kpg(KpgGamepadPacket* out) {
     }
     wgi_zero(out, (uint64_t)sizeof(*out));
 
+    if (g_wgi_cs_init) {
+        EnterCriticalSection(&g_wgi_cs);
+    }
     if (!g_env_checked) {
         uint32_t len =
             GetEnvironmentVariableA("KRAIT_GAMEPAD_STATE_FILE", g_state_path, (uint32_t)sizeof(g_state_path));
@@ -392,6 +406,9 @@ static int32_t wgi_read_kpg(KpgGamepadPacket* out) {
         }
     }
     if (g_state_path[0] == '\0') {
+        if (g_wgi_cs_init) {
+            LeaveCriticalSection(&g_wgi_cs);
+        }
         return 0;
     }
 
@@ -399,6 +416,9 @@ static int32_t wgi_read_kpg(KpgGamepadPacket* out) {
         void* h = CreateFileA(g_state_path, GENERIC_READ, FILE_SHARE_ALL, (void*)0, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, (void*)0);
         if (h == INVALID_HANDLE) {
+            if (g_wgi_cs_init) {
+                LeaveCriticalSection(&g_wgi_cs);
+            }
             return 0;
         }
         g_state_handle = h;
@@ -407,10 +427,19 @@ static int32_t wgi_read_kpg(KpgGamepadPacket* out) {
     if (!SetFilePointerEx(g_state_handle, 0, &new_pos, 0u)) {
         CloseHandle(g_state_handle);
         g_state_handle = INVALID_HANDLE;
+        if (g_wgi_cs_init) {
+            LeaveCriticalSection(&g_wgi_cs);
+        }
         return 0;
     }
     if (!ReadFile(g_state_handle, out, KPG_FILE_SIZE, &read_bytes, (void*)0) || read_bytes < KPG_FILE_SIZE) {
+        if (g_wgi_cs_init) {
+            LeaveCriticalSection(&g_wgi_cs);
+        }
         return 0;
+    }
+    if (g_wgi_cs_init) {
+        LeaveCriticalSection(&g_wgi_cs);
     }
     if (out->magic != KPG_MAGIC || out->version != KPG_VERSION) {
         return 0;
@@ -724,7 +753,7 @@ static int32_t wgi_gc_add_event_noop(void* self, void* handler, WgiEventToken* t
     if (!token) {
         return E_POINTER;
     }
-    token->value = g_next_token++;
+    token->value = __atomic_fetch_add(&g_next_token, 1, __ATOMIC_ACQ_REL);
     return S_OK;
 }
 
@@ -988,18 +1017,17 @@ static int32_t wgi_iter_qi(void* self, const WgiGuid* riid, void** out) {
 
 static uint32_t wgi_iter_addref(void* self) {
     WgiIteratorObj* it = (WgiIteratorObj*)self;
-    it->ref_count++;
-    return (uint32_t)it->ref_count;
+    return (uint32_t)__atomic_add_fetch(&it->ref_count, 1, __ATOMIC_ACQ_REL);
 }
 
 static uint32_t wgi_iter_release(void* self) {
     WgiIteratorObj* it = (WgiIteratorObj*)self;
-    it->ref_count--;
-    if (it->ref_count <= 0) {
+    int32_t rem = __atomic_sub_fetch(&it->ref_count, 1, __ATOMIC_ACQ_REL);
+    if (rem <= 0) {
         HeapFree(GetProcessHeap(), 0u, it);
         return 0u;
     }
-    return (uint32_t)it->ref_count;
+    return (uint32_t)rem;
 }
 
 static void* wgi_slot_iface(uint32_t kind, uint32_t slot) {
@@ -1082,13 +1110,14 @@ static int32_t wgi_vec_qi_obj(WgiVectorViewObj* vv, const WgiGuid* riid, void** 
         (vv->kind == VEC_KIND_RAW && wgi_guid_eq(riid, &IID_IVECTOR_VIEW_RAW)) ||
         (vv->kind == VEC_KIND_EMPTY &&
          (wgi_guid_eq(riid, &IID_IVECTOR_VIEW_FFMOTOR) || wgi_guid_eq(riid, &IID_IVECTOR_VIEW_HAPTICS)))) {
-        vv->ref_count++;
+        __atomic_add_fetch(&vv->ref_count, 1, __ATOMIC_ACQ_REL);
         *out = &vv->vec_vtbl;
         return S_OK;
     }
     if ((vv->kind == VEC_KIND_GAMEPAD && wgi_guid_eq(riid, &IID_IITERABLE_GAMEPAD)) ||
-        (vv->kind == VEC_KIND_RAW && wgi_guid_eq(riid, &IID_IITERABLE_RAW))) {
-        vv->ref_count++;
+        (vv->kind == VEC_KIND_RAW && wgi_guid_eq(riid, &IID_IITERABLE_RAW)) ||
+        (vv->kind == VEC_KIND_EMPTY && wgi_guid_eq(riid, &IID_IITERABLE_HAPTICS))) {
+        __atomic_add_fetch(&vv->ref_count, 1, __ATOMIC_ACQ_REL);
         *out = &vv->iter_vtbl;
         return S_OK;
     }
@@ -1101,18 +1130,17 @@ static int32_t wgi_vec_qi(void* self, const WgiGuid* riid, void** out) {
 
 static uint32_t wgi_vec_addref(void* self) {
     WgiVectorViewObj* vv = (WgiVectorViewObj*)self;
-    vv->ref_count++;
-    return (uint32_t)vv->ref_count;
+    return (uint32_t)__atomic_add_fetch(&vv->ref_count, 1, __ATOMIC_ACQ_REL);
 }
 
 static uint32_t wgi_vec_release(void* self) {
     WgiVectorViewObj* vv = (WgiVectorViewObj*)self;
-    vv->ref_count--;
-    if (vv->ref_count <= 0) {
+    int32_t rem = __atomic_sub_fetch(&vv->ref_count, 1, __ATOMIC_ACQ_REL);
+    if (rem <= 0) {
         HeapFree(GetProcessHeap(), 0u, vv);
         return 0u;
     }
-    return (uint32_t)vv->ref_count;
+    return (uint32_t)rem;
 }
 
 static int32_t wgi_vec_get_at(void* self, uint32_t index, void** out) {
@@ -1161,7 +1189,11 @@ static int32_t wgi_vec_get_many(void* self, uint32_t start, uint32_t cap, void**
     if (!actual) {
         return E_POINTER;
     }
-    while (n < cap && start + n < vv->count) {
+    if (start >= vv->count) {
+        *actual = 0u;
+        return S_OK;
+    }
+    while (n < cap && n < vv->count - start) {
         if (items) {
             items[n] = wgi_slot_iface(vv->kind, vv->slots[start + n]);
         }
@@ -1252,9 +1284,12 @@ static int32_t wgi_add_handler(WgiHandlerSlot* table, WgiEventHandler* handler, 
     if (!token) {
         return E_POINTER;
     }
-    token->value = g_next_token++;
+    token->value = __atomic_fetch_add(&g_next_token, 1, __ATOMIC_ACQ_REL);
     if (!handler) {
         return S_OK;
+    }
+    if (g_wgi_cs_init) {
+        EnterCriticalSection(&g_wgi_cs);
     }
     for (i = 0u; i < MAX_HANDLERS; ++i) {
         if (!table[i].used) {
@@ -1266,6 +1301,9 @@ static int32_t wgi_add_handler(WgiHandlerSlot* table, WgiEventHandler* handler, 
             }
             break;
         }
+    }
+    if (g_wgi_cs_init) {
+        LeaveCriticalSection(&g_wgi_cs);
     }
     /* Notify newly registered listener of already-connected virtual slots. */
     count = wgi_collect_connected(slots);
@@ -1279,16 +1317,24 @@ static int32_t wgi_add_handler(WgiHandlerSlot* table, WgiEventHandler* handler, 
 
 static int32_t wgi_remove_handler(WgiHandlerSlot* table, WgiEventToken token) {
     uint32_t i;
+    WgiEventHandler* to_release = (WgiEventHandler*)0;
+    if (g_wgi_cs_init) {
+        EnterCriticalSection(&g_wgi_cs);
+    }
     for (i = 0u; i < MAX_HANDLERS; ++i) {
         if (table[i].used && table[i].token == token.value) {
-            if (table[i].handler && table[i].handler->vtbl && table[i].handler->vtbl->release) {
-                table[i].handler->vtbl->release(table[i].handler);
-            }
+            to_release = table[i].handler;
             table[i].used = 0;
             table[i].token = 0;
             table[i].handler = (WgiEventHandler*)0;
             break;
         }
+    }
+    if (g_wgi_cs_init) {
+        LeaveCriticalSection(&g_wgi_cs);
+    }
+    if (to_release && to_release->vtbl && to_release->vtbl->release) {
+        to_release->vtbl->release(to_release);
     }
     return S_OK;
 }
@@ -1364,7 +1410,7 @@ static int32_t wgi_gp_stat_add_removed(void* self, void* handler, WgiEventToken*
     if (!token) {
         return E_POINTER;
     }
-    token->value = g_next_token++;
+    token->value = __atomic_fetch_add(&g_next_token, 1, __ATOMIC_ACQ_REL);
     return S_OK;
 }
 
@@ -1426,7 +1472,7 @@ static int32_t wgi_raw_stat_add_removed(void* self, void* handler, WgiEventToken
     if (!token) {
         return E_POINTER;
     }
-    token->value = g_next_token++;
+    token->value = __atomic_fetch_add(&g_next_token, 1, __ATOMIC_ACQ_REL);
     return S_OK;
 }
 
@@ -1577,12 +1623,18 @@ int32_t DllMain(void* instance, uint32_t reason, void* reserved) {
     (void)instance;
     (void)reserved;
     if (reason == 1u) {
+        InitializeCriticalSection(&g_wgi_cs);
+        g_wgi_cs_init = 1;
         wgi_init_globals();
-    } else if (reason == 0u) {
+    } else if (reason == 0u && g_wgi_cs_init) {
+        EnterCriticalSection(&g_wgi_cs);
         if (g_state_handle != INVALID_HANDLE) {
             CloseHandle(g_state_handle);
             g_state_handle = INVALID_HANDLE;
         }
+        LeaveCriticalSection(&g_wgi_cs);
+        DeleteCriticalSection(&g_wgi_cs);
+        g_wgi_cs_init = 0;
     }
     return 1;
 }

@@ -22,36 +22,48 @@ typedef struct DmlObj {
 
 static uint64_t g_next_ml_handle = 1u;
 
+typedef struct DmlBindingProperties {
+    uint32_t required_descriptor_count;
+    uint64_t temporary_resource_size;
+    uint64_t persistent_resource_size;
+} DmlBindingProperties;
+
 static uint32_t dml_add_ref(DmlObj* self) {
     if (!self) {
         return 0u;
     }
-    self->ref_count += 1;
-    return (uint32_t)self->ref_count;
+    return (uint32_t)__atomic_add_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
 }
 
 static uint32_t dml_release(DmlObj* self) {
+    int32_t rem;
     if (!self) {
         return 0u;
     }
-    self->ref_count -= 1;
-    if (self->ref_count <= 0) {
+    rem = __atomic_sub_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
+    if (rem <= 0) {
         HeapFree(GetProcessHeap(), 0u, self);
         return 0u;
     }
-    return (uint32_t)self->ref_count;
+    return (uint32_t)rem;
 }
 
 static const void* const g_dml_vtbl[];
+static const void* const g_dml_child_vtbl[];
+static const void* const g_dml_disp_vtbl[];
 
-static DmlObj* dml_alloc(void) {
+static DmlObj* dml_alloc_vtbl(const void* const* vtbl) {
     DmlObj* obj = (DmlObj*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)sizeof(DmlObj));
     if (!obj) {
         return (DmlObj*)0;
     }
-    obj->vtbl = g_dml_vtbl;
+    obj->vtbl = vtbl;
     obj->ref_count = 1;
     return obj;
+}
+
+static DmlObj* dml_alloc(void) {
+    return dml_alloc_vtbl(g_dml_vtbl);
 }
 
 static int32_t dml_qi(DmlObj* self, const DmlGuid* riid, void** out) {
@@ -84,43 +96,103 @@ static int32_t dml_check_feature(DmlObj* self, uint32_t feat, uint32_t qs, const
     }
     return (int32_t)0x80070057u;
 }
-static int32_t dml_create_child(DmlObj* self, const void* a, const DmlGuid* b, void** out) {
+static DmlBindingProperties* dml_get_binding_props(DmlObj* self, DmlBindingProperties* out) {
     (void)self;
-    (void)a;
-    (void)b;
+    if (out) {
+        out->required_descriptor_count = 0u;
+        out->temporary_resource_size = 0u;
+        out->persistent_resource_size = 0u;
+    }
+    return out;
+}
+static int32_t dml_create_op(DmlObj* self, const void* desc, const DmlGuid* riid, void** out) {
+    (void)self;
+    (void)desc;
+    (void)riid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = dml_alloc();
+    *out = dml_alloc_vtbl(g_dml_child_vtbl);
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
-static int32_t dml_create_simple(DmlObj* self, const DmlGuid* riid, void** out) {
+static int32_t dml_compile_op(DmlObj* self, void* op, uint32_t flags, const DmlGuid* riid, void** out) {
+    (void)self;
+    (void)op;
+    (void)flags;
+    (void)riid;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = dml_alloc_vtbl(g_dml_disp_vtbl);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+static int32_t dml_create_op_init(DmlObj* self, uint32_t count, const void* ops, const DmlGuid* riid, void** out) {
+    (void)self;
+    (void)count;
+    (void)ops;
+    (void)riid;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = dml_alloc_vtbl(g_dml_disp_vtbl);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+static int32_t dml_create_cmd_recorder(DmlObj* self, const DmlGuid* riid, void** out) {
     (void)self;
     (void)riid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = dml_alloc();
+    *out = dml_alloc_vtbl(g_dml_child_vtbl);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+static int32_t dml_create_binding_table(DmlObj* self, const void* desc, const DmlGuid* riid, void** out) {
+    (void)self;
+    (void)desc;
+    (void)riid;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = dml_alloc_vtbl(g_dml_child_vtbl);
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 static int32_t dml_get_parent(DmlObj* self, const DmlGuid* riid, void** out) {
     return dml_qi(self, riid, out);
 }
 
+static const void* const g_dml_child_vtbl[] = {
+    (const void*)dml_qi,         (const void*)dml_add_ref, (const void*)dml_release,
+    (const void*)dml_ok, /* GetPrivateData */
+    (const void*)dml_ok, /* SetPrivateData */
+    (const void*)dml_ok, /* SetPrivateDataInterface */
+    (const void*)dml_ok, /* SetName */
+    (const void*)dml_get_parent, (const void*)dml_ok,      (const void*)dml_ok,
+    (const void*)dml_ok,         (const void*)dml_ok,      (const void*)dml_ok,
+};
+
+static const void* const g_dml_disp_vtbl[] = {
+    (const void*)dml_qi,         (const void*)dml_add_ref,
+    (const void*)dml_release,    (const void*)dml_ok, /* GetPrivateData */
+    (const void*)dml_ok,                              /* SetPrivateData */
+    (const void*)dml_ok,                              /* SetPrivateDataInterface */
+    (const void*)dml_ok,                              /* SetName */
+    (const void*)dml_get_parent, (const void*)dml_get_binding_props,
+};
+
 static const void* const g_dml_vtbl[] = {
     (const void*)dml_qi,
     (const void*)dml_add_ref,
     (const void*)dml_release,
-    (const void*)dml_ok,
-    (const void*)dml_ok,
-    (const void*)dml_ok,
+    (const void*)dml_ok, /* GetPrivateData */
+    (const void*)dml_ok, /* SetPrivateData */
+    (const void*)dml_ok, /* SetPrivateDataInterface */
+    (const void*)dml_ok, /* SetName */
     (const void*)dml_check_feature,
-    (const void*)dml_create_child,
-    (const void*)dml_create_child,
-    (const void*)dml_create_child,
-    (const void*)dml_create_child,
-    (const void*)dml_create_simple,
-    (const void*)dml_create_simple,
+    (const void*)dml_create_op,
+    (const void*)dml_compile_op,
+    (const void*)dml_create_op_init,
+    (const void*)dml_create_cmd_recorder,
+    (const void*)dml_create_binding_table,
     (const void*)dml_ok,
     (const void*)dml_ok,
     (const void*)dml_ok,
@@ -160,12 +232,19 @@ int32_t DMLCreateDeviceAndDirectMLOperator(void* d3d12_dev, uint32_t flags, cons
     if (!out_dev || !out_op) {
         return (int32_t)0x80004003u;
     }
+    *out_dev = (void*)0;
+    *out_op = (void*)0;
     hr = DMLCreateDevice(d3d12_dev, flags, driid, out_dev);
     if (hr != 0) {
         return hr;
     }
-    *out_op = dml_alloc();
-    return *out_op ? 0 : (int32_t)0x8007000Eu;
+    *out_op = dml_alloc_vtbl(g_dml_disp_vtbl);
+    if (!*out_op) {
+        dml_release((DmlObj*)*out_dev);
+        *out_dev = (void*)0;
+        return (int32_t)0x8007000Eu;
+    }
+    return 0;
 }
 
 int32_t DMLCreateDeviceX(void* d3d12_dev, uint32_t flags, const DmlGuid* riid, void** out) {

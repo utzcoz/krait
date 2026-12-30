@@ -1,8 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <stdint.h>
 
+extern void* GetProcessHeap(void);
+extern void* HeapAlloc(void* heap, uint32_t flags, uint64_t bytes);
+extern int32_t HeapFree(void* heap, uint32_t flags, void* mem);
+extern uint32_t TlsAlloc(void);
+extern int32_t TlsFree(uint32_t idx);
+extern void* TlsGetValue(uint32_t idx);
+extern int32_t TlsSetValue(uint32_t idx, void* val);
 extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
 extern void OutputDebugStringA(const char* msg);
+
+#define PIX_BLOCK_QWORDS 2048u
+#define PIX_FASTPATH_HEADROOM_QWORDS 64u
+#define PIX_TLS_OUT_OF_INDEXES 0xFFFFFFFFu
 
 typedef struct PixEventsThreadInfo {
     uint64_t* block;
@@ -11,16 +22,44 @@ typedef struct PixEventsThreadInfo {
     uint64_t reserved;
 } PixEventsThreadInfo;
 
+typedef struct PixTlsSlot {
+    PixEventsThreadInfo info;
+    uint64_t event_block[PIX_BLOCK_QWORDS];
+} PixTlsSlot;
+
 static int g_log_labels = 0;
 static uint32_t g_capture_state = 0u;
-static uint64_t g_event_block[64];
-static PixEventsThreadInfo g_thread_info;
+static uint32_t g_pix_tls_idx = PIX_TLS_OUT_OF_INDEXES;
+static PixTlsSlot g_fallback_slot;
 
-static void reset_thread_info(void) {
-    g_thread_info.block = g_event_block;
-    g_thread_info.end = g_event_block + 64u;
-    g_thread_info.biased_event_memory = g_event_block;
-    g_thread_info.reserved = 0u;
+static void reset_slot(PixTlsSlot* slot) {
+    slot->info.block = slot->event_block;
+    slot->info.end = slot->event_block + (PIX_BLOCK_QWORDS - PIX_FASTPATH_HEADROOM_QWORDS);
+    slot->info.biased_event_memory = slot->event_block;
+    slot->info.reserved = 0u;
+}
+
+static PixEventsThreadInfo* get_or_create_thread_info(void) {
+    PixTlsSlot* slot;
+    if (g_pix_tls_idx == PIX_TLS_OUT_OF_INDEXES) {
+        if (!g_fallback_slot.info.block) {
+            reset_slot(&g_fallback_slot);
+        }
+        return &g_fallback_slot.info;
+    }
+    slot = (PixTlsSlot*)TlsGetValue(g_pix_tls_idx);
+    if (!slot) {
+        slot = (PixTlsSlot*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)sizeof(PixTlsSlot));
+        if (!slot) {
+            if (!g_fallback_slot.info.block) {
+                reset_slot(&g_fallback_slot);
+            }
+            return &g_fallback_slot.info;
+        }
+        reset_slot(slot);
+        TlsSetValue(g_pix_tls_idx, slot);
+    }
+    return &slot->info;
 }
 
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
@@ -29,12 +68,27 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
     (void)reserved;
     if (reason == 1u) {
-        reset_thread_info();
+        g_pix_tls_idx = TlsAlloc();
+        reset_slot(&g_fallback_slot);
         n = GetEnvironmentVariableA("KRAIT_PIX_LABELS", val, (uint32_t)sizeof(val));
         if (n > 0u && val[0] == '1') {
             g_log_labels = 1;
         }
         OutputDebugStringA("[krait:pixevt] loaded freestanding PE32+ shim\n");
+    } else if (reason == 3u && g_pix_tls_idx != PIX_TLS_OUT_OF_INDEXES) {
+        PixTlsSlot* slot = (PixTlsSlot*)TlsGetValue(g_pix_tls_idx);
+        if (slot) {
+            HeapFree(GetProcessHeap(), 0u, slot);
+            TlsSetValue(g_pix_tls_idx, (void*)0);
+        }
+    } else if (reason == 0u && g_pix_tls_idx != PIX_TLS_OUT_OF_INDEXES) {
+        PixTlsSlot* slot = (PixTlsSlot*)TlsGetValue(g_pix_tls_idx);
+        if (slot) {
+            HeapFree(GetProcessHeap(), 0u, slot);
+            TlsSetValue(g_pix_tls_idx, (void*)0);
+        }
+        TlsFree(g_pix_tls_idx);
+        g_pix_tls_idx = PIX_TLS_OUT_OF_INDEXES;
     }
     return 1;
 }
@@ -100,19 +154,19 @@ void PIXNotifyWakeFromFenceSignal(void* event_handle) {
 }
 
 PixEventsThreadInfo* PIXGetThreadInfo(void) {
-    if (!g_thread_info.block) {
-        reset_thread_info();
-    }
-    return &g_thread_info;
+    return get_or_create_thread_info();
 }
 
 uint64_t PIXEventsReplaceBlock(PixEventsThreadInfo* thread_info, uint64_t get_earliest_time) {
+    PixEventsThreadInfo* cur = get_or_create_thread_info();
     (void)get_earliest_time;
-    reset_thread_info();
+    cur->biased_event_memory = cur->block;
+    cur->end = cur->block + (PIX_BLOCK_QWORDS - PIX_FASTPATH_HEADROOM_QWORDS);
+    cur->reserved = 0u;
     if (thread_info) {
-        thread_info->block = g_thread_info.block;
-        thread_info->end = g_thread_info.end;
-        thread_info->biased_event_memory = g_thread_info.biased_event_memory;
+        thread_info->block = cur->block;
+        thread_info->end = cur->end;
+        thread_info->biased_event_memory = cur->block;
         thread_info->reserved = 0u;
     }
     return 0u;

@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <stdint.h>
 
+extern void* GetProcessHeap(void);
+extern void* HeapAlloc(void* heap, uint32_t flags, uint64_t bytes);
+extern int32_t HeapFree(void* heap, uint32_t flags, void* mem);
+extern uint32_t TlsAlloc(void);
+extern int32_t TlsFree(uint32_t idx);
+extern void* TlsGetValue(uint32_t idx);
+extern int32_t TlsSetValue(uint32_t idx, void* val);
 extern void OutputDebugStringA(const char* msg);
+
+#define ETW_TLS_OUT_OF_INDEXES 0xFFFFFFFFu
 
 static uint64_t g_next_handle = 1u;
 static uint64_t g_next_trace_handle = 1u;
 static uint64_t g_next_activity = 1u;
-static uint8_t g_activity_id[16];
+static uint32_t g_etw_tls_idx = ETW_TLS_OUT_OF_INDEXES;
+static uint8_t g_fallback_activity_id[16];
 
 static void zero_bytes(uint8_t* dst, uint32_t n) {
     volatile uint8_t* p = dst;
@@ -26,7 +36,7 @@ static void copy_bytes(uint8_t* dst, const uint8_t* src, uint32_t n) {
 }
 
 static void make_activity_id(uint8_t out[16]) {
-    uint64_t seq = g_next_activity++;
+    uint64_t seq = __atomic_fetch_add(&g_next_activity, 1u, __ATOMIC_ACQ_REL);
     uint32_t i;
     zero_bytes(out, 16u);
     for (i = 0u; i < 8u; ++i) {
@@ -41,12 +51,43 @@ static void make_activity_id(uint8_t out[16]) {
     out[13] = 0x54u;
 }
 
+static uint8_t* get_thread_activity_id(void) {
+    uint8_t* id;
+    if (g_etw_tls_idx == ETW_TLS_OUT_OF_INDEXES) {
+        return g_fallback_activity_id;
+    }
+    id = (uint8_t*)TlsGetValue(g_etw_tls_idx);
+    if (!id) {
+        id = (uint8_t*)HeapAlloc(GetProcessHeap(), 8u, 16u);
+        if (!id) {
+            return g_fallback_activity_id;
+        }
+        TlsSetValue(g_etw_tls_idx, id);
+    }
+    return id;
+}
+
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
     (void)reserved;
     if (reason == 1u) {
-        zero_bytes(g_activity_id, 16u);
+        g_etw_tls_idx = TlsAlloc();
+        zero_bytes(g_fallback_activity_id, 16u);
         OutputDebugStringA("[krait:etwplus] loaded freestanding PE32+ shim\n");
+    } else if (reason == 3u && g_etw_tls_idx != ETW_TLS_OUT_OF_INDEXES) {
+        uint8_t* id = (uint8_t*)TlsGetValue(g_etw_tls_idx);
+        if (id) {
+            HeapFree(GetProcessHeap(), 0u, id);
+            TlsSetValue(g_etw_tls_idx, (void*)0);
+        }
+    } else if (reason == 0u && g_etw_tls_idx != ETW_TLS_OUT_OF_INDEXES) {
+        uint8_t* id = (uint8_t*)TlsGetValue(g_etw_tls_idx);
+        if (id) {
+            HeapFree(GetProcessHeap(), 0u, id);
+            TlsSetValue(g_etw_tls_idx, (void*)0);
+        }
+        TlsFree(g_etw_tls_idx);
+        g_etw_tls_idx = ETW_TLS_OUT_OF_INDEXES;
     }
     return 1;
 }
@@ -58,7 +99,7 @@ uint32_t EtwEventRegister(const void* provider_id, const void* enable_cb, void* 
     if (!handle) {
         return 87u; /* ERROR_INVALID_PARAMETER */
     }
-    *handle = g_next_handle++;
+    *handle = __atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL);
     return 0u;
 }
 
@@ -121,28 +162,30 @@ uint8_t EtwEventProviderEnabled(uint64_t handle, uint8_t level, uint64_t keyword
 }
 
 uint32_t EtwEventActivityIdControl(uint32_t control_code, uint8_t* activity_id) {
+    uint8_t* cur;
     uint8_t tmp[16];
     if (!activity_id) {
         return 87u; /* ERROR_INVALID_PARAMETER */
     }
+    cur = get_thread_activity_id();
     switch (control_code) {
     case 1u: /* GET_ID */
-        copy_bytes(activity_id, g_activity_id, 16u);
+        copy_bytes(activity_id, cur, 16u);
         return 0u;
     case 2u: /* SET_ID */
-        copy_bytes(g_activity_id, activity_id, 16u);
+        copy_bytes(cur, activity_id, 16u);
         return 0u;
     case 3u: /* CREATE_ID */
         make_activity_id(activity_id);
         return 0u;
     case 4u: /* GET_SET_ID */
-        copy_bytes(tmp, g_activity_id, 16u);
-        copy_bytes(g_activity_id, activity_id, 16u);
+        copy_bytes(tmp, cur, 16u);
+        copy_bytes(cur, activity_id, 16u);
         copy_bytes(activity_id, tmp, 16u);
         return 0u;
     case 5u: /* CREATE_SET_ID */
-        copy_bytes(tmp, g_activity_id, 16u);
-        make_activity_id(g_activity_id);
+        copy_bytes(tmp, cur, 16u);
+        make_activity_id(cur);
         copy_bytes(activity_id, tmp, 16u);
         return 0u;
     default:
@@ -173,7 +216,7 @@ uint32_t EtwRegisterTraceGuidsW(const void* request_address, void* request_conte
     if (!registration_handle) {
         return 87u;
     }
-    *registration_handle = g_next_trace_handle++;
+    *registration_handle = __atomic_fetch_add(&g_next_trace_handle, 1u, __ATOMIC_ACQ_REL);
     return 0u;
 }
 
@@ -190,7 +233,7 @@ uint32_t EtwRegisterTraceGuidsA(const void* request_address, void* request_conte
     if (!registration_handle) {
         return 87u;
     }
-    *registration_handle = g_next_trace_handle++;
+    *registration_handle = __atomic_fetch_add(&g_next_trace_handle, 1u, __ATOMIC_ACQ_REL);
     return 0u;
 }
 

@@ -50,8 +50,12 @@ uint32_t XSystemGetDeviceType(void) {
     return 1u;
 }
 
+static const uint32_t kXMemAllocHeaderMagic = 0x584D454Du; /* 'XMEM' */
+static const uint32_t kKraitMemGraphics = 0x10000000u;
+static const uint32_t kKraitPageGpuMask = 0x0000C000u;
+
 void* XMemVirtualAlloc(void* addr, size_t size, uint32_t type, uint32_t protect) {
-    return VirtualAlloc(addr, size, type, protect);
+    return VirtualAlloc(addr, size, type & ~kKraitMemGraphics, protect & ~kKraitPageGpuMask);
 }
 
 int32_t XMemVirtualFree(void* addr, size_t size, uint32_t type) {
@@ -59,15 +63,40 @@ int32_t XMemVirtualFree(void* addr, size_t size, uint32_t type) {
 }
 
 int32_t XMemVirtualProtect(void* addr, size_t size, uint32_t new_prot, uint32_t* old_prot) {
-    return VirtualProtect(addr, size, new_prot, old_prot);
+    return VirtualProtect(addr, size, new_prot & ~kKraitPageGpuMask, old_prot);
 }
 
-size_t XMemVirtualQuery(const void* addr, void* mbi, size_t len) {
-    return VirtualQuery(addr, mbi, len);
+int32_t XMemVirtualQuery(const void* addr, void* out_params) {
+    uint8_t mbi[48];
+    size_t got;
+    if (!out_params) {
+        return (int32_t)0x80070057u;
+    }
+    got = VirtualQuery(addr, mbi, sizeof(mbi));
+    if (got == 0u) {
+        return (int32_t)0x80070057u;
+    }
+    {
+        volatile uint8_t* d = (volatile uint8_t*)out_params;
+        size_t i;
+        for (i = 0u; i < 32u; ++i) {
+            d[i] = 0u;
+        }
+        /* Copy BaseAddress (0..7), RegionSize (24..31), Protect (36..39), State (32..35) */
+        for (i = 0u; i < 8u; ++i) {
+            d[i] = mbi[i];
+            d[8u + i] = mbi[24u + i];
+        }
+        for (i = 0u; i < 4u; ++i) {
+            d[16u + i] = mbi[36u + i];
+            d[20u + i] = mbi[32u + i];
+        }
+    }
+    return 0;
 }
 
 void* KraitVirtualAlloc(void* addr, size_t size, uint32_t type, uint32_t protect) {
-    return VirtualAlloc(addr, size, type, protect);
+    return XMemVirtualAlloc(addr, size, type, protect);
 }
 
 int32_t KraitVirtualFree(void* addr, size_t size, uint32_t type) {
@@ -75,24 +104,31 @@ int32_t KraitVirtualFree(void* addr, size_t size, uint32_t type) {
 }
 
 void* XMemAllocDefault(size_t size, uint64_t attrs) {
-    size_t* hdr;
+    uint64_t* hdr;
     (void)attrs;
-    hdr = (size_t*)HeapAlloc(GetProcessHeap(), 8u, size + sizeof(size_t));
+    if (size > ((size_t)-1) - 16u) {
+        return 0;
+    }
+    hdr = (uint64_t*)HeapAlloc(GetProcessHeap(), 8u, size + 16u);
     if (!hdr) {
         return 0;
     }
-    hdr[0] = size;
-    return (void*)(hdr + 1);
+    hdr[0] = (uint64_t)size;
+    hdr[1] = (uint64_t)kXMemAllocHeaderMagic;
+    return (void*)(hdr + 2);
 }
 
 void XMemFreeDefault(void* ptr, uint64_t attrs) {
-    size_t* hdr;
+    uint64_t* hdr;
     (void)attrs;
     if (!ptr) {
         return;
     }
-    hdr = ((size_t*)ptr) - 1;
-    HeapFree(GetProcessHeap(), 0u, hdr);
+    hdr = ((uint64_t*)ptr) - 2;
+    if (hdr[1] == (uint64_t)kXMemAllocHeaderMagic) {
+        hdr[1] = 0u;
+        HeapFree(GetProcessHeap(), 0u, hdr);
+    }
 }
 
 void* XMemAlloc(size_t size, uint64_t attrs) {
@@ -116,26 +152,35 @@ void XMemSetAllocationHooks(void* (*alloc_fn)(size_t, uint64_t), void (*free_fn)
 }
 
 size_t XMemGetAllocationSize(const void* ptr) {
-    const size_t* hdr;
-    if (!ptr) {
+    const uint64_t* hdr;
+    if (!ptr || g_xmem_alloc_hook) {
         return 0u;
     }
-    hdr = ((const size_t*)ptr) - 1;
-    return hdr[0];
+    hdr = ((const uint64_t*)ptr) - 2;
+    if (hdr[1] != (uint64_t)kXMemAllocHeaderMagic) {
+        return 0u;
+    }
+    return (size_t)hdr[0];
 }
 
-uint64_t KraitSetThreadAffinityMask(void* thread, uint64_t mask) {
-    (void)thread;
+uint64_t KraitSetThreadAffinityMask(uint64_t mask) {
     return mask;
 }
 
-uint32_t KraitSetThreadIdealProcessor(void* thread, uint32_t proc) {
-    (void)thread;
+uint32_t KraitSetThreadIdealProcessor(uint32_t proc) {
     return proc;
 }
 
-void KraitGetSystemInfo(void* info) {
-    (void)info;
+int32_t KraitGetSystemInfo(void* info) {
+    volatile uint8_t* p = (volatile uint8_t*)info;
+    size_t i;
+    if (!info) {
+        return (int32_t)0x80070057u;
+    }
+    for (i = 0u; i < 64u; ++i) {
+        p[i] = 0u;
+    }
+    return 0;
 }
 
 int32_t KraitGetLogicalProcessorInformationEx(uint32_t rel, void* buf, uint32_t* len) {
@@ -260,23 +305,24 @@ uint32_t KraitGetCurrentProcessId(void) {
     return GetCurrentProcessId();
 }
 
-int32_t KraitTestReport(const char* name, int32_t code) {
-    (void)name;
-    return code;
+int32_t KraitTestReport(uint64_t signature) {
+    (void)signature;
+    return 0;
 }
 
-int32_t KraitOrdinal42(void) {
-    return 42;
+uint32_t KraitOrdinal42(void) {
+    return 0x4B524149u; /* 'KRAI' */
 }
 
 /* --- d3d12_xs.dll & d3d12_x.dll --- */
 
-int32_t D3D12XboxCreateDevice(void* desc, void** out_dev) {
-    (void)desc;
+int32_t D3D12XboxCreateDevice(uint32_t gpu_index, uint32_t device_type, void** out_dev) {
+    (void)gpu_index;
+    (void)device_type;
     if (!out_dev) {
         return (int32_t)0x80070057u;
     }
-    *out_dev = (void*)(uintptr_t)(g_next_obj++);
+    *out_dev = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     return 0;
 }
 
@@ -321,20 +367,18 @@ int32_t D3D12XCreatePlacedResource(void* dev, const void* desc, uint64_t va, voi
     return 0;
 }
 
-int32_t D3D12XCreateCommandQueue(void* dev, const void* desc, void** out) {
+int32_t D3D12XCreateCommandQueue(void* dev, void** out) {
     (void)dev;
-    (void)desc;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
 
-int32_t D3D12XCreateCommandList(void* dev, uint32_t ty, void** out) {
+int32_t D3D12XCreateCommandList(void* dev, void** out) {
     (void)dev;
-    (void)ty;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -343,26 +387,40 @@ int32_t D3D12XCreateFence(void* dev, uint64_t init, void** out) {
     (void)dev;
     g_fence_val = init;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
 
-int32_t D3D12XCreateComputePipelineStateSpirv(void* dev, const void* spv, size_t n, void** out) {
+int32_t D3D12XCreateComputePipelineStateSpirv(void* dev, const uint32_t* spv, uint64_t word_count,
+                                              const char* entry_point, uint32_t storage_buffer_bindings,
+                                              uint32_t push_constant_bytes, void** out) {
     (void)dev;
     (void)spv;
-    (void)n;
+    (void)word_count;
+    (void)entry_point;
+    (void)storage_buffer_bindings;
+    (void)push_constant_bytes;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
 
-int32_t D3D12XCreateGraphicsPipelineStateSpirv(void* dev, const void* desc, void** out) {
+int32_t D3D12XCreateGraphicsPipelineStateSpirv(void* dev, const uint32_t* vs_words, uint64_t vs_word_count,
+                                               const uint32_t* fs_words, uint64_t fs_word_count,
+                                               const char* entry_point, uint32_t color_xg_format,
+                                               uint32_t push_constant_bytes, void** out) {
     (void)dev;
-    (void)desc;
+    (void)vs_words;
+    (void)vs_word_count;
+    (void)fs_words;
+    (void)fs_word_count;
+    (void)entry_point;
+    (void)color_xg_format;
+    (void)push_constant_bytes;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -516,17 +574,21 @@ int32_t D3D12XWaitForFence(void* fence, uint64_t val, uint32_t ms) {
     return 0;
 }
 
-int32_t D3D12XRegisterFrameEvents(void* queue, void** out_tok) {
+int32_t D3D12XRegisterFrameEvents(void* queue, uint64_t target_hz) {
     (void)queue;
-    if (out_tok) {
-        *out_tok = (void*)(uintptr_t)(g_next_obj++);
-    }
+    (void)target_hz;
     return 0;
 }
 
-int32_t D3D12XWaitFrameEvent(void* tok, uint32_t ms) {
-    (void)tok;
-    (void)ms;
+int32_t D3D12XWaitFrameEvent(void* queue, uint32_t event_type, uint64_t* out_frame_index, uint64_t* out_timestamp_ns) {
+    (void)queue;
+    (void)event_type;
+    if (out_frame_index) {
+        *out_frame_index = g_present_count;
+    }
+    if (out_timestamp_ns) {
+        *out_timestamp_ns = GetTickCount64() * 1000000ULL;
+    }
     return 0;
 }
 
@@ -534,15 +596,15 @@ int32_t D3D12XPresentX(void* queue, void* res, uint32_t flags) {
     (void)queue;
     (void)res;
     (void)flags;
-    g_present_count += 1u;
+    __atomic_add_fetch(&g_present_count, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 
-int32_t D3D12XGetRuntimeStats(void* dev, uint64_t* out_present_count) {
-    (void)dev;
-    if (out_present_count) {
-        *out_present_count = g_present_count;
+int32_t D3D12XGetRuntimeStats(uint64_t* out_stats) {
+    if (!out_stats) {
+        return (int32_t)0x80070057u;
     }
+    *out_stats = g_present_count;
     return 0;
 }
 
@@ -568,10 +630,11 @@ int32_t XGComputeTexture1DLayout(const void* desc, void* out_layout) {
     return 0;
 }
 
-int32_t XGCreateTexture2DComputer(const void* desc, void** out) {
+int32_t XGCreateTexture2DComputer(const void* desc, uint32_t device_type, void** out) {
     (void)desc;
+    (void)device_type;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -605,10 +668,11 @@ int32_t XGCopyTexture2DTiledToLinear(void* obj, void* dst, const void* src) {
     return 0;
 }
 
-int32_t XGCreateTexture3DComputer(const void* desc, void** out) {
+int32_t XGCreateTexture3DComputer(const void* desc, uint32_t device_type, void** out) {
     (void)desc;
+    (void)device_type;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -663,31 +727,34 @@ void XAudio2Release(void* eng) {
     (void)eng;
 }
 
-int32_t XAudio2CreateMasteringVoice(void* eng, void** out, uint32_t ch, uint32_t sr) {
+int32_t XAudio2CreateMasteringVoice(void* eng, uint32_t ch, uint32_t sr, void** out) {
     (void)eng;
     (void)ch;
     (void)sr;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
 
-int32_t XAudio2CreateSubmixVoice(void* eng, void** out, uint32_t ch, uint32_t sr) {
+int32_t XAudio2CreateSubmixVoice(void* eng, uint32_t ch, uint32_t sr, void** out) {
     (void)eng;
     (void)ch;
     (void)sr;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
 
-int32_t XAudio2CreateSourceVoice(void* eng, void** out, const void* fmt) {
+int32_t XAudio2CreateSourceVoice(void* eng, const void* fmt, const uint8_t* extradata, uint32_t extradata_size,
+                                 void** out) {
     (void)eng;
     (void)fmt;
+    (void)extradata;
+    (void)extradata_size;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -727,9 +794,15 @@ int32_t XAudio2SetEffectChain(void* v, uint32_t cnt, const void* fx) {
     return 0;
 }
 
-float XAudio2GetLastVolumeMeterRms(void* v) {
+int32_t XAudio2GetLastVolumeMeterRms(void* v, float* out_left_rms, float* out_right_rms) {
     (void)v;
-    return g_last_rms;
+    if (out_left_rms) {
+        *out_left_rms = g_last_rms;
+    }
+    if (out_right_rms) {
+        *out_right_rms = g_last_rms;
+    }
+    return 0;
 }
 
 int32_t XAudio2StartVoice(void* v) {
@@ -748,15 +821,20 @@ int32_t XAudio2SetVoiceVolume(void* v, float vol) {
     return 0;
 }
 
-int32_t XAudio2RenderFrames(void* eng, float* out, uint32_t frames) {
-    uint32_t i;
+uint64_t XAudio2RenderFrames(void* eng, float* out, uint64_t max_frames) {
+    uint64_t i;
+    uint64_t n = max_frames;
     (void)eng;
-    if (out) {
-        for (i = 0u; i < frames * 2u; ++i) {
-            out[i] = 0.0f;
-        }
+    if (!out || n == 0u) {
+        return 0u;
     }
-    return 0;
+    if (n > ((uint64_t)-1) / 2u) {
+        n = ((uint64_t)-1) / 2u;
+    }
+    for (i = 0u; i < n * 2u; ++i) {
+        out[i] = 0.0f;
+    }
+    return n;
 }
 
 int32_t X3DAudioInitialize(uint32_t mask, float speed, void** out) {
@@ -802,12 +880,11 @@ int32_t KraitSpatialAudioGetMaxDynamicObjectCount(void* client, uint32_t* out_ma
     return 0;
 }
 
-int32_t KraitSpatialAudioIsFormatSupported(void* client, uint32_t sr, uint32_t ch, uint32_t* out_ok) {
+int32_t KraitSpatialAudioIsFormatSupported(void* client, const void* format) {
     (void)client;
-    if (!out_ok) {
+    if (!format) {
         return (int32_t)0x80070057u;
     }
-    *out_ok = (sr == 48000u && (ch == 2u || ch == 6u || ch == 8u || ch == 12u)) ? 1u : 0u;
     return 0;
 }
 
@@ -820,14 +897,16 @@ int32_t KraitSpatialAudioGetNativeStaticMask(void* client, uint32_t* out_mask) {
     return 0;
 }
 
-int32_t KraitSpatialAudioActivateStream(void* client, uint32_t sr, uint32_t max_objs, void** out_stream) {
+int32_t KraitSpatialAudioActivateStream(void* client, uint32_t sr, uint32_t max_objs, uint32_t static_mask,
+                                        void** out_stream) {
     (void)client;
     (void)sr;
     (void)max_objs;
+    (void)static_mask;
     if (!out_stream) {
         return (int32_t)0x80070057u;
     }
-    *out_stream = (void*)(uintptr_t)(g_next_obj++);
+    *out_stream = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     return 0;
 }
 
@@ -906,13 +985,18 @@ int32_t KraitSpatialAudioObjectGetBuffer(void* obj, float** out_buf, uint32_t* o
     return 0;
 }
 
-int32_t KraitSpatialAudioStreamRenderStereo(void* stream, float* out_stereo, uint32_t frames) {
-    uint32_t i;
+uint64_t KraitSpatialAudioStreamRenderStereo(void* stream, float* out_stereo, uint64_t max_frames) {
+    uint64_t i;
+    uint64_t n = max_frames;
     (void)stream;
-    if (out_stereo) {
-        for (i = 0u; i < frames * 2u; ++i) {
-            out_stereo[i] = 0.0f;
-        }
+    if (!out_stereo || n == 0u) {
+        return 0u;
     }
-    return 0;
+    if (n > ((uint64_t)-1) / 2u) {
+        n = ((uint64_t)-1) / 2u;
+    }
+    for (i = 0u; i < n * 2u; ++i) {
+        out_stereo[i] = 0.0f;
+    }
+    return n;
 }
