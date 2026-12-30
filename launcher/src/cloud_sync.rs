@@ -724,6 +724,144 @@ pub fn handle_achievements_command(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+pub fn handle_social_command(args: &[String]) -> Result<i32, String> {
+    let mut show_friends = false;
+    let mut show_presence = false;
+    let mut xuid_override: Option<u64> = None;
+    let mut data_dir = default_data_dir();
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--friends" {
+            show_friends = true;
+        } else if a == "--presence" {
+            show_presence = true;
+        } else if a == "--json" {
+            json_out = true;
+        } else if a == "--xuid" {
+            i += 1;
+            let raw = args.get(i).ok_or("--xuid requires a decimal XUID")?;
+            xuid_override = Some(
+                raw.parse::<u64>()
+                    .map_err(|_| format!("invalid --xuid value: {raw}"))?,
+            );
+        } else if let Some(v) = a.strip_prefix("--xuid=") {
+            xuid_override = Some(
+                v.parse::<u64>()
+                    .map_err(|_| format!("invalid --xuid value: {v}"))?,
+            );
+        } else if a == "--data-dir" {
+            i += 1;
+            data_dir = PathBuf::from(args.get(i).ok_or("--data-dir requires a path")?);
+        } else if let Some(v) = a.strip_prefix("--data-dir=") {
+            data_dir = PathBuf::from(v);
+        } else {
+            return Err(format!("unknown flag for social: {a}"));
+        }
+        i += 1;
+    }
+
+    let session = resolve_online_session(&data_dir).ok_or(
+        "Xbox Live social lookup requires an active session (run `krait-run xodus-auth` and `krait-run xodus-token`)",
+    )?;
+    let target_xuid = xuid_override.unwrap_or(session.xuid);
+    if target_xuid == 0 {
+        return Err("missing target XUID; pass --xuid <decimal-xuid>".to_owned());
+    }
+    let fetch_presence = show_presence || (!show_friends && !show_presence);
+
+    let summary = krait_cloud::fetch_xbox_social_summary(target_xuid, &session.token)?;
+    let presence = if fetch_presence {
+        Some(krait_cloud::fetch_xbox_presence(
+            target_xuid,
+            &session.token,
+        )?)
+    } else {
+        None
+    };
+    let friends = if show_friends {
+        Some(krait_cloud::fetch_xbox_friends(
+            target_xuid,
+            &session.token,
+        )?)
+    } else {
+        None
+    };
+
+    if json_out {
+        let payload = serde_json::json!({
+            "xuid": target_xuid,
+            "gamertag": session.gamertag,
+            "summary": summary,
+            "presence": presence,
+            "friends": friends,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else {
+        let label = if xuid_override.is_none() && !session.gamertag.is_empty() {
+            format!("{} ({target_xuid})", session.gamertag)
+        } else {
+            format!("XUID {target_xuid}")
+        };
+        println!("Profile:   {label}");
+        println!(
+            "Social:    {} following, {} followers",
+            summary.following_count, summary.follower_count
+        );
+        if let Some(ref p) = presence {
+            let state_label = if p.state.is_empty() {
+                "Unknown"
+            } else {
+                p.state.as_str()
+            };
+            println!(
+                "Presence:  {state_label}{}",
+                if p.cloaked { " (cloaked)" } else { "" }
+            );
+            for t in &p.active_titles {
+                println!(
+                    "  Active:  {} [{}] ({})",
+                    t.title_name, t.device_type, t.placement
+                );
+            }
+            if p.active_titles.is_empty() {
+                if let Some(ref name) = p.last_seen_title_name {
+                    println!(
+                        "  Last:    {name}{}",
+                        p.last_seen_device
+                            .as_deref()
+                            .map(|d| format!(" [{d}]"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+        }
+        if let Some(ref list) = friends {
+            println!("Friends:   {}", list.len());
+            for f in list {
+                let tag = if !f.unique_modern_gamertag.is_empty() {
+                    f.unique_modern_gamertag.as_str()
+                } else {
+                    f.gamertag.as_str()
+                };
+                let fav = if f.is_favorite { " *" } else { "" };
+                let pstate = if f.presence_state.is_empty() {
+                    "Unknown"
+                } else {
+                    f.presence_state.as_str()
+                };
+                println!("  - {tag}{fav} ({pstate})");
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn validate_checkpoint_label(label: &str) -> Result<(), String> {
     if label.is_empty()
         || label == "."
@@ -1195,6 +1333,97 @@ mod tests {
         .map(str::to_owned)
         .collect();
         assert_eq!(handle_sync_command(&args).unwrap(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn social_command_queries_mock_endpoints_in_text_and_json_modes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let root = temp_root("social_cli");
+        let data = root.join("data");
+        let sess = XodusSession {
+            gamertag: "SamplePlayer".to_owned(),
+            xuid: 10001,
+            token: "XBL3.0 x=test;token".to_owned(),
+            store_id: String::new(),
+            not_after_epoch: Some(krait_cloud::unix_now_secs() + 3600),
+        };
+        crate::msixvc::save_xodus_session(&data, &sess).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let header_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    match sock.read(&mut tmp) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]);
+                let req_line = head.lines().next().unwrap_or("");
+                if req_line.starts_with("STOP ") {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    break;
+                }
+                let body = if req_line.contains("/summary") {
+                    r#"{"targetFollowingCount":3,"targetFollowerCount":4,"legacyFriendStatus":"None"}"#
+                } else if req_line.contains("/presenceDetail") {
+                    r#"{"people":[{"xuid":"10002","gamertag":"FriendOne","isFavorite":true,"presenceState":"Online"}]}"#
+                } else if req_line.contains("?level=all") {
+                    r#"{"xuid":"10001","state":"Online","cloaked":false}"#
+                } else {
+                    r#"{}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let base = format!("http://{addr}");
+        env::set_var("KRAIT_XBL_SOCIAL_URL", &base);
+        env::set_var("KRAIT_XBL_PEOPLEHUB_URL", &base);
+        env::set_var("KRAIT_XBL_PRESENCE_URL", &base);
+
+        let text_args = vec![
+            "--friends".to_owned(),
+            "--presence".to_owned(),
+            "--data-dir".to_owned(),
+            data.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(handle_social_command(&text_args).unwrap(), 0);
+
+        let json_args = vec![
+            "--friends".to_owned(),
+            "--presence".to_owned(),
+            "--json".to_owned(),
+            "--data-dir".to_owned(),
+            data.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(handle_social_command(&json_args).unwrap(), 0);
+
+        env::remove_var("KRAIT_XBL_SOCIAL_URL");
+        env::remove_var("KRAIT_XBL_PEOPLEHUB_URL");
+        env::remove_var("KRAIT_XBL_PRESENCE_URL");
+
+        let _ = krait_cloud::send(&krait_cloud::HttpRequest::new("STOP", base));
+        let _ = server.join();
         let _ = fs::remove_dir_all(&root);
     }
 }

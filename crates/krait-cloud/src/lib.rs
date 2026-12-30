@@ -5,6 +5,7 @@ pub mod http;
 pub mod notify;
 pub mod nsal;
 pub mod profile;
+pub mod social;
 pub mod spool;
 pub mod sync;
 pub mod xbl_sign;
@@ -24,6 +25,14 @@ pub use profile::{
     parse_profile_settings_json, parse_titlehub_metadata_json, save_cached_title_metadata,
     save_profile, CachedTitleMetadata, XboxTitleMetadata, XboxUserProfile,
     DEFAULT_TITLE_METADATA_TTL_SECS,
+};
+pub use social::{
+    fetch_xbox_friends, fetch_xbox_friends_with_base, fetch_xbox_presence,
+    fetch_xbox_presence_batch, fetch_xbox_presence_batch_with_base, fetch_xbox_presence_with_base,
+    fetch_xbox_social_summary, fetch_xbox_social_summary_with_base, parse_peoplehub_friends_json,
+    parse_presence_batch_json, parse_presence_json, parse_social_summary_json, peoplehub_base_url,
+    presence_base_url, social_base_url, XboxFriendEntry, XboxPresenceRecord, XboxPresenceTitle,
+    XboxSocialSummary, DEFAULT_PEOPLEHUB_URL, DEFAULT_PRESENCE_URL, DEFAULT_SOCIAL_URL,
 };
 pub use spool::{append_spool_event, format_spool_line, parse_spool_line, SpoolEvent, SpoolReader};
 pub use sync::{

@@ -2,13 +2,27 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    alloc_fn_ctx, complete_ok, xsapi_state, XblContextHandle, XblFunctionContext, XBL_DEFAULT_XUID,
+    alloc_fn_ctx, complete_ok, xsapi_online_auth, xsapi_state, xsapi_title_id, XblContextHandle,
+    XblFunctionContext, XBL_DEFAULT_XUID,
 };
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use krait_xgameruntime::{KraitAsyncBlock, KraitUserHandle, XUserGetId};
 use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XblSocialRelationship {
+    pub xbox_user_id: u64,
+    pub is_favorite: bool,
+    pub is_following_caller: bool,
+    pub social_networks: *const *const c_char,
+    pub social_networks_count: usize,
+}
+
+unsafe impl Send for XblSocialRelationship {}
+unsafe impl Sync for XblSocialRelationship {}
 
 struct PresenceRecordInner {
     xuid: u64,
@@ -19,6 +33,10 @@ struct PresenceRecordObj {
     inner: Arc<PresenceRecordInner>,
 }
 
+struct PresenceBatchResultObj {
+    records: Vec<Arc<PresenceRecordInner>>,
+}
+
 struct SocialGroupObj {
     user: KraitUserHandle,
     group_type: u32,
@@ -26,8 +44,14 @@ struct SocialGroupObj {
     xuids: Vec<u64>,
 }
 
+struct SocialRelResultInner {
+    entries: Vec<XblSocialRelationship>,
+    total_count: usize,
+    has_next: bool,
+}
+
 struct SocialRelResultObj {
-    _unused: Arc<()>,
+    inner: Arc<SocialRelResultInner>,
 }
 
 // ============================================================================
@@ -94,13 +118,34 @@ pub unsafe extern "win64" fn XblPresenceGetPresenceAsync(
     if context.is_null() || async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let state = xsapi_state()
-        .lock()
-        .unwrap()
-        .presence_state
-        .get(&xuid)
-        .copied()
-        .unwrap_or(1);
+    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let tid = xsapi_title_id();
+    let online_state = if xuid != 0 {
+        xsapi_online_auth(&scid, &tid).and_then(|auth| {
+            krait_cloud::fetch_xbox_presence(xuid, &auth.authorization)
+                .ok()
+                .map(|rec| {
+                    let code = rec.user_state_code();
+                    xsapi_state()
+                        .lock()
+                        .unwrap()
+                        .presence_state
+                        .insert(xuid, code);
+                    code
+                })
+        })
+    } else {
+        None
+    };
+    let state = online_state.unwrap_or_else(|| {
+        xsapi_state()
+            .lock()
+            .unwrap()
+            .presence_state
+            .get(&xuid)
+            .copied()
+            .unwrap_or(1)
+    });
     (*async_blk).result_ptr = Box::into_raw(Box::new(PresenceRecordObj {
         inner: Arc::new(PresenceRecordInner {
             xuid,
@@ -138,34 +183,83 @@ pub unsafe extern "win64" fn XblPresenceGetPresenceResult(
 #[no_mangle]
 pub unsafe extern "win64" fn XblPresenceGetPresenceForMultipleUsersAsync(
     context: XblContextHandle,
-    _xuids: *const u64,
-    _xuids_count: usize,
+    xuids: *const u64,
+    xuids_count: usize,
     _filters: *const c_void,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
     if context.is_null() || async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let mut records = Vec::new();
+    if !xuids.is_null() && xuids_count > 0 {
+        let xuid_list = std::slice::from_raw_parts(xuids, xuids_count);
+        let scid = xsapi_state().lock().unwrap().scid.clone();
+        let tid = xsapi_title_id();
+        let fetched = xsapi_online_auth(&scid, &tid).and_then(|auth| {
+            krait_cloud::fetch_xbox_presence_batch(xuid_list, &auth.authorization).ok()
+        });
+        if let Some(batch) = fetched {
+            let mut st = xsapi_state().lock().unwrap();
+            for rec in batch {
+                let code = rec.user_state_code();
+                st.presence_state.insert(rec.xuid, code);
+                records.push(Arc::new(PresenceRecordInner {
+                    xuid: rec.xuid,
+                    user_state: code,
+                }));
+            }
+        } else {
+            let st = xsapi_state().lock().unwrap();
+            for &id in xuid_list {
+                let code = st.presence_state.get(&id).copied().unwrap_or(1);
+                records.push(Arc::new(PresenceRecordInner {
+                    xuid: id,
+                    user_state: code,
+                }));
+            }
+        }
+    }
+    (*async_blk).result_ptr = Box::into_raw(Box::new(PresenceBatchResultObj { records })).cast();
     complete_ok(async_blk, 0)
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblPresenceGetPresenceForMultipleUsersResultCount(
-    _async_blk: *mut KraitAsyncBlock,
+    async_blk: *mut KraitAsyncBlock,
     out_count: *mut usize,
 ) -> i32 {
     if !out_count.is_null() {
-        *out_count = 0;
+        *out_count = if async_blk.is_null() || (*async_blk).result_ptr.is_null() {
+            0
+        } else {
+            let batch = &*(*async_blk).result_ptr.cast::<PresenceBatchResultObj>();
+            batch.records.len()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblPresenceGetPresenceForMultipleUsersResult(
-    _async_blk: *mut KraitAsyncBlock,
-    _records: *mut *mut c_void,
-    _count: usize,
+    async_blk: *mut KraitAsyncBlock,
+    records_out: *mut *mut c_void,
+    count: usize,
 ) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if (*async_blk).result_ptr.is_null() {
+        return KRAIT_STATUS_SUCCESS;
+    }
+    let batch = Box::from_raw((*async_blk).result_ptr.cast::<PresenceBatchResultObj>());
+    (*async_blk).result_ptr = ptr::null_mut();
+    if !records_out.is_null() && count > 0 {
+        let take = count.min(batch.records.len());
+        for (i, inner) in batch.records.into_iter().take(take).enumerate() {
+            *records_out.add(i) = Box::into_raw(Box::new(PresenceRecordObj { inner })).cast();
+        }
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -725,17 +819,71 @@ pub unsafe extern "win64" fn XblSocialRemoveSocialRelationshipChangedHandler(
 #[no_mangle]
 pub unsafe extern "win64" fn XblSocialGetSocialRelationshipsAsync(
     _context: XblContextHandle,
-    _xuid: u64,
-    _filter: u32,
-    _start_index: usize,
-    _max_items: usize,
+    xuid: u64,
+    filter: u32,
+    start_index: usize,
+    max_items: usize,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let tid = xsapi_title_id();
+    let inner = if let Some(auth) = xsapi_online_auth(&scid, &tid) {
+        let target_xuid = if xuid != 0 {
+            xuid
+        } else {
+            auth.xuid.trim().parse::<u64>().unwrap_or(XBL_DEFAULT_XUID)
+        };
+        if let Ok(friends) = krait_cloud::fetch_xbox_friends(target_xuid, &auth.authorization) {
+            let filtered: Vec<krait_cloud::XboxFriendEntry> = friends
+                .into_iter()
+                .filter(|f| match filter {
+                    1 => f.is_favorite,
+                    2 => f.is_following_caller,
+                    _ => true,
+                })
+                .collect();
+            let total_count = filtered.len();
+            let skipped = filtered.into_iter().skip(start_index);
+            let page: Vec<krait_cloud::XboxFriendEntry> = if max_items > 0 {
+                skipped.take(max_items).collect()
+            } else {
+                skipped.collect()
+            };
+            let has_next = start_index.saturating_add(page.len()) < total_count;
+            let entries = page
+                .into_iter()
+                .map(|f| XblSocialRelationship {
+                    xbox_user_id: f.xuid,
+                    is_favorite: f.is_favorite,
+                    is_following_caller: f.is_following_caller,
+                    social_networks: ptr::null(),
+                    social_networks_count: 0,
+                })
+                .collect();
+            SocialRelResultInner {
+                entries,
+                total_count,
+                has_next,
+            }
+        } else {
+            SocialRelResultInner {
+                entries: Vec::new(),
+                total_count: 0,
+                has_next: false,
+            }
+        }
+    } else {
+        SocialRelResultInner {
+            entries: Vec::new(),
+            total_count: 0,
+            has_next: false,
+        }
+    };
     (*async_blk).result_ptr = Box::into_raw(Box::new(SocialRelResultObj {
-        _unused: Arc::new(()),
+        inner: Arc::new(inner),
     }))
     .cast();
     complete_ok(async_blk, 0)
@@ -751,7 +899,11 @@ pub unsafe extern "win64" fn XblSocialGetSocialRelationshipsResult(
     }
     *out_res = if (*async_blk).result_ptr.is_null() {
         Box::into_raw(Box::new(SocialRelResultObj {
-            _unused: Arc::new(()),
+            inner: Arc::new(SocialRelResultInner {
+                entries: Vec::new(),
+                total_count: 0,
+                has_next: false,
+            }),
         }))
         .cast()
     } else {
@@ -779,7 +931,7 @@ pub unsafe extern "win64" fn XblSocialRelationshipResultDuplicateHandle(
     }
     let src = &*res.cast::<SocialRelResultObj>();
     *out_dup = Box::into_raw(Box::new(SocialRelResultObj {
-        _unused: Arc::clone(&src._unused),
+        inner: Arc::clone(&src.inner),
     }))
     .cast();
     KRAIT_STATUS_SUCCESS
@@ -787,37 +939,59 @@ pub unsafe extern "win64" fn XblSocialRelationshipResultDuplicateHandle(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblSocialRelationshipResultGetRelationships(
-    _res: *mut c_void,
+    res: *mut c_void,
     out_rels: *mut *const c_void,
     out_count: *mut usize,
 ) -> i32 {
-    if !out_rels.is_null() {
-        *out_rels = ptr::null();
+    if res.is_null() {
+        if !out_rels.is_null() {
+            *out_rels = ptr::null();
+        }
+        if !out_count.is_null() {
+            *out_count = 0;
+        }
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let obj = &*res.cast::<SocialRelResultObj>();
     if !out_count.is_null() {
-        *out_count = 0;
+        *out_count = obj.inner.entries.len();
+    }
+    if !out_rels.is_null() {
+        *out_rels = if obj.inner.entries.is_empty() {
+            ptr::null()
+        } else {
+            obj.inner.entries.as_ptr().cast()
+        };
     }
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblSocialRelationshipResultGetTotalCount(
-    _res: *mut c_void,
+    res: *mut c_void,
     out_count: *mut usize,
 ) -> i32 {
     if !out_count.is_null() {
-        *out_count = 0;
+        *out_count = if res.is_null() {
+            0
+        } else {
+            (&*res.cast::<SocialRelResultObj>()).inner.total_count
+        };
     }
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblSocialRelationshipResultHasNext(
-    _res: *mut c_void,
+    res: *mut c_void,
     out_has_next: *mut u8,
 ) -> i32 {
     if !out_has_next.is_null() {
-        *out_has_next = 0;
+        *out_has_next = if res.is_null() {
+            0
+        } else {
+            u8::from((&*res.cast::<SocialRelResultObj>()).inner.has_next)
+        };
     }
     KRAIT_STATUS_SUCCESS
 }

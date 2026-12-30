@@ -1139,3 +1139,122 @@ fn spool_reader_and_disabled_notifications() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn social_peoplehub_and_presence_clients_use_expected_headers() {
+    let seen = Arc::new(Mutex::new(Vec::<(String, String, String, String)>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let (base_url, server) = spawn_mock_server(move |req| {
+        let cv = req
+            .headers
+            .get("x-xbl-contract-version")
+            .cloned()
+            .unwrap_or_default();
+        let auth = req
+            .headers
+            .get("authorization")
+            .cloned()
+            .unwrap_or_default();
+        seen_cb
+            .lock()
+            .unwrap()
+            .push((req.method.clone(), req.path.clone(), cv, auth));
+
+        if req.method == "GET" && req.path == "/users/xuid(10001)/summary" {
+            return (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                br#"{"targetFollowingCount":5,"targetFollowerCount":9,"isCallerFollowingTarget":false,"isTargetFollowingCaller":false,"hasCallerMarkedTargetAsFavorite":false,"legacyFriendStatus":"None"}"#.to_vec(),
+            );
+        }
+        if req.method == "GET"
+            && req.path == "/users/xuid(10001)/people/social/decoration/presenceDetail"
+        {
+            return (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                br#"{"people":[{"xuid":"10002","gamertag":"FriendOne","isFavorite":true,"isFollowingCaller":true,"isFollowedByCaller":true,"presenceState":"Online","presenceText":"SampleTitle"}]}"#.to_vec(),
+            );
+        }
+        if req.method == "GET" && req.path == "/users/xuid(10001)?level=all" {
+            return (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                br#"{"xuid":"10001","state":"Online","cloaked":false}"#.to_vec(),
+            );
+        }
+        if req.method == "POST" && req.path == "/users/batch" {
+            let body = String::from_utf8_lossy(&req.body);
+            assert!(body.contains("\"10002\"") && body.contains("\"10003\""));
+            return (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                br#"[{"xuid":"10002","state":"Away"},{"xuid":"10003","state":"Offline"}]"#.to_vec(),
+            );
+        }
+        (404, vec![], Vec::new())
+    });
+
+    let auth = "XBL3.0 x=test;token";
+    let summary = krait_cloud::fetch_xbox_social_summary_with_base(10001, auth, &base_url).unwrap();
+    assert_eq!(summary.following_count, 5);
+    assert_eq!(summary.follower_count, 9);
+
+    let friends = krait_cloud::fetch_xbox_friends_with_base(10001, auth, &base_url).unwrap();
+    assert_eq!(friends.len(), 1);
+    assert_eq!(friends[0].gamertag, "FriendOne");
+    assert!(friends[0].is_favorite);
+
+    let presence = krait_cloud::fetch_xbox_presence_with_base(10001, auth, &base_url).unwrap();
+    assert_eq!(presence.user_state_code(), 1);
+
+    let empty = krait_cloud::fetch_xbox_presence_batch_with_base(&[], auth, &base_url).unwrap();
+    assert!(empty.is_empty());
+
+    let batch =
+        krait_cloud::fetch_xbox_presence_batch_with_base(&[10002, 10003], auth, &base_url).unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].user_state_code(), 2);
+    assert_eq!(batch[1].user_state_code(), 3);
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(
+        recorded[0],
+        (
+            "GET".into(),
+            "/users/xuid(10001)/summary".into(),
+            "2".into(),
+            auth.into()
+        )
+    );
+    assert_eq!(
+        recorded[1],
+        (
+            "GET".into(),
+            "/users/xuid(10001)/people/social/decoration/presenceDetail".into(),
+            "5".into(),
+            auth.into()
+        )
+    );
+    assert_eq!(
+        recorded[2],
+        (
+            "GET".into(),
+            "/users/xuid(10001)?level=all".into(),
+            "3".into(),
+            auth.into()
+        )
+    );
+    assert_eq!(
+        recorded[3],
+        (
+            "POST".into(),
+            "/users/batch".into(),
+            "3".into(),
+            auth.into()
+        )
+    );
+
+    stop_server(&base_url, server);
+}

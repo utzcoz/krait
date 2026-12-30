@@ -1334,3 +1334,197 @@ fn test_xbl_achievements_gamerscore_rules_and_online_push() {
         });
     }
 }
+
+#[test]
+fn test_xbl_social_and_presence_online_hydration() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    unsafe {
+        with_xbl("soc_pres_online", |ctx, _user| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut sock) = stream else {
+                        break;
+                    };
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match sock.read(&mut tmp) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let req_line = head.lines().next().unwrap_or("");
+                    if req_line.starts_with("STOP ") {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        break;
+                    }
+                    let body = if req_line.contains("/users/xuid(10002)?level=all") {
+                        r#"{"xuid":"10002","state":"Away"}"#
+                    } else if req_line.contains("/users/xuid(10003)?level=all") {
+                        r#"{"xuid":"10003","state":"Offline"}"#
+                    } else if req_line.starts_with("POST /users/batch ") {
+                        r#"[{"xuid":"10002","state":"Away"},{"xuid":"10003","state":"Offline"}]"#
+                    } else if req_line.contains("/people/social/decoration/presenceDetail") {
+                        r#"{"people":[{"xuid":"10002","gamertag":"FavFriend","isFavorite":true,"isFollowingCaller":true},{"xuid":"10003","gamertag":"OtherFriend","isFavorite":false,"isFollowingCaller":false},{"xuid":"10004","gamertag":"ThirdFriend","isFavorite":true,"isFollowingCaller":false}]}"#
+                    } else {
+                        r#"{}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.flush();
+                }
+            });
+
+            let base = format!("http://{addr}");
+            std::env::set_var("KRAIT_OFFLINE", "0");
+            std::env::set_var("KRAIT_XODUS_TOKEN", "XBL3.0 x=test;tok");
+            std::env::set_var("KRAIT_XUID", "10001");
+            std::env::set_var("KRAIT_XBL_PEOPLEHUB_URL", &base);
+            std::env::set_var("KRAIT_XBL_PRESENCE_URL", &base);
+
+            let mut blk = KraitAsyncBlock::default();
+            // Single presence lookup: Away -> 2, Offline -> 3.
+            assert_eq!(
+                XblPresenceGetPresenceAsync(ctx, 10002, &mut blk),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut rec: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                XblPresenceGetPresenceResult(&mut blk, &mut rec),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut state = 0u32;
+            let mut xuid = 0u64;
+            assert_eq!(
+                XblPresenceRecordGetXuid(rec, &mut xuid),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblPresenceRecordGetUserState(rec, &mut state),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(xuid, 10002);
+            assert_eq!(state, 2);
+            XblPresenceRecordCloseHandle(rec);
+
+            assert_eq!(
+                XblPresenceGetPresenceAsync(ctx, 10003, &mut blk),
+                KRAIT_STATUS_SUCCESS
+            );
+            rec = ptr::null_mut();
+            assert_eq!(
+                XblPresenceGetPresenceResult(&mut blk, &mut rec),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblPresenceRecordGetUserState(rec, &mut state),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(state, 3);
+            XblPresenceRecordCloseHandle(rec);
+
+            // Batch presence lookup.
+            let batch_xuids = [10002u64, 10003u64];
+            assert_eq!(
+                XblPresenceGetPresenceForMultipleUsersAsync(
+                    ctx,
+                    batch_xuids.as_ptr(),
+                    batch_xuids.len(),
+                    ptr::null(),
+                    &mut blk
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut cnt = 0usize;
+            assert_eq!(
+                XblPresenceGetPresenceForMultipleUsersResultCount(&mut blk, &mut cnt),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(cnt, 2);
+            let mut recs = [ptr::null_mut(); 2];
+            assert_eq!(
+                XblPresenceGetPresenceForMultipleUsersResult(&mut blk, recs.as_mut_ptr(), 2),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut rx = 0u64;
+            let mut rs = 0u32;
+            assert_eq!(
+                XblPresenceRecordGetXuid(recs[0], &mut rx),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblPresenceRecordGetUserState(recs[0], &mut rs),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!((rx, rs), (10002, 2));
+            assert_eq!(
+                XblPresenceRecordGetXuid(recs[1], &mut rx),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblPresenceRecordGetUserState(recs[1], &mut rs),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!((rx, rs), (10003, 3));
+            XblPresenceRecordCloseHandle(recs[0]);
+            XblPresenceRecordCloseHandle(recs[1]);
+
+            // Social relationships with pagination and favorite filter.
+            assert_eq!(
+                XblSocialGetSocialRelationshipsAsync(ctx, 10001, 1, 0, 1, &mut blk),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut rel_res: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                XblSocialGetSocialRelationshipsResult(&mut blk, &mut rel_res),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut total = 0usize;
+            let mut has_next = 0u8;
+            let mut rel_ptr: *const c_void = ptr::null();
+            let mut page_cnt = 0usize;
+            assert_eq!(
+                XblSocialRelationshipResultGetTotalCount(rel_res, &mut total),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblSocialRelationshipResultHasNext(rel_res, &mut has_next),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblSocialRelationshipResultGetRelationships(rel_res, &mut rel_ptr, &mut page_cnt),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(total, 2);
+            assert_eq!(has_next, 1);
+            assert_eq!(page_cnt, 1);
+            let first = &*rel_ptr.cast::<XblSocialRelationship>();
+            assert_eq!(first.xbox_user_id, 10002);
+            assert!(first.is_favorite);
+            assert!(first.is_following_caller);
+            XblSocialRelationshipResultCloseHandle(rel_res);
+
+            std::env::remove_var("KRAIT_OFFLINE");
+            std::env::remove_var("KRAIT_XODUS_TOKEN");
+            std::env::remove_var("KRAIT_XUID");
+            std::env::remove_var("KRAIT_XBL_PEOPLEHUB_URL");
+            std::env::remove_var("KRAIT_XBL_PRESENCE_URL");
+
+            let _ = krait_cloud::send(&krait_cloud::HttpRequest::new("STOP", base));
+            let _ = handle.join();
+        });
+    }
+}
