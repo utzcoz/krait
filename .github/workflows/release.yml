@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional release version override (without leading v)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang-format cmake ninja-build python3 \
+            clang llvm lld pkg-config \
+            libvulkan-dev spirv-tools glslang-tools libssl-dev \
+            libwayland-dev libxkbcommon-dev libfontconfig-dev libfreetype-dev libxcb1-dev \
+            zlib1g-dev libavcodec-dev libavutil-dev libopus-dev \
+            mesa-vulkan-drivers
+
+      - name: Run hygiene, format, and Clippy checks
+        run: |
+          bash scripts/check_hygiene.sh
+          bash scripts/check_format.sh
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [[ -n "${{ inputs.version }}" ]]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and package Linux x86-64 release archive
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          bash scripts/package_release.sh --version "$VERSION"
+          (cd dist && sha256sum -c "krait-${VERSION}-linux-x86_64.tar.gz.sha256")
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: krait-linux-x86_64
+          path: |
+            dist/krait-*.tar.gz
+            dist/krait-*.tar.gz.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/krait-*.tar.gz
+            dist/krait-*.tar.gz.sha256

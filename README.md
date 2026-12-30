@@ -326,8 +326,27 @@ cargo build -p krait-gui --features x11
 | `xodus-patches/` | `GPL-3.0-only` patches applied when building `third_party/xodus` via `scripts/build_xodus.sh` (non-interactive downloads and `xsts` token subcommand) |
 | `third_party/xodus/` | Optional `GPL-3.0` git submodule (`xodus-gaming/xodus`, initialize with `git submodule update --init --recursive`) |
 | `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`gst_codec_unit`, `pe_subsystem`, `pe_loader_unit`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`) |
-| `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, `build_xodus.sh`, `download_game.sh`, `check_format.sh`, and `check_hygiene.sh` |
+| `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, `build_xodus.sh`, `download_game.sh`, `package_release.sh`, `check_format.sh`, and `check_hygiene.sh` |
+| `packaging/` | Freedesktop desktop entry (`io.github.krait.Krait.desktop`) bundled into Linux release archives |
 | `docs/` | Subsystem design specifications ([docs/README.md](./docs/README.md)) |
+
+## Release Packaging & Installation
+
+Bundle a self-contained Linux x86-64 release archive (`dist/krait-<version>-linux-x86_64.tar.gz` and matching `.sha256` checksum) containing `krait-run`, `krait-gui`, `krait-inspect`, `krait-play`, `krait-host`, `krait-shader-bake`, all 63 PE32+ overrides, playtest shims, `libgstkraitavdec.so`, icons, desktop entry, and helper scripts:
+
+```bash
+bash scripts/package_release.sh --version 0.1.0
+(cd dist && sha256sum -c krait-0.1.0-linux-x86_64.tar.gz.sha256)
+
+tar -xzf dist/krait-0.1.0-linux-x86_64.tar.gz
+./krait-0.1.0-linux-x86_64/install.sh --prefix "$HOME/.local"
+```
+
+Uninstall without touching saves, achievements, or profiles under `~/.local/share/krait` or `~/.local/share/krait-games`:
+
+```bash
+./krait-0.1.0-linux-x86_64/install.sh --prefix "$HOME/.local" --uninstall
+```
 
 ## Documentation & Contributing
 

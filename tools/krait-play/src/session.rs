@@ -126,6 +126,12 @@ pub fn find_play_shims_dir(explicit: Option<&Path>) -> Option<PathBuf> {
             if check(&c) {
                 return Some(c);
             }
+            if let Some(prefix) = dir.parent() {
+                let c = prefix.join("lib/krait/pe-play-shims");
+                if check(&c) {
+                    return Some(c);
+                }
+            }
         }
         for anc in exe.ancestors().skip(1).take(4) {
             let c = anc.join("build/pe_play_dlls");

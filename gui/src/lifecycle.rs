@@ -47,6 +47,12 @@ pub fn find_download_script() -> Option<PathBuf> {
         return Some(local);
     }
     if let Ok(exe) = env::current_exe() {
+        if let Some(prefix) = exe.parent().and_then(Path::parent) {
+            let installed = prefix.join("share/krait/scripts/download_game.sh");
+            if installed.is_file() {
+                return Some(installed);
+            }
+        }
         for anc in exe.ancestors().skip(1).take(4) {
             let cand = anc.join("scripts/download_game.sh");
             if cand.is_file() {

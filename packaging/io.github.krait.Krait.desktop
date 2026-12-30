@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[Desktop Entry]
+Type=Application
+Name=Krait
+GenericName=Xbox / GDK Compatibility Launcher
+Comment=Run Xbox Series X|S and GDK software on Linux with Wine/Proton and Vulkan
+Exec=krait-gui
+Icon=krait-icon
+Terminal=false
+Categories=Game;Emulator;Utility;
+Keywords=Xbox;GDK;GameCore;Proton;Wine;Vulkan;Launcher;
+StartupWMClass=krait-gui

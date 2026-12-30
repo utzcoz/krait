@@ -119,6 +119,20 @@ fn dir_has_dll(dir: &Path) -> bool {
     })
 }
 
+fn find_pe_shims_dir_from_exe(exe: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe.parent() {
+        candidates.push(dir.join("pe_dlls"));
+        if let Some(prefix) = dir.parent() {
+            candidates.push(prefix.join("lib/krait/pe-shims"));
+        }
+    }
+    for ancestor in exe.ancestors().skip(1).take(4) {
+        candidates.push(ancestor.join("build/pe_dlls"));
+    }
+    candidates.into_iter().find(|p| dir_has_dll(p))
+}
+
 pub fn find_pe_shims_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return dir_has_dll(p).then(|| p.to_path_buf());
@@ -127,17 +141,13 @@ pub fn find_pe_shims_dir(explicit: Option<&Path>) -> Option<PathBuf> {
         let p = PathBuf::from(env_val);
         return dir_has_dll(&p).then_some(p);
     }
-    let mut candidates = Vec::new();
     if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("pe_dlls"));
-        }
-        for ancestor in exe.ancestors().skip(1).take(4) {
-            candidates.push(ancestor.join("build/pe_dlls"));
+        if let Some(found) = find_pe_shims_dir_from_exe(&exe) {
+            return Some(found);
         }
     }
-    candidates.push(PathBuf::from("build/pe_dlls"));
-    candidates.into_iter().find(|p| dir_has_dll(p))
+    let fallback = PathBuf::from("build/pe_dlls");
+    dir_has_dll(&fallback).then_some(fallback)
 }
 
 pub fn stage_pe_shims(shims_dir: &Path, dst_dir: &Path) -> io::Result<Vec<String>> {
@@ -323,6 +333,20 @@ fn dir_has_gst_plugin(dir: &Path) -> bool {
     dir.join(KRAIT_GST_PLUGIN_FILENAME).is_file()
 }
 
+fn find_gst_plugins_dir_from_exe(exe: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe.parent() {
+        candidates.push(dir.join("gst_plugins"));
+        if let Some(prefix) = dir.parent() {
+            candidates.push(prefix.join("lib/krait/gstreamer-1.0"));
+        }
+    }
+    for ancestor in exe.ancestors().skip(1).take(4) {
+        candidates.push(ancestor.join("build/gst_plugins"));
+    }
+    candidates.into_iter().find(|p| dir_has_gst_plugin(p))
+}
+
 pub fn find_gst_plugins_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return dir_has_gst_plugin(p).then(|| p.to_path_buf());
@@ -331,17 +355,13 @@ pub fn find_gst_plugins_dir(explicit: Option<&Path>) -> Option<PathBuf> {
         let p = PathBuf::from(env_val);
         return dir_has_gst_plugin(&p).then_some(p);
     }
-    let mut candidates = Vec::new();
     if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("gst_plugins"));
-        }
-        for ancestor in exe.ancestors().skip(1).take(4) {
-            candidates.push(ancestor.join("build/gst_plugins"));
+        if let Some(found) = find_gst_plugins_dir_from_exe(&exe) {
+            return Some(found);
         }
     }
-    candidates.push(PathBuf::from("build/gst_plugins"));
-    candidates.into_iter().find(|p| dir_has_gst_plugin(p))
+    let fallback = PathBuf::from("build/gst_plugins");
+    dir_has_gst_plugin(&fallback).then_some(fallback)
 }
 
 pub fn merge_colon_path(existing: Option<&str>, prepend: &Path) -> String {
@@ -899,5 +919,29 @@ mod tests {
             )));
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_installed_prefix_pe_shims_and_gst_plugin() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let prefix = std::env::temp_dir().join(format!("krait_prefix_disc_{stamp}"));
+        let bin_dir = prefix.join("bin");
+        let shims_dir = prefix.join("lib/krait/pe-shims");
+        let gst_dir = prefix.join("lib/krait/gstreamer-1.0");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&shims_dir).unwrap();
+        fs::create_dir_all(&gst_dir).unwrap();
+        let exe = bin_dir.join("krait-run");
+        fs::write(&exe, b"bin").unwrap();
+        fs::write(shims_dir.join("xgameruntime.dll"), b"MZ").unwrap();
+        fs::write(gst_dir.join("libgstkraitavdec.so"), b"ELF").unwrap();
+
+        assert_eq!(find_pe_shims_dir_from_exe(&exe), Some(shims_dir));
+        assert_eq!(find_gst_plugins_dir_from_exe(&exe), Some(gst_dir));
+
+        let _ = fs::remove_dir_all(&prefix);
     }
 }

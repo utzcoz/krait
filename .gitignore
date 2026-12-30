@@ -75,6 +75,10 @@ id_ed25519
 *.kdbx
 .xodus-keyring.ron
 xodus_session.json
+xodus_device_session.json
+
+# Release packaging artifacts
+dist/
 
 # Python / Tooling
 __pycache__/
