@@ -265,6 +265,14 @@ pub fn fetch_display_catalog(
     product_ids: &[String],
     market: &str,
 ) -> Result<Vec<GameEntry>, String> {
+    fetch_display_catalog_with_languages(product_ids, market, "en-US")
+}
+
+pub fn fetch_display_catalog_with_languages(
+    product_ids: &[String],
+    market: &str,
+    languages: &str,
+) -> Result<Vec<GameEntry>, String> {
     if product_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -274,10 +282,15 @@ pub fn fetch_display_catalog(
     } else {
         market.trim()
     });
+    let langs = if languages.trim().is_empty() {
+        "en-US"
+    } else {
+        languages.trim()
+    };
     for chunk in product_ids.chunks(20) {
         let big_ids = chunk.join(",");
         let url = format!(
-            "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={big_ids}&market={mkt}&languages=en-US"
+            "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={big_ids}&market={mkt}&languages={langs}"
         );
         let req = HttpRequest::new("GET", url).header("Accept", "application/json");
         let resp = send(&req)?;

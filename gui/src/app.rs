@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::i18n::{Language, ResolvedLanguage};
 use crate::library::{
     build_home_recent_strip, discover_partial_archives, filter_and_sort, merge_libraries,
     scan_local_games, total_library_gamerscore,
@@ -25,7 +26,8 @@ use crate::storage::{
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIGO, ACCENT_RED};
 use crate::xbox_api::{
-    download_cover_art, fetch_display_catalog, fetch_store_entitlements, fetch_titlehub_library,
+    download_cover_art, fetch_display_catalog_with_languages, fetch_store_entitlements,
+    fetch_titlehub_library,
 };
 use gpui::{
     div, img, prelude::*, px, rgb, rgba, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
@@ -189,19 +191,11 @@ fn parse_start_view() -> (NavTab, bool) {
     }
 }
 
-fn profile_display_label(profile: &str) -> &'static str {
-    match profile {
-        "series-x" => "Series X",
-        "series-s" => "Series S",
-        "pc-gdk" => "PC GDK",
-        _ => "Console",
-    }
-}
-
 impl KraitGuiApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let paths = GuiPaths::from_env();
         let settings = load_settings(&paths);
+        let t = ResolvedLanguage::resolve(settings.language).strings();
         let favorites = load_favorites(&paths);
         let playtime = load_playtime(&paths);
         let remote_games = load_library_cache(&paths);
@@ -213,7 +207,7 @@ impl KraitGuiApp {
         );
         let (tx, rx) = mpsc::channel();
 
-        let search_input = cx.new(|cx| TextInput::new("search-input", "Search library...", "", cx));
+        let search_input = cx.new(|cx| TextInput::new("search-input", t.ph_search, "", cx));
         cx.subscribe(&search_input, |this, _, ev: &TextInputEvent, cx| {
             let (TextInputEvent::Changed(v) | TextInputEvent::Submit(v)) = ev;
             this.search_query = v.clone();
@@ -221,14 +215,8 @@ impl KraitGuiApp {
         })
         .detach();
 
-        let product_id_input = cx.new(|cx| {
-            TextInput::new(
-                "product-id-input",
-                "Store Product ID (e.g. 9SAMPLE00001)",
-                "",
-                cx,
-            )
-        });
+        let product_id_input =
+            cx.new(|cx| TextInput::new("product-id-input", t.ph_product_id, "", cx));
         cx.subscribe(&product_id_input, |this, _, ev: &TextInputEvent, cx| {
             if let TextInputEvent::Submit(v) = ev {
                 this.lookup_catalog_product(v.clone(), cx);
@@ -237,35 +225,17 @@ impl KraitGuiApp {
         .detach();
 
         let local_path_input =
-            cx.new(|cx| TextInput::new("local-path-input", "/path/to/unpacked-game-dir", "", cx));
+            cx.new(|cx| TextInput::new("local-path-input", t.ph_local_path, "", cx));
 
         let games_dir_default = settings.games_dir.to_string_lossy().into_owned();
-        let games_dir_input = cx.new(|cx| {
-            TextInput::new(
-                "games-dir-input",
-                "Default games directory",
-                games_dir_default,
-                cx,
-            )
-        });
+        let games_dir_input =
+            cx.new(|cx| TextInput::new("games-dir-input", t.ph_games_dir, games_dir_default, cx));
 
-        let extra_args_input = cx.new(|cx| {
-            TextInput::new(
-                "extra-args-input",
-                "Extra krait-run flags (e.g. --proton-log)",
-                "",
-                cx,
-            )
-        });
+        let extra_args_input =
+            cx.new(|cx| TextInput::new("extra-args-input", t.ph_extra_args, "", cx));
 
-        let cloud_remote_input = cx.new(|cx| {
-            TextInput::new(
-                "cloud-remote-input",
-                "Cloud remote (xbox, file:///..., https://...)",
-                "",
-                cx,
-            )
-        });
+        let cloud_remote_input =
+            cx.new(|cx| TextInput::new("cloud-remote-input", t.ph_cloud_remote, "", cx));
 
         let (start_tab, start_guide) = parse_start_view();
         let root_focus = cx.focus_handle();
@@ -1013,9 +983,34 @@ impl KraitGuiApp {
         cx.notify();
     }
 
+    fn lang(&self) -> ResolvedLanguage {
+        ResolvedLanguage::resolve(self.settings.language)
+    }
+
+    fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.language = language;
+        let _ = save_settings(&self.paths, &self.settings);
+        let t = ResolvedLanguage::resolve(language).strings();
+        window.set_window_title(t.window_title);
+        self.search_input
+            .update(cx, |i, cx| i.set_placeholder(t.ph_search, cx));
+        self.product_id_input
+            .update(cx, |i, cx| i.set_placeholder(t.ph_product_id, cx));
+        self.local_path_input
+            .update(cx, |i, cx| i.set_placeholder(t.ph_local_path, cx));
+        self.games_dir_input
+            .update(cx, |i, cx| i.set_placeholder(t.ph_games_dir, cx));
+        self.extra_args_input
+            .update(cx, |i, cx| i.set_placeholder(t.ph_extra_args, cx));
+        self.cloud_remote_input
+            .update(cx, |i, cx| i.set_placeholder(t.ph_cloud_remote, cx));
+        cx.notify();
+    }
+
     fn sync_account_library(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.settings.data_dir.clone();
         let market = self.settings.default_market.clone();
+        let catalog_langs = self.lang().display_catalog_languages();
         let tx = self.tx.clone();
         self.account.syncing = true;
         self.push_log("Syncing Xbox account game library...");
@@ -1047,7 +1042,9 @@ impl KraitGuiApp {
                                 .any(|g| g.product_id.as_deref() == Some(p.as_str()))
                         })
                         .collect();
-                    if let Ok(extra) = fetch_display_catalog(&missing, &market) {
+                    if let Ok(extra) =
+                        fetch_display_catalog_with_languages(&missing, &market, catalog_langs)
+                    {
                         for mut e in extra {
                             e.source = GameSource::XboxAccount;
                             combined.push(e);
@@ -1066,10 +1063,11 @@ impl KraitGuiApp {
             return;
         }
         let market = self.settings.default_market.clone();
+        let catalog_langs = self.lang().display_catalog_languages();
         let tx = self.tx.clone();
         self.toast = Some(format!("Looking up {pid} ({market})..."));
         thread::spawn(move || {
-            let res = fetch_display_catalog(&[pid], &market);
+            let res = fetch_display_catalog_with_languages(&[pid], &market, catalog_langs);
             let _ = tx.send(BgEvent::CatalogLookup(res));
         });
         cx.notify();
@@ -1650,27 +1648,48 @@ impl KraitGuiApp {
     }
 
     fn render_top_console_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.lang().strings();
         let active_dl = self
             .downloads
             .iter()
             .filter(|d| d.state.is_active())
             .count();
         let total_gs = total_library_gamerscore(&self.games);
-        let profile_label = profile_display_label(&self.settings.default_profile);
+        let profile_label = t.profile_label(&self.settings.default_profile);
 
         let nav_tabs = [
-            (NavTab::Home, "top-home", "Home", None),
-            (NavTab::Library, "top-library", "Games", None),
-            (NavTab::Store, "top-store", "Store", None),
+            (NavTab::Home, "top-home", t.nav_tab_top(NavTab::Home), None),
+            (
+                NavTab::Library,
+                "top-library",
+                t.nav_tab_top(NavTab::Library),
+                None,
+            ),
+            (
+                NavTab::Store,
+                "top-store",
+                t.nav_tab_top(NavTab::Store),
+                None,
+            ),
             (
                 NavTab::Downloads,
                 "top-downloads",
-                "Queue",
+                t.nav_tab_top(NavTab::Downloads),
                 (active_dl > 0).then(|| active_dl.to_string()),
             ),
-            (NavTab::Accounts, "top-accounts", "Profile", None),
-            (NavTab::Settings, "top-settings", "Settings", None),
-            (NavTab::Logs, "top-logs", "Logs", None),
+            (
+                NavTab::Accounts,
+                "top-accounts",
+                t.nav_tab_top(NavTab::Accounts),
+                None,
+            ),
+            (
+                NavTab::Settings,
+                "top-settings",
+                t.nav_tab_top(NavTab::Settings),
+                None,
+            ),
+            (NavTab::Logs, "top-logs", t.nav_tab_top(NavTab::Logs), None),
         ];
 
         let icon_img = Arc::new(gpui::Image::from_bytes(
@@ -1814,7 +1833,7 @@ impl KraitGuiApp {
                                     .rounded_sm()
                                     .object_fit(ObjectFit::Contain),
                             )
-                            .child("Guide"),
+                            .child(t.guide),
                     )
                     .children(nav_tabs.into_iter().map(|(tab, id, label, badge)| {
                         let active = self.nav_tab == tab
@@ -1862,7 +1881,7 @@ impl KraitGuiApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus_search_in_library(window, cx);
                             }))
-                            .child("Search"),
+                            .child(t.search),
                     ),
             )
             .child(
@@ -1886,7 +1905,7 @@ impl KraitGuiApp {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(theme::XBOX_GREEN_GLOW))
-                                        .child(format!("Playing {}", rg.title_id)),
+                                        .child(format!("{} {}", t.playing, rg.title_id)),
                                 )
                                 .child(
                                     div()
@@ -1901,15 +1920,15 @@ impl KraitGuiApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.stop_running(cx);
                                         }))
-                                        .child("Stop"),
+                                        .child(t.stop),
                                 ),
                         )
                     })
                     .child(theme::badge_pill(
                         if self.account.signed_in {
-                            "Online"
+                            t.online
                         } else {
-                            "Offline"
+                            t.offline
                         },
                         if self.account.signed_in {
                             theme::XBOX_GREEN_GLOW
@@ -1964,6 +1983,8 @@ impl KraitGuiApp {
     }
 
     fn render_home_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
+        let t = lang.strings();
         let recent: Vec<GameEntry> = build_home_recent_strip(&self.games, self.running_id(), 8)
             .into_iter()
             .cloned()
@@ -1989,7 +2010,7 @@ impl KraitGuiApp {
             .iter()
             .filter(|d| d.state.is_active())
             .count();
-        let profile_label = profile_display_label(&self.settings.default_profile);
+        let profile_label = t.profile_label(&self.settings.default_profile);
 
         let hero_card = if let Some(entry) = focused_game {
             let gid_play = entry.id.clone();
@@ -2000,13 +2021,13 @@ impl KraitGuiApp {
             let title_dl = entry.title.clone();
             let status_color = Self::status_color(entry.status);
             let status_text = if entry.status == GameStatus::Running {
-                "Running"
+                t.status_running
             } else if entry.is_installed() {
-                "Ready to Play"
+                t.status_ready_to_play
             } else if entry.source == GameSource::XboxAccount {
-                "Owned — Cloud"
+                t.status_owned_cloud
             } else {
-                entry.status.label()
+                t.game_status(entry.status)
             };
             let mut meta_parts = Vec::new();
             if let Some(ref pub_name) = entry.publisher {
@@ -2020,7 +2041,7 @@ impl KraitGuiApp {
             if entry.disk_size_bytes > 0 {
                 meta_parts.push(entry.format_size());
             }
-            meta_parts.push(entry.format_playtime());
+            meta_parts.push(lang.format_playtime(entry.playtime_secs));
             if entry.gamerscore > 0 || entry.achievements_total > 0 {
                 meta_parts.push(format!(
                     "G {} ({}/{})",
@@ -2084,7 +2105,7 @@ impl KraitGuiApp {
                                         .gap_2()
                                         .child(theme::badge_pill(status_text, status_color))
                                         .when(entry.favorite, |row| {
-                                            row.child(theme::badge_pill("★ Pinned", ACCENT_AMBER))
+                                            row.child(theme::badge_pill(t.pinned, ACCENT_AMBER))
                                         }),
                                 )
                                 .child(theme::badge_pill(
@@ -2117,19 +2138,18 @@ impl KraitGuiApp {
                                         .gap_3()
                                         .pt_1()
                                         .child(if entry.status == GameStatus::Running {
-                                            theme::danger_button("hero-stop", "Stop Game").on_click(
+                                            theme::danger_button("hero-stop", t.stop_game).on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.stop_running(cx);
                                                 }),
                                             )
                                         } else if entry.is_installed() {
-                                            theme::primary_button("hero-play", "▶  Play").on_click(
-                                                cx.listener(move |this, _, _, cx| {
+                                            theme::primary_button("hero-play", t.play_icon)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.launch_selected(gid_play.clone(), cx);
-                                                }),
-                                            )
+                                                }))
                                         } else {
-                                            theme::primary_button("hero-install", "Install Game")
+                                            theme::primary_button("hero-install", t.install_game)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.start_download(
                                                         pid_dl.clone(),
@@ -2139,27 +2159,28 @@ impl KraitGuiApp {
                                                 }))
                                         })
                                         .child(
-                                            theme::secondary_button("hero-detail", "Game Card")
+                                            theme::secondary_button("hero-detail", t.game_card)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.open_game_detail(gid_detail.clone(), cx);
                                                 })),
                                         )
                                         .child(
-                                            theme::secondary_button("hero-saves", "Saves & Cloud")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                            theme::secondary_button(
+                                                "hero-saves",
+                                                t.saves_and_cloud,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
                                                     this.open_game_detail(gid_saves.clone(), cx);
                                                     this.detail_tab = DetailTab::Saves;
                                                     cx.notify();
-                                                })),
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             theme::secondary_button(
                                                 "hero-pin",
-                                                if entry.favorite {
-                                                    "★ Pinned"
-                                                } else {
-                                                    "☆ Pin"
-                                                },
+                                                if entry.favorite { t.pinned } else { t.pin },
                                             )
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {
@@ -2207,12 +2228,13 @@ impl KraitGuiApp {
                             div()
                                 .text_3xl()
                                 .text_color(rgb(0xffffff))
-                                .child("Welcome to Krait"),
+                                .child(t.welcome_title),
                         )
                         .child(
-                            div().text_sm().text_color(theme::text_secondary()).child(
-                                "Sign in with Xbox to sync your library, or add a local unpacked title to start playing.",
-                            ),
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_secondary())
+                                .child(t.welcome_subtitle),
                         )
                         .child(
                             div()
@@ -2220,7 +2242,7 @@ impl KraitGuiApp {
                                 .gap_3()
                                 .pt_2()
                                 .child(
-                                    theme::primary_button("hero-empty-add", "+ Add Game").on_click(
+                                    theme::primary_button("hero-empty-add", t.add_game).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.nav_tab = NavTab::Library;
                                             this.show_add_modal = true;
@@ -2229,7 +2251,7 @@ impl KraitGuiApp {
                                     ),
                                 )
                                 .child(
-                                    theme::secondary_button("hero-empty-signin", "Open Profile")
+                                    theme::secondary_button("hero-empty-signin", t.open_profile)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.nav_tab = NavTab::Accounts;
                                             cx.notify();
@@ -2243,12 +2265,11 @@ impl KraitGuiApp {
             .account
             .presence
             .as_ref()
-            .map(|p| p.state.as_str())
-            .filter(|s| !s.is_empty())
+            .map(|p| t.presence_label(&p.state))
             .unwrap_or(if self.account.signed_in {
-                "Online"
+                t.online
             } else {
-                "Offline"
+                t.offline
             });
 
         div()
@@ -2274,14 +2295,15 @@ impl KraitGuiApp {
                                 div()
                                     .text_sm()
                                     .text_color(theme::text_secondary())
-                                    .child("Recently played & ready"),
+                                    .child(t.recently_played),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .child(format!(
-                                        "{installed_count} installed  ·  {total_count} total"
+                                        "{installed_count} {}  ·  {total_count} {}",
+                                        t.installed_word, t.total_word
                                     )),
                             ),
                     )
@@ -2369,13 +2391,13 @@ impl KraitGuiApp {
                                         div()
                                             .text_sm()
                                             .text_color(rgb(0xffffff))
-                                            .child("My games & apps"),
+                                            .child(t.my_games_and_apps),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme::text_muted())
-                                            .child(format!("{installed_count} ready")),
+                                            .child(format!("{installed_count} {}", t.ready_word)),
                                     ),
                             ),
                     ),
@@ -2399,10 +2421,9 @@ impl KraitGuiApp {
                                     .gap_1()
                                     .flex_1()
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme::text_primary())
-                                            .child(format!("Installing: {title} ({pct:.1}%)")),
+                                        div().text_sm().text_color(theme::text_primary()).child(
+                                            format!("{}: {title} ({pct:.1}%)", t.installing),
+                                        ),
                                     )
                                     .child(theme::progress_bar(pct, theme::XBOX_GREEN_GLOW))
                                     .child(
@@ -2413,7 +2434,7 @@ impl KraitGuiApp {
                                     ),
                             )
                             .child(
-                                theme::secondary_button("home-open-queue", "Open Queue").on_click(
+                                theme::secondary_button("home-open-queue", t.open_queue).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.nav_tab = NavTab::Downloads;
                                         cx.notify();
@@ -2433,7 +2454,7 @@ impl KraitGuiApp {
                             div()
                                 .text_sm()
                                 .text_color(theme::text_secondary())
-                                .child("Pinned favorites"),
+                                .child(t.pinned_favorites),
                         )
                         .child(
                             div()
@@ -2497,14 +2518,15 @@ impl KraitGuiApp {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(0xffffff))
-                                    .child("My Games & Apps"),
+                                    .child(t.my_games_and_apps),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .child(format!(
-                                        "{installed_count} installed · {total_count} total"
+                                        "{installed_count} {} · {total_count} {}",
+                                        t.installed_word, t.total_word
                                     )),
                             ),
                     )
@@ -2527,13 +2549,13 @@ impl KraitGuiApp {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(0xffffff))
-                                    .child("Store & Owned"),
+                                    .child(t.hub_store_title),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child("Sync & product lookup"),
+                                    .child(t.hub_store_sub),
                             ),
                     )
                     .child(
@@ -2556,15 +2578,16 @@ impl KraitGuiApp {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(0xffffff))
-                                    .child("Friends & Presence"),
+                                    .child(t.hub_people_title),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .child(format!(
-                                        "{presence_label} · {} friends",
-                                        self.account.friends.len()
+                                        "{presence_label} · {} {}",
+                                        self.account.friends.len(),
+                                        t.friends_word
                                     )),
                             ),
                     )
@@ -2583,14 +2606,16 @@ impl KraitGuiApp {
                                 this.nav_tab = NavTab::Downloads;
                                 cx.notify();
                             }))
-                            .child(div().text_sm().text_color(rgb(0xffffff)).child("Queue"))
+                            .child(div().text_sm().text_color(rgb(0xffffff)).child(t.nav_queue))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .child(format!(
-                                        "{active_dl_count} active · {} queued",
-                                        self.downloads.len()
+                                        "{active_dl_count} {} · {} {}",
+                                        t.active_word,
+                                        self.downloads.len(),
+                                        t.queued_word
                                     )),
                             ),
                     )
@@ -2613,7 +2638,7 @@ impl KraitGuiApp {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(0xffffff))
-                                    .child("Console Settings"),
+                                    .child(t.hub_settings_title),
                             )
                             .child(
                                 div()
@@ -2629,8 +2654,9 @@ impl KraitGuiApp {
     }
 
     fn render_guide_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.lang().strings();
         let total_gs = total_library_gamerscore(&self.games);
-        let presence_state = self
+        let presence_raw = self
             .account
             .presence
             .as_ref()
@@ -2641,7 +2667,8 @@ impl KraitGuiApp {
             } else {
                 "Offline"
             });
-        let presence_col = match presence_state.to_ascii_lowercase().as_str() {
+        let presence_state = t.presence_label(presence_raw);
+        let presence_col = match presence_raw.to_ascii_lowercase().as_str() {
             "online" => theme::XBOX_GREEN_GLOW,
             "away" => ACCENT_AMBER,
             _ => theme::TEXT_MUTED,
@@ -2669,7 +2696,7 @@ impl KraitGuiApp {
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(theme::primary_button("guide-go-home", "Home").on_click(
+                        .child(theme::primary_button("guide-go-home", t.nav_home).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.show_guide = false;
                                 this.selected_game_id = None;
@@ -2678,32 +2705,35 @@ impl KraitGuiApp {
                             }),
                         ))
                         .child(
-                            theme::secondary_button("guide-go-games", "My games & apps").on_click(
-                                cx.listener(|this, _, _, cx| {
+                            theme::secondary_button("guide-go-games", t.my_games_and_apps)
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_guide = false;
                                     this.selected_game_id = None;
                                     this.nav_tab = NavTab::Library;
                                     cx.notify();
+                                })),
+                        )
+                        .child(
+                            theme::secondary_button("guide-go-store", t.nav_store).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_guide = false;
+                                    this.selected_game_id = None;
+                                    this.nav_tab = NavTab::Store;
+                                    cx.notify();
                                 }),
                             ),
                         )
-                        .child(theme::secondary_button("guide-go-store", "Store").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_guide = false;
-                                this.selected_game_id = None;
-                                this.nav_tab = NavTab::Store;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(theme::secondary_button("guide-add-game", "+ Add Game").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_guide = false;
-                                this.selected_game_id = None;
-                                this.nav_tab = NavTab::Library;
-                                this.show_add_modal = true;
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            theme::secondary_button("guide-add-game", t.add_game).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_guide = false;
+                                    this.selected_game_id = None;
+                                    this.nav_tab = NavTab::Library;
+                                    this.show_add_modal = true;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                 )
                 .when_some(self.running_game.as_ref(), |el, rg| {
                     el.child(
@@ -2716,9 +2746,9 @@ impl KraitGuiApp {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(theme::XBOX_GREEN_GLOW))
-                                        .child(format!("Active session: {}", rg.title_id)),
+                                        .child(format!("{}: {}", t.active_session, rg.title_id)),
                                 )
-                                .child(theme::danger_button("guide-stop-game", "Stop").on_click(
+                                .child(theme::danger_button("guide-stop-game", t.stop).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.stop_running(cx);
                                     }),
@@ -2730,7 +2760,7 @@ impl KraitGuiApp {
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("Quick launch"),
+                        .child(t.quick_launch),
                 )
                 .children(recent_list.into_iter().map(|entry| {
                     let gid_open = entry.id.clone();
@@ -2770,18 +2800,21 @@ impl KraitGuiApp {
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_muted())
-                                        .child(entry.status.label()),
+                                        .child(t.game_status(entry.status)),
                                 ),
                         )
-                        .when(entry.is_installed() && entry.status != GameStatus::Running, |d| {
-                            d.child(theme::primary_button(btn_id, "Play").on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.show_guide = false;
-                                    this.launch_selected(gid_play.clone(), cx);
-                                },
-                            )))
-                        })
+                        .when(
+                            entry.is_installed() && entry.status != GameStatus::Running,
+                            |d| {
+                                d.child(theme::primary_button(btn_id, t.play).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.show_guide = false;
+                                        this.launch_selected(gid_play.clone(), cx);
+                                    }),
+                                ))
+                            },
+                        )
                 }))
                 .into_any_element(),
             GuideTab::People => div()
@@ -2798,9 +2831,9 @@ impl KraitGuiApp {
                             theme::secondary_button(
                                 "guide-refresh-social",
                                 if self.account.loading_social {
-                                    "Refreshing..."
+                                    t.refreshing
                                 } else {
-                                    "Refresh"
+                                    t.refresh
                                 },
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2821,15 +2854,16 @@ impl KraitGuiApp {
                             .gap_4()
                             .text_xs()
                             .text_color(theme::text_secondary())
-                            .child(format!("Following: {}", sum.following_count))
-                            .child(format!("Followers: {}", sum.follower_count)),
+                            .child(format!("{}: {}", t.following, sum.following_count))
+                            .child(format!("{}: {}", t.followers, sum.follower_count)),
                     )
                 })
                 .when(!self.account.signed_in, |d| {
                     d.child(
-                        div().text_xs().text_color(theme::text_muted()).child(
-                            "Sign in with Xbox to view friends and live presence.",
-                        ),
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(t.signin_social_hint),
                     )
                 })
                 .children(self.account.friends.iter().take(20).cloned().map(|f| {
@@ -2838,12 +2872,13 @@ impl KraitGuiApp {
                     } else {
                         f.gamertag
                     };
-                    let st = if f.presence_state.is_empty() {
-                        "Offline".to_owned()
+                    let st_raw = if f.presence_state.is_empty() {
+                        "Offline"
                     } else {
-                        f.presence_state
+                        f.presence_state.as_str()
                     };
-                    let col = match st.to_ascii_lowercase().as_str() {
+                    let st = t.presence_label(st_raw);
+                    let col = match st_raw.to_ascii_lowercase().as_str() {
                         "online" => theme::XBOX_GREEN_GLOW,
                         "away" => ACCENT_AMBER,
                         _ => theme::TEXT_MUTED,
@@ -2888,7 +2923,7 @@ impl KraitGuiApp {
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child("Total Gamerscore"),
+                                .child(t.total_gamerscore),
                         )
                         .child(
                             div()
@@ -2899,9 +2934,10 @@ impl KraitGuiApp {
                 )
                 .when(ach_games.is_empty(), |d| {
                     d.child(
-                        div().text_xs().text_color(theme::text_muted()).child(
-                            "No local achievement records cached yet. Open a game card and sync achievements.",
-                        ),
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(t.no_achievements_cached),
                     )
                 })
                 .children(ach_games.into_iter().map(|entry| {
@@ -2934,21 +2970,15 @@ impl KraitGuiApp {
                                 .flex()
                                 .justify_between()
                                 .text_xs()
-                                .child(
-                                    div()
-                                        .text_color(theme::text_primary())
-                                        .child(entry.title),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(rgb(theme::XBOX_GREEN_GLOW))
-                                        .child(format!(
-                                            "{}/{} · G {}",
-                                            entry.achievements_unlocked,
-                                            entry.achievements_total,
-                                            entry.gamerscore
-                                        )),
-                                ),
+                                .child(div().text_color(theme::text_primary()).child(entry.title))
+                                .child(div().text_color(rgb(theme::XBOX_GREEN_GLOW)).child(
+                                    format!(
+                                        "{}/{} · G {}",
+                                        entry.achievements_unlocked,
+                                        entry.achievements_total,
+                                        entry.gamerscore
+                                    ),
+                                )),
                         )
                         .child(theme::progress_bar(pct, theme::XBOX_GREEN_GLOW))
                 }))
@@ -2958,7 +2988,7 @@ impl KraitGuiApp {
                 .flex_col()
                 .gap_3()
                 .child(
-                    theme::secondary_button("guide-open-queue", "Open Full Queue").on_click(
+                    theme::secondary_button("guide-open-queue", t.open_full_queue).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.show_guide = false;
                             this.selected_game_id = None;
@@ -2972,7 +3002,7 @@ impl KraitGuiApp {
                         div()
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child("No active or queued downloads."),
+                            .child(t.no_downloads),
                     )
                 })
                 .children(self.downloads.iter().take(6).cloned().map(|job| {
@@ -2994,12 +3024,8 @@ impl KraitGuiApp {
                                 .flex()
                                 .justify_between()
                                 .text_xs()
-                                .child(
-                                    div()
-                                        .text_color(theme::text_primary())
-                                        .child(job.title),
-                                )
-                                .child(theme::badge_pill(job.state.label(), col)),
+                                .child(div().text_color(theme::text_primary()).child(job.title))
+                                .child(theme::badge_pill(t.download_state(job.state), col)),
                         )
                         .child(theme::progress_bar(job.percent, col))
                 }))
@@ -3014,27 +3040,30 @@ impl KraitGuiApp {
                         .flex_wrap()
                         .gap_2()
                         .child(if self.account.signed_in {
-                            theme::secondary_button("guide-refresh-tok", "Refresh Token")
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            theme::secondary_button("guide-refresh-tok", t.refresh_token).on_click(
+                                cx.listener(|this, _, _, cx| {
                                     this.refresh_token(cx);
-                                }))
+                                }),
+                            )
                         } else {
-                            theme::primary_button("guide-signin", "Sign In with Xbox").on_click(
+                            theme::primary_button("guide-signin", t.sign_in_xbox).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.start_login(cx);
                                 }),
                             )
                         })
-                        .child(theme::secondary_button("guide-profile", "Profile").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_guide = false;
-                                this.selected_game_id = None;
-                                this.nav_tab = NavTab::Accounts;
-                                cx.notify();
-                            }),
-                        ))
+                        .child(
+                            theme::secondary_button("guide-profile", t.nav_profile).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_guide = false;
+                                    this.selected_game_id = None;
+                                    this.nav_tab = NavTab::Accounts;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
                         .when(self.account.signed_in, |d| {
-                            d.child(theme::danger_button("guide-signout", "Sign Out").on_click(
+                            d.child(theme::danger_button("guide-signout", t.sign_out).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.logout_account(cx);
                                 }),
@@ -3047,48 +3076,68 @@ impl KraitGuiApp {
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child("Console Hardware Profile"),
+                                .child(t.console_hw_profile),
                         )
+                        .child(div().flex().flex_wrap().gap_2().children(
+                            ["series-x", "series-s", "pc-gdk"].into_iter().map(|pf| {
+                                let id: SharedString = format!("guide-pf-{pf}").into();
+                                theme::toggle_pill(
+                                    id,
+                                    t.profile_label(pf),
+                                    self.settings.default_profile == pf,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.settings.default_profile = pf.to_owned();
+                                        let _ = save_settings(&this.paths, &this.settings);
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                        )),
+                )
+                .child(
+                    theme::section_card()
                         .child(
-                            div().flex().flex_wrap().gap_2().children(
-                                ["series-x", "series-s", "pc-gdk"].into_iter().map(|pf| {
-                                    let id: SharedString = format!("guide-pf-{pf}").into();
-                                    theme::toggle_pill(
-                                        id,
-                                        profile_display_label(pf),
-                                        self.settings.default_profile == pf,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.settings.default_profile = pf.to_owned();
-                                            let _ = save_settings(&this.paths, &this.settings);
-                                            cx.notify();
-                                        },
-                                    ))
-                                }),
-                            ),
-                        ),
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(t.lang_label),
+                        )
+                        .child(div().flex().flex_wrap().gap_2().children(
+                            Language::all().into_iter().map(|opt| {
+                                let id: SharedString = format!("guide-lang-{:?}", opt).into();
+                                theme::toggle_pill(id, opt.label(t), self.settings.language == opt)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_language(opt, window, cx);
+                                    }))
+                            }),
+                        )),
                 )
                 .child(
                     div()
                         .flex()
                         .gap_2()
-                        .child(theme::secondary_button("guide-settings", "Settings").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_guide = false;
-                                this.selected_game_id = None;
-                                this.nav_tab = NavTab::Settings;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(theme::secondary_button("guide-logs", "Runtime Logs").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_guide = false;
-                                this.selected_game_id = None;
-                                this.nav_tab = NavTab::Logs;
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            theme::secondary_button("guide-settings", t.nav_settings).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_guide = false;
+                                    this.selected_game_id = None;
+                                    this.nav_tab = NavTab::Settings;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            theme::secondary_button("guide-logs", t.runtime_logs).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_guide = false;
+                                    this.selected_game_id = None;
+                                    this.nav_tab = NavTab::Logs;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                 )
                 .into_any_element(),
         };
@@ -3162,7 +3211,7 @@ impl KraitGuiApp {
                                             ),
                                     ),
                             )
-                            .child(theme::secondary_button("guide-close", "Close").on_click(
+                            .child(theme::secondary_button("guide-close", t.close).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.show_guide = false;
                                     cx.notify();
@@ -3179,12 +3228,11 @@ impl KraitGuiApp {
                             .border_color(rgba(0xffffff14))
                             .children(GuideTab::all().into_iter().map(|tab| {
                                 let id: SharedString = format!("guide-tab-{:?}", tab).into();
-                                theme::toggle_pill(id, tab.label(), self.guide_tab == tab).on_click(
-                                    cx.listener(move |this, _, _, cx| {
+                                theme::toggle_pill(id, t.guide_tab(tab), self.guide_tab == tab)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.guide_tab = tab;
                                         cx.notify();
-                                    }),
-                                )
+                                    }))
                             })),
                     )
                     .child(
@@ -3199,6 +3247,7 @@ impl KraitGuiApp {
     }
 
     fn render_bottom_hint_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.lang().strings();
         div()
             .flex()
             .items_center()
@@ -3239,9 +3288,9 @@ impl KraitGuiApp {
                                 "A",
                                 theme::XBOX_GREEN_GLOW,
                                 if self.nav_tab == NavTab::Home && self.selected_game_id.is_none() {
-                                    "Play / Select"
+                                    t.hint_play_select
                                 } else {
-                                    "Select"
+                                    t.hint_select
                                 },
                             )),
                     )
@@ -3260,7 +3309,7 @@ impl KraitGuiApp {
                                     }
                                 }
                             }))
-                            .child(theme::console_button_hint("X", ACCENT_CYAN, "Game Card")),
+                            .child(theme::console_button_hint("X", ACCENT_CYAN, t.game_card)),
                     )
                     .child(
                         div()
@@ -3269,7 +3318,7 @@ impl KraitGuiApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus_search_in_library(window, cx);
                             }))
-                            .child(theme::console_button_hint("Y", ACCENT_AMBER, "Search")),
+                            .child(theme::console_button_hint("Y", ACCENT_AMBER, t.search)),
                     ),
             )
             .child(
@@ -3280,7 +3329,7 @@ impl KraitGuiApp {
                     .child(theme::console_button_hint(
                         "[/]",
                         theme::TEXT_SECONDARY,
-                        "Tabs",
+                        t.hint_tabs,
                     ))
                     .child(
                         div()
@@ -3293,7 +3342,7 @@ impl KraitGuiApp {
                             .child(theme::console_button_hint(
                                 "G",
                                 theme::XBOX_GREEN_GLOW,
-                                "Guide",
+                                t.guide,
                             )),
                     )
                     .child(
@@ -3303,7 +3352,7 @@ impl KraitGuiApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.handle_back_action(cx);
                             }))
-                            .child(theme::console_button_hint("B", ACCENT_RED, "Back")),
+                            .child(theme::console_button_hint("B", ACCENT_RED, t.hint_back)),
                     ),
             )
     }
@@ -3403,6 +3452,8 @@ impl KraitGuiApp {
     }
 
     fn render_library_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
+        let t = lang.strings();
         let filtered: Vec<GameEntry> = filter_and_sort(
             &self.games,
             &self.search_query,
@@ -3442,7 +3493,7 @@ impl KraitGuiApp {
                                 div()
                                     .text_xl()
                                     .text_color(theme::text_primary())
-                                    .child(format!("My Games & Apps ({})", filtered.len())),
+                                    .child(format!("{} ({})", t.my_games_and_apps, filtered.len())),
                             )
                             .child(div().w(px(280.0)).child(self.search_input.clone())),
                     )
@@ -3452,59 +3503,64 @@ impl KraitGuiApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                theme::secondary_button("btn-sort", format!("Sort: {}", self.sort_mode.label()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                theme::secondary_button(
+                                    "btn-sort",
+                                    format!("{}: {}", t.sort_prefix, t.sort_mode(self.sort_mode)),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.sort_mode = this.sort_mode.next();
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 theme::secondary_button(
                                     "btn-view-mode",
                                     match self.view_mode {
-                                        ViewMode::Grid => "List",
-                                        ViewMode::List => "Grid",
+                                        ViewMode::Grid => t.view_list,
+                                        ViewMode::List => t.view_grid,
                                     },
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.view_mode = match this.view_mode {
-                                        ViewMode::Grid => ViewMode::List,
-                                        ViewMode::List => ViewMode::Grid,
-                                    };
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.view_mode = match this.view_mode {
+                                            ViewMode::Grid => ViewMode::List,
+                                            ViewMode::List => ViewMode::Grid,
+                                        };
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(theme::secondary_button("btn-refresh", t.refresh).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.refresh_local_library();
+                                    this.seed_partial_downloads();
                                     cx.notify();
-                                })),
-                            )
-                            .child(
-                                theme::secondary_button("btn-refresh", "Refresh").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.refresh_local_library();
-                                        this.seed_partial_downloads();
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                theme::primary_button("btn-add-game", "+ Add Game").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.show_add_modal = !this.show_add_modal;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
+                                }),
+                            ))
+                            .child(theme::primary_button("btn-add-game", t.add_game).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_add_modal = !this.show_add_modal;
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(
-                div().flex().items_center().gap_2().children(
-                    filters.into_iter().map(|fm| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(filters.into_iter().map(|fm| {
                         let id: SharedString = format!("filter-{:?}", fm).into();
-                        theme::toggle_pill(id, fm.label(), self.filter_mode == fm).on_click(
+                        theme::toggle_pill(id, t.filter_mode(fm), self.filter_mode == fm).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.filter_mode = fm;
                                 cx.notify();
                             }),
                         )
-                    }),
-                ),
+                    })),
             )
             .when(self.show_add_modal, |el| {
                 el.child(
@@ -3513,7 +3569,7 @@ impl KraitGuiApp {
                             div()
                                 .text_sm()
                                 .text_color(theme::text_primary())
-                                .child("Add Game by Store Product ID or Local Directory"),
+                                .child(t.add_game_modal_title),
                         )
                         .child(
                             div()
@@ -3522,7 +3578,7 @@ impl KraitGuiApp {
                                 .gap_2()
                                 .child(self.product_id_input.clone())
                                 .child(
-                                    theme::primary_button("modal-dl-pid", "Download ID").on_click(
+                                    theme::primary_button("modal-dl-pid", t.download_id).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             let pid =
                                                 this.product_id_input.read(cx).value().to_owned();
@@ -3539,7 +3595,7 @@ impl KraitGuiApp {
                                 .gap_2()
                                 .child(self.local_path_input.clone())
                                 .child(
-                                    theme::secondary_button("modal-add-dir", "Add Folder")
+                                    theme::secondary_button("modal-add-dir", t.add_folder)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let p =
                                                 this.local_path_input.read(cx).value().to_owned();
@@ -3566,12 +3622,13 @@ impl KraitGuiApp {
                                 div()
                                     .text_base()
                                     .text_color(theme::text_secondary())
-                                    .child("No matching games found"),
+                                    .child(t.no_matching_games),
                             )
                             .child(
-                                div().text_xs().text_color(theme::text_muted()).child(
-                                    "Click '+ Add Game' or sign in under Accounts to sync owned titles.",
-                                ),
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(t.no_matching_games_hint),
                             )
                     } else if self.view_mode == ViewMode::Grid {
                         div()
@@ -3582,7 +3639,8 @@ impl KraitGuiApp {
                                 let gid = entry.id.clone();
                                 let gid_fav = entry.id.clone();
                                 let gid_act = entry.id.clone();
-                                let pid_dl = entry.product_id.clone().unwrap_or_else(|| entry.id.clone());
+                                let pid_dl =
+                                    entry.product_id.clone().unwrap_or_else(|| entry.id.clone());
                                 let title_dl = entry.title.clone();
                                 let card_id: SharedString = format!("card-{}", entry.id).into();
                                 let fav_id: SharedString = format!("fav-{}", entry.id).into();
@@ -3656,7 +3714,7 @@ impl KraitGuiApp {
                                                     .items_center()
                                                     .justify_between()
                                                     .child(theme::badge_pill(
-                                                        entry.status.label(),
+                                                        t.game_status(entry.status),
                                                         status_hex,
                                                     ))
                                                     .child(
@@ -3667,31 +3725,29 @@ impl KraitGuiApp {
                                                     ),
                                             )
                                             .child(if is_running {
-                                                theme::danger_button(act_id, "Stop").on_click(
+                                                theme::danger_button(act_id, t.stop).on_click(
                                                     cx.listener(|this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.stop_running(cx);
                                                     }),
                                                 )
                                             } else if is_inst {
-                                                theme::primary_button(act_id, "Play").on_click(
+                                                theme::primary_button(act_id, t.play).on_click(
                                                     cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.launch_selected(gid_act.clone(), cx);
                                                     }),
                                                 )
                                             } else {
-                                                theme::secondary_button(act_id, "Download")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.start_download(
-                                                                pid_dl.clone(),
-                                                                title_dl.clone(),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
+                                                theme::secondary_button(act_id, t.download)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.start_download(
+                                                            pid_dl.clone(),
+                                                            title_dl.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
                                             }),
                                     )
                             }))
@@ -3703,7 +3759,8 @@ impl KraitGuiApp {
                             .children(filtered.into_iter().map(|entry| {
                                 let gid = entry.id.clone();
                                 let gid_act = entry.id.clone();
-                                let pid_dl = entry.product_id.clone().unwrap_or_else(|| entry.id.clone());
+                                let pid_dl =
+                                    entry.product_id.clone().unwrap_or_else(|| entry.id.clone());
                                 let title_dl = entry.title.clone();
                                 let row_id: SharedString = format!("row-{}", entry.id).into();
                                 let act_id: SharedString = format!("ract-{}", entry.id).into();
@@ -3736,7 +3793,7 @@ impl KraitGuiApp {
                                                     .child(entry.title.clone()),
                                             )
                                             .child(theme::badge_pill(
-                                                entry.status.label(),
+                                                t.game_status(entry.status),
                                                 status_hex,
                                             )),
                                     )
@@ -3755,34 +3812,34 @@ impl KraitGuiApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme::text_muted())
-                                                    .child(entry.format_playtime()),
+                                                    .child(
+                                                        lang.format_playtime(entry.playtime_secs),
+                                                    ),
                                             )
                                             .child(if entry.status == GameStatus::Running {
-                                                theme::danger_button(act_id, "Stop").on_click(
+                                                theme::danger_button(act_id, t.stop).on_click(
                                                     cx.listener(|this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.stop_running(cx);
                                                     }),
                                                 )
                                             } else if entry.is_installed() {
-                                                theme::primary_button(act_id, "Play").on_click(
+                                                theme::primary_button(act_id, t.play).on_click(
                                                     cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.launch_selected(gid_act.clone(), cx);
                                                     }),
                                                 )
                                             } else {
-                                                theme::secondary_button(act_id, "Download")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.start_download(
-                                                                pid_dl.clone(),
-                                                                title_dl.clone(),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
+                                                theme::secondary_button(act_id, t.download)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.start_download(
+                                                            pid_dl.clone(),
+                                                            title_dl.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
                                             }),
                                     )
                             }))
@@ -3791,11 +3848,13 @@ impl KraitGuiApp {
     }
 
     fn render_detail_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
+        let t = lang.strings();
         let Some(entry) = self.selected_game().cloned() else {
             return div()
                 .id("detail-scroll-empty")
                 .p_5()
-                .child("Game not found.");
+                .child(t.game_not_found);
         };
         let cfg = self.ensure_game_config(&entry.id);
         let gid = entry.id.clone();
@@ -3816,16 +3875,19 @@ impl KraitGuiApp {
             .audit_outputs
             .get(&entry.id)
             .cloned()
-            .unwrap_or_else(|| "No audit or verify output yet.".to_owned());
+            .unwrap_or_else(|| t.no_audit_output.to_owned());
         let game_log_lines = self.game_logs.get(&entry.id).cloned().unwrap_or_default();
 
         let tabs = [
-            (DetailTab::Overview, "Overview"),
-            (DetailTab::Settings, "Game Settings"),
-            (DetailTab::Saves, "Saves & Checkpoints"),
-            (DetailTab::Achievements, "Achievements"),
-            (DetailTab::Audit, "Audit & Verify"),
-            (DetailTab::Logs, "Live Log"),
+            (DetailTab::Overview, t.detail_tab(DetailTab::Overview)),
+            (DetailTab::Settings, t.detail_tab(DetailTab::Settings)),
+            (DetailTab::Saves, t.detail_tab(DetailTab::Saves)),
+            (
+                DetailTab::Achievements,
+                t.detail_tab(DetailTab::Achievements),
+            ),
+            (DetailTab::Audit, t.detail_tab(DetailTab::Audit)),
+            (DetailTab::Logs, t.detail_tab(DetailTab::Logs)),
         ];
 
         div()
@@ -3842,133 +3904,127 @@ impl KraitGuiApp {
                     .items_center()
                     .justify_between()
                     .child(
-                        theme::secondary_button("detail-back", "← Back").on_click(
-                            cx.listener(|this, _, _, cx| {
+                        theme::secondary_button("detail-back", t.back).on_click(cx.listener(
+                            |this, _, _, cx| {
                                 this.selected_game_id = None;
                                 this.confirm_uninstall_id = None;
                                 this.confirm_push_id = None;
                                 cx.notify();
-                            }),
-                        ),
+                            },
+                        )),
                     )
                     .child(theme::badge_pill(
-                        entry.status.label(),
+                        t.game_status(entry.status),
                         Self::status_color(entry.status),
                     )),
             )
             .child(
-                theme::section_card()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_5()
-                            .items_center()
-                            .child(div().w(px(260.0)).child(Self::render_cover(&entry, 150.0)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .text_2xl()
-                                            .text_color(theme::text_primary())
-                                            .child(entry.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme::text_secondary())
-                                            .child(
-                                                entry
-                                                    .publisher
-                                                    .clone()
-                                                    .unwrap_or_else(|| "Unknown Publisher".to_owned()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .child(theme::badge_pill(
-                                                format!("TitleId: {}", entry.title_id),
-                                                ACCENT_CYAN,
+                theme::section_card().child(
+                    div()
+                        .flex()
+                        .gap_5()
+                        .items_center()
+                        .child(div().w(px(260.0)).child(Self::render_cover(&entry, 150.0)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_2xl()
+                                        .text_color(theme::text_primary())
+                                        .child(entry.title.clone()),
+                                )
+                                .child(
+                                    div().text_sm().text_color(theme::text_secondary()).child(
+                                        entry
+                                            .publisher
+                                            .clone()
+                                            .unwrap_or_else(|| t.unknown_publisher.to_owned()),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(theme::badge_pill(
+                                            format!("TitleId: {}", entry.title_id),
+                                            ACCENT_CYAN,
+                                        ))
+                                        .when_some(entry.product_id.clone(), |d, pid| {
+                                            d.child(theme::badge_pill(
+                                                format!("Product: {pid}"),
+                                                ACCENT_INDIGO,
                                             ))
-                                            .when_some(entry.product_id.clone(), |d, pid| {
-                                                d.child(theme::badge_pill(
-                                                    format!("Product: {pid}"),
-                                                    ACCENT_INDIGO,
-                                                ))
-                                            })
-                                            .child(theme::badge_pill(
-                                                format!("Size: {}", entry.format_size()),
-                                                ACCENT_EMERALD,
-                                            ))
-                                            .child(theme::badge_pill(
-                                                entry.format_playtime(),
-                                                ACCENT_AMBER,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .pt_2()
-                                            .child(if entry.status == GameStatus::Running {
-                                                theme::danger_button("dt-stop", "Stop Game")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.stop_running(cx);
-                                                    }))
-                                            } else if entry.is_installed() {
-                                                let g1 = gid.clone();
-                                                theme::primary_button("dt-play", "Play Game")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.launch_selected(g1.clone(), cx);
-                                                    }))
-                                            } else {
-                                                let p = pid_dl.clone();
-                                                let t = title_dl.clone();
-                                                theme::primary_button("dt-dl", "Download")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.start_download(
-                                                            p.clone(),
-                                                            t.clone(),
-                                                            cx,
-                                                        );
-                                                    }))
-                                            })
-                                            .when(entry.is_installed(), |d| {
-                                                let g_aud = gid.clone();
-                                                let g_ver = gid.clone();
-                                                let g_syn = gid.clone();
-                                                let g_ck = gid.clone();
-                                                let g_bk = gid.clone();
-                                                let g_clr = gid.clone();
-                                                let g_uni = gid.clone();
-                                                let open_dir = install_dir_opt.clone();
-                                                d.child(
-                                                    theme::secondary_button(
-                                                        "dt-sync",
-                                                        "Pull Cloud Saves",
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.run_game_tool(
-                                                                g_syn.clone(),
-                                                                ToolKind::CloudPull,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
+                                        })
+                                        .child(theme::badge_pill(
+                                            entry.format_size(),
+                                            ACCENT_EMERALD,
+                                        ))
+                                        .child(theme::badge_pill(
+                                            lang.format_playtime(entry.playtime_secs),
+                                            ACCENT_AMBER,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .pt_2()
+                                        .child(if entry.status == GameStatus::Running {
+                                            theme::danger_button("dt-stop", t.stop_game).on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.stop_running(cx);
+                                                }),
+                                            )
+                                        } else if entry.is_installed() {
+                                            let g1 = gid.clone();
+                                            theme::primary_button("dt-play", t.play_game).on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.launch_selected(g1.clone(), cx);
+                                                }),
+                                            )
+                                        } else {
+                                            let p = pid_dl.clone();
+                                            let title_c = title_dl.clone();
+                                            theme::primary_button("dt-dl", t.download).on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.start_download(
+                                                        p.clone(),
+                                                        title_c.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                        })
+                                        .when(entry.is_installed(), |d| {
+                                            let g_aud = gid.clone();
+                                            let g_ver = gid.clone();
+                                            let g_syn = gid.clone();
+                                            let g_ck = gid.clone();
+                                            let g_bk = gid.clone();
+                                            let g_clr = gid.clone();
+                                            let g_uni = gid.clone();
+                                            let open_dir = install_dir_opt.clone();
+                                            d.child(
+                                                theme::secondary_button(
+                                                    "dt-sync",
+                                                    t.pull_cloud_saves,
                                                 )
-                                                .child(
-                                                    theme::secondary_button(
-                                                        "dt-ckpt",
-                                                        "Checkpoint",
-                                                    )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.run_game_tool(
+                                                        g_syn.clone(),
+                                                        ToolKind::CloudPull,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                theme::secondary_button("dt-ckpt", t.checkpoint)
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.run_game_tool(
@@ -3978,112 +4034,104 @@ impl KraitGuiApp {
                                                             );
                                                         },
                                                     )),
-                                                )
-                                                .child(
-                                                    theme::secondary_button("dt-audit", "Audit")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.run_game_tool(
-                                                                    g_aud.clone(),
-                                                                    ToolKind::Audit,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    theme::secondary_button("dt-verify", "Verify")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.run_game_tool(
-                                                                    g_ver.clone(),
-                                                                    ToolKind::Verify,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    theme::secondary_button("dt-bake", "Bake Shaders")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.run_game_tool(
-                                                                    g_bk.clone(),
-                                                                    ToolKind::Bake,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .when_some(open_dir, |el, dir| {
-                                                    el.child(
-                                                        theme::secondary_button(
-                                                            "dt-open",
-                                                            "Open Folder",
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if let Err(e) =
-                                                                    open_path_in_file_manager(&dir)
-                                                                {
-                                                                    this.toast = Some(e);
-                                                                    cx.notify();
-                                                                }
-                                                            },
-                                                        )),
-                                                    )
-                                                })
-                                                .child(
-                                                    theme::secondary_button(
-                                                        "dt-clr-pfx",
-                                                        "Clear Prefix",
-                                                    )
+                                            )
+                                            .child(
+                                                theme::secondary_button("dt-audit", t.audit)
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.run_game_tool(
-                                                                g_clr.clone(),
-                                                                ToolKind::ClearPrefix,
+                                                                g_aud.clone(),
+                                                                ToolKind::Audit,
                                                                 cx,
                                                             );
                                                         },
                                                     )),
+                                            )
+                                            .child(
+                                                theme::secondary_button("dt-verify", t.verify)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.run_game_tool(
+                                                                g_ver.clone(),
+                                                                ToolKind::Verify,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                theme::secondary_button("dt-bake", t.bake_shaders)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.run_game_tool(
+                                                                g_bk.clone(),
+                                                                ToolKind::Bake,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .when_some(open_dir, |el, dir| {
+                                                el.child(
+                                                    theme::secondary_button(
+                                                        "dt-open",
+                                                        t.open_folder,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Err(e) =
+                                                            open_path_in_file_manager(&dir)
+                                                        {
+                                                            this.toast = Some(e);
+                                                            cx.notify();
+                                                        }
+                                                    })),
                                                 )
-                                                .child(
-                                                    if self.confirm_uninstall_id.as_deref()
-                                                        == Some(gid.as_str())
-                                                    {
-                                                        theme::danger_button(
-                                                            "dt-uninst-confirm",
-                                                            "Confirm Uninstall",
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.run_game_tool(
-                                                                    g_uni.clone(),
-                                                                    ToolKind::Uninstall,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                    } else {
-                                                        let g_arm = gid.clone();
-                                                        theme::secondary_button(
-                                                            "dt-uninst",
-                                                            "Uninstall",
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.confirm_uninstall_id =
-                                                                    Some(g_arm.clone());
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                    },
+                                            })
+                                            .child(
+                                                theme::secondary_button(
+                                                    "dt-clr-pfx",
+                                                    t.clear_prefix,
                                                 )
-                                            }),
-                                    ),
-                            ),
-                    ),
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.run_game_tool(
+                                                        g_clr.clone(),
+                                                        ToolKind::ClearPrefix,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                if self.confirm_uninstall_id.as_deref()
+                                                    == Some(gid.as_str())
+                                                {
+                                                    theme::danger_button(
+                                                        "dt-uninst-confirm",
+                                                        t.confirm_uninstall,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.run_game_tool(
+                                                            g_uni.clone(),
+                                                            ToolKind::Uninstall,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                } else {
+                                                    let g_arm = gid.clone();
+                                                    theme::secondary_button(
+                                                        "dt-uninst",
+                                                        t.uninstall,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_uninstall_id =
+                                                            Some(g_arm.clone());
+                                                        cx.notify();
+                                                    }))
+                                                },
+                                            )
+                                        }),
+                                ),
+                        ),
+                ),
             )
             .child(
                 div()
@@ -4091,12 +4139,12 @@ impl KraitGuiApp {
                     .gap_2()
                     .children(tabs.into_iter().map(|(tab, label)| {
                         let id: SharedString = format!("dtab-{:?}", tab).into();
-                        theme::toggle_pill(id, label, self.detail_tab == tab).on_click(
-                            cx.listener(move |this, _, _, cx| {
+                        theme::toggle_pill(id, label, self.detail_tab == tab).on_click(cx.listener(
+                            move |this, _, _, cx| {
                                 this.detail_tab = tab;
                                 cx.notify();
-                            }),
-                        )
+                            },
+                        ))
                     })),
             )
             .child(match self.detail_tab {
@@ -4105,20 +4153,22 @@ impl KraitGuiApp {
                         div()
                             .text_sm()
                             .text_color(theme::text_primary())
-                            .child("Title Summary"),
+                            .child(t.title_summary),
                     )
-                    .child(div().text_sm().text_color(theme::text_secondary()).child(
-                        entry.description.clone().unwrap_or_else(|| {
-                            "No store description cached yet. Sync your Xbox account library or look up this Product ID under Store & Owned."
-                                .to_owned()
-                        }),
-                    ))
+                    .child(
+                        div().text_sm().text_color(theme::text_secondary()).child(
+                            entry
+                                .description
+                                .clone()
+                                .unwrap_or_else(|| t.no_description_hint.to_owned()),
+                        ),
+                    )
                     .when_some(entry.install_dir.clone(), |d, p| {
                         d.child(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child(format!("Install Path: {}", p.display())),
+                                .child(format!("{}: {}", t.install_path, p.display())),
                         )
                     })
                     .when_some(entry.exe_name.clone(), |d, exe| {
@@ -4126,7 +4176,7 @@ impl KraitGuiApp {
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child(format!("Executable: {exe}")),
+                                .child(format!("{}: {exe}", t.executable)),
                         )
                     }),
                 DetailTab::Settings => {
@@ -4152,7 +4202,7 @@ impl KraitGuiApp {
                                         .w(px(140.0))
                                         .text_sm()
                                         .text_color(theme::text_secondary())
-                                        .child("Runtime Backend"),
+                                        .child(t.runtime_backend),
                                 )
                                 .children(["proton", "wine", "native"].into_iter().map(|rt| {
                                     let active = cfg.runtime == rt;
@@ -4179,24 +4229,23 @@ impl KraitGuiApp {
                                         .w(px(140.0))
                                         .text_sm()
                                         .text_color(theme::text_secondary())
-                                        .child("Hardware Profile"),
+                                        .child(t.hardware_profile),
                                 )
-                                .children(
-                                    ["series-x", "series-s", "pc-gdk"].into_iter().map(|pf| {
+                                .children(["series-x", "series-s", "pc-gdk"].into_iter().map(
+                                    |pf| {
                                         let active = cfg.profile == pf;
                                         let g = g_pr.clone();
                                         let id: SharedString = format!("cfg-pf-{pf}").into();
-                                        theme::toggle_pill(id, pf, active).on_click(cx.listener(
-                                            move |this, _, _, cx| {
+                                        theme::toggle_pill(id, t.profile_label(pf), active)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.game_configs
                                                     .entry(g.clone())
                                                     .or_default()
                                                     .profile = pf.to_owned();
                                                 cx.notify();
-                                            },
-                                        ))
-                                    }),
-                                ),
+                                            }))
+                                    },
+                                )),
                         )
                         .child(
                             div()
@@ -4208,7 +4257,7 @@ impl KraitGuiApp {
                                         .w(px(140.0))
                                         .text_sm()
                                         .text_color(theme::text_secondary())
-                                        .child("Overlay Mode"),
+                                        .child(t.overlay_mode),
                                 )
                                 .children(["auto", "fuse", "symlink", "none"].into_iter().map(
                                     |ov| {
@@ -4233,7 +4282,7 @@ impl KraitGuiApp {
                                 .flex_wrap()
                                 .gap_2()
                                 .child(
-                                    theme::toggle_pill("cfg-offline", "Offline Mode", cfg.offline)
+                                    theme::toggle_pill("cfg-offline", t.offline_mode, cfg.offline)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let c =
                                                 this.game_configs.entry(g_off.clone()).or_default();
@@ -4242,7 +4291,7 @@ impl KraitGuiApp {
                                         })),
                                 )
                                 .child(
-                                    theme::toggle_pill("cfg-cs", "Cloud Sync", cfg.cloud_sync)
+                                    theme::toggle_pill("cfg-cs", t.cloud_sync, cfg.cloud_sync)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let c =
                                                 this.game_configs.entry(g_cs.clone()).or_default();
@@ -4253,29 +4302,35 @@ impl KraitGuiApp {
                                 .child(
                                     theme::toggle_pill(
                                         "cfg-ob",
-                                        "Override Bundled DLLs",
+                                        t.override_bundled,
                                         cfg.override_bundled,
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let c = this.game_configs.entry(g_ob.clone()).or_default();
-                                        c.override_bundled = !c.override_bundled;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            let c =
+                                                this.game_configs.entry(g_ob.clone()).or_default();
+                                            c.override_bundled = !c.override_bundled;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     theme::toggle_pill(
                                         "cfg-nm",
-                                        "Disable Host Video Codec",
+                                        t.disable_host_codec,
                                         cfg.no_media_codec,
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let c = this.game_configs.entry(g_nm.clone()).or_default();
-                                        c.no_media_codec = !c.no_media_codec;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            let c =
+                                                this.game_configs.entry(g_nm.clone()).or_default();
+                                            c.no_media_codec = !c.no_media_codec;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    theme::toggle_pill("cfg-nvapi", "NVIDIA NVAPI", cfg.nvapi)
+                                    theme::toggle_pill("cfg-nvapi", t.nvidia_nvapi, cfg.nvapi)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let c =
                                                 this.game_configs.entry(g_nv.clone()).or_default();
@@ -4286,14 +4341,17 @@ impl KraitGuiApp {
                                 .child(
                                     theme::toggle_pill(
                                         "cfg-auth-sign",
-                                        "Sign Xbox Live Requests",
+                                        t.sign_xbl_requests,
                                         cfg.auth_sign,
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let c = this.game_configs.entry(g_as.clone()).or_default();
-                                        c.auth_sign = !c.auth_sign;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            let c =
+                                                this.game_configs.entry(g_as.clone()).or_default();
+                                            c.auth_sign = !c.auth_sign;
+                                            cx.notify();
+                                        },
+                                    )),
                                 ),
                         )
                         .child(
@@ -4306,7 +4364,7 @@ impl KraitGuiApp {
                                         .w(px(140.0))
                                         .text_sm()
                                         .text_color(theme::text_secondary())
-                                        .child("Cloud Remote"),
+                                        .child(t.cloud_remote),
                                 )
                                 .child(self.cloud_remote_input.clone()),
                         )
@@ -4320,19 +4378,17 @@ impl KraitGuiApp {
                                         .w(px(140.0))
                                         .text_sm()
                                         .text_color(theme::text_secondary())
-                                        .child("Extra Args"),
+                                        .child(t.extra_args),
                                 )
                                 .child(self.extra_args_input.clone()),
                         )
-                        .child(
-                            div().flex().justify_end().child(
-                                theme::primary_button("cfg-save", "Save Settings").on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.save_current_game_cfg(&g_save, cx);
-                                    }),
-                                ),
+                        .child(div().flex().justify_end().child(
+                            theme::primary_button("cfg-save", t.save_settings).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.save_current_game_cfg(&g_save, cx);
+                                }),
                             ),
-                        )
+                        ))
                 }
                 DetailTab::Saves => {
                     let save_sum = self
@@ -4347,9 +4403,9 @@ impl KraitGuiApp {
                     let g_stat = gid.clone();
                     let push_armed = self.confirm_push_id.as_deref() == Some(gid.as_str());
                     let sync_badge = if save_sum.synced_count > 0 {
-                        format!("Synced ({})", save_sum.synced_count)
+                        format!("{} ({})", t.synced_word, save_sum.synced_count)
                     } else {
-                        "Not synced yet".to_owned()
+                        t.not_synced_yet.to_owned()
                     };
                     let sync_color = if save_sum.synced_count > 0 {
                         ACCENT_EMERALD
@@ -4366,7 +4422,7 @@ impl KraitGuiApp {
                                     div()
                                         .text_sm()
                                         .text_color(theme::text_primary())
-                                        .child("Cloud Saves"),
+                                        .child(t.cloud_saves),
                                 )
                                 .child(
                                     div()
@@ -4374,7 +4430,10 @@ impl KraitGuiApp {
                                         .flex_wrap()
                                         .gap_2()
                                         .child(theme::badge_pill(
-                                            format!("{} local save file(s)", save_sum.file_count),
+                                            format!(
+                                                "{} {}",
+                                                save_sum.file_count, t.local_save_files
+                                            ),
                                             ACCENT_CYAN,
                                         ))
                                         .child(theme::badge_pill(
@@ -4388,7 +4447,7 @@ impl KraitGuiApp {
                                         div()
                                             .text_xs()
                                             .text_color(theme::text_muted())
-                                            .child(format!("Remote: {rid}")),
+                                            .child(format!("{}: {rid}", t.remote_label)),
                                     )
                                 })
                                 .child(
@@ -4397,68 +4456,63 @@ impl KraitGuiApp {
                                         .flex_wrap()
                                         .gap_2()
                                         .child(
-                                            theme::primary_button(
-                                                "sv-pull",
-                                                "Pull Cloud Saves",
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.run_game_tool(
-                                                    g_pull.clone(),
-                                                    ToolKind::CloudPull,
-                                                    cx,
-                                                );
-                                            })),
+                                            theme::primary_button("sv-pull", t.pull_cloud_saves)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.run_game_tool(
+                                                        g_pull.clone(),
+                                                        ToolKind::CloudPull,
+                                                        cx,
+                                                    );
+                                                })),
                                         )
                                         .child(
                                             theme::secondary_button(
                                                 "sv-status",
-                                                "Check Cloud Status",
+                                                t.check_cloud_status,
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.run_game_tool(
-                                                    g_stat.clone(),
-                                                    ToolKind::CloudStatus,
-                                                    cx,
-                                                );
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.run_game_tool(
+                                                        g_stat.clone(),
+                                                        ToolKind::CloudStatus,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
                                         )
                                         .child(if push_armed {
                                             theme::danger_button(
                                                 "sv-push-confirm",
-                                                "Confirm Push to Cloud",
+                                                t.confirm_push_cloud,
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.confirm_push_id = None;
-                                                this.run_game_tool(
-                                                    g_push.clone(),
-                                                    ToolKind::CloudPush,
-                                                    cx,
-                                                );
-                                            }))
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_push_id = None;
+                                                    this.run_game_tool(
+                                                        g_push.clone(),
+                                                        ToolKind::CloudPush,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
                                         } else {
-                                            theme::secondary_button(
-                                                "sv-push",
-                                                "Push Local Saves",
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.confirm_push_id = Some(g_push.clone());
-                                                cx.notify();
-                                            }))
+                                            theme::secondary_button("sv-push", t.push_local_saves)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_push_id = Some(g_push.clone());
+                                                    cx.notify();
+                                                }))
                                         })
                                         .child(
-                                            theme::secondary_button(
-                                                "sv-open",
-                                                "Open Saves Folder",
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = std::fs::create_dir_all(&saves_dir);
-                                                if let Err(e) =
-                                                    open_path_in_file_manager(&saves_dir)
-                                                {
-                                                    this.toast = Some(e);
-                                                    cx.notify();
-                                                }
-                                            })),
+                                            theme::secondary_button("sv-open", t.open_saves_folder)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let _ = std::fs::create_dir_all(&saves_dir);
+                                                    if let Err(e) =
+                                                        open_path_in_file_manager(&saves_dir)
+                                                    {
+                                                        this.toast = Some(e);
+                                                        cx.notify();
+                                                    }
+                                                })),
                                         ),
                                 )
                                 .when_some(cloud_out, |d, out| {
@@ -4477,17 +4531,14 @@ impl KraitGuiApp {
                         )
                         .child(
                             theme::section_card()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme::text_primary())
-                                        .child(format!("Checkpoints ({})", checkpoints.len())),
-                                )
+                                .child(div().text_sm().text_color(theme::text_primary()).child(
+                                    format!("{} ({})", t.checkpoints_label, checkpoints.len()),
+                                ))
                                 .child(if checkpoints.is_empty() {
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_muted())
-                                        .child("No checkpoints created yet. Click 'Checkpoint' above to snapshot saves, achievements, and profile.")
+                                        .child(t.no_checkpoints_hint)
                                 } else {
                                     div().flex().flex_col().gap_2().children(
                                         checkpoints.into_iter().map(|cp| {
@@ -4521,7 +4572,7 @@ impl KraitGuiApp {
                                                         )
                                                         .child(
                                                             theme::secondary_button(
-                                                                btn_id, "Restore",
+                                                                btn_id, t.restore,
                                                             )
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
@@ -4545,20 +4596,14 @@ impl KraitGuiApp {
                                 .cloned()
                                 .unwrap_or_default();
                             theme::section_card()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme::text_primary())
-                                        .child(format!(
-                                            "Backups & Conflicts ({})",
-                                            backups.len()
-                                        )),
-                                )
+                                .child(div().text_sm().text_color(theme::text_primary()).child(
+                                    format!("{} ({})", t.backups_and_conflicts, backups.len()),
+                                ))
                                 .child(if backups.is_empty() {
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_muted())
-                                        .child("No pre-push, pre-restore, or conflict backups recorded yet.")
+                                        .child(t.no_backups_hint)
                                 } else {
                                     div().flex().flex_col().gap_2().children(
                                         backups.into_iter().map(|bk| {
@@ -4605,14 +4650,15 @@ impl KraitGuiApp {
                                                                 .text_xs()
                                                                 .text_color(theme::text_muted())
                                                                 .child(format!(
-                                                                    "{} file(s), {}",
+                                                                    "{} {}, {}",
                                                                     bk.file_count,
+                                                                    t.files_word,
                                                                     format_bytes(bk.total_bytes)
                                                                 )),
                                                         )
                                                         .child(
                                                             theme::secondary_button(
-                                                                btn_id, "Restore",
+                                                                btn_id, t.restore,
                                                             )
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
@@ -4642,11 +4688,13 @@ impl KraitGuiApp {
                     let total_gs: u32 = achievements.iter().map(|a| a.gamerscore).sum();
                     let header_text = if total_count > 0 {
                         format!(
-                            "Achievements ({unlocked_count} / {total_count}, {earned_gs} / {total_gs} G)"
+                            "{} ({unlocked_count} / {total_count}, {earned_gs} / {total_gs} G)",
+                            t.tab_achievements
                         )
                     } else {
                         format!(
-                            "Achievements ({} / {}, {} G)",
+                            "{} ({} / {}, {} G)",
+                            t.tab_achievements,
                             entry.achievements_unlocked,
                             entry.achievements_total,
                             entry.gamerscore
@@ -4666,27 +4714,27 @@ impl KraitGuiApp {
                                         .child(header_text),
                                 )
                                 .child(
-                                    theme::primary_button(
-                                        "ach-sync",
-                                        "Sync Xbox Achievements",
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_game_tool(
-                                            g_ach.clone(),
-                                            ToolKind::AchievementSync,
-                                            cx,
-                                        );
-                                    })),
+                                    theme::primary_button("ach-sync", t.sync_achievements)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_game_tool(
+                                                g_ach.clone(),
+                                                ToolKind::AchievementSync,
+                                                cx,
+                                            );
+                                        })),
                                 ),
                         )
                         .child(if achievements.is_empty() {
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child("No local achievement records stored yet. Click 'Sync Xbox Achievements' to pull from Xbox Live.")
+                                .child(t.no_achievements_detail_hint)
                         } else {
-                            div().flex().flex_col().gap_2().children(
-                                achievements.into_iter().map(|a| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(achievements.into_iter().map(|a| {
                                     let icon_el = if let Some(ref ip) = a.icon_path {
                                         if ip.is_file() {
                                             div()
@@ -4724,12 +4772,14 @@ impl KraitGuiApp {
                                             .h(px(40.0))
                                             .flex_shrink_0()
                                             .rounded_md()
-                                            .bg(rgba((if a.unlocked {
-                                                ACCENT_EMERALD
-                                            } else {
-                                                ACCENT_INDIGO
-                                            } << 8)
-                                                | 0x2a))
+                                            .bg(rgba(
+                                                (if a.unlocked {
+                                                    ACCENT_EMERALD
+                                                } else {
+                                                    ACCENT_INDIGO
+                                                } << 8)
+                                                    | 0x2a,
+                                            ))
                                             .text_xs()
                                             .text_color(rgb(if a.unlocked {
                                                 ACCENT_EMERALD
@@ -4773,7 +4823,7 @@ impl KraitGuiApp {
                                         )
                                         .child(theme::badge_pill(
                                             if a.unlocked {
-                                                format!("Unlocked {}G", a.gamerscore)
+                                                format!("{} {}G", t.unlocked_word, a.gamerscore)
                                             } else {
                                                 format!("{}%", a.progress_pct)
                                             },
@@ -4783,8 +4833,7 @@ impl KraitGuiApp {
                                                 ACCENT_INDIGO
                                             },
                                         ))
-                                }),
-                            )
+                                }))
                         })
                 }
                 DetailTab::Audit => theme::section_card()
@@ -4792,7 +4841,7 @@ impl KraitGuiApp {
                         div()
                             .text_sm()
                             .text_color(theme::text_primary())
-                            .child("Audit / Verify / Shader Bake Output"),
+                            .child(t.audit_output_title),
                     )
                     .child(
                         div()
@@ -4810,7 +4859,7 @@ impl KraitGuiApp {
                         div()
                             .text_sm()
                             .text_color(theme::text_primary())
-                            .child("Runtime Log"),
+                            .child(t.runtime_log_title),
                     )
                     .child(
                         div()
@@ -4826,7 +4875,7 @@ impl KraitGuiApp {
                                 vec![div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child("No runtime output captured yet.")]
+                                    .child(t.no_runtime_output)]
                             } else {
                                 game_log_lines
                                     .into_iter()
@@ -4834,10 +4883,7 @@ impl KraitGuiApp {
                                     .take(40)
                                     .rev()
                                     .map(|l| {
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .child(l)
+                                        div().text_xs().text_color(theme::text_secondary()).child(l)
                                     })
                                     .collect()
                             }),
@@ -4846,6 +4892,7 @@ impl KraitGuiApp {
     }
 
     fn render_store_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.lang().strings();
         let owned: Vec<GameEntry> = self
             .games
             .iter()
@@ -4870,15 +4917,15 @@ impl KraitGuiApp {
                         div()
                             .text_xl()
                             .text_color(theme::text_primary())
-                            .child("Xbox Store & Owned Library"),
+                            .child(t.store_title),
                     )
                     .child(
                         theme::primary_button(
                             "store-sync",
                             if self.account.syncing {
-                                "Syncing..."
+                                t.syncing
                             } else {
-                                "Sync Account Library"
+                                t.sync_account_library
                             },
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -4894,7 +4941,7 @@ impl KraitGuiApp {
                         div()
                             .text_sm()
                             .text_color(theme::text_primary())
-                            .child("Lookup & Download by Microsoft Store Product ID"),
+                            .child(t.store_lookup_title),
                     )
                     .child(
                         div()
@@ -4902,133 +4949,124 @@ impl KraitGuiApp {
                             .items_center()
                             .gap_2()
                             .child(self.product_id_input.clone())
-                            .child(
-                                theme::secondary_button("store-lookup", "Lookup").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        let v =
-                                            this.product_id_input.read(cx).value().to_owned();
-                                        this.lookup_catalog_product(v, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                theme::primary_button("store-dl-now", "Download").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        let v =
-                                            this.product_id_input.read(cx).value().to_owned();
-                                        this.start_download(v.clone(), v, cx);
-                                    }),
-                                ),
-                            ),
+                            .child(theme::secondary_button("store-lookup", t.lookup).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    let v = this.product_id_input.read(cx).value().to_owned();
+                                    this.lookup_catalog_product(v, cx);
+                                }),
+                            ))
+                            .child(theme::primary_button("store-dl-now", t.download).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    let v = this.product_id_input.read(cx).value().to_owned();
+                                    this.start_download(v.clone(), v, cx);
+                                }),
+                            )),
                     ),
             )
             .when(!self.catalog_results.is_empty(), |el| {
-                el.child(
-                    div().flex().flex_col().gap_2().children(
-                        self.catalog_results.iter().cloned().map(|c| {
-                            let pid = c.product_id.clone().unwrap_or_else(|| c.id.clone());
-                            let title = c.title.clone();
-                            let btn_id: SharedString = format!("cat-dl-{pid}").into();
-                            theme::section_card().child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_base()
-                                                    .text_color(theme::text_primary())
-                                                    .child(c.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::text_muted())
-                                                    .child(format!(
-                                                        "{} | {}",
-                                                        pid,
-                                                        c.publisher.unwrap_or_default()
-                                                    )),
+                el.child(div().flex().flex_col().gap_2().children(
+                    self.catalog_results.iter().cloned().map(|c| {
+                        let pid = c.product_id.clone().unwrap_or_else(|| c.id.clone());
+                        let title = c.title.clone();
+                        let btn_id: SharedString = format!("cat-dl-{pid}").into();
+                        theme::section_card().child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .text_color(theme::text_primary())
+                                                .child(c.title.clone()),
+                                        )
+                                        .child(
+                                            div().text_xs().text_color(theme::text_muted()).child(
+                                                format!(
+                                                    "{} | {}",
+                                                    pid,
+                                                    c.publisher.unwrap_or_default()
+                                                ),
                                             ),
-                                    )
-                                    .child(
-                                        theme::primary_button(btn_id, "Download").on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.start_download(
-                                                    pid.clone(),
-                                                    title.clone(),
-                                                    cx,
-                                                );
-                                            }),
                                         ),
-                                    ),
-                            )
-                        }),
-                    ),
-                )
+                                )
+                                .child(theme::primary_button(btn_id, t.download).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.start_download(pid.clone(), title.clone(), cx);
+                                    }),
+                                )),
+                        )
+                    }),
+                ))
             })
             .child(
                 div()
                     .text_sm()
                     .text_color(theme::text_secondary())
-                    .child(format!("Account Titles ({})", owned.len())),
+                    .child(format!("{} ({})", t.account_titles, owned.len())),
             )
             .child(if owned.is_empty() {
                 theme::section_card().child(
-                    div().text_xs().text_color(theme::text_muted()).child(
-                        "Sign in on the Accounts tab and click 'Sync Account Library' to display your Xbox games here.",
-                    ),
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(t.store_empty_hint),
                 )
             } else {
-                div().flex().flex_wrap().gap_3().children(owned.into_iter().map(|g| {
-                    let pid = g.product_id.clone().unwrap_or_else(|| g.id.clone());
-                    let title = g.title.clone();
-                    let btn_id: SharedString = format!("own-dl-{}", g.id).into();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .justify_between()
-                        .gap_2()
-                        .w(px(260.0))
-                        .p_3()
-                        .rounded_lg()
-                        .bg(theme::bg_card())
-                        .border_1()
-                        .border_color(theme::border_color())
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme::text_primary())
-                                .child(g.title.clone()),
-                        )
-                        .child(theme::badge_pill(
-                            g.status.label(),
-                            Self::status_color(g.status),
-                        ))
-                        .child(if g.is_installed() {
-                            let gid = g.id.clone();
-                            theme::primary_button(btn_id, "Play").on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.launch_selected(gid.clone(), cx);
-                                },
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .children(owned.into_iter().map(|g| {
+                        let pid = g.product_id.clone().unwrap_or_else(|| g.id.clone());
+                        let title = g.title.clone();
+                        let btn_id: SharedString = format!("own-dl-{}", g.id).into();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .gap_2()
+                            .w(px(260.0))
+                            .p_3()
+                            .rounded_lg()
+                            .bg(theme::bg_card())
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .child(g.title.clone()),
+                            )
+                            .child(theme::badge_pill(
+                                t.game_status(g.status),
+                                Self::status_color(g.status),
                             ))
-                        } else {
-                            theme::secondary_button(btn_id, "Download").on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.start_download(pid.clone(), title.clone(), cx);
-                                },
-                            ))
-                        })
-                }))
+                            .child(if g.is_installed() {
+                                let gid = g.id.clone();
+                                theme::primary_button(btn_id, t.play).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.launch_selected(gid.clone(), cx);
+                                    },
+                                ))
+                            } else {
+                                theme::secondary_button(btn_id, t.download).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.start_download(pid.clone(), title.clone(), cx);
+                                    },
+                                ))
+                            })
+                    }))
             })
     }
 
     fn render_downloads_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.lang().strings();
         div()
             .id("downloads-scroll")
             .flex()
@@ -5041,14 +5079,14 @@ impl KraitGuiApp {
                 div()
                     .text_xl()
                     .text_color(theme::text_primary())
-                    .child(format!("Queue ({})", self.downloads.len())),
+                    .child(format!("{} ({})", t.nav_queue, self.downloads.len())),
             )
             .child(if self.downloads.is_empty() {
                 theme::section_card().child(
                     div()
                         .text_sm()
                         .text_color(theme::text_muted())
-                        .child("No active or queued downloads."),
+                        .child(t.no_downloads),
                 )
             } else {
                 div()
@@ -5087,7 +5125,10 @@ impl KraitGuiApp {
                                                     .text_color(theme::text_primary())
                                                     .child(job.title.clone()),
                                             )
-                                            .child(theme::badge_pill(job.state.label(), color)),
+                                            .child(theme::badge_pill(
+                                                t.download_state(job.state),
+                                                color,
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -5096,7 +5137,7 @@ impl KraitGuiApp {
                                             .gap_2()
                                             .when(job.state.is_active(), |d| {
                                                 d.child(
-                                                    theme::secondary_button(id_p, "Pause")
+                                                    theme::secondary_button(id_p, t.pause)
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 this.pause_download(&jid_pause, cx);
@@ -5114,9 +5155,9 @@ impl KraitGuiApp {
                                                         theme::primary_button(
                                                             id_r,
                                                             if job.state == DownloadState::Paused {
-                                                                "Resume"
+                                                                t.resume
                                                             } else {
-                                                                "Retry"
+                                                                t.retry
                                                             },
                                                         )
                                                         .on_click(cx.listener(
@@ -5132,7 +5173,7 @@ impl KraitGuiApp {
                                                 },
                                             )
                                             .child(
-                                                theme::secondary_button(id_x, "Remove").on_click(
+                                                theme::secondary_button(id_x, t.remove).on_click(
                                                     cx.listener(move |this, _, _, cx| {
                                                         this.remove_download(&jid_rm, cx);
                                                     }),
@@ -5152,7 +5193,10 @@ impl KraitGuiApp {
                                         "{:.1}%  {}  {}",
                                         job.percent, job.speed_text, job.eta_text
                                     ))
-                                    .child(format!("{} | {} threads", job.market, job.threads)),
+                                    .child(format!(
+                                        "{} | {} {}",
+                                        job.market, job.threads, t.threads_word
+                                    )),
                             )
                             .when_some(job.logs.last().cloned(), |d, last| {
                                 d.child(
@@ -5167,31 +5211,33 @@ impl KraitGuiApp {
     }
 
     fn render_accounts_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let presence_state = self
+        let t = self.lang().strings();
+        let presence_raw = self
             .account
             .presence
             .as_ref()
             .map(|p| p.state.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("Unknown");
-        let presence_color = match presence_state.to_ascii_lowercase().as_str() {
+        let presence_state = t.presence_label(presence_raw);
+        let presence_color = match presence_raw.to_ascii_lowercase().as_str() {
             "online" => ACCENT_EMERALD,
             "away" => ACCENT_AMBER,
             _ => theme::TEXT_MUTED,
         };
         let active_title_line = self.account.presence.as_ref().and_then(|p| {
-            if let Some(t) = p.active_titles.first() {
-                let name = if t.title_name.is_empty() {
-                    format!("Title {}", t.title_id)
+            if let Some(title) = p.active_titles.first() {
+                let name = if title.title_name.is_empty() {
+                    format!("Title {}", title.title_id)
                 } else {
-                    t.title_name.clone()
+                    title.title_name.clone()
                 };
-                Some(format!("Active: {name}"))
+                Some(format!("{}: {name}", t.active_prefix))
             } else {
                 p.last_seen_title_name
                     .as_ref()
                     .filter(|s| !s.is_empty())
-                    .map(|n| format!("Last seen: {n}"))
+                    .map(|n| format!("{}: {n}", t.last_seen_prefix))
             }
         });
         let friends_preview: Vec<_> = self.account.friends.iter().take(20).cloned().collect();
@@ -5208,7 +5254,7 @@ impl KraitGuiApp {
                 div()
                     .text_xl()
                     .text_color(theme::text_primary())
-                    .child("Accounts"),
+                    .child(t.accounts_title),
             )
             .child(
                 theme::section_card()
@@ -5258,16 +5304,16 @@ impl KraitGuiApp {
                                                     .child(if self.account.xuid != 0 {
                                                         format!("XUID: {}", self.account.xuid)
                                                     } else {
-                                                        "Local offline profile".to_owned()
+                                                        t.local_offline_profile.to_owned()
                                                     }),
                                             ),
                                     ),
                             )
                             .child(theme::badge_pill(
                                 if self.account.signed_in {
-                                    "Signed In"
+                                    t.signed_in
                                 } else {
-                                    "Not Signed In"
+                                    t.not_signed_in
                                 },
                                 if self.account.signed_in {
                                     ACCENT_EMERALD
@@ -5282,9 +5328,9 @@ impl KraitGuiApp {
                             .gap_2()
                             .child(theme::badge_pill(
                                 if self.account.xodus_available {
-                                    "xodus-cli: ready"
+                                    t.xodus_ready
                                 } else {
-                                    "xodus-cli: missing"
+                                    t.xodus_missing
                                 },
                                 if self.account.xodus_available {
                                     ACCENT_EMERALD
@@ -5294,9 +5340,9 @@ impl KraitGuiApp {
                             ))
                             .child(theme::badge_pill(
                                 if self.account.xodus_has_xsts {
-                                    "xsts token: ready"
+                                    t.xsts_ready
                                 } else {
-                                    "xsts token: rebuild xodus-cli"
+                                    t.xsts_rebuild
                                 },
                                 if self.account.xodus_has_xsts {
                                     ACCENT_CYAN
@@ -5310,7 +5356,7 @@ impl KraitGuiApp {
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child(format!("Binary: {}", xp.display())),
+                                .child(format!("{}: {}", t.binary_label, xp.display())),
                         )
                     })
                     .when_some(self.account.last_error.clone(), |d, err| {
@@ -5322,22 +5368,20 @@ impl KraitGuiApp {
                             .flex_wrap()
                             .gap_2()
                             .pt_2()
+                            .child(theme::primary_button("acc-login", t.sign_in_xbox).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.start_login(cx);
+                                }),
+                            ))
                             .child(
-                                theme::primary_button("acc-login", "Sign In with Xbox").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.start_login(cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                theme::secondary_button("acc-refresh", "Refresh Token").on_click(
+                                theme::secondary_button("acc-refresh", t.refresh_token).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.refresh_token(cx);
                                     }),
                                 ),
                             )
                             .child(
-                                theme::secondary_button("acc-sync", "Sync Library").on_click(
+                                theme::secondary_button("acc-sync", t.sync_library).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.sync_account_library(cx);
                                     }),
@@ -5347,9 +5391,9 @@ impl KraitGuiApp {
                                 theme::secondary_button(
                                     "acc-build-xodus",
                                     if self.account.building_xodus {
-                                        "Building xodus-cli..."
+                                        t.building_xodus
                                     } else {
-                                        "Build / Update xodus-cli"
+                                        t.build_xodus
                                     },
                                 )
                                 .on_click(cx.listener(
@@ -5358,7 +5402,7 @@ impl KraitGuiApp {
                                     },
                                 )),
                             )
-                            .child(theme::danger_button("acc-logout", "Sign Out").on_click(
+                            .child(theme::danger_button("acc-logout", t.sign_out).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.logout_account(cx);
                                 }),
@@ -5381,7 +5425,7 @@ impl KraitGuiApp {
                                         div()
                                             .text_base()
                                             .text_color(theme::text_primary())
-                                            .child("Social & Presence"),
+                                            .child(t.social_presence),
                                     )
                                     .when(self.account.presence.is_some(), |d| {
                                         d.child(theme::badge_pill(
@@ -5394,9 +5438,9 @@ impl KraitGuiApp {
                                 theme::secondary_button(
                                     "acc-refresh-social",
                                     if self.account.loading_social {
-                                        "Refreshing..."
+                                        t.refreshing
                                     } else {
-                                        "Refresh Social"
+                                        t.refresh_social
                                     },
                                 )
                                 .on_click(cx.listener(
@@ -5406,7 +5450,7 @@ impl KraitGuiApp {
                                             cx.notify();
                                         } else {
                                             this.toast = Some(
-                                                "Sign in to load Xbox Live social data.".to_owned(),
+                                                this.lang().strings().signin_social_hint.to_owned(),
                                             );
                                             cx.notify();
                                         }
@@ -5416,9 +5460,10 @@ impl KraitGuiApp {
                     )
                     .when(!self.account.signed_in, |d| {
                         d.child(
-                            div().text_xs().text_color(theme::text_muted()).child(
-                                "Sign in with Xbox to view presence, followers, and friends.",
-                            ),
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(t.signin_social_hint),
                         )
                     })
                     .when_some(self.account.social_summary.as_ref(), |d, sum| {
@@ -5429,9 +5474,13 @@ impl KraitGuiApp {
                                 .gap_4()
                                 .text_sm()
                                 .text_color(theme::text_secondary())
-                                .child(format!("Following: {}", sum.following_count))
-                                .child(format!("Followers: {}", sum.follower_count))
-                                .child(format!("Friends: {}", self.account.friends.len())),
+                                .child(format!("{}: {}", t.following, sum.following_count))
+                                .child(format!("{}: {}", t.followers, sum.follower_count))
+                                .child(format!(
+                                    "{}: {}",
+                                    t.friends_word,
+                                    self.account.friends.len()
+                                )),
                         )
                     })
                     .when_some(active_title_line, |d, line| {
@@ -5450,12 +5499,13 @@ impl KraitGuiApp {
                                 } else {
                                     f.gamertag
                                 };
-                                let st = if f.presence_state.is_empty() {
-                                    "Offline".to_owned()
+                                let st_raw = if f.presence_state.is_empty() {
+                                    "Offline"
                                 } else {
-                                    f.presence_state
+                                    f.presence_state.as_str()
                                 };
-                                let col = match st.to_ascii_lowercase().as_str() {
+                                let st = t.presence_label(st_raw);
+                                let col = match st_raw.to_ascii_lowercase().as_str() {
                                     "online" => ACCENT_EMERALD,
                                     "away" => ACCENT_AMBER,
                                     _ => theme::TEXT_MUTED,
@@ -5495,7 +5545,7 @@ impl KraitGuiApp {
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child("No friends returned by PeopleHub."),
+                                    .child(t.no_friends_returned),
                             )
                         },
                     ),
@@ -5503,6 +5553,7 @@ impl KraitGuiApp {
     }
 
     fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.lang().strings();
         div()
             .id("settings-scroll")
             .flex()
@@ -5515,7 +5566,7 @@ impl KraitGuiApp {
                 div()
                     .text_xl()
                     .text_color(theme::text_primary())
-                    .child("Settings"),
+                    .child(t.settings_title),
             )
             .child(
                 theme::section_card()
@@ -5529,10 +5580,30 @@ impl KraitGuiApp {
                                     .w(px(170.0))
                                     .text_sm()
                                     .text_color(theme::text_secondary())
-                                    .child("Default Games Dir"),
+                                    .child(t.lang_label),
+                            )
+                            .children(Language::all().into_iter().map(|opt| {
+                                let id: SharedString = format!("gs-lang-{:?}", opt).into();
+                                theme::toggle_pill(id, opt.label(t), self.settings.language == opt)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_language(opt, window, cx);
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(170.0))
+                                    .text_sm()
+                                    .text_color(theme::text_secondary())
+                                    .child(t.default_games_dir),
                             )
                             .child(self.games_dir_input.clone())
-                            .child(theme::primary_button("set-save-dir", "Save").on_click(
+                            .child(theme::primary_button("set-save-dir", t.save).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     let v = this.games_dir_input.read(cx).value().to_owned();
                                     this.settings.games_dir = PathBuf::from(v.trim());
@@ -5553,7 +5624,7 @@ impl KraitGuiApp {
                                     .w(px(170.0))
                                     .text_sm()
                                     .text_color(theme::text_secondary())
-                                    .child("Default Runtime"),
+                                    .child(t.default_runtime),
                             )
                             .children(["proton", "wine", "native"].into_iter().map(|rt| {
                                 let id: SharedString = format!("gs-rt-{rt}").into();
@@ -5575,16 +5646,22 @@ impl KraitGuiApp {
                                     .w(px(170.0))
                                     .text_sm()
                                     .text_color(theme::text_secondary())
-                                    .child("Hardware Profile"),
+                                    .child(t.hardware_profile),
                             )
                             .children(["series-x", "series-s", "pc-gdk"].into_iter().map(|pf| {
                                 let id: SharedString = format!("gs-pf-{pf}").into();
-                                theme::toggle_pill(id, pf, self.settings.default_profile == pf)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                theme::toggle_pill(
+                                    id,
+                                    t.profile_label(pf),
+                                    self.settings.default_profile == pf,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.settings.default_profile = pf.to_owned();
                                         let _ = save_settings(&this.paths, &this.settings);
                                         cx.notify();
-                                    }))
+                                    },
+                                ))
                             })),
                     )
                     .child(
@@ -5597,15 +5674,15 @@ impl KraitGuiApp {
                                     .w(px(170.0))
                                     .text_sm()
                                     .text_color(theme::text_secondary())
-                                    .child("Default NVIDIA NVAPI"),
+                                    .child(t.default_nvapi),
                             )
                             .child(
                                 theme::toggle_pill(
                                     "gs-default-nvapi",
                                     if self.settings.default_nvapi {
-                                        "Enabled"
+                                        t.enabled
                                     } else {
-                                        "Disabled"
+                                        t.disabled
                                     },
                                     self.settings.default_nvapi,
                                 )
@@ -5628,7 +5705,7 @@ impl KraitGuiApp {
                                     .w(px(170.0))
                                     .text_sm()
                                     .text_color(theme::text_secondary())
-                                    .child("Download Threads"),
+                                    .child(t.download_threads),
                             )
                             .child(
                                 theme::secondary_button("thr-dec", "-").on_click(cx.listener(
@@ -5670,22 +5747,24 @@ impl KraitGuiApp {
                                     .w(px(170.0))
                                     .text_sm()
                                     .text_color(theme::text_secondary())
-                                    .child("Store Market"),
+                                    .child(t.store_market),
                             )
-                            .children(["US", "GB", "JP", "DE", "CN"].into_iter().map(|mkt| {
-                                let id: SharedString = format!("gs-mkt-{mkt}").into();
-                                theme::toggle_pill(id, mkt, self.settings.default_market == mkt)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings.default_market = mkt.to_owned();
-                                        let _ = save_settings(&this.paths, &this.settings);
-                                        cx.notify();
-                                    }))
-                            })),
+                            .children(["US", "GB", "JP", "DE", "CN", "TW", "HK"].into_iter().map(
+                                |mkt| {
+                                    let id: SharedString = format!("gs-mkt-{mkt}").into();
+                                    theme::toggle_pill(id, mkt, self.settings.default_market == mkt)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.default_market = mkt.to_owned();
+                                            let _ = save_settings(&this.paths, &this.settings);
+                                            cx.notify();
+                                        }))
+                                },
+                            )),
                     )
                     .child(div().text_xs().text_color(theme::text_muted()).child(
                         match &self.proton_detected {
-                            Some(p) => format!("Detected Proton: {}", p.display()),
-                            None => "Detected Proton: none found".to_owned(),
+                            Some(p) => format!("{}: {}", t.detected_proton, p.display()),
+                            None => format!("{}: {}", t.detected_proton, t.none_found),
                         },
                     )),
             )
@@ -5695,35 +5774,39 @@ impl KraitGuiApp {
                         div()
                             .text_sm()
                             .text_color(theme::text_primary())
-                            .child("External Runner Integrations"),
+                            .child(t.external_runners),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_2()
                             .child(
-                                theme::secondary_button("inst-steam", "Install Steam Compat Tool")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                theme::secondary_button("inst-steam", t.install_steam).on_click(
+                                    cx.listener(|this, _, _, cx| {
                                         this.install_runner("install-steam", cx);
-                                    })),
+                                    }),
+                                ),
                             )
                             .child(
-                                theme::secondary_button("inst-heroic", "Install Heroic Tool")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                theme::secondary_button("inst-heroic", t.install_heroic).on_click(
+                                    cx.listener(|this, _, _, cx| {
                                         this.install_runner("install-heroic", cx);
-                                    })),
+                                    }),
+                                ),
                             )
                             .child(
-                                theme::secondary_button("inst-lutris", "Install Lutris Runner")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                theme::secondary_button("inst-lutris", t.install_lutris).on_click(
+                                    cx.listener(|this, _, _, cx| {
                                         this.install_runner("install-lutris", cx);
-                                    })),
+                                    }),
+                                ),
                             ),
                     ),
             )
     }
 
     fn render_logs_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.lang().strings();
         div()
             .flex()
             .flex_col()
@@ -5739,10 +5822,10 @@ impl KraitGuiApp {
                         div()
                             .text_xl()
                             .text_color(theme::text_primary())
-                            .child("Activity & Runtime Logs"),
+                            .child(t.activity_logs_title),
                     )
                     .child(
-                        theme::secondary_button("logs-clear", "Clear").on_click(cx.listener(
+                        theme::secondary_button("logs-clear", t.clear).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.logs.clear();
                                 cx.notify();
@@ -5789,6 +5872,7 @@ impl Render for KraitGuiApp {
             }
         };
 
+        let t = self.lang().strings();
         let toast_opt = self.toast.clone();
         let fh = self.root_focus.clone();
 
@@ -5833,7 +5917,7 @@ impl Render for KraitGuiApp {
                                     this.toast = None;
                                     cx.notify();
                                 }))
-                                .child("Dismiss"),
+                                .child(t.dismiss),
                         ),
                 )
             })

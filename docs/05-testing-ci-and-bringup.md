@@ -7,13 +7,13 @@
 
 ## 1. Automated Test Suites
 
-### 1.1 Rust Workspace (`273` Tests Across 21 Workspace Crates)
+### 1.1 Rust Workspace (`275` Tests Across 21 Workspace Crates)
 Executed on both host Vulkan and headless Mesa `lavapipe` (`VK_ICD_FILENAMES` + `VK_DRIVER_FILES`):
 - Core ABI, memory & topology: `krait-abi`, `krait-xmem`, `krait-kernelx`, `krait-telemetry`
 - GDK, input, networking & live: `krait-xgameruntime` (incl. atomic `XGameSave`, recursive quota accounting, invite/protocol URI dispatch, nested slash-delimited containers, PLM state machine & deferrals, and offline connectivity hints), `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi` (incl. online Social/Presence hydration, RealTimeActivity callbacks, event injection, and loopback WebSocket handshake), `krait-xal`
 - PlayFab, platform & cloud: `krait-playfab` (incl. full 72-export GameChat2 C ABI, Party & loopback message/stream/frame delivery), `krait-gamingservices`, `krait-cloud` (Xbox Connected Storage, Policy v1 ECDSA P-256 request signing, Social/PeopleHub/Presence REST clients, local dir, WebDAV, Achievements v2, spool, notifications)
 - Graphics, ML & console OS: `krait-xg`, `krait-d3d12`, `krait-directml` (26 ops + Vulkan 1.3 compute parity on host & `lavapipe`), `krait-console-os` (incl. expanded `d3d11_x`, `acp`, `combase_x`, `ws2_32_x`, `toolhelpx`, `dbghelpx`, `dxcompiler_xs`)
-- Tooling & launcher: `krait-inspect` (incl. `<ExtendedAttribute Name="Scid" ... />`), `krait-play` (`KPG1` virtual gamepad, Win32 bridge protocol, PNG & `P6` PPM capture/downscaling, playbook & policy tests), `krait-run` (incl. `social` and `checkpoint` CLIs, recursive bundled-DLL preservation, offline `libHttpClient` staging, and Proton GStreamer/Media Foundation handler patching), `krait-gui` (XDG persistence, local scanner/merge/filter, Home recent-strip ordering & Gamerscore sum, `NavTab`/`GuideTab` cycling, Xbox API JSON parsing, cover cache reuse, `XODUS_LOG` scrubbing, recursive checkpoint sizing, collision-safe restore snapshots, `axel` progress parsing, launch args & uninstall checks)
+- Tooling & launcher: `krait-inspect` (incl. `<ExtendedAttribute Name="Scid" ... />`), `krait-play` (`KPG1` virtual gamepad, Win32 bridge protocol, PNG & `P6` PPM capture/downscaling, playbook & policy tests), `krait-run` (incl. `social` and `checkpoint` CLIs, recursive bundled-DLL preservation, offline `libHttpClient` staging, and Proton GStreamer/Media Foundation handler patching), `krait-gui` (XDG persistence, `i18n` locale parsing & EN/ZH-CN/ZH-TW string tables, embedded 128x128 icon & idempotent XDG desktop entry installer, local scanner/merge/filter, Home recent-strip ordering & Gamerscore sum, `NavTab`/`GuideTab` cycling, Xbox API JSON parsing, cover cache reuse, `XODUS_LOG` scrubbing, recursive checkpoint sizing, collision-safe restore snapshots, `axel` progress parsing, launch args & uninstall checks)
 
 ### 1.2 CMake / CTest Suite (`18` Tests)
 

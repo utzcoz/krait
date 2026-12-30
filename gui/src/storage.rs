@@ -185,6 +185,7 @@ mod tests {
             proton_dir: String::new(),
             download_threads: 8,
             default_market: "US".to_owned(),
+            language: crate::i18n::Language::ZhTw,
             extra_scan_dirs: vec![],
         };
         save_settings(&paths, &globals).unwrap();
@@ -192,6 +193,7 @@ mod tests {
         assert_eq!(loaded.download_threads, 8);
         assert_eq!(loaded.default_profile, "series-s");
         assert!(loaded.default_nvapi);
+        assert_eq!(loaded.language, crate::i18n::Language::ZhTw);
 
         let unsaved_signed_in = load_game_config_for_session(&paths, "unsaved1", &globals, true);
         assert!(!unsaved_signed_in.offline);

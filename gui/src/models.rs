@@ -162,6 +162,7 @@ pub struct GlobalSettings {
     pub proton_dir: String,
     pub download_threads: u32,
     pub default_market: String,
+    pub language: crate::i18n::Language,
     pub extra_scan_dirs: Vec<PathBuf>,
 }
 
@@ -185,6 +186,7 @@ impl Default for GlobalSettings {
             proton_dir: String::new(),
             download_threads: threads,
             default_market: "US".to_owned(),
+            language: crate::i18n::Language::Auto,
             extra_scan_dirs: Vec::new(),
         }
     }
