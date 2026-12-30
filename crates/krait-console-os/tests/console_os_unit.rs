@@ -4,6 +4,9 @@ use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use krait_console_os::*;
+use std::sync::Mutex;
+
+static ACP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -15,6 +18,7 @@ fn utf16_null(s: &str) -> Vec<u16> {
 
 #[test]
 fn test_acp_hal_lifecycle_src_mixer_and_graph() {
+    let _acp_guard = ACP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let mut hal = ptr::null_mut();
         assert_eq!(AcpHalCreate(&mut hal), S_OK);
@@ -529,26 +533,29 @@ fn test_console_os_hardening_regressions() {
         assert_eq!(D3D11XRelease(dev), 0);
 
         // 2. ACP: in_frames=1 fills entire dst; destroying contexts reclaims used_bytes.
-        let mut hal = ptr::null_mut();
-        assert_eq!(AcpHalCreate(&mut hal), S_OK);
-        assert_eq!(AcpHalReleaseShapeContexts(hal), S_OK);
-        let mut src_ctx = 0u64;
-        assert_eq!(AcpHalCreateSrcContext(&mut src_ctx), S_OK);
-        let mut used = 0u64;
-        let mut pool = 0u64;
-        assert_eq!(AcpHalGetMemoryUsage(&mut used, &mut pool), S_OK);
-        assert_eq!(used, 1024);
-        let s_in = [7.5f32];
-        let mut s_out = [0.0f32; 4];
-        assert_eq!(
-            AcpHalProcessSrc(src_ctx, s_in.as_ptr(), 1, s_out.as_mut_ptr(), 4),
-            S_OK
-        );
-        assert_eq!(s_out, [7.5, 7.5, 7.5, 7.5]);
-        assert_eq!(AcpHalDestroySrcContext(src_ctx), S_OK);
-        assert_eq!(AcpHalGetMemoryUsage(&mut used, &mut pool), S_OK);
-        assert_eq!(used, 0);
-        assert_eq!(AcpHalRelease(hal), S_OK);
+        {
+            let _acp_guard = ACP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hal = ptr::null_mut();
+            assert_eq!(AcpHalCreate(&mut hal), S_OK);
+            assert_eq!(AcpHalReleaseShapeContexts(hal), S_OK);
+            let mut src_ctx = 0u64;
+            assert_eq!(AcpHalCreateSrcContext(&mut src_ctx), S_OK);
+            let mut used = 0u64;
+            let mut pool = 0u64;
+            assert_eq!(AcpHalGetMemoryUsage(&mut used, &mut pool), S_OK);
+            assert_eq!(used, 1024);
+            let s_in = [7.5f32];
+            let mut s_out = [0.0f32; 4];
+            assert_eq!(
+                AcpHalProcessSrc(src_ctx, s_in.as_ptr(), 1, s_out.as_mut_ptr(), 4),
+                S_OK
+            );
+            assert_eq!(s_out, [7.5, 7.5, 7.5, 7.5]);
+            assert_eq!(AcpHalDestroySrcContext(src_ctx), S_OK);
+            assert_eq!(AcpHalGetMemoryUsage(&mut used, &mut pool), S_OK);
+            assert_eq!(used, 0);
+            assert_eq!(AcpHalRelease(hal), S_OK);
+        }
 
         // 3. CoCreateInstanceFromApp handles MULTI_QI array without clobbering p_iid.
         let iid = IID_IUNKNOWN;
