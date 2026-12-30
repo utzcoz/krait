@@ -335,6 +335,43 @@ pub fn filter_and_sort<'a>(
     out
 }
 
+pub fn build_home_recent_strip<'a>(
+    games: &'a [GameEntry],
+    running_id: Option<&str>,
+    max_tiles: usize,
+) -> Vec<&'a GameEntry> {
+    if max_tiles == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<&'a GameEntry> = games.iter().collect();
+    out.sort_by(|a, b| {
+        let a_run = running_id.is_some_and(|rid| rid == a.id) || a.status == GameStatus::Running;
+        let b_run = running_id.is_some_and(|rid| rid == b.id) || b.status == GameStatus::Running;
+        b_run
+            .cmp(&a_run)
+            .then_with(|| {
+                b.last_played_epoch
+                    .unwrap_or(0)
+                    .cmp(&a.last_played_epoch.unwrap_or(0))
+            })
+            .then_with(|| b.is_installed().cmp(&a.is_installed()))
+            .then_with(|| b.favorite.cmp(&a.favorite))
+            .then_with(|| {
+                a.title
+                    .to_ascii_lowercase()
+                    .cmp(&b.title.to_ascii_lowercase())
+            })
+    });
+    out.truncate(max_tiles);
+    out
+}
+
+pub fn total_library_gamerscore(games: &[GameEntry]) -> u32 {
+    games
+        .iter()
+        .fold(0u32, |acc, g| acc.saturating_add(g.gamerscore))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +459,59 @@ mod tests {
         assert_eq!(searched[0].title, "CloudOnlyTitle");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builds_home_recent_strip_and_sums_gamerscore() {
+        let games = vec![
+            GameEntry {
+                id: "owned".to_owned(),
+                title: "Alpha Owned".to_owned(),
+                status: GameStatus::NotInstalled,
+                gamerscore: 100,
+                ..Default::default()
+            },
+            GameEntry {
+                id: "fav".to_owned(),
+                title: "Beta Fav".to_owned(),
+                install_dir: Some(PathBuf::from("/tmp/beta")),
+                status: GameStatus::Installed,
+                favorite: true,
+                gamerscore: 250,
+                ..Default::default()
+            },
+            GameEntry {
+                id: "recent".to_owned(),
+                title: "Gamma Recent".to_owned(),
+                install_dir: Some(PathBuf::from("/tmp/gamma")),
+                status: GameStatus::Installed,
+                last_played_epoch: Some(500),
+                gamerscore: 50,
+                ..Default::default()
+            },
+            GameEntry {
+                id: "running".to_owned(),
+                title: "Delta Running".to_owned(),
+                install_dir: Some(PathBuf::from("/tmp/delta")),
+                status: GameStatus::Running,
+                last_played_epoch: Some(10),
+                gamerscore: 75,
+                ..Default::default()
+            },
+            GameEntry {
+                id: "installed".to_owned(),
+                title: "Epsilon Installed".to_owned(),
+                install_dir: Some(PathBuf::from("/tmp/eps")),
+                status: GameStatus::Installed,
+                gamerscore: 25,
+                ..Default::default()
+            },
+        ];
+
+        let strip = build_home_recent_strip(&games, Some("running"), 4);
+        let ids: Vec<&str> = strip.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, vec!["running", "recent", "fav", "installed"]);
+        assert_eq!(total_library_gamerscore(&games), 500);
+        assert!(build_home_recent_strip(&games, None, 0).is_empty());
     }
 }

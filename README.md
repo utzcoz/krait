@@ -314,6 +314,7 @@ cargo build -p krait-gui --features x11
 | `KRAIT_XBL_RTA_URL` | *(optional)* | Optional WebSocket endpoint (`ws://` or `wss://`) for `XblRealTimeActivityActivate` |
 | `KRAIT_WS_HANDSHAKE_TIMEOUT_MS` | `5000` | WebSocket handshake timeout in milliseconds for `krait-libhttpclient` |
 | `KRAIT_ALLOW_XODUS_LOG` | *(unset)* | Set to `1` to allow `krait-gui` to forward `XODUS_LOG` when invoking `xodus-cli` |
+| `KRAIT_GUI_START_VIEW` | `home` | Optional initial view for `krait-gui` (`home`, `guide`, `library`, `store`, `downloads`, `accounts`, `settings`, `logs`) |
 
 ## Repository Layout
 
@@ -325,7 +326,7 @@ cargo build -p krait-gui --features x11
 | `tools/krait-inspect/` | Pure-Rust PE32/PE32+ analyzer, manifest parser, export diffing, and stub generator |
 | `tools/krait-play/` | Zero-device-permission gameplay automation CLI, daemon, PNG/`P6` PPM capture and downscaling, and playbook runner |
 | `launcher/` | `krait-run` CLI, overlay prefix manager, `MSIXVC` inspector, and Steam/Heroic/Lutris installers |
-| `gui/` | Native GPUI `0.3.0` desktop launcher (`krait-gui`) with library, Xbox account sync, downloads, and lifecycle management |
+| `gui/` | Native GPUI `0.3.0` Xbox Series X|S-style console dashboard (`krait-gui`) with Home hero/tile strip, slide-over Guide, library, Xbox account sync, downloads, and lifecycle management |
 | `runtime/pe_loader/` | Native PE32+ host loader (`krait-host`) and chained `SIGSEGV`/`SIGBUS` crash handler |
 | `runtime/gst_codec/` | GStreamer 1.x video decoder plugin (`libgstkraitavdec.so`) backed by host FFmpeg libraries (`H.264`, `HEVC`, `MPEG-1/2/4`, `WMV/VC-1`, `VP8`, `VP9`, `Theora`, `AV1`, `MJPEG`) |
 | `dlls/` | Compatibility modules: `kernelx`, `xmem`, `d3d12_xs`, `xg_xs`, `dstorage_xs`, `xaudio2_x`, `xgameruntime`, `xcurl`, `gameinput_x`, `etwplus`, `pixevt`, and freestanding PE32+ overrides in `pe_shims/` |

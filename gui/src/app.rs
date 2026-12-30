@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::library::{
-    discover_partial_archives, filter_and_sort, merge_libraries, scan_local_games,
+    build_home_recent_strip, discover_partial_archives, filter_and_sort, merge_libraries,
+    scan_local_games, total_library_gamerscore,
 };
 use crate::lifecycle::{
     build_xodus_cli, clear_game_prefix, download_achievement_icon, fetch_account_social,
@@ -13,8 +14,9 @@ use crate::lifecycle::{
 };
 use crate::models::{
     format_bytes, AccountState, AchievementView, CheckpointInfo, DetailTab, DownloadJob,
-    DownloadState, FilterMode, GameEntry, GameSource, GameStatus, GlobalSettings, LocalSaveSummary,
-    NavTab, PerGameConfig, PlaytimeMap, PlaytimeRecord, SaveBackupEntry, SortMode, ViewMode,
+    DownloadState, FilterMode, GameEntry, GameSource, GameStatus, GlobalSettings, GuideTab,
+    LocalSaveSummary, NavTab, PerGameConfig, PlaytimeMap, PlaytimeRecord, SaveBackupEntry,
+    SortMode, ViewMode,
 };
 use crate::storage::{
     load_favorites, load_game_config_for_session, load_library_cache, load_playtime, load_settings,
@@ -25,7 +27,10 @@ use crate::theme::{self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIG
 use crate::xbox_api::{
     download_cover_art, fetch_display_catalog, fetch_store_entitlements, fetch_titlehub_library,
 };
-use gpui::{div, img, prelude::*, px, rgb, rgba, Context, Entity, ObjectFit, SharedString, Window};
+use gpui::{
+    div, img, prelude::*, px, rgb, rgba, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, ObjectFit, SharedString, Window,
+};
 use krait_run::proton::find_proton_dir;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -145,9 +150,52 @@ pub struct KraitGuiApp {
     proton_detected: Option<PathBuf>,
     running_game: Option<RunningGame>,
     next_job_seq: u64,
+    root_focus: FocusHandle,
+    show_guide: bool,
+    guide_tab: GuideTab,
+    home_focus_idx: usize,
+    clock_text: String,
     tx: Sender<BgEvent>,
     rx: Receiver<BgEvent>,
     _poller: Option<gpui::Task<()>>,
+}
+
+fn current_clock_hhmm() -> String {
+    let mut now: libc::time_t = 0;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::time(&mut now);
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return "--:--".to_owned();
+        }
+    }
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
+fn parse_start_view() -> (NavTab, bool) {
+    let raw = std::env::var("KRAIT_GUI_START_VIEW")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "guide" => (NavTab::Home, true),
+        "library" | "games" => (NavTab::Library, false),
+        "store" => (NavTab::Store, false),
+        "downloads" | "queue" => (NavTab::Downloads, false),
+        "accounts" | "profile" => (NavTab::Accounts, false),
+        "settings" => (NavTab::Settings, false),
+        "logs" => (NavTab::Logs, false),
+        _ => (NavTab::Home, false),
+    }
+}
+
+fn profile_display_label(profile: &str) -> &'static str {
+    match profile {
+        "series-x" => "Series X",
+        "series-s" => "Series S",
+        "pc-gdk" => "PC GDK",
+        _ => "Console",
+    }
 }
 
 impl KraitGuiApp {
@@ -219,6 +267,10 @@ impl KraitGuiApp {
             )
         });
 
+        let (start_tab, start_guide) = parse_start_view();
+        let root_focus = cx.focus_handle();
+        let clock_text = current_clock_hhmm();
+
         let mut app = Self {
             paths,
             settings,
@@ -229,7 +281,7 @@ impl KraitGuiApp {
             games: Vec::new(),
             account,
             downloads: Vec::new(),
-            logs: vec!["Krait Launcher initialized.".to_owned()],
+            logs: vec!["Krait Console Dashboard initialized.".to_owned()],
             game_logs: HashMap::new(),
             audit_outputs: HashMap::new(),
             cloud_status_outputs: HashMap::new(),
@@ -239,7 +291,7 @@ impl KraitGuiApp {
             achievements_cache: HashMap::new(),
             game_configs: HashMap::new(),
             catalog_results: Vec::new(),
-            nav_tab: NavTab::Library,
+            nav_tab: start_tab,
             detail_tab: DetailTab::Overview,
             selected_game_id: None,
             filter_mode: FilterMode::All,
@@ -259,6 +311,11 @@ impl KraitGuiApp {
             proton_detected,
             running_game: None,
             next_job_seq: 1,
+            root_focus,
+            show_guide: start_guide,
+            guide_tab: GuideTab::Home,
+            home_focus_idx: 0,
+            clock_text,
             tx,
             rx,
             _poller: None,
@@ -391,6 +448,11 @@ impl KraitGuiApp {
 
     fn drain_events(&mut self) -> bool {
         let mut changed = false;
+        let now_clock = current_clock_hhmm();
+        if now_clock != self.clock_text {
+            self.clock_text = now_clock;
+            changed = true;
+        }
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
             match ev {
@@ -1443,175 +1505,364 @@ impl KraitGuiApp {
         cx.notify();
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn running_id(&self) -> Option<&str> {
+        self.running_game.as_ref().map(|r| r.game_id.as_str())
+    }
+
+    fn focus_search_in_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_guide = false;
+        self.selected_game_id = None;
+        self.nav_tab = NavTab::Library;
+        let fh = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn handle_back_action(&mut self, cx: &mut Context<Self>) {
+        if self.show_guide {
+            self.show_guide = false;
+        } else if self.show_add_modal {
+            self.show_add_modal = false;
+        } else if self.selected_game_id.is_some() {
+            self.selected_game_id = None;
+            self.confirm_uninstall_id = None;
+            self.confirm_push_id = None;
+        } else if self.nav_tab != NavTab::Home {
+            self.nav_tab = NavTab::Home;
+        }
+        cx.notify();
+    }
+
+    fn handle_root_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ev.keystroke.key.as_str();
+        let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+        if ctrl {
+            return;
+        }
+        match key {
+            "g" | "f1" => {
+                self.show_guide = !self.show_guide;
+                cx.notify();
+            }
+            "escape" => {
+                self.handle_back_action(cx);
+            }
+            "[" => {
+                if self.show_guide {
+                    self.guide_tab = self.guide_tab.prev();
+                } else {
+                    self.selected_game_id = None;
+                    self.nav_tab = self.nav_tab.prev();
+                }
+                cx.notify();
+            }
+            "]" => {
+                if self.show_guide {
+                    self.guide_tab = self.guide_tab.next();
+                } else {
+                    self.selected_game_id = None;
+                    self.nav_tab = self.nav_tab.next();
+                }
+                cx.notify();
+            }
+            "left" => {
+                if !self.show_guide
+                    && self.selected_game_id.is_none()
+                    && self.nav_tab == NavTab::Home
+                {
+                    let len = build_home_recent_strip(&self.games, self.running_id(), 8).len();
+                    if len > 0 {
+                        self.home_focus_idx = self.home_focus_idx.saturating_sub(1);
+                        cx.notify();
+                    }
+                }
+            }
+            "right" => {
+                if !self.show_guide
+                    && self.selected_game_id.is_none()
+                    && self.nav_tab == NavTab::Home
+                {
+                    let len = build_home_recent_strip(&self.games, self.running_id(), 8).len();
+                    if len > 0 {
+                        self.home_focus_idx = (self.home_focus_idx + 1).min(len - 1);
+                        cx.notify();
+                    }
+                }
+            }
+            "enter" => {
+                if !self.show_guide
+                    && self.selected_game_id.is_none()
+                    && self.nav_tab == NavTab::Home
+                {
+                    let focused = build_home_recent_strip(&self.games, self.running_id(), 8)
+                        .get(self.home_focus_idx)
+                        .map(|g| (*g).clone());
+                    if let Some(entry) = focused {
+                        if entry.status == GameStatus::Running {
+                            self.open_game_detail(entry.id, cx);
+                        } else if entry.is_installed() {
+                            self.launch_selected(entry.id, cx);
+                        } else {
+                            self.open_game_detail(entry.id, cx);
+                        }
+                    }
+                }
+            }
+            "x" => {
+                if !self.show_guide
+                    && self.selected_game_id.is_none()
+                    && self.nav_tab == NavTab::Home
+                {
+                    let focused_id = build_home_recent_strip(&self.games, self.running_id(), 8)
+                        .get(self.home_focus_idx)
+                        .map(|g| g.id.clone());
+                    if let Some(gid) = focused_id {
+                        self.open_game_detail(gid, cx);
+                    }
+                }
+            }
+            "y" => {
+                self.focus_search_in_library(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_xbox_apps_glyph() -> impl IntoElement {
+        let cell = || {
+            div()
+                .w(px(12.0))
+                .h(px(12.0))
+                .rounded_sm()
+                .bg(rgb(theme::XBOX_GREEN_GLOW))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(div().flex().gap(px(4.0)).child(cell()).child(cell()))
+            .child(div().flex().gap(px(4.0)).child(cell()).child(cell()))
+    }
+
+    fn render_top_console_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_dl = self
             .downloads
             .iter()
             .filter(|d| d.state.is_active())
             .count();
-        let nav_item =
-            |tab: NavTab, id: &'static str, label: &'static str, badge: Option<String>| {
-                let active = self.nav_tab == tab && self.selected_game_id.is_none();
-                let el = div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .px_3()
-                    .py(px(9.0))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.nav_tab = tab;
-                        this.selected_game_id = None;
-                        cx.notify();
-                    }));
-                let styled = if active {
-                    el.bg(rgba((ACCENT_EMERALD << 8) | 0x24))
-                        .border_1()
-                        .border_color(rgba((ACCENT_EMERALD << 8) | 0x66))
-                        .text_color(rgb(ACCENT_EMERALD))
-                } else {
-                    el.hover(|s| s.bg(theme::bg_card()))
-                        .text_color(theme::text_secondary())
-                };
-                styled
-                    .child(label)
-                    .when_some(badge, |d, b| d.child(theme::badge_pill(b, ACCENT_CYAN)))
-            };
+        let total_gs = total_library_gamerscore(&self.games);
+        let profile_label = profile_display_label(&self.settings.default_profile);
+
+        let nav_tabs = [
+            (NavTab::Home, "top-home", "Home", None),
+            (NavTab::Library, "top-library", "Games", None),
+            (NavTab::Store, "top-store", "Store", None),
+            (
+                NavTab::Downloads,
+                "top-downloads",
+                "Queue",
+                (active_dl > 0).then(|| active_dl.to_string()),
+            ),
+            (NavTab::Accounts, "top-accounts", "Profile", None),
+            (NavTab::Settings, "top-settings", "Settings", None),
+            (NavTab::Logs, "top-logs", "Logs", None),
+        ];
 
         let icon_bytes = include_bytes!("../../assets/krait-icon.png");
-        let icon_img = std::sync::Arc::new(gpui::Image::from_bytes(
+        let icon_img = Arc::new(gpui::Image::from_bytes(
             gpui::ImageFormat::Png,
             icon_bytes.to_vec(),
         ));
 
         div()
             .flex()
-            .flex_col()
+            .items_center()
             .justify_between()
-            .w(px(224.0))
-            .h_full()
-            .p_3()
-            .bg(theme::bg_sidebar())
-            .border_r_1()
-            .border_color(theme::border_color())
+            .gap_3()
+            .w_full()
+            .h(px(64.0))
+            .px_4()
+            .bg(rgba(0x090b0ff0))
+            .border_b_1()
+            .border_color(rgba(0xffffff16))
             .child(
                 div()
+                    .id("top-profile-guide")
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_2()
-                            .py_3()
-                            .child(
-                                img(icon_img)
-                                    .w(px(34.0))
-                                    .h(px(34.0))
-                                    .rounded_md()
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .text_color(theme::text_primary())
-                                            .child("Krait"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .child("Xbox / GDK Launcher"),
-                                    ),
-                            ),
-                    )
-                    .child(nav_item(NavTab::Library, "nav-library", "Library", None))
-                    .child(nav_item(NavTab::Store, "nav-store", "Store & Owned", None))
-                    .child(nav_item(
-                        NavTab::Downloads,
-                        "nav-downloads",
-                        "Downloads",
-                        (active_dl > 0).then(|| active_dl.to_string()),
-                    ))
-                    .child(nav_item(NavTab::Accounts, "nav-accounts", "Accounts", None))
-                    .child(nav_item(NavTab::Settings, "nav-settings", "Settings", None))
-                    .child(nav_item(NavTab::Logs, "nav-logs", "Logs", None)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme::bg_surface())
+                    .px_2()
+                    .py_1()
+                    .rounded_full()
+                    .bg(rgba(0xffffff0d))
+                    .hover(|s| s.bg(rgba(0xffffff1a)))
                     .border_1()
-                    .border_color(theme::border_color())
+                    .border_color(if self.show_guide {
+                        rgb(theme::XBOX_GREEN_GLOW)
+                    } else {
+                        rgba(0xffffff1a)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_guide = !this.show_guide;
+                        cx.notify();
+                    }))
+                    .child(self.render_avatar(32.0))
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                            .flex_col()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(self.render_avatar(30.0))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .overflow_hidden()
                                             .text_xs()
                                             .text_color(theme::text_primary())
                                             .child(self.account_display_tag()),
-                                    ),
+                                    )
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(
+                                        if self.account.signed_in {
+                                            rgb(theme::XBOX_GREEN_GLOW)
+                                        } else {
+                                            rgb(ACCENT_AMBER)
+                                        },
+                                    )),
                             )
-                            .child(theme::badge_pill(
-                                if self.account.signed_in {
-                                    "Online"
-                                } else {
-                                    "Offline"
-                                },
-                                if self.account.signed_in {
-                                    ACCENT_EMERALD
-                                } else {
-                                    ACCENT_AMBER
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("G {total_gs}"))
+                                    .child(format!("· {profile_label}")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .p_1()
+                    .rounded_full()
+                    .bg(rgba(0x161920e6))
+                    .border_1()
+                    .border_color(rgba(0xffffff14))
+                    .child(
+                        div()
+                            .id("top-guide-btn")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .bg(rgb(theme::XBOX_GREEN))
+                            .hover(|s| s.bg(rgb(theme::XBOX_GREEN_BRIGHT)))
+                            .text_xs()
+                            .text_color(rgb(0xffffff))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_guide = !this.show_guide;
+                                cx.notify();
+                            }))
+                            .child(
+                                img(icon_img)
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded_sm()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child("Guide"),
                     )
+                    .children(nav_tabs.into_iter().map(|(tab, id, label, badge)| {
+                        let active = self.nav_tab == tab
+                            && self.selected_game_id.is_none()
+                            && !self.show_guide;
+                        let el = div()
+                            .id(id)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.show_guide = false;
+                                this.selected_game_id = None;
+                                this.nav_tab = tab;
+                                cx.notify();
+                            }));
+                        let styled = if active {
+                            el.bg(rgba(0xffffff1f))
+                                .border_1()
+                                .border_color(rgba(0xffffff44))
+                                .text_color(rgb(0xffffff))
+                        } else {
+                            el.hover(|s| s.bg(rgba(0xffffff10)))
+                                .text_color(theme::text_secondary())
+                        };
+                        styled
+                            .child(label)
+                            .when_some(badge, |d, b| d.child(theme::badge_pill(b, ACCENT_CYAN)))
+                    }))
+                    .child(
+                        div()
+                            .id("top-search-btn")
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .hover(|s| s.bg(rgba(0xffffff12)))
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_search_in_library(window, cx);
+                            }))
+                            .child("Search"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .when_some(self.running_game.as_ref(), |el, rg| {
                         el.child(
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .pt_1()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_full()
+                                .bg(rgba((theme::XBOX_GREEN_GLOW << 8) | 0x26))
+                                .border_1()
+                                .border_color(rgba((theme::XBOX_GREEN_GLOW << 8) | 0x80))
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(ACCENT_EMERALD))
-                                        .child(format!("Running: {}", rg.title_id)),
+                                        .text_color(rgb(theme::XBOX_GREEN_GLOW))
+                                        .child(format!("Playing {}", rg.title_id)),
                                 )
                                 .child(
                                     div()
-                                        .id("sidebar-stop")
+                                        .id("topbar-stop")
                                         .px_2()
                                         .py(px(2.0))
-                                        .rounded_sm()
+                                        .rounded_full()
                                         .bg(rgb(ACCENT_RED))
                                         .text_xs()
                                         .text_color(rgb(0xffffff))
@@ -1622,7 +1873,1397 @@ impl KraitGuiApp {
                                         .child("Stop"),
                                 ),
                         )
+                    })
+                    .child(theme::badge_pill(
+                        if self.account.signed_in {
+                            "Online"
+                        } else {
+                            "Offline"
+                        },
+                        if self.account.signed_in {
+                            theme::XBOX_GREEN_GLOW
+                        } else {
+                            ACCENT_AMBER
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_primary())
+                            .child(self.clock_text.clone()),
+                    ),
+            )
+    }
+
+    fn render_home_tile_art(entry: &GameEntry) -> impl IntoElement {
+        if let Some(ref p) = entry.cover_path {
+            if p.is_file() {
+                return div()
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .child(img(p.clone()).size_full().object_fit(ObjectFit::Cover));
+            }
+        }
+        let initials: String = entry
+            .title
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0x161b26))
+            .child(
+                div()
+                    .text_3xl()
+                    .text_color(rgba((theme::XBOX_GREEN_GLOW << 8) | 0xcc))
+                    .child(if initials.is_empty() {
+                        "K".to_owned()
+                    } else {
+                        initials
                     }),
+            )
+    }
+
+    fn render_home_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let recent: Vec<GameEntry> = build_home_recent_strip(&self.games, self.running_id(), 8)
+            .into_iter()
+            .cloned()
+            .collect();
+        let focused_idx = if recent.is_empty() {
+            0
+        } else {
+            self.home_focus_idx.min(recent.len() - 1)
+        };
+        let focused_game = recent.get(focused_idx).cloned();
+        let installed_count = self.games.iter().filter(|g| g.is_installed()).count();
+        let total_count = self.games.len();
+        let favorites: Vec<GameEntry> = self
+            .games
+            .iter()
+            .filter(|g| g.favorite)
+            .take(8)
+            .cloned()
+            .collect();
+        let active_dl_job = self.downloads.iter().find(|d| d.state.is_active()).cloned();
+        let active_dl_count = self
+            .downloads
+            .iter()
+            .filter(|d| d.state.is_active())
+            .count();
+        let profile_label = profile_display_label(&self.settings.default_profile);
+
+        let hero_card = if let Some(entry) = focused_game {
+            let gid_play = entry.id.clone();
+            let gid_detail = entry.id.clone();
+            let gid_saves = entry.id.clone();
+            let gid_fav = entry.id.clone();
+            let pid_dl = entry.product_id.clone().unwrap_or_else(|| entry.id.clone());
+            let title_dl = entry.title.clone();
+            let status_color = Self::status_color(entry.status);
+            let status_text = if entry.status == GameStatus::Running {
+                "Running"
+            } else if entry.is_installed() {
+                "Ready to Play"
+            } else if entry.source == GameSource::XboxAccount {
+                "Owned — Cloud"
+            } else {
+                entry.status.label()
+            };
+            let mut meta_parts = Vec::new();
+            if let Some(ref pub_name) = entry.publisher {
+                if !pub_name.is_empty() {
+                    meta_parts.push(pub_name.clone());
+                }
+            }
+            if !entry.title_id.is_empty() && entry.title_id != "00000000" {
+                meta_parts.push(format!("Title {}", entry.title_id));
+            }
+            if entry.disk_size_bytes > 0 {
+                meta_parts.push(entry.format_size());
+            }
+            meta_parts.push(entry.format_playtime());
+            if entry.gamerscore > 0 || entry.achievements_total > 0 {
+                meta_parts.push(format!(
+                    "G {} ({}/{})",
+                    entry.gamerscore, entry.achievements_unlocked, entry.achievements_total
+                ));
+            }
+            let has_cover = entry.cover_path.as_ref().is_some_and(|p| p.is_file());
+
+            div()
+                .relative()
+                .w_full()
+                .h(px(330.0))
+                .rounded_xl()
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgba(0xffffff22))
+                .bg(rgb(0x0f1218))
+                .when(has_cover, |d| {
+                    if let Some(ref p) = entry.cover_path {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .child(img(p.clone()).size_full().object_fit(ObjectFit::Cover)),
+                        )
+                    } else {
+                        d
+                    }
+                })
+                .when(!has_cover, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(-90.0))
+                            .right(px(-60.0))
+                            .w(px(420.0))
+                            .h(px(420.0))
+                            .rounded_full()
+                            .bg(rgba((theme::XBOX_GREEN << 8) | 0x44)),
+                    )
+                })
+                .child(div().absolute().inset_0().bg(rgba(0x07090db8)))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .p_6()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(theme::badge_pill(status_text, status_color))
+                                        .when(entry.favorite, |row| {
+                                            row.child(theme::badge_pill("★ Pinned", ACCENT_AMBER))
+                                        }),
+                                )
+                                .child(theme::badge_pill(
+                                    format!("Xbox {profile_label}"),
+                                    theme::XBOX_GREEN_GLOW,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_3xl()
+                                        .text_color(rgb(0xffffff))
+                                        .child(entry.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text_secondary())
+                                        .child(meta_parts.join("  ·  ")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_3()
+                                        .pt_1()
+                                        .child(if entry.status == GameStatus::Running {
+                                            theme::danger_button("hero-stop", "Stop Game").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.stop_running(cx);
+                                                }),
+                                            )
+                                        } else if entry.is_installed() {
+                                            theme::primary_button("hero-play", "▶  Play").on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.launch_selected(gid_play.clone(), cx);
+                                                }),
+                                            )
+                                        } else {
+                                            theme::primary_button("hero-install", "Install Game")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_download(
+                                                        pid_dl.clone(),
+                                                        title_dl.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                        })
+                                        .child(
+                                            theme::secondary_button("hero-detail", "Game Card")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_game_detail(gid_detail.clone(), cx);
+                                                })),
+                                        )
+                                        .child(
+                                            theme::secondary_button("hero-saves", "Saves & Cloud")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_game_detail(gid_saves.clone(), cx);
+                                                    this.detail_tab = DetailTab::Saves;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            theme::secondary_button(
+                                                "hero-pin",
+                                                if entry.favorite {
+                                                    "★ Pinned"
+                                                } else {
+                                                    "☆ Pin"
+                                                },
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_favorite(&gid_fav, cx);
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                )
+        } else {
+            div()
+                .relative()
+                .w_full()
+                .h(px(300.0))
+                .rounded_xl()
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgba(0xffffff22))
+                .bg(rgb(0x0f1218))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-90.0))
+                        .right(px(-60.0))
+                        .w(px(400.0))
+                        .h(px(400.0))
+                        .rounded_full()
+                        .bg(rgba((theme::XBOX_GREEN << 8) | 0x44)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap_3()
+                        .p_8()
+                        .child(theme::badge_pill(
+                            format!("Xbox {profile_label}"),
+                            theme::XBOX_GREEN_GLOW,
+                        ))
+                        .child(
+                            div()
+                                .text_3xl()
+                                .text_color(rgb(0xffffff))
+                                .child("Welcome to Krait"),
+                        )
+                        .child(
+                            div().text_sm().text_color(theme::text_secondary()).child(
+                                "Sign in with Xbox to sync your library, or add a local unpacked title to start playing.",
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_3()
+                                .pt_2()
+                                .child(
+                                    theme::primary_button("hero-empty-add", "+ Add Game").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.nav_tab = NavTab::Library;
+                                            this.show_add_modal = true;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    theme::secondary_button("hero-empty-signin", "Open Profile")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.nav_tab = NavTab::Accounts;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+        };
+
+        let presence_label = self
+            .account
+            .presence
+            .as_ref()
+            .map(|p| p.state.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if self.account.signed_in {
+                "Online"
+            } else {
+                "Offline"
+            });
+
+        div()
+            .id("home-scroll")
+            .flex()
+            .flex_col()
+            .gap_5()
+            .size_full()
+            .p_5()
+            .overflow_y_scroll()
+            .child(hero_card)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_secondary())
+                                    .child("Recently played & ready"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!(
+                                        "{installed_count} installed  ·  {total_count} total"
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("home-recent-strip")
+                            .flex()
+                            .items_end()
+                            .gap_3()
+                            .pb_1()
+                            .overflow_x_scroll()
+                            .children(recent.into_iter().enumerate().map(|(idx, entry)| {
+                                let focused = idx == focused_idx;
+                                let tile_w = if idx == 0 { 202.0 } else { 156.0 };
+                                let tile_h = if idx == 0 { 196.0 } else { 150.0 };
+                                let tid: SharedString = format!("home-tile-{}", entry.id).into();
+                                let gid = entry.id.clone();
+                                let dot_col = Self::status_color(entry.status);
+                                let title = entry.title.clone();
+                                theme::tile_surface(focused)
+                                    .id(tid)
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .w(px(tile_w))
+                                    .h(px(tile_h))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.home_focus_idx == idx {
+                                            this.open_game_detail(gid.clone(), cx);
+                                        } else {
+                                            this.home_focus_idx = idx;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(Self::render_home_tile_art(&entry))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(8.0))
+                                            .right(px(8.0))
+                                            .w(px(10.0))
+                                            .h(px(10.0))
+                                            .rounded_full()
+                                            .bg(rgb(dot_col))
+                                            .border_1()
+                                            .border_color(rgba(0x000000aa)),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .px_3()
+                                            .py_2()
+                                            .bg(rgba(0x090b0fd0))
+                                            .child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .text_xs()
+                                                    .text_color(rgb(0xffffff))
+                                                    .child(title),
+                                            ),
+                                    )
+                            }))
+                            .child(
+                                theme::tile_surface(false)
+                                    .id("home-tile-my-games")
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .w(px(156.0))
+                                    .h(px(150.0))
+                                    .hover(|s| s.bg(theme::bg_card_hover()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.nav_tab = NavTab::Library;
+                                        cx.notify();
+                                    }))
+                                    .child(Self::render_xbox_apps_glyph())
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(0xffffff))
+                                            .child("My games & apps"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(format!("{installed_count} ready")),
+                                    ),
+                            ),
+                    ),
+            )
+            .when_some(active_dl_job, |el, job| {
+                let pct = job.percent;
+                let title = job.title;
+                let speed = job.speed_text;
+                let eta = job.eta_text;
+                el.child(
+                    theme::section_card().child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme::text_primary())
+                                            .child(format!("Installing: {title} ({pct:.1}%)")),
+                                    )
+                                    .child(theme::progress_bar(pct, theme::XBOX_GREEN_GLOW))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(format!("{speed}  {eta}")),
+                                    ),
+                            )
+                            .child(
+                                theme::secondary_button("home-open-queue", "Open Queue").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.nav_tab = NavTab::Downloads;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
+                )
+            })
+            .when(!favorites.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_secondary())
+                                .child("Pinned favorites"),
+                        )
+                        .child(
+                            div()
+                                .id("home-pinned-strip")
+                                .flex()
+                                .gap_3()
+                                .overflow_x_scroll()
+                                .children(favorites.into_iter().map(|entry| {
+                                    let pid: SharedString = format!("home-pin-{}", entry.id).into();
+                                    let gid = entry.id.clone();
+                                    let title = entry.title.clone();
+                                    theme::tile_surface(false)
+                                        .id(pid)
+                                        .relative()
+                                        .flex_shrink_0()
+                                        .w(px(164.0))
+                                        .h(px(108.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_game_detail(gid.clone(), cx);
+                                        }))
+                                        .child(Self::render_home_tile_art(&entry))
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .bottom_0()
+                                                .px_2()
+                                                .py_1()
+                                                .bg(rgba(0x090b0fd8))
+                                                .text_xs()
+                                                .text_color(rgb(0xffffff))
+                                                .child(title),
+                                        )
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        theme::tile_surface(false)
+                            .id("hub-games")
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .hover(|s| s.bg(theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav_tab = NavTab::Library;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0xffffff))
+                                    .child("My Games & Apps"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!(
+                                        "{installed_count} installed · {total_count} total"
+                                    )),
+                            ),
+                    )
+                    .child(
+                        theme::tile_surface(false)
+                            .id("hub-store")
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .hover(|s| s.bg(theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav_tab = NavTab::Store;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0xffffff))
+                                    .child("Store & Owned"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Sync & product lookup"),
+                            ),
+                    )
+                    .child(
+                        theme::tile_surface(false)
+                            .id("hub-people")
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .hover(|s| s.bg(theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.guide_tab = GuideTab::People;
+                                this.show_guide = true;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0xffffff))
+                                    .child("Friends & Presence"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!(
+                                        "{presence_label} · {} friends",
+                                        self.account.friends.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        theme::tile_surface(false)
+                            .id("hub-queue")
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .hover(|s| s.bg(theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav_tab = NavTab::Downloads;
+                                cx.notify();
+                            }))
+                            .child(div().text_sm().text_color(rgb(0xffffff)).child("Queue"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!(
+                                        "{active_dl_count} active · {} queued",
+                                        self.downloads.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        theme::tile_surface(false)
+                            .id("hub-settings")
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .hover(|s| s.bg(theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav_tab = NavTab::Settings;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0xffffff))
+                                    .child("Console Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!(
+                                        "{profile_label} · {}",
+                                        self.settings.default_runtime
+                                    )),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_guide_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let total_gs = total_library_gamerscore(&self.games);
+        let presence_state = self
+            .account
+            .presence
+            .as_ref()
+            .map(|p| p.state.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if self.account.signed_in {
+                "Online"
+            } else {
+                "Offline"
+            });
+        let presence_col = match presence_state.to_ascii_lowercase().as_str() {
+            "online" => theme::XBOX_GREEN_GLOW,
+            "away" => ACCENT_AMBER,
+            _ => theme::TEXT_MUTED,
+        };
+        let recent_list: Vec<GameEntry> =
+            build_home_recent_strip(&self.games, self.running_id(), 5)
+                .into_iter()
+                .cloned()
+                .collect();
+        let ach_games: Vec<GameEntry> = self
+            .games
+            .iter()
+            .filter(|g| g.achievements_total > 0 || g.gamerscore > 0)
+            .take(10)
+            .cloned()
+            .collect();
+
+        let body = match self.guide_tab {
+            GuideTab::Home => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(theme::primary_button("guide-go-home", "Home").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.show_guide = false;
+                                this.selected_game_id = None;
+                                this.nav_tab = NavTab::Home;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            theme::secondary_button("guide-go-games", "My games & apps").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_guide = false;
+                                    this.selected_game_id = None;
+                                    this.nav_tab = NavTab::Library;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(theme::secondary_button("guide-go-store", "Store").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.show_guide = false;
+                                this.selected_game_id = None;
+                                this.nav_tab = NavTab::Store;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(theme::secondary_button("guide-add-game", "+ Add Game").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.show_guide = false;
+                                this.selected_game_id = None;
+                                this.nav_tab = NavTab::Library;
+                                this.show_add_modal = true;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .when_some(self.running_game.as_ref(), |el, rg| {
+                    el.child(
+                        theme::section_card().child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::XBOX_GREEN_GLOW))
+                                        .child(format!("Active session: {}", rg.title_id)),
+                                )
+                                .child(theme::danger_button("guide-stop-game", "Stop").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.stop_running(cx);
+                                    }),
+                                )),
+                        ),
+                    )
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Quick launch"),
+                )
+                .children(recent_list.into_iter().map(|entry| {
+                    let gid_open = entry.id.clone();
+                    let gid_play = entry.id.clone();
+                    let btn_id: SharedString = format!("guide-launch-{}", entry.id).into();
+                    let row_id: SharedString = format!("guide-row-{}", entry.id).into();
+                    div()
+                        .id(row_id)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .p_2()
+                        .rounded_lg()
+                        .bg(theme::bg_card())
+                        .hover(|s| s.bg(theme::bg_card_hover()))
+                        .border_1()
+                        .border_color(rgba(0xffffff14))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_guide = false;
+                            this.open_game_detail(gid_open.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text_primary())
+                                        .child(entry.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(entry.status.label()),
+                                ),
+                        )
+                        .when(entry.is_installed() && entry.status != GameStatus::Running, |d| {
+                            d.child(theme::primary_button(btn_id, "Play").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.show_guide = false;
+                                    this.launch_selected(gid_play.clone(), cx);
+                                },
+                            )))
+                        })
+                }))
+                .into_any_element(),
+            GuideTab::People => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(theme::badge_pill(presence_state.to_owned(), presence_col))
+                        .child(
+                            theme::secondary_button(
+                                "guide-refresh-social",
+                                if self.account.loading_social {
+                                    "Refreshing..."
+                                } else {
+                                    "Refresh"
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.account.signed_in {
+                                    this.spawn_account_social_fetch();
+                                } else {
+                                    this.show_guide = false;
+                                    this.nav_tab = NavTab::Accounts;
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .when_some(self.account.social_summary.as_ref(), |d, sum| {
+                    d.child(
+                        div()
+                            .flex()
+                            .gap_4()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(format!("Following: {}", sum.following_count))
+                            .child(format!("Followers: {}", sum.follower_count)),
+                    )
+                })
+                .when(!self.account.signed_in, |d| {
+                    d.child(
+                        div().text_xs().text_color(theme::text_muted()).child(
+                            "Sign in with Xbox to view friends and live presence.",
+                        ),
+                    )
+                })
+                .children(self.account.friends.iter().take(20).cloned().map(|f| {
+                    let name = if !f.unique_modern_gamertag.is_empty() {
+                        f.unique_modern_gamertag
+                    } else {
+                        f.gamertag
+                    };
+                    let st = if f.presence_state.is_empty() {
+                        "Offline".to_owned()
+                    } else {
+                        f.presence_state
+                    };
+                    let col = match st.to_ascii_lowercase().as_str() {
+                        "online" => theme::XBOX_GREEN_GLOW,
+                        "away" => ACCENT_AMBER,
+                        _ => theme::TEXT_MUTED,
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme::bg_card())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_primary())
+                                        .child(name),
+                                )
+                                .when(!f.presence_text.is_empty(), |c| {
+                                    c.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(f.presence_text),
+                                    )
+                                }),
+                        )
+                        .child(theme::badge_pill(st, col))
+                }))
+                .into_any_element(),
+            GuideTab::Achievements => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    theme::section_card()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Total Gamerscore"),
+                        )
+                        .child(
+                            div()
+                                .text_2xl()
+                                .text_color(rgb(theme::XBOX_GREEN_GLOW))
+                                .child(format!("G {total_gs}")),
+                        ),
+                )
+                .when(ach_games.is_empty(), |d| {
+                    d.child(
+                        div().text_xs().text_color(theme::text_muted()).child(
+                            "No local achievement records cached yet. Open a game card and sync achievements.",
+                        ),
+                    )
+                })
+                .children(ach_games.into_iter().map(|entry| {
+                    let gid = entry.id.clone();
+                    let rid: SharedString = format!("guide-ach-{}", entry.id).into();
+                    let pct = if entry.achievements_total > 0 {
+                        (entry.achievements_unlocked as f32 / entry.achievements_total as f32)
+                            * 100.0
+                    } else {
+                        0.0
+                    };
+                    div()
+                        .id(rid)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme::bg_card())
+                        .hover(|s| s.bg(theme::bg_card_hover()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_guide = false;
+                            this.open_game_detail(gid.clone(), cx);
+                            this.detail_tab = DetailTab::Achievements;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(theme::text_primary())
+                                        .child(entry.title),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(theme::XBOX_GREEN_GLOW))
+                                        .child(format!(
+                                            "{}/{} · G {}",
+                                            entry.achievements_unlocked,
+                                            entry.achievements_total,
+                                            entry.gamerscore
+                                        )),
+                                ),
+                        )
+                        .child(theme::progress_bar(pct, theme::XBOX_GREEN_GLOW))
+                }))
+                .into_any_element(),
+            GuideTab::Queue => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    theme::secondary_button("guide-open-queue", "Open Full Queue").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.show_guide = false;
+                            this.selected_game_id = None;
+                            this.nav_tab = NavTab::Downloads;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .when(self.downloads.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("No active or queued downloads."),
+                    )
+                })
+                .children(self.downloads.iter().take(6).cloned().map(|job| {
+                    let col = match job.state {
+                        DownloadState::Completed => theme::XBOX_GREEN_GLOW,
+                        DownloadState::Failed => ACCENT_RED,
+                        DownloadState::Paused => ACCENT_AMBER,
+                        _ => ACCENT_CYAN,
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme::bg_card())
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(theme::text_primary())
+                                        .child(job.title),
+                                )
+                                .child(theme::badge_pill(job.state.label(), col)),
+                        )
+                        .child(theme::progress_bar(job.percent, col))
+                }))
+                .into_any_element(),
+            GuideTab::System => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(if self.account.signed_in {
+                            theme::secondary_button("guide-refresh-tok", "Refresh Token")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_token(cx);
+                                }))
+                        } else {
+                            theme::primary_button("guide-signin", "Sign In with Xbox").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.start_login(cx);
+                                }),
+                            )
+                        })
+                        .child(theme::secondary_button("guide-profile", "Profile").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.show_guide = false;
+                                this.selected_game_id = None;
+                                this.nav_tab = NavTab::Accounts;
+                                cx.notify();
+                            }),
+                        ))
+                        .when(self.account.signed_in, |d| {
+                            d.child(theme::danger_button("guide-signout", "Sign Out").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.logout_account(cx);
+                                }),
+                            ))
+                        }),
+                )
+                .child(
+                    theme::section_card()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Console Hardware Profile"),
+                        )
+                        .child(
+                            div().flex().flex_wrap().gap_2().children(
+                                ["series-x", "series-s", "pc-gdk"].into_iter().map(|pf| {
+                                    let id: SharedString = format!("guide-pf-{pf}").into();
+                                    theme::toggle_pill(
+                                        id,
+                                        profile_display_label(pf),
+                                        self.settings.default_profile == pf,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.settings.default_profile = pf.to_owned();
+                                            let _ = save_settings(&this.paths, &this.settings);
+                                            cx.notify();
+                                        },
+                                    ))
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(theme::secondary_button("guide-settings", "Settings").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.show_guide = false;
+                                this.selected_game_id = None;
+                                this.nav_tab = NavTab::Settings;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(theme::secondary_button("guide-logs", "Runtime Logs").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.show_guide = false;
+                                this.selected_game_id = None;
+                                this.nav_tab = NavTab::Logs;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .id("guide-backdrop")
+            .absolute()
+            .inset_0()
+            .p_3()
+            .flex()
+            .bg(rgba(0x0000009e))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_guide = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("guide-panel")
+                    .w(px(444.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .bg(rgba(0x12141af5))
+                    .border_1()
+                    .border_color(rgba(0xffffff28))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .p_4()
+                            .border_b_1()
+                            .border_color(rgba(0xffffff18))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(self.render_avatar(40.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(0xffffff))
+                                                    .child(self.account_display_tag()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child(format!(
+                                                        "G {total_gs}  ·  {presence_state}"
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .child(theme::secondary_button("guide-close", "Close").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_guide = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgba(0xffffff14))
+                            .children(GuideTab::all().into_iter().map(|tab| {
+                                let id: SharedString = format!("guide-tab-{:?}", tab).into();
+                                theme::toggle_pill(id, tab.label(), self.guide_tab == tab).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.guide_tab = tab;
+                                        cx.notify();
+                                    }),
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("guide-body-scroll")
+                            .flex_1()
+                            .p_4()
+                            .overflow_y_scroll()
+                            .child(body),
+                    ),
+            )
+    }
+
+    fn render_bottom_hint_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(36.0))
+            .px_5()
+            .bg(rgb(0x080a0d))
+            .border_t_1()
+            .border_color(rgba(0xffffff14))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_5()
+                    .child(
+                        div()
+                            .id("hint-a")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.nav_tab == NavTab::Home && this.selected_game_id.is_none() {
+                                    let focused =
+                                        build_home_recent_strip(&this.games, this.running_id(), 8)
+                                            .get(this.home_focus_idx)
+                                            .map(|g| (*g).clone());
+                                    if let Some(entry) = focused {
+                                        if entry.is_installed()
+                                            && entry.status != GameStatus::Running
+                                        {
+                                            this.launch_selected(entry.id, cx);
+                                        } else {
+                                            this.open_game_detail(entry.id, cx);
+                                        }
+                                    }
+                                }
+                            }))
+                            .child(theme::console_button_hint(
+                                "A",
+                                theme::XBOX_GREEN_GLOW,
+                                if self.nav_tab == NavTab::Home && self.selected_game_id.is_none() {
+                                    "Play / Select"
+                                } else {
+                                    "Select"
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("hint-x")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.nav_tab == NavTab::Home && this.selected_game_id.is_none() {
+                                    let focused_id =
+                                        build_home_recent_strip(&this.games, this.running_id(), 8)
+                                            .get(this.home_focus_idx)
+                                            .map(|g| g.id.clone());
+                                    if let Some(gid) = focused_id {
+                                        this.open_game_detail(gid, cx);
+                                    }
+                                }
+                            }))
+                            .child(theme::console_button_hint("X", ACCENT_CYAN, "Game Card")),
+                    )
+                    .child(
+                        div()
+                            .id("hint-y")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_search_in_library(window, cx);
+                            }))
+                            .child(theme::console_button_hint("Y", ACCENT_AMBER, "Search")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_5()
+                    .child(theme::console_button_hint(
+                        "[/]",
+                        theme::TEXT_SECONDARY,
+                        "Tabs",
+                    ))
+                    .child(
+                        div()
+                            .id("hint-g")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_guide = !this.show_guide;
+                                cx.notify();
+                            }))
+                            .child(theme::console_button_hint(
+                                "G",
+                                theme::XBOX_GREEN_GLOW,
+                                "Guide",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("hint-b")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.handle_back_action(cx);
+                            }))
+                            .child(theme::console_button_hint("B", ACCENT_RED, "Back")),
+                    ),
             )
     }
 
@@ -1760,7 +3401,7 @@ impl KraitGuiApp {
                                 div()
                                     .text_xl()
                                     .text_color(theme::text_primary())
-                                    .child(format!("Library ({})", filtered.len())),
+                                    .child(format!("My Games & Apps ({})", filtered.len())),
                             )
                             .child(div().w(px(280.0)).child(self.search_input.clone())),
                     )
@@ -2160,7 +3801,7 @@ impl KraitGuiApp {
                     .items_center()
                     .justify_between()
                     .child(
-                        theme::secondary_button("detail-back", "<- Back to Library").on_click(
+                        theme::secondary_button("detail-back", "← Back").on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.selected_game_id = None;
                                 this.confirm_uninstall_id = None;
@@ -3359,7 +5000,7 @@ impl KraitGuiApp {
                 div()
                     .text_xl()
                     .text_color(theme::text_primary())
-                    .child(format!("Downloads ({})", self.downloads.len())),
+                    .child(format!("Queue ({})", self.downloads.len())),
             )
             .child(if self.downloads.is_empty() {
                 theme::section_card().child(
@@ -4097,6 +5738,7 @@ impl Render for KraitGuiApp {
             self.render_detail_view(cx).into_any_element()
         } else {
             match self.nav_tab {
+                NavTab::Home => self.render_home_view(cx).into_any_element(),
                 NavTab::Library => self.render_library_view(cx).into_any_element(),
                 NavTab::Store => self.render_store_view(cx).into_any_element(),
                 NavTab::Downloads => self.render_downloads_view(cx).into_any_element(),
@@ -4107,47 +5749,57 @@ impl Render for KraitGuiApp {
         };
 
         let toast_opt = self.toast.clone();
+        let fh = self.root_focus.clone();
 
         div()
+            .id("krait-dashboard-root")
+            .relative()
+            .track_focus(&self.root_focus)
             .flex()
+            .flex_col()
             .size_full()
             .bg(theme::bg_base())
             .text_color(theme::text_primary())
-            .child(self.render_sidebar(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .h_full()
-                    .overflow_hidden()
-                    .when_some(toast_opt, |el, msg| {
-                        el.child(
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.focus(&fh, cx);
+            })
+            .on_key_down(cx.listener(Self::handle_root_key_down))
+            .child(self.render_top_console_bar(cx))
+            .when_some(toast_opt, |el, msg| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_5()
+                        .py_2()
+                        .bg(rgba((theme::XBOX_GREEN_GLOW << 8) | 0x1e))
+                        .border_b_1()
+                        .border_color(rgba((theme::XBOX_GREEN_GLOW << 8) | 0x55))
+                        .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_5()
-                                .py_2()
-                                .bg(rgba((ACCENT_CYAN << 8) | 0x1e))
-                                .border_b_1()
-                                .border_color(rgba((ACCENT_CYAN << 8) | 0x55))
-                                .child(div().text_xs().text_color(rgb(ACCENT_CYAN)).child(msg))
-                                .child(
-                                    div()
-                                        .id("toast-dismiss")
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toast = None;
-                                            cx.notify();
-                                        }))
-                                        .child("Dismiss"),
-                                ),
+                                .text_xs()
+                                .text_color(rgb(theme::XBOX_GREEN_GLOW))
+                                .child(msg),
                         )
-                    })
-                    .child(div().flex_1().overflow_hidden().child(content)),
-            )
+                        .child(
+                            div()
+                                .id("toast-dismiss")
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toast = None;
+                                    cx.notify();
+                                }))
+                                .child("Dismiss"),
+                        ),
+                )
+            })
+            .child(div().flex_1().overflow_hidden().child(content))
+            .child(self.render_bottom_hint_bar(cx))
+            .when(self.show_guide, |el| {
+                el.child(self.render_guide_overlay(cx))
+            })
     }
 }

@@ -276,12 +276,94 @@ pub struct DownloadJob {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
+    Home,
     Library,
     Store,
     Downloads,
     Accounts,
     Settings,
     Logs,
+}
+
+impl NavTab {
+    pub const fn all() -> [Self; 7] {
+        [
+            Self::Home,
+            Self::Library,
+            Self::Store,
+            Self::Downloads,
+            Self::Accounts,
+            Self::Settings,
+            Self::Logs,
+        ]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Library => "My Games & Apps",
+            Self::Store => "Store",
+            Self::Downloads => "Queue",
+            Self::Accounts => "Profile",
+            Self::Settings => "Settings",
+            Self::Logs => "Logs",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&t| t == self).unwrap_or(0);
+        all[(idx + 1) % all.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&t| t == self).unwrap_or(0);
+        all[(idx + all.len() - 1) % all.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideTab {
+    Home,
+    People,
+    Achievements,
+    Queue,
+    System,
+}
+
+impl GuideTab {
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::Home,
+            Self::People,
+            Self::Achievements,
+            Self::Queue,
+            Self::System,
+        ]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::People => "People",
+            Self::Achievements => "Achievements",
+            Self::Queue => "Queue",
+            Self::System => "System",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&t| t == self).unwrap_or(0);
+        all[(idx + 1) % all.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&t| t == self).unwrap_or(0);
+        all[(idx + all.len() - 1) % all.len()]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,4 +461,45 @@ pub struct AchievementView {
     pub progress_pct: u32,
     pub icon_url: Option<String>,
     pub icon_path: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_tab_cycles_forward_and_backward() {
+        assert_eq!(NavTab::Home.prev(), NavTab::Logs);
+        assert_eq!(NavTab::Logs.next(), NavTab::Home);
+        let mut cur = NavTab::Home;
+        for expected in [
+            NavTab::Library,
+            NavTab::Store,
+            NavTab::Downloads,
+            NavTab::Accounts,
+            NavTab::Settings,
+            NavTab::Logs,
+            NavTab::Home,
+        ] {
+            cur = cur.next();
+            assert_eq!(cur, expected);
+        }
+    }
+
+    #[test]
+    fn guide_tab_cycles_forward_and_backward() {
+        assert_eq!(GuideTab::Home.prev(), GuideTab::System);
+        assert_eq!(GuideTab::System.next(), GuideTab::Home);
+        let mut cur = GuideTab::Home;
+        for expected in [
+            GuideTab::People,
+            GuideTab::Achievements,
+            GuideTab::Queue,
+            GuideTab::System,
+            GuideTab::Home,
+        ] {
+            cur = cur.next();
+            assert_eq!(cur, expected);
+        }
+    }
 }

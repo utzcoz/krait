@@ -44,6 +44,7 @@ impl TextInput {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
