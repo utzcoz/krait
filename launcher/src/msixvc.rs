@@ -256,6 +256,22 @@ pub fn parse_xodus_xsts_json(raw: &str) -> Result<XodusSession, String> {
     })
 }
 
+pub fn normalize_hex_title_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    if val == 0 {
+        return None;
+    }
+    Some(format!("0x{hex}"))
+}
+
 pub fn fetch_xodus_xsts_session_for_rp(relying_party: &str) -> Result<XodusSession, String> {
     let bin = find_xodus_binary().ok_or(
         "xodus-cli binary not found; set KRAIT_XODUS_BIN, place xodus-cli in ~/.local/bin, or build third_party/xodus",
@@ -271,6 +287,39 @@ pub fn fetch_xodus_xsts_session_for_rp(relying_party: &str) -> Result<XodusSessi
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_xodus_xsts_json(&stdout)
+}
+
+pub fn fetch_xodus_xsts_session_for_title(
+    relying_party: &str,
+    msa_app_id: Option<&str>,
+    title_id: Option<&str>,
+) -> Result<XodusSession, String> {
+    let msa_clean = msa_app_id.map(str::trim).filter(|s| !s.is_empty());
+    let tid_clean = title_id.and_then(normalize_hex_title_id);
+    if let Some(tid_hex) = tid_clean {
+        let bin = find_xodus_binary().ok_or(
+            "xodus-cli binary not found; set KRAIT_XODUS_BIN, place xodus-cli in ~/.local/bin, or build third_party/xodus",
+        )?;
+        let mut cmd = build_xodus_command(&bin, "xsts", allow_xodus_log_from_env());
+        cmd.args(["--relying-party", relying_party, "--title-id", &tid_hex]);
+        if let Some(aid) = msa_clean {
+            cmd.args(["--msa-app-id", aid]);
+        }
+        cmd.arg("--json");
+        let output = cmd
+            .output()
+            .map_err(|e| format!("failed to execute {} xsts: {e}", bin.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("unexpected argument") {
+                return fetch_xodus_xsts_session_for_rp(relying_party);
+            }
+            return Err(format!("xodus-cli xsts failed: {}", stderr.trim()));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return parse_xodus_xsts_json(&stdout);
+    }
+    fetch_xodus_xsts_session_for_rp(relying_party)
 }
 
 pub fn refresh_xodus_xsts_session(
@@ -309,6 +358,40 @@ pub fn resolve_online_session(data_dir: &Path) -> Option<XodusSession> {
         }
     }
     refresh_xodus_xsts_session(data_dir, "http://xboxlive.com").ok()
+}
+
+pub fn resolve_online_session_for_title(
+    data_dir: &Path,
+    msa_app_id: Option<&str>,
+    title_id: Option<&str>,
+) -> Option<XodusSession> {
+    let msa_clean = msa_app_id.map(str::trim).filter(|s| !s.is_empty());
+    let tid_clean = title_id.and_then(normalize_hex_title_id);
+    if let Some(tid_hex) = tid_clean {
+        if let Ok(mut session) =
+            fetch_xodus_xsts_session_for_title("http://xboxlive.com", msa_clean, Some(&tid_hex))
+        {
+            if let Some(prev) = load_xodus_session(data_dir) {
+                if session.store_id.is_empty() {
+                    session.store_id = prev.store_id;
+                }
+                if session.xuid == 0 {
+                    session.xuid = prev.xuid;
+                }
+            }
+            if let Ok(profile_dir) = ensure_default_profile(data_dir) {
+                if !session.gamertag.is_empty() && session.xuid != 0 {
+                    let profile_json = format!(
+                        "{{\n  \"gamertag\": \"{}\",\n  \"xuid\": {},\n  \"locale\": \"en-US\"\n}}\n",
+                        session.gamertag, session.xuid
+                    );
+                    let _ = fs::write(profile_dir.join("profile.json"), profile_json);
+                }
+            }
+            return Some(session);
+        }
+    }
+    resolve_online_session(data_dir)
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -633,5 +716,25 @@ mod tests {
         assert!(!is_path_inside_root(&external.join("game"), &repo));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalizes_hex_title_ids() {
+        assert_eq!(
+            normalize_hex_title_id("1a2b3c4d"),
+            Some("0x1a2b3c4d".to_owned())
+        );
+        assert_eq!(
+            normalize_hex_title_id("0X1A2B3C4D"),
+            Some("0x1A2B3C4D".to_owned())
+        );
+        assert_eq!(
+            normalize_hex_title_id("  12345678  "),
+            Some("0x12345678".to_owned())
+        );
+        assert_eq!(normalize_hex_title_id("00000000"), None);
+        assert_eq!(normalize_hex_title_id("0x0"), None);
+        assert_eq!(normalize_hex_title_id(""), None);
+        assert_eq!(normalize_hex_title_id("not-hex"), None);
     }
 }

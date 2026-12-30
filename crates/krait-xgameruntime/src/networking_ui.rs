@@ -1,13 +1,67 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use crate::{alloc_token, complete_async, copy_cstr_out, cstr_to_opt_str, KraitAsyncBlock};
+use crate::{
+    alloc_token, complete_async, copy_cstr_out, cstr_to_opt_str,
+    task_async::XTaskQueueGetCurrentProcessTaskQueue, KraitAsyncBlock, KraitConnectivityHint,
+    KraitTaskQueueHandle, XNetworkingGetConnectivityHint, XTaskQueueCloseHandle,
+    XTaskQueueSubmitCallback, KRAIT_TASK_QUEUE_PORT_COMPLETION,
+};
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NO_MEMORY, KRAIT_STATUS_SUCCESS};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 const KRAIT_STATUS_CANCELED: i32 = 0x8007_04C7_u32 as i32;
+
+type KraitConnectivityHintChangedCallback =
+    unsafe extern "win64" fn(context: *mut c_void, hint: *const KraitConnectivityHint);
+
+struct ConnHintReg {
+    unregistered: AtomicBool,
+    in_flight: AtomicI32,
+    callback_tid: AtomicU64,
+    ctx: usize,
+    cb: usize,
+}
+
+fn conn_hint_regs() -> &'static Mutex<HashMap<u64, Arc<ConnHintReg>>> {
+    static REGS: OnceLock<Mutex<HashMap<u64, Arc<ConnHintReg>>>> = OnceLock::new();
+    REGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn current_tid() -> u64 {
+    static NEXT_TID: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static TID: u64 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    }
+    TID.with(|id| *id)
+}
+
+extern "win64" fn conn_hint_initial_thunk(context: *mut c_void, canceled: u32) {
+    if context.is_null() {
+        return;
+    }
+    let reg = unsafe { Arc::from_raw(context.cast::<ConnHintReg>()) };
+    if canceled == 0 && !reg.unregistered.load(Ordering::Acquire) {
+        reg.in_flight.fetch_add(1, Ordering::AcqRel);
+        if !reg.unregistered.load(Ordering::Acquire) && reg.cb != 0 {
+            let mut hint = KraitConnectivityHint::default();
+            if unsafe { XNetworkingGetConnectivityHint(&mut hint) } == KRAIT_STATUS_SUCCESS {
+                let cb: KraitConnectivityHintChangedCallback =
+                    unsafe { std::mem::transmute(reg.cb) };
+                reg.callback_tid.store(current_tid(), Ordering::Release);
+                unsafe { cb(reg.ctx as *mut c_void, &hint) };
+                reg.callback_tid.store(0, Ordering::Release);
+            }
+        }
+        reg.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct TextEntryObj {
     text: String,
@@ -18,39 +72,95 @@ struct TextEntryObj {
 
 #[no_mangle]
 pub unsafe extern "win64" fn XNetworkingRegisterConnectivityHintChanged(
-    _queue: *mut c_void,
-    _ctx: *mut c_void,
-    _cb: *mut c_void,
+    queue: KraitTaskQueueHandle,
+    ctx: *mut c_void,
+    cb: *mut c_void,
     out_token: *mut u64,
 ) -> i32 {
     if out_token.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_token = alloc_token();
+    let token = alloc_token();
+    let reg = Arc::new(ConnHintReg {
+        unregistered: AtomicBool::new(false),
+        in_flight: AtomicI32::new(0),
+        callback_tid: AtomicU64::new(0),
+        ctx: ctx as usize,
+        cb: cb as usize,
+    });
+    conn_hint_regs()
+        .lock()
+        .unwrap()
+        .insert(token, Arc::clone(&reg));
+    *out_token = token;
+
+    if !cb.is_null() {
+        let mut target_q = queue;
+        let mut release_proc_q = false;
+        if target_q.is_null() {
+            let mut proc_q: KraitTaskQueueHandle = ptr::null_mut();
+            if XTaskQueueGetCurrentProcessTaskQueue(&mut proc_q) != 0 && !proc_q.is_null() {
+                target_q = proc_q;
+                release_proc_q = true;
+            }
+        }
+        let raw = Arc::into_raw(Arc::clone(&reg)).cast_mut().cast();
+        if !target_q.is_null() {
+            let hr = XTaskQueueSubmitCallback(
+                target_q,
+                KRAIT_TASK_QUEUE_PORT_COMPLETION,
+                raw,
+                Some(conn_hint_initial_thunk),
+            );
+            if release_proc_q {
+                XTaskQueueCloseHandle(target_q);
+            }
+            if hr < 0 {
+                let _ = Arc::from_raw(raw.cast::<ConnHintReg>());
+                conn_hint_regs().lock().unwrap().remove(&token);
+                reg.unregistered.store(true, Ordering::Release);
+                *out_token = 0;
+                return hr;
+            }
+        } else {
+            conn_hint_initial_thunk(raw, 0);
+        }
+    }
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XNetworkingUnregisterConnectivityHintChanged(
     token: u64,
-    _wait: u8,
+    wait: u8,
 ) -> u8 {
-    u8::from(token != 0)
+    if token == 0 {
+        return 0;
+    }
+    let Some(reg) = conn_hint_regs().lock().unwrap().remove(&token) else {
+        return 0;
+    };
+    reg.unregistered.store(true, Ordering::Release);
+    if wait != 0 && reg.callback_tid.load(Ordering::Acquire) != current_tid() {
+        for _ in 0..5000 {
+            if reg.in_flight.load(Ordering::Acquire) <= 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    1
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XNetworkingQueryConfigurationSetting(
     _setting: u32,
-    value_size: usize,
-    value: *mut u8,
-    out_used: *mut usize,
+    out_value: *mut u64,
 ) -> i32 {
-    if !out_used.is_null() {
-        *out_used = 0;
+    if out_value.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    if !value.is_null() && value_size > 0 {
-        ptr::write_bytes(value, 0, value_size);
-    }
+    *out_value = 0;
     KRAIT_STATUS_SUCCESS
 }
 

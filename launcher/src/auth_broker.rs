@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::msixvc::{fetch_xodus_xsts_session_for_rp, XodusSession};
-use krait_cloud::XblRequestSigner;
+use crate::msixvc::{fetch_xodus_xsts_session_for_title, XodusSession};
+use krait_cloud::{title_id_to_u32, NsalTable, XblRequestSigner};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -50,7 +50,7 @@ pub fn relying_party_for_url(url: &str) -> String {
         return "http://xboxlive.com".to_owned();
     }
     if host == "playfabapi.com" || host.ends_with(".playfabapi.com") {
-        return "https://playfabapi.com/".to_owned();
+        return "http://playfab.xboxlive.com/".to_owned();
     }
     format!("https://{host}/")
 }
@@ -122,9 +122,17 @@ struct BrokerInner {
     fallback_token: Option<String>,
     fetcher: TokenFetcher,
     signer: Option<XblRequestSigner>,
+    nsal: NsalTable,
 }
 
 impl BrokerInner {
+    fn relying_party_for(&self, url: &str) -> String {
+        self.nsal
+            .resolve_relying_party(url)
+            .map(str::to_owned)
+            .unwrap_or_else(|| relying_party_for_url(url))
+    }
+
     fn resolve_token(&mut self, relying_party: &str, now: u64) -> (i32, String) {
         if let Some(entry) = self.cache.get(relying_party) {
             if entry.is_valid_at(now) {
@@ -138,9 +146,11 @@ impl BrokerInner {
                 (0, value)
             }
             _ => {
-                if let Some(ref fb) = self.fallback_token {
-                    if !fb.is_empty() {
-                        return (0, fb.clone());
+                if relying_party == "http://xboxlive.com" {
+                    if let Some(ref fb) = self.fallback_token {
+                        if !fb.is_empty() {
+                            return (0, fb.clone());
+                        }
                     }
                 }
                 (0x8923_5107_u32 as i32, String::new())
@@ -149,7 +159,7 @@ impl BrokerInner {
     }
 
     fn handle_request(&mut self, req: &ParsedAuthRequest, now: u64) -> (i32, String, String) {
-        let rp = relying_party_for_url(&req.url);
+        let rp = self.relying_party_for(&req.url);
         let (status, token) = self.resolve_token(&rp, now);
         if status < 0 {
             return (status, String::new(), String::new());
@@ -238,6 +248,16 @@ impl AuthBrokerHandle {
         initial_session: Option<&XodusSession>,
         enable_signing: bool,
     ) -> io::Result<Self> {
+        Self::start_for_title(temp_dir, initial_session, None, None, enable_signing)
+    }
+
+    pub fn start_for_title(
+        temp_dir: &Path,
+        initial_session: Option<&XodusSession>,
+        msa_app_id: Option<String>,
+        title_id: Option<String>,
+        enable_signing: bool,
+    ) -> io::Result<Self> {
         let fallback_token = initial_session
             .map(|s| s.token.clone())
             .filter(|t| !t.is_empty());
@@ -256,8 +276,14 @@ impl AuthBrokerHandle {
                 );
             }
         }
-        let fetcher: TokenFetcher = Box::new(|rp: &str| {
-            let sess = fetch_xodus_xsts_session_for_rp(rp)?;
+        let tid_u32 = title_id
+            .as_deref()
+            .and_then(title_id_to_u32)
+            .filter(|&t| t != 0);
+        let initial_xbl_tok = fallback_token.clone();
+        let fetcher: TokenFetcher = Box::new(move |rp: &str| {
+            let sess =
+                fetch_xodus_xsts_session_for_title(rp, msa_app_id.as_deref(), title_id.as_deref())?;
             let exp = sess
                 .not_after_epoch
                 .unwrap_or_else(|| now_epoch_secs() + DEFAULT_FALLBACK_TTL_SECS);
@@ -271,7 +297,14 @@ impl AuthBrokerHandle {
         } else {
             None
         };
-        Self::start_with_parts(temp_dir, initial_cache, fallback_token, fetcher, signer)
+        Self::start_internal(
+            temp_dir,
+            initial_cache,
+            fallback_token,
+            fetcher,
+            signer,
+            Some((tid_u32, initial_xbl_tok)),
+        )
     }
 
     pub fn start_with_parts(
@@ -280,6 +313,24 @@ impl AuthBrokerHandle {
         fallback_token: Option<String>,
         fetcher: TokenFetcher,
         signer: Option<XblRequestSigner>,
+    ) -> io::Result<Self> {
+        Self::start_internal(
+            temp_dir,
+            initial_cache,
+            fallback_token,
+            fetcher,
+            signer,
+            None,
+        )
+    }
+
+    fn start_internal(
+        temp_dir: &Path,
+        initial_cache: HashMap<String, BrokerToken>,
+        fallback_token: Option<String>,
+        fetcher: TokenFetcher,
+        signer: Option<XblRequestSigner>,
+        nsal_fetch: Option<(Option<u32>, Option<String>)>,
     ) -> io::Result<Self> {
         let auth_dir = temp_dir.join("krait-auth");
         fs::create_dir_all(&auth_dir)?;
@@ -292,8 +343,13 @@ impl AuthBrokerHandle {
             fallback_token,
             fetcher,
             signer,
+            nsal: NsalTable::default(),
         }));
         let worker = thread::spawn(move || {
+            if let Some((tid_u32, xbl_tok)) = nsal_fetch {
+                let table = NsalTable::fetch(tid_u32, xbl_tok.as_deref());
+                inner.lock().unwrap().nsal = table;
+            }
             while !stop_bg.load(Ordering::Acquire) {
                 process_mailbox_once(&dir_bg, &inner);
                 thread::sleep(Duration::from_millis(5));
@@ -348,7 +404,7 @@ mod tests {
         );
         assert_eq!(
             relying_party_for_url("https://title.playfabapi.com/Client/Login"),
-            "https://playfabapi.com/"
+            "http://playfab.xboxlive.com/"
         );
         assert_eq!(
             relying_party_for_url("https://api.example.org:8443/v2/auth?x=1"),
@@ -359,6 +415,61 @@ mod tests {
             "/v2/auth?x=1"
         );
         assert_eq!(extract_path_and_query("https://api.example.org"), "/");
+    }
+
+    #[test]
+    fn nsal_overrides_default_relying_party_mapping() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_ref = Arc::clone(&seen);
+        let fetcher: TokenFetcher = Box::new(move |rp: &str| {
+            seen_ref.lock().unwrap().push(rp.to_owned());
+            Ok(BrokerToken {
+                token: "XBL3.0 x=u;tok".to_owned(),
+                not_after_epoch: 9999,
+            })
+        });
+        let doc = NsalTable::parse_json(
+            r#"{"EndPoints":[{"Protocol":"https","Host":"partner.example.org","HostType":"fqdn","RelyingParty":"rp://partner.example.org/","TokenType":"JWT"}]}"#,
+        )
+        .unwrap();
+        let mut inner = BrokerInner {
+            cache: HashMap::new(),
+            fallback_token: None,
+            fetcher,
+            signer: None,
+            nsal: NsalTable::from_endpoints(doc.end_points, Vec::new()),
+        };
+        let req = ParsedAuthRequest {
+            method: "GET".to_owned(),
+            url: "https://partner.example.org".to_owned(),
+            body: Vec::new(),
+        };
+        let (hr, tok, _) = inner.handle_request(&req, 100);
+        assert_eq!(hr, 0);
+        assert_eq!(tok, "XBL3.0 x=u;tok");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &["rp://partner.example.org/".to_owned()]
+        );
+    }
+
+    #[test]
+    fn third_party_relying_party_does_not_fall_back_to_xboxlive_token() {
+        let fetcher: TokenFetcher = Box::new(|rp: &str| Err(format!("boom for {rp}")));
+        let mut inner = BrokerInner {
+            cache: HashMap::new(),
+            fallback_token: Some("XBL3.0 x=u;xbl_tok".to_owned()),
+            fetcher,
+            signer: None,
+            nsal: NsalTable::default(),
+        };
+        let (xbl_hr, xbl_tok) = inner.resolve_token("http://xboxlive.com", 100);
+        assert_eq!(xbl_hr, 0);
+        assert_eq!(xbl_tok, "XBL3.0 x=u;xbl_tok");
+
+        let (other_hr, other_tok) = inner.resolve_token("rp://partner.example.org/", 100);
+        assert_eq!(other_hr, 0x8923_5107_u32 as i32);
+        assert!(other_tok.is_empty());
     }
 
     #[test]

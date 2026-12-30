@@ -1,0 +1,621 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Krait Contributors <krait@example.org>
+Date: Wed, 30 Dec 2026 10:11:04 +0800
+Subject: [PATCH] xodus-cli: support title-scoped XSTS exchange
+
+SPDX-License-Identifier: GPL-3.0-only
+
+Replace opaque SISU errors with non-secret diagnostics, handle singular
+and delegated compact RPS tokens, add a Windows title-token fallback via
+get_title_token_win, and accept optional --msa-app-id and --title-id
+flags on xodus-cli xsts.
+---
+ crates/xodus-cli/src/commands/xsts.rs | 115 +++++++-
+ crates/xodus-cli/src/main.rs          |   8 +-
+ crates/xodus/src/auth.rs              | 387 +++++++++++++++++++++-----
+ 3 files changed, 427 insertions(+), 83 deletions(-)
+
+diff --git a/crates/xodus-cli/src/commands/xsts.rs b/crates/xodus-cli/src/commands/xsts.rs
+index e00ee3d..f2b832c 100644
+--- a/crates/xodus-cli/src/commands/xsts.rs
++++ b/crates/xodus-cli/src/commands/xsts.rs
+@@ -3,12 +3,104 @@ use std::process::ExitCode;
+ use xodus::models::secrets::Token;
+ use xodus::tokens::TokenManager;
+ 
++fn parse_title_id(raw: &str) -> Result<i64, String> {
++    let trimmed = raw.trim();
++    if trimmed.is_empty() {
++        return Err("empty title id".to_owned());
++    }
++    let val = if let Some(hex) = trimmed
++        .strip_prefix("0x")
++        .or_else(|| trimmed.strip_prefix("0X"))
++    {
++        u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex title id: {e}"))?
++    } else if trimmed
++        .bytes()
++        .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'))
++    {
++        u32::from_str_radix(trimmed, 16).map_err(|e| format!("invalid hex title id: {e}"))?
++    } else {
++        trimmed
++            .parse::<u32>()
++            .map_err(|e| format!("invalid decimal title id: {e}"))?
++    };
++    Ok(val as i64)
++}
++
++fn print_output(
++    authorization: &str,
++    uhs: &str,
++    token: &str,
++    xuid: Option<String>,
++    gamertag: Option<String>,
++    not_after_epoch: u64,
++    json: bool,
++) {
++    if json {
++        let payload = serde_json::json!({
++            "authorization": authorization,
++            "uhs": uhs,
++            "token": token,
++            "xuid": xuid,
++            "gamertag": gamertag,
++            "not_after_epoch": not_after_epoch,
++        });
++        println!("{payload}");
++    } else {
++        println!("{authorization}");
++    }
++}
++
+ pub async fn run(
+     client: &reqwest::Client,
+     tokens: &TokenManager,
+     relying_party: String,
++    msa_app_id: Option<String>,
++    title_id: Option<String>,
+     json: bool,
+ ) -> ExitCode {
++    let msa_clean = msa_app_id
++        .map(|s| s.trim().to_owned())
++        .filter(|s| !s.is_empty());
++    let tid_clean = title_id
++        .map(|s| s.trim().to_owned())
++        .filter(|s| !s.is_empty());
++
++    if let Some(tid_raw) = tid_clean {
++        let tid = match parse_title_id(&tid_raw) {
++            Ok(v) => v,
++            Err(e) => {
++                eprintln!("{e}");
++                return ExitCode::FAILURE;
++            }
++        };
++        let minted = match xodus::auth::mint_title_xsts(
++            client,
++            tokens,
++            &relying_party,
++            msa_clean.as_deref(),
++            tid,
++        )
++        .await
++        {
++            Ok(t) => t,
++            Err(e) => {
++                eprintln!("Title-scoped XSTS authorization failed: {e}");
++                return ExitCode::FAILURE;
++            }
++        };
++        let authorization = format!("XBL3.0 x={};{}", minted.uhs, minted.token);
++        print_output(
++            &authorization,
++            &minted.uhs,
++            &minted.token,
++            minted.xuid,
++            minted.gamertag,
++            minted.not_after_epoch,
++            json,
++        );
++        return ExitCode::SUCCESS;
++    }
++
+     let Ok(Token::Legacy(dev_token)) = tokens.get_device_sts_token() else {
+         eprintln!("Missing or unsupported device STS token; run xodus-cli login first");
+         return ExitCode::FAILURE;
+@@ -27,20 +119,15 @@ pub async fn run(
+     let xuid = xsts.xuid().map(str::to_owned);
+     let not_after_epoch = xsts.not_after.as_second().max(0) as u64;
+     let authorization = format!("XBL3.0 x={uhs};{}", xsts.token);
+-
+-    if json {
+-        let payload = serde_json::json!({
+-            "authorization": authorization,
+-            "uhs": uhs,
+-            "token": xsts.token,
+-            "xuid": xuid,
+-            "gamertag": gamertag,
+-            "not_after_epoch": not_after_epoch,
+-        });
+-        println!("{payload}");
+-    } else {
+-        println!("{authorization}");
+-    }
++    print_output(
++        &authorization,
++        &uhs,
++        &xsts.token,
++        xuid,
++        gamertag,
++        not_after_epoch,
++        json,
++    );
+ 
+     ExitCode::SUCCESS
+ }
+diff --git a/crates/xodus-cli/src/main.rs b/crates/xodus-cli/src/main.rs
+index 01fea00..6b889de 100644
+--- a/crates/xodus-cli/src/main.rs
++++ b/crates/xodus-cli/src/main.rs
+@@ -93,6 +93,10 @@ enum SubCommand {
+     Xsts {
+         #[arg(long, default_value = "http://xboxlive.com")]
+         relying_party: String,
++        #[arg(long)]
++        msa_app_id: Option<String>,
++        #[arg(long)]
++        title_id: Option<String>,
+         #[arg(long, default_value_t = false)]
+         json: bool,
+     },
+@@ -249,8 +253,10 @@ async fn main() -> ExitCode {
+         SubCommand::SpLicense { block } => commands::splicense::run(block),
+         SubCommand::Xsts {
+             relying_party,
++            msa_app_id,
++            title_id,
+             json,
+-        } => commands::xsts::run(&client, &tokens, relying_party, json).await,
++        } => commands::xsts::run(&client, &tokens, relying_party, msa_app_id, title_id, json).await,
+     };
+ 
+     xodus::secrets::destroy_secrets();
+diff --git a/crates/xodus/src/auth.rs b/crates/xodus/src/auth.rs
+index dff4bdb..e561052 100644
+--- a/crates/xodus/src/auth.rs
++++ b/crates/xodus/src/auth.rs
+@@ -15,6 +15,197 @@ use crate::models::secrets::Token;
+ use crate::models::soap;
+ use crate::tokens::TokenManager;
+ 
++pub struct TitleXstsToken {
++    pub uhs: String,
++    pub token: String,
++    pub xuid: Option<String>,
++    pub gamertag: Option<String>,
++    pub not_after_epoch: u64,
++}
++
++
++fn format_xal_error(err: &xal::Error) -> String {
++    match err {
++        xal::Error::JsonHttpResponseError {
++            status,
++            body,
++            inner,
++            ..
++        } => {
++            if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
++                let xerr = val.get("XErr").map(|v| v.to_string()).unwrap_or_default();
++                let msg = val.get("Message").and_then(|v| v.as_str()).unwrap_or("");
++                let redir = val.get("Redirect").and_then(|v| v.as_str()).unwrap_or("");
++                if !xerr.is_empty() || !msg.is_empty() || !redir.is_empty() {
++                    return format!("HTTP {status} XErr={xerr} Message={msg} Redirect={redir}");
++                }
++                if let Some(obj) = val.as_object() {
++                    let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
++                    return format!("HTTP {status} json_keys={keys:?} serde_err={inner}");
++                }
++            }
++            format!("HTTP {status} body_len={} serde_err={inner}", body.len())
++        }
++        other => other.to_string(),
++    }
++}
++
++fn io_err(msg: impl Into<String>) -> Box<dyn std::error::Error> {
++    Box::new(std::io::Error::new(
++        std::io::ErrorKind::BrokenPipe,
++        msg.into(),
++    ))
++}
++
++fn extract_rps_token(token: Token, label: &str) -> Result<String, Box<dyn std::error::Error>> {
++    match token {
++        Token::Compact(t) => Ok(t),
++        Token::DelegatedCompact(t) => Ok(format!("d={t}")),
++        Token::Legacy(_) => Err(io_err(format!("unexpected legacy {label} RPS token"))),
++    }
++}
++
++fn extract_claim(src: &serde_json::Value, key: &str) -> Option<String> {
++    src.get("DisplayClaims")
++        .and_then(|d| d.get("xui"))
++        .and_then(|x| x.as_array())
++        .and_then(|a| a.first())
++        .and_then(|m| m.get(key))
++        .and_then(|v| v.as_str())
++        .map(str::to_owned)
++}
++
++fn token_to_title_xsts(
++    xsts: &xal::response::XSTSToken,
++    fallback: Option<&xal::response::XSTSToken>,
++) -> Result<TitleXstsToken, Box<dyn std::error::Error>> {
++    let xsts_val = serde_json::to_value(xsts).unwrap_or_default();
++    let fallback_val = fallback
++        .map(|f| serde_json::to_value(f).unwrap_or_default())
++        .unwrap_or_default();
++    let uhs = extract_claim(&xsts_val, "uhs")
++        .or_else(|| extract_claim(&fallback_val, "uhs"))
++        .ok_or_else(|| io_err("XSTS response missing xui user hash"))?;
++    let xuid = extract_claim(&xsts_val, "xid").or_else(|| extract_claim(&fallback_val, "xid"));
++    let gamertag = extract_claim(&xsts_val, "mgt")
++        .or_else(|| extract_claim(&xsts_val, "gtg"))
++        .or_else(|| extract_claim(&fallback_val, "mgt"))
++        .or_else(|| extract_claim(&fallback_val, "gtg"));
++    let not_after_epoch = xsts.not_after.timestamp().max(0) as u64;
++    Ok(TitleXstsToken {
++        uhs,
++        token: xsts.token.clone(),
++        xuid,
++        gamertag,
++        not_after_epoch,
++    })
++}
++
++fn extract_user_rps_outcome(
++    manager: &TokenManager,
++    outcome: ExchangeUserTokenOutcome,
++    persist_refreshed: bool,
++) -> Result<String, Box<dyn std::error::Error>> {
++    let raw = match outcome {
++        ExchangeUserTokenOutcome::Issued(
++            soap::BodyContent::RequestSecurityTokenResponseCollection(mut collection),
++        ) => {
++            if persist_refreshed && collection.security_tokens.len() > 1 {
++                if let Some(sts) = collection.security_tokens.pop() {
++                    let address = sts.applies_to.endpoint_reference.address.clone();
++                    let sts: Token = sts.into();
++                    let address = if let Token::Legacy(legacy) = &sts {
++                        legacy.key_name.clone().unwrap_or(address)
++                    } else {
++                        address
++                    };
++                    if let Err(err) = manager.save_user_token(address, sts) {
++                        tracing::warn!("Failed to persist refreshed STS token: {err}");
++                    }
++                }
++            }
++            if collection.security_tokens.is_empty() {
++                return Err(io_err("MSA user token exchange returned empty collection"));
++            }
++            collection.security_tokens.remove(0)
++        }
++        ExchangeUserTokenOutcome::Issued(soap::BodyContent::RequestSecurityTokenResponse(
++            single,
++        )) => *single,
++        ExchangeUserTokenOutcome::Issued(_) => {
++            return Err(io_err("MSA user token exchange returned unexpected body"));
++        }
++        ExchangeUserTokenOutcome::Fault(pp) => {
++            let status = pp
++                .as_ref()
++                .and_then(|p| p.req_status.as_deref())
++                .unwrap_or("unknown");
++            return Err(io_err(format!(
++                "MSA user token exchange returned fault (reqstatus={status})"
++            )));
++        }
++    };
++    extract_rps_token(raw.into(), "user")
++}
++
++fn build_win_authenticator(client_id: &str, title_id: i64) -> XalAuthenticator {
++    XalAuthenticator::new(
++        XalAppParameters {
++            client_id: client_id.to_owned(),
++            title_id: Some(title_id.to_string()),
++            auth_scopes: vec![],
++            redirect_uri: None,
++            client_secret: None,
++        },
++        xal::XalClientParameters {
++            user_agent: "XAL GRTS 2025.11.20251105.000".to_string(),
++            device_type: DeviceType::WIN32,
++            client_version: "10.0.22621".to_string(),
++            query_display: String::new(),
++        },
++        "RETAIL".to_owned(),
++    )
++}
++
++async fn request_xsts_with_slash_retry(
++    auth: &mut XalAuthenticator,
++    device_token: &xal::response::DeviceToken,
++    title_token: &xal::response::TitleToken,
++    user_token: &xal::response::UserToken,
++    relying_party: &str,
++) -> Result<xal::response::XSTSToken, Box<dyn std::error::Error>> {
++    match auth
++        .get_xsts_token(
++            Some(device_token),
++            Some(title_token),
++            Some(user_token),
++            relying_party,
++        )
++        .await
++    {
++        Ok(t) => Ok(t),
++        Err(first_err) => {
++            let alt_rp = if let Some(stripped) = relying_party.strip_suffix('/') {
++                stripped.to_owned()
++            } else {
++                format!("{relying_party}/")
++            };
++            auth.get_xsts_token(
++                Some(device_token),
++                Some(title_token),
++                Some(user_token),
++                &alt_rp,
++            )
++            .await
++            .map_err(|second_err| {
++                io_err(format!(
++                    "title-scoped XSTS exchange failed for {relying_party}: {}; retry {alt_rp}: {}", format_xal_error(&first_err), format_xal_error(&second_err)
++                ))
++            })
++        }
++    }
++}
++
+ fn get_app_params() -> XalAppParameters {
+     XalAppParameters {
+         client_id: "000000004424da1f".to_string(),
+@@ -81,17 +272,11 @@ pub async fn do_sisu(
+     Box<dyn std::error::Error>,
+ > {
+     let Token::Legacy(token) = manager.get_user_sts_token()? else {
+-        return Err(Box::new(std::io::Error::new(
+-            std::io::ErrorKind::BrokenPipe,
+-            "error",
+-        )));
++        return Err(io_err("missing legacy user STS token"));
+     };
+     let scope = "xboxlive.signin";
+     let Token::Legacy(device_token) = manager.get_device_sts_token()? else {
+-        return Err(Box::new(std::io::Error::new(
+-            std::io::ErrorKind::BrokenPipe,
+-            "error",
+-        )));
++        return Err(io_err("missing legacy device STS token"));
+     };
+     let device_token_resp: soap::RequestSecurityTokenResponse =
+         crate::api::live::exchange_device_token(
+@@ -103,17 +288,17 @@ pub async fn do_sisu(
+         )
+         .await?;
+ 
+-    let Token::Compact(ms_device_token) = device_token_resp.into() else {
+-        return Err(Box::new(std::io::Error::new(
+-            std::io::ErrorKind::BrokenPipe,
+-            "error",
+-        )));
+-    };
++    let ms_device_token = extract_rps_token(device_token_resp.into(), "device")?;
++    let username = manager
++        .get_user()
++        .ok()
++        .map(|u| u.username)
++        .unwrap_or_else(|| "USERNAME".to_string());
+ 
+     let user_token = crate::api::live::exchange_user_token(
+         client,
+         token,
+-        "USERNAME".to_string(),
++        username,
+         device_token,
+         None,
+         Some("Silent".to_string()),
+@@ -128,68 +313,134 @@ pub async fn do_sisu(
+     )
+     .await?;
+ 
+-    let ExchangeUserTokenOutcome::Issued(
+-        soap::BodyContent::RequestSecurityTokenResponseCollection(mut collection),
+-    ) = user_token
+-    else {
+-        return Err(Box::new(std::io::Error::new(
+-            std::io::ErrorKind::BrokenPipe,
+-            "error",
+-        )));
+-    };
+-
+-    if let Some(sts) = collection.security_tokens.pop() {
+-        let address = sts.applies_to.endpoint_reference.address.clone();
+-        let sts: Token = sts.into();
+-        let address = if let Token::Legacy(legacy) = &sts {
+-            legacy.key_name.clone().unwrap_or(address)
+-        } else {
+-            address
+-        };
+-        if let Err(err) = manager.save_user_token(address, sts) {
+-            tracing::warn!("Failed to persist refreshed STS token: {err}");
+-        }
+-    }
+-    let token: soap::RequestSecurityTokenResponse = collection.security_tokens.remove(0);
+-    let token: Token = token.into();
+-    let user_token = match token {
+-        Token::Compact(t) => t,
+-        Token::DelegatedCompact(t) => format!("d={t}"), // needs d=, t= (aka Token::Compact) or no prefix, exact token rules are undocumented
+-        Token::Legacy(_) => {
+-            return Err(Box::new(std::io::Error::new(
+-                std::io::ErrorKind::BrokenPipe,
+-                "error",
+-            )));
+-        }
+-    };
+-
+-    let mut auth = XalAuthenticator::new(
+-        XalAppParameters {
+-            client_id: client_id.to_owned(),
+-            title_id: Some(title_id.to_string()),
+-            auth_scopes: vec![],
+-            redirect_uri: None,
+-            client_secret: None,
+-        },
+-        xal::XalClientParameters {
+-            user_agent: "XAL GRTS 2025.11.20251105.000".to_string(),
+-            device_type: DeviceType::WIN32,
+-            client_version: "10.0.22621".to_string(),
+-            query_display: String::new(),
+-        },
+-        "RETAIL".to_owned(),
+-    );
++    let user_token = extract_user_rps_outcome(manager, user_token, true)?;
++    let mut auth = build_win_authenticator(client_id, title_id);
+ 
+     let data = auth
+         .get_device_token_rps(ms_device_token.to_owned())
+-        .await?;
++        .await
++        .map_err(|e| io_err(format!("device token RPS auth failed: {}", format_xal_error(&e))))?;
+     let resp = auth
+         .sisu_authorize_rps(&user_token, &data.token, None)
+         .await
+-        .expect("ok");
++        .map_err(|e| io_err(format!("SISU RPS authorization failed: {}", format_xal_error(&e))))?;
+     Ok((auth, resp, data))
+ }
+ 
++async fn authorize_title_win(
++    client: &Client,
++    manager: &TokenManager,
++    msa_app_id: Option<&str>,
++    title_id: i64,
++) -> Result<
++    (
++        XalAuthenticator,
++        xal::response::DeviceToken,
++        xal::response::TitleToken,
++        xal::response::UserToken,
++    ),
++    Box<dyn std::error::Error>,
++> {
++    let Token::Legacy(user_sts) = manager.get_user_sts_token()? else {
++        return Err(io_err("missing legacy user STS token"));
++    };
++    let Token::Legacy(dev_sts) = manager.get_device_sts_token()? else {
++        return Err(io_err("missing legacy device STS token"));
++    };
++    let device_token_resp: soap::RequestSecurityTokenResponse =
++        crate::api::live::exchange_device_token(
++            client,
++            dev_sts.clone(),
++            "{28C08266-F973-4AE6-FFE4-409B249F138F}",
++            "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0",
++            Some(soap::PolicyReference::token_broker()),
++        )
++        .await?;
++    let ms_device_token = extract_rps_token(device_token_resp.into(), "device")?;
++    let username = manager
++        .get_user()
++        .ok()
++        .map(|u| u.username)
++        .unwrap_or_else(|| "USERNAME".to_string());
++
++    let user_token_outcome = crate::api::live::exchange_user_token(
++        client,
++        user_sts,
++        username,
++        dev_sts,
++        None,
++        Some("Silent".to_string()),
++        "000000004424da1f",
++        &[(
++            "scope=service::user.auth.xboxlive.com::mbi_ssl&api-version=2.0&clientid=000000004424da1f&ssoappgroup=none".to_owned(),
++            Some(soap::PolicyReference::token_broker()),
++        )],
++    )
++    .await?;
++    let user_rps_token = extract_user_rps_outcome(manager, user_token_outcome, false)?;
++    let xbox_user = crate::api::xbox::authenticate_xbox_user(client, user_rps_token).await?;
++    let xal_user_token: xal::response::UserToken = xbox_user.token.as_str().into();
++
++    let mut auth = build_win_authenticator(msa_app_id.unwrap_or("000000004424da1f"), title_id);
++    let device_token = auth
++        .get_device_token_rps(ms_device_token)
++        .await
++        .map_err(|e| io_err(format!("device token RPS auth failed: {}", format_xal_error(&e))))?;
++    let title_token = auth
++        .get_title_token_win(&device_token.token, title_id)
++        .await
++        .map_err(|e| io_err(format!("title token auth failed: {}", format_xal_error(&e))))?;
++    Ok((auth, device_token, title_token, xal_user_token))
++}
++
++pub async fn mint_title_xsts(
++    client: &Client,
++    manager: &TokenManager,
++    relying_party: &str,
++    msa_app_id: Option<&str>,
++    title_id: i64,
++) -> Result<TitleXstsToken, Box<dyn std::error::Error>> {
++    if let Some(client_id) = msa_app_id {
++        match do_sisu(client, manager, client_id, title_id).await {
++            Ok((mut auth, sisu, device_token)) => {
++                let xsts = if (relying_party == "http://xboxlive.com"
++                    || relying_party == "http://xboxlive.com/")
++                    && !sisu.authorization_token.token.is_empty()
++                {
++                    sisu.authorization_token.clone()
++                } else {
++                    request_xsts_with_slash_retry(
++                        &mut auth,
++                        &device_token,
++                        &sisu.title_token,
++                        &sisu.user_token,
++                        relying_party,
++                    )
++                    .await?
++                };
++                return token_to_title_xsts(&xsts, Some(&sisu.authorization_token));
++            }
++            Err(e) => {
++                eprintln!(
++                    "SISU title auth unavailable ({e}); falling back to Windows title-token flow"
++                );
++            }
++        }
++    }
++
++    let (mut auth, device_token, title_token, user_token) =
++        authorize_title_win(client, manager, msa_app_id, title_id).await?;
++    let xsts = request_xsts_with_slash_retry(
++        &mut auth,
++        &device_token,
++        &title_token,
++        &user_token,
++        relying_party,
++    )
++    .await?;
++    token_to_title_xsts(&xsts, None)
++}
++
+ #[ignore]
+ #[tokio::test]
+ async fn test_minecraft_win_auth() {
+-- 
+2.55.0
+

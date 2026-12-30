@@ -2529,7 +2529,7 @@ static int k_auth_broker_exchange(KraitTokenAsyncCtx* ctx) {
         return 0;
     }
 
-    for (attempt = 0u; attempt < 2500u; ++attempt) {
+    for (attempt = 0u; attempt < 10000u; ++attempt) {
         fh = CreateFileA(resp_path, kGenericRead, kFileShareRead, 0, kOpenExisting, kFileAttrNormal, 0);
         if (fh != kInvalidHandle) {
             int64_t fsz = 0;
@@ -3710,33 +3710,179 @@ static int32_t k_is_offline_env(void) {
     return (n == 1u && buf[0] == '0') ? 0 : 1;
 }
 
+typedef struct KraitXNetworkingConnectivityHint {
+    uint32_t connectivity_level;
+    uint32_t connectivity_cost;
+    uint32_t iana_interface_type;
+    uint8_t network_initialized;
+    uint8_t approaching_data_limit;
+    uint8_t over_data_limit;
+    uint8_t roaming;
+} KraitXNetworkingConnectivityHint;
+
+_Static_assert(sizeof(KraitXNetworkingConnectivityHint) == 16, "KraitXNetworkingConnectivityHint must be 16 bytes");
+
+typedef void (*KraitConnectivityHintChangedCb)(void* context, const KraitXNetworkingConnectivityHint* hint);
+
+typedef struct KraitConnHintReg {
+    uint64_t token;
+    void* context;
+    KraitConnectivityHintChangedCb cb;
+    volatile int32_t refs;
+    volatile uint32_t unregistered;
+    volatile int32_t in_flight;
+    volatile uint32_t callback_tid;
+    struct KraitConnHintReg* next;
+} KraitConnHintReg;
+
+static volatile uint32_t g_conn_hint_lock = 0u;
+static KraitConnHintReg* g_conn_hint_head = 0;
+
+static void k_conn_hint_lock(void) {
+    while (__atomic_exchange_n(&g_conn_hint_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        Sleep(0u);
+    }
+}
+
+static void k_conn_hint_unlock(void) {
+    __atomic_store_n(&g_conn_hint_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static void k_conn_hint_release(KraitConnHintReg* reg) {
+    if (reg && __atomic_sub_fetch(&reg->refs, 1, __ATOMIC_ACQ_REL) <= 0) {
+        k_free(reg);
+    }
+}
+
 int32_t XNetworkingGetConnectivityHint(void* hint_out) {
-    uint32_t* u32 = (uint32_t*)hint_out;
-    uint8_t* p = (uint8_t*)hint_out;
-    if (!p) {
+    KraitXNetworkingConnectivityHint* hint = (KraitXNetworkingConnectivityHint*)hint_out;
+    if (!hint) {
         return kHrInvalidArg;
     }
-    k_zero(p, 16u);
-    u32[0] = k_is_offline_env() ? 1u : 3u; /* None / InternetAccess */
-    u32[1] = 1u;                           /* Unrestricted */
-    u32[2] = 6u;                           /* Ethernet */
-    p[12] = 1u;                            /* networkInitialized */
+    k_zero(hint, sizeof(*hint));
+    hint->connectivity_level = k_is_offline_env() ? 1u : 3u; /* None / InternetAccess */
+    hint->connectivity_cost = 1u;                            /* Unrestricted */
+    hint->iana_interface_type = 6u;                          /* Ethernet */
+    hint->network_initialized = 1u;
+    k_trace_hex2("[krait:xgameruntime] XNetworkingGetConnectivityHint", (uint64_t)hint->connectivity_level,
+                 (uint64_t)hint->network_initialized);
     return kHrOk;
 }
 
+static void k_conn_hint_initial_thunk(void* ctx, uint8_t canceled) {
+    KraitConnHintReg* reg = (KraitConnHintReg*)ctx;
+    if (!reg) {
+        return;
+    }
+    if (!canceled && !__atomic_load_n(&reg->unregistered, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&reg->in_flight, 1, __ATOMIC_ACQ_REL);
+        if (!__atomic_load_n(&reg->unregistered, __ATOMIC_ACQUIRE)) {
+            KraitXNetworkingConnectivityHint hint;
+            if (XNetworkingGetConnectivityHint(&hint) == kHrOk && reg->cb) {
+                __atomic_store_n(&reg->callback_tid, GetCurrentThreadId(), __ATOMIC_RELEASE);
+                reg->cb(reg->context, &hint);
+                __atomic_store_n(&reg->callback_tid, 0u, __ATOMIC_RELEASE);
+            }
+        }
+        __atomic_sub_fetch(&reg->in_flight, 1, __ATOMIC_ACQ_REL);
+    }
+    k_conn_hint_release(reg);
+}
+
 int32_t XNetworkingRegisterConnectivityHintChanged(void* queue, void* context, void* cb, uint64_t* token) {
-    (void)queue;
-    (void)context;
-    (void)cb;
-    if (token) {
-        *token = 1u;
+    KraitConnHintReg* reg;
+    uint64_t tok;
+    if (!token) {
+        return kHrInvalidArg;
+    }
+    reg = (KraitConnHintReg*)k_alloc(sizeof(KraitConnHintReg));
+    if (!reg) {
+        return kHrOutOfMemory;
+    }
+    tok = __atomic_add_fetch(&g_next_token, 1u, __ATOMIC_ACQ_REL);
+    reg->token = tok;
+    reg->context = context;
+    reg->cb = (KraitConnectivityHintChangedCb)(uintptr_t)cb;
+    reg->refs = cb ? 2 : 1;
+    reg->unregistered = 0u;
+    reg->in_flight = 0;
+    reg->callback_tid = 0u;
+    k_conn_hint_lock();
+    reg->next = g_conn_hint_head;
+    g_conn_hint_head = reg;
+    k_conn_hint_unlock();
+    *token = tok;
+    k_trace_hex2("[krait:xgameruntime] XNetworkingRegisterConnectivityHintChanged", (uint64_t)(uintptr_t)queue, tok);
+    if (cb) {
+        void* target_q = queue;
+        int release_proc_q = 0;
+        if (!target_q) {
+            void* proc_q = 0;
+            if (XTaskQueueGetCurrentProcessTaskQueue(&proc_q)) {
+                target_q = proc_q;
+                release_proc_q = 1;
+            }
+        }
+        if (target_q) {
+            int32_t hr = XTaskQueueSubmitCallback(target_q, 1u /* Completion */, reg, k_conn_hint_initial_thunk);
+            if (release_proc_q) {
+                XTaskQueueCloseHandle(target_q);
+            }
+            if (hr < 0) {
+                KraitConnHintReg** pp;
+                k_conn_hint_lock();
+                pp = &g_conn_hint_head;
+                while (*pp) {
+                    if (*pp == reg) {
+                        *pp = reg->next;
+                        break;
+                    }
+                    pp = &(*pp)->next;
+                }
+                k_conn_hint_unlock();
+                __atomic_store_n(&reg->unregistered, 1u, __ATOMIC_RELEASE);
+                *token = 0u;
+                k_conn_hint_release(reg);
+                k_conn_hint_release(reg);
+                return hr;
+            }
+        } else {
+            k_conn_hint_initial_thunk(reg, 0u);
+        }
     }
     return kHrOk;
 }
 
 uint8_t XNetworkingUnregisterConnectivityHintChanged(uint64_t token, uint8_t wait) {
-    (void)token;
-    (void)wait;
+    KraitConnHintReg* found = 0;
+    KraitConnHintReg** pp;
+    k_trace_hex2("[krait:xgameruntime] XNetworkingUnregisterConnectivityHintChanged", token, (uint64_t)wait);
+    if (token == 0u) {
+        return 0u;
+    }
+    k_conn_hint_lock();
+    pp = &g_conn_hint_head;
+    while (*pp) {
+        if ((*pp)->token == token) {
+            found = *pp;
+            *pp = found->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    k_conn_hint_unlock();
+    if (!found) {
+        return 0u;
+    }
+    __atomic_store_n(&found->unregistered, 1u, __ATOMIC_RELEASE);
+    if (wait && __atomic_load_n(&found->callback_tid, __ATOMIC_ACQUIRE) != GetCurrentThreadId()) {
+        uint32_t spins = 0u;
+        while (__atomic_load_n(&found->in_flight, __ATOMIC_ACQUIRE) > 0 && spins < 5000u) {
+            Sleep(1u);
+            spins += 1u;
+        }
+    }
+    k_conn_hint_release(found);
     return 1u;
 }
 
@@ -4654,9 +4800,12 @@ static int32_t k_net_sec_info_result(void* this_, KraitAsyncBlock* async, size_t
     return XNetworkingQuerySecurityInformationForUrlAsyncResult(async, buf_size, used, buf, info);
 }
 static int32_t k_net_sec_info_utf16_async(void* this_, const uint16_t* url, KraitAsyncBlock* async) {
+    char u_buf[1024];
     (void)this_;
-    k_trace_hex2("[krait:xgameruntime] k_net_sec_info_utf16_async", (uint64_t)(uintptr_t)url,
-                 (uint64_t)(uintptr_t)async);
+    if (k_trace_on()) {
+        k_utf16_to_ascii_buf(url, u_buf, sizeof(u_buf));
+        k_trace_str("[krait:xgameruntime] k_net_sec_info_utf16_async url=", u_buf);
+    }
     return XNetworkingQuerySecurityInformationForUrlUtf16Async(url, async);
 }
 static int32_t k_net_sec_info_utf16_result_size(void* this_, KraitAsyncBlock* async, size_t* size) {
@@ -4672,6 +4821,7 @@ static int32_t k_net_sec_info_utf16_result(void* this_, KraitAsyncBlock* async, 
 }
 static int32_t k_net_verify_cert(void* this_, void* sec_info, uint32_t cert_count, const void* certs) {
     (void)this_;
+    k_trace_hex2("[krait:xgameruntime] k_net_verify_cert", (uint64_t)cert_count, (uint64_t)(uintptr_t)sec_info);
     return XNetworkingVerifyServerCertificate(sec_info, cert_count, certs);
 }
 static const void* const kNetworkingVtbl[21] = {
@@ -4838,8 +4988,12 @@ static int32_t k_u_get_tok_res(void* this_, KraitAsyncBlock* async, size_t bs, v
 }
 static int32_t k_u_get_tok16_async(void* this_, void* user, uint32_t opts, const uint16_t* method, const uint16_t* url,
                                    size_t hc, const void* h, size_t bs, const void* b, KraitAsyncBlock* async) {
+    char u_buf[1024];
     (void)this_;
-    k_trace_hex2("[krait:xgameruntime] k_u_get_tok16_async", (uint64_t)(uintptr_t)url, (uint64_t)(uintptr_t)async);
+    if (k_trace_on()) {
+        k_utf16_to_ascii_buf(url, u_buf, sizeof(u_buf));
+        k_trace_str("[krait:xgameruntime] k_u_get_tok16_async url=", u_buf);
+    }
     return XUserGetTokenAndSignatureUtf16Async(user, opts, method, url, hc, h, bs, b, async);
 }
 static int32_t k_u_get_tok16_sz(void* this_, KraitAsyncBlock* async, size_t* size) {

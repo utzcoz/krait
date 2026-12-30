@@ -1205,14 +1205,12 @@ int32_t XLaunchUri(void* user, const char* uri) {
  * XNetworking (14)
  * ============================================================================ */
 
-int32_t XNetworkingQueryConfigurationSetting(uint32_t setting, size_t value_size, uint8_t* value, size_t* used) {
+int32_t XNetworkingQueryConfigurationSetting(uint32_t setting, uint64_t* value) {
     (void)setting;
-    if (used) {
-        *used = 0u;
+    if (!value) {
+        return kExtHrInvalidArg;
     }
-    if (value && value_size > 0u) {
-        ext_zero(value, value_size);
-    }
+    *value = 0u;
     return kExtHrOk;
 }
 

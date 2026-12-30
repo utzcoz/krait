@@ -16,8 +16,9 @@ use krait_run::config::{
 };
 use krait_run::msixvc::{
     detect_xodus_binary, ensure_default_profile, ensure_outside_repo, find_xodus_binary,
-    inspect_package_file, load_xodus_session, refresh_xodus_xsts_session, resolve_online_session,
-    run_xodus_auth, run_xodus_passthrough, unpack_package, xodus_submodule_present,
+    inspect_package_file, load_xodus_session, refresh_xodus_xsts_session,
+    resolve_online_session_for_title, run_xodus_auth, run_xodus_passthrough, unpack_package,
+    xodus_submodule_present,
 };
 use krait_run::overlay::{
     cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_options, OverlayMode,
@@ -864,14 +865,20 @@ fn run() -> Result<i32, String> {
     let profile_dir = ensure_default_profile(&data_dir)
         .map_err(|e| format!("failed to initialize profile directory: {e}"))?;
     let xodus_session = if !offline {
-        resolve_online_session(&data_dir)
+        resolve_online_session_for_title(&data_dir, msa_app_id.as_deref(), Some(&title_id))
     } else {
         None
     };
     let xodus_token = xodus_session.as_ref().map(|s| s.token.clone());
     let enable_auth_sign = env::var("KRAIT_AUTH_SIGN").ok().as_deref() == Some("1");
     let mut auth_broker = if !offline {
-        match AuthBrokerHandle::start(&layout.temp_dir, xodus_session.as_ref(), enable_auth_sign) {
+        match AuthBrokerHandle::start_for_title(
+            &layout.temp_dir,
+            xodus_session.as_ref(),
+            msa_app_id.clone(),
+            Some(title_id.clone()),
+            enable_auth_sign,
+        ) {
             Ok(b) => Some(b),
             Err(e) => {
                 eprintln!("warning: failed to start auth broker: {e}");

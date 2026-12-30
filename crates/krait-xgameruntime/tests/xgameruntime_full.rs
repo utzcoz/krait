@@ -1450,10 +1450,16 @@ fn test_networking_ports_security_stats_and_callbacks() {
                 XNetworkingQueryStatistics(0, stats.as_mut_ptr()),
                 KRAIT_STATUS_SUCCESS
             );
+            let mut cfg_val = 42u64;
             assert_eq!(
-                XNetworkingQueryConfigurationSetting(0, 32, stats.as_mut_ptr(), &mut used),
+                XNetworkingQueryConfigurationSetting(0, ptr::null_mut()),
+                KRAIT_STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                XNetworkingQueryConfigurationSetting(0, &mut cfg_val),
                 KRAIT_STATUS_SUCCESS
             );
+            assert_eq!(cfg_val, 0);
             assert_eq!(
                 XNetworkingVerifyServerCertificate(ptr::null_mut(), 0, ptr::null()),
                 KRAIT_STATUS_SUCCESS
@@ -1480,10 +1486,132 @@ fn test_networking_ports_security_stats_and_callbacks() {
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(XNetworkingUnregisterConnectivityHintChanged(t1, 1), 1);
+            assert_eq!(XNetworkingUnregisterConnectivityHintChanged(t1, 1), 0);
             assert_eq!(
                 XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged(t2, 1),
                 1
             );
+        });
+    }
+}
+
+#[test]
+fn test_networking_connectivity_hint_changed_initial_callback_and_unregister() {
+    #[derive(Default)]
+    struct HintCapture {
+        calls: AtomicU32,
+        last_level: AtomicU32,
+        last_init: AtomicU32,
+    }
+
+    unsafe extern "win64" fn on_hint(ctx: *mut c_void, hint: *const KraitConnectivityHint) {
+        if !ctx.is_null() && !hint.is_null() {
+            let cap = &*ctx.cast::<HintCapture>();
+            cap.last_level
+                .store((*hint).connectivity_level, Ordering::SeqCst);
+            cap.last_init
+                .store((*hint).network_initialized, Ordering::SeqCst);
+            cap.calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    unsafe {
+        with_init("net_hint_changed", || {
+            let mut q: KraitTaskQueueHandle = ptr::null_mut();
+            assert_eq!(
+                XTaskQueueCreate(
+                    KRAIT_TASK_QUEUE_DISPATCH_MANUAL,
+                    KRAIT_TASK_QUEUE_DISPATCH_MANUAL,
+                    &mut q
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            // Offline initial callback on an explicit manual completion port.
+            let cap = HintCapture::default();
+            let mut t1 = 0u64;
+            assert_eq!(
+                XNetworkingRegisterConnectivityHintChanged(
+                    q,
+                    (&cap as *const HintCapture).cast_mut().cast(),
+                    on_hint as *const () as *mut c_void,
+                    &mut t1
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_ne!(t1, 0);
+            assert_eq!(cap.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                XTaskQueueDispatch(q, KRAIT_TASK_QUEUE_PORT_COMPLETION, 100),
+                1
+            );
+            assert_eq!(cap.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                cap.last_init.load(Ordering::SeqCst),
+                KRAIT_NETWORK_INIT_INITIALIZED
+            );
+            assert_eq!(
+                cap.last_level.load(Ordering::SeqCst),
+                KRAIT_CONNECTIVITY_NONE
+            );
+
+            // Multiple registrations get distinct tokens; unregister before dispatch suppresses callback.
+            let cap2 = HintCapture::default();
+            let mut t2 = 0u64;
+            assert_eq!(
+                XNetworkingRegisterConnectivityHintChanged(
+                    q,
+                    (&cap2 as *const HintCapture).cast_mut().cast(),
+                    on_hint as *const () as *mut c_void,
+                    &mut t2
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_ne!(t2, 0);
+            assert_ne!(t1, t2);
+            assert_eq!(XNetworkingUnregisterConnectivityHintChanged(t2, 1), 1);
+            assert_eq!(XNetworkingUnregisterConnectivityHintChanged(t2, 1), 0);
+            assert_eq!(
+                XTaskQueueDispatch(q, KRAIT_TASK_QUEUE_PORT_COMPLETION, 100),
+                1
+            );
+            assert_eq!(cap2.calls.load(Ordering::SeqCst), 0);
+
+            // Passing queue = null routes through the current process task queue.
+            std::env::set_var("KRAIT_OFFLINE", "0");
+            XGameRuntimeUninitialize();
+            assert_eq!(XGameRuntimeInitialize(), KRAIT_STATUS_SUCCESS);
+            XTaskQueueSetCurrentProcessTaskQueue(q);
+            let cap3 = HintCapture::default();
+            let mut t3 = 0u64;
+            assert_eq!(
+                XNetworkingRegisterConnectivityHintChanged(
+                    ptr::null_mut(),
+                    (&cap3 as *const HintCapture).cast_mut().cast(),
+                    on_hint as *const () as *mut c_void,
+                    &mut t3
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_ne!(t3, 0);
+            assert_eq!(
+                XTaskQueueDispatch(q, KRAIT_TASK_QUEUE_PORT_COMPLETION, 100),
+                1
+            );
+            assert_eq!(cap3.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                cap3.last_init.load(Ordering::SeqCst),
+                KRAIT_NETWORK_INIT_INITIALIZED
+            );
+            assert_eq!(
+                cap3.last_level.load(Ordering::SeqCst),
+                KRAIT_CONNECTIVITY_INTERNET_ACCESS
+            );
+            assert_eq!(XNetworkingUnregisterConnectivityHintChanged(t3, 1), 1);
+            assert_eq!(XNetworkingUnregisterConnectivityHintChanged(t1, 1), 1);
+            XTaskQueueSetCurrentProcessTaskQueue(ptr::null_mut());
+            XTaskQueueCloseHandle(q);
+            std::env::set_var("KRAIT_OFFLINE", "1");
         });
     }
 }
