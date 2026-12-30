@@ -14,6 +14,7 @@ use std::time::UNIX_EPOCH;
 pub const DEFAULT_XBL_TITLESTORAGE_URL: &str = "https://titlestorage.xboxlive.com";
 const SYNC_STATE_FILE: &str = ".krait_sync_state.json";
 const CONFLICT_DIR: &str = ".krait_conflicts";
+const BACKUP_DIR: &str = ".krait_backups";
 const MANIFEST_FILE: &str = "manifest.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +292,13 @@ pub trait CloudSaveBackend {
         scid: &str,
         manifest: &SaveManifest,
     ) -> Result<(), String>;
+    fn finalize_baseline(
+        &self,
+        _title_id: &str,
+        _scid: &str,
+        _baseline: &mut BTreeMap<String, BlobMeta>,
+    ) {
+    }
 }
 
 enum SyncAction {
@@ -456,6 +464,32 @@ fn remove_local_blob(save_dir: &Path, rel_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn create_pre_push_backup(
+    save_dir: &Path,
+    rel_paths: &[String],
+    epoch: u64,
+) -> Result<Option<PathBuf>, String> {
+    let mut backup_root: Option<PathBuf> = None;
+    for rel in rel_paths {
+        if !is_safe_rel_path(rel) {
+            continue;
+        }
+        let src = save_dir.join(rel);
+        if !src.is_file() {
+            continue;
+        }
+        let root = backup_root
+            .get_or_insert_with(|| save_dir.join(BACKUP_DIR).join(format!("pre_push_{epoch}")));
+        let dst = root.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create pre-push backup dir: {e}"))?;
+        }
+        fs::copy(&src, &dst).map_err(|e| format!("failed to back up {rel} before push: {e}"))?;
+    }
+    Ok(backup_root)
+}
+
 pub fn sync_saves(
     save_dir: &Path,
     title_id: &str,
@@ -510,6 +544,45 @@ fn sync_saves_locked(
     };
     let mut new_baseline: BTreeMap<String, BlobMeta> = BTreeMap::new();
     let mut remote_dirty = false;
+
+    if direction != SyncDirection::PullOnly {
+        let mut to_backup = Vec::new();
+        for rel in &all_paths {
+            let b = baseline.get(rel);
+            let l = local.get(rel);
+            let r = remote_manifest.blobs.get(rel);
+            match classify_entry(b, l, r) {
+                SyncAction::Upload => {
+                    if l.is_some() {
+                        to_backup.push(rel.clone());
+                    }
+                }
+                SyncAction::Conflict => {
+                    let effective_policy = match (direction, policy) {
+                        (SyncDirection::PushOnly, ConflictPolicy::Newest) => {
+                            ConflictPolicy::KeepLocal
+                        }
+                        (_, p) => p,
+                    };
+                    if let (Some(lm), Some(rm)) = (l, r) {
+                        let will_upload = matches!(
+                            effective_policy,
+                            ConflictPolicy::KeepLocal | ConflictPolicy::KeepBoth
+                        ) || (effective_policy == ConflictPolicy::Newest
+                            && lm.mtime_secs >= rm.mtime_secs);
+                        if will_upload {
+                            to_backup.push(rel.clone());
+                        }
+                    } else if l.is_some() && !matches!(effective_policy, ConflictPolicy::KeepRemote)
+                    {
+                        to_backup.push(rel.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = create_pre_push_backup(save_dir, &to_backup, now)?;
+    }
 
     for rel in all_paths {
         let b = baseline.get(&rel);
@@ -711,6 +784,7 @@ fn sync_saves_locked(
         remote_manifest.scid = scid.to_owned();
         remote_manifest.updated_at_epoch = now;
         backend.commit_manifest(title_id, scid, &remote_manifest)?;
+        backend.finalize_baseline(title_id, scid, &mut new_baseline);
     }
 
     let state = SyncState {
@@ -1029,11 +1103,69 @@ fn parse_iso8601_epoch(ts: &str) -> Option<u64> {
     Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
+pub(crate) fn format_iso8601_epoch(epoch: u64) -> String {
+    let days = (epoch / 86_400) as i64;
+    let sod = epoch % 86_400;
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn generate_atom_uuid() -> String {
+    use std::io::Read;
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let mut bytes = [0u8; 16];
+    let filled = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let seed = format!("{nanos}:{}:{seq}", std::process::id());
+        let digest = sha256_hex(seed.as_bytes());
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).unwrap_or(0);
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
 pub struct XboxConnectedStorageBackend {
     base_url: String,
     auth: XboxAuthContext,
     atom_specs: Mutex<HashMap<String, String>>,
     uses_atom_protocol: AtomicBool,
+    allow_retail_write: bool,
+    container_etags: Mutex<HashMap<String, String>>,
+    container_atoms: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    pending_writes: Mutex<HashMap<String, BTreeMap<String, Option<String>>>>,
 }
 
 impl XboxConnectedStorageBackend {
@@ -1049,7 +1181,16 @@ impl XboxConnectedStorageBackend {
             auth,
             atom_specs: Mutex::new(HashMap::new()),
             uses_atom_protocol: AtomicBool::new(false),
+            allow_retail_write: false,
+            container_etags: Mutex::new(HashMap::new()),
+            container_atoms: Mutex::new(HashMap::new()),
+            pending_writes: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_retail_write(mut self, allow: bool) -> Self {
+        self.allow_retail_write = allow;
+        self
     }
 
     fn request_with_accept(&self, method: &str, path: String, accept: &str) -> HttpRequest {
@@ -1092,9 +1233,12 @@ impl XboxConnectedStorageBackend {
         }
     }
 
+    fn is_retail_atom_backend(&self) -> bool {
+        self.uses_atom_protocol.load(Ordering::Acquire) || self.auth.pfn.is_some()
+    }
+
     fn is_read_only_retail(&self) -> bool {
-        self.uses_atom_protocol.load(Ordering::Acquire)
-            || (self.base_url == DEFAULT_XBL_TITLESTORAGE_URL && self.auth.pfn.is_some())
+        self.is_retail_atom_backend() && !self.allow_retail_write
     }
 
     fn check_status(resp: &HttpResponse, context: &str) -> Result<(), String> {
@@ -1168,6 +1312,12 @@ impl XboxConnectedStorageBackend {
                         .or_else(|| item.get("eTag"))
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty());
+                    if let Some(ce) = container_etag {
+                        self.container_etags
+                            .lock()
+                            .unwrap()
+                            .insert(container_name.to_owned(), ce.to_owned());
+                    }
                     let container_size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
                     let container_mtime = item
                         .get("clientFileTime")
@@ -1192,6 +1342,7 @@ impl XboxConnectedStorageBackend {
                         {
                             self.uses_atom_protocol.store(true, Ordering::Release);
                             let mut spec_map = self.atom_specs.lock().unwrap();
+                            let mut c_atoms = BTreeMap::new();
                             for (rel, meta) in matched {
                                 if let Some(atom_spec) = meta
                                     .etag
@@ -1199,11 +1350,18 @@ impl XboxConnectedStorageBackend {
                                     .and_then(|e| e.strip_prefix(&etag_prefix))
                                 {
                                     spec_map.insert(rel.clone(), atom_spec.to_owned());
+                                    if let Some(atom_name) = rel.strip_prefix(&key_prefix) {
+                                        c_atoms.insert(atom_name.to_owned(), atom_spec.to_owned());
+                                    }
                                 }
                                 let mut cached = meta.clone();
                                 cached.mtime_secs = container_mtime;
                                 manifest.blobs.insert(rel.clone(), cached);
                             }
+                            self.container_atoms
+                                .lock()
+                                .unwrap()
+                                .insert(container_name.to_owned(), c_atoms);
                             continue;
                         }
                     }
@@ -1241,6 +1399,7 @@ impl XboxConnectedStorageBackend {
                     if let Some(atoms) = cval.get("atoms").and_then(|v| v.as_object()) {
                         self.uses_atom_protocol.store(true, Ordering::Release);
                         let mut spec_map = self.atom_specs.lock().unwrap();
+                        let mut c_atoms = BTreeMap::new();
                         for (atom_name, atom_val) in atoms {
                             let Some(atom_spec) = atom_val.as_str().filter(|s| !s.is_empty())
                             else {
@@ -1251,6 +1410,7 @@ impl XboxConnectedStorageBackend {
                                 continue;
                             }
                             spec_map.insert(rel.clone(), atom_spec.to_owned());
+                            c_atoms.insert(atom_name.clone(), atom_spec.to_owned());
                             let etag = Some(match container_etag {
                                 Some(ce) => format!("{ce}|{atom_spec}"),
                                 None => atom_spec.to_owned(),
@@ -1266,6 +1426,10 @@ impl XboxConnectedStorageBackend {
                                 },
                             );
                         }
+                        self.container_atoms
+                            .lock()
+                            .unwrap()
+                            .insert(container_name.to_owned(), c_atoms);
                     } else if let Some(blobs) = cval.get("blobs").and_then(|v| v.as_array()) {
                         for blob in blobs {
                             let Some(bname) = blob.get("name").and_then(|v| v.as_str()) else {
@@ -1395,11 +1559,38 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
     ) -> Result<BlobMeta, String> {
         if self.is_read_only_retail() {
             return Err(
-                "Xbox Connected Storage upload is disabled in safe pull-only mode; local saves are preserved"
+                "Xbox Connected Storage upload is disabled by default; pass --allow-cloud-write or set KRAIT_CLOUD_ALLOW_WRITE=1 to opt in (local saves are preserved)"
                     .to_owned(),
             );
         }
         let (container, blob) = Self::split_container_blob(rel_path)?;
+        if self.is_retail_atom_backend() {
+            let atom_spec = format!("{},binary", generate_atom_uuid());
+            let path = format!("{}/{atom_spec}", self.root_path(scid));
+            let req = self
+                .request_binary("PUT", path)
+                .header("Content-Type", "application/octet-stream")
+                .body(data.to_vec());
+            let resp = send(&req)?;
+            Self::check_status(&resp, "upload atom")?;
+            self.atom_specs
+                .lock()
+                .unwrap()
+                .insert(rel_path.to_owned(), atom_spec.clone());
+            self.pending_writes
+                .lock()
+                .unwrap()
+                .entry(container)
+                .or_default()
+                .insert(blob, Some(atom_spec.clone()));
+            return Ok(BlobMeta {
+                rel_path: rel_path.to_owned(),
+                sha256: sha256_hex(data),
+                size: data.len() as u64,
+                mtime_secs: unix_now_secs(),
+                etag: Some(atom_spec),
+            });
+        }
         let path = format!(
             "{}/{}/{}",
             self.root_path(scid),
@@ -1427,11 +1618,21 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
     fn delete_blob(&self, _title_id: &str, scid: &str, rel_path: &str) -> Result<(), String> {
         if self.is_read_only_retail() {
             return Err(
-                "Xbox Connected Storage delete is disabled in safe pull-only mode; local saves are preserved"
+                "Xbox Connected Storage delete is disabled by default; pass --allow-cloud-write or set KRAIT_CLOUD_ALLOW_WRITE=1 to opt in (local saves are preserved)"
                     .to_owned(),
             );
         }
         let (container, blob) = Self::split_container_blob(rel_path)?;
+        if self.is_retail_atom_backend() {
+            self.atom_specs.lock().unwrap().remove(rel_path);
+            self.pending_writes
+                .lock()
+                .unwrap()
+                .entry(container)
+                .or_default()
+                .insert(blob, None);
+            return Ok(());
+        }
         let path = format!(
             "{}/{}/{}",
             self.root_path(scid),
@@ -1452,10 +1653,121 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
     fn commit_manifest(
         &self,
         _title_id: &str,
-        _scid: &str,
-        _manifest: &SaveManifest,
+        scid: &str,
+        manifest: &SaveManifest,
     ) -> Result<(), String> {
+        let pending = std::mem::take(&mut *self.pending_writes.lock().unwrap());
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let sorted: BTreeMap<String, BTreeMap<String, Option<String>>> =
+            pending.into_iter().collect();
+        let client_time = format_iso8601_epoch(manifest.updated_at_epoch.max(1));
+
+        for (container, changes) in sorted {
+            let mut atoms = self
+                .container_atoms
+                .lock()
+                .unwrap()
+                .get(&container)
+                .cloned()
+                .unwrap_or_default();
+            for (atom_name, opt_spec) in changes {
+                match opt_spec {
+                    Some(spec) => {
+                        atoms.insert(atom_name, spec);
+                    }
+                    None => {
+                        atoms.remove(&atom_name);
+                    }
+                }
+            }
+            let prev_etag = self
+                .container_etags
+                .lock()
+                .unwrap()
+                .get(&container)
+                .cloned();
+            let container_file = format!("{container},savedgame");
+            if atoms.is_empty() {
+                let path = format!(
+                    "{}/{}",
+                    self.root_path(scid),
+                    percent_encode_segment(&container_file)
+                );
+                let mut req = self.request("DELETE", path);
+                if let Some(ref et) = prev_etag {
+                    req = req.header("If-Match", et.clone());
+                }
+                let resp = send(&req)?;
+                if resp.status == 412 {
+                    return Err(format!(
+                        "Xbox Connected Storage conflict on container {container} (HTTP 412 Precondition Failed): remote save changed on another device; run sync --pull first"
+                    ));
+                }
+                if !matches!(resp.status, 200 | 204 | 404) {
+                    Self::check_status(&resp, "delete container")?;
+                }
+                self.container_atoms.lock().unwrap().remove(&container);
+                self.container_etags.lock().unwrap().remove(&container);
+            } else {
+                let body = serde_json::to_vec(&serde_json::json!({ "atoms": atoms }))
+                    .map_err(|e| format!("failed to serialize container {container}: {e}"))?;
+                let path = format!(
+                    "{}/{}?clientFileTime={}&displayName={}",
+                    self.root_path(scid),
+                    percent_encode_segment(&container_file),
+                    percent_encode_segment(&client_time),
+                    percent_encode_segment(&container)
+                );
+                let mut req = self
+                    .request("PUT", path)
+                    .header("Content-Type", "application/json")
+                    .body(body);
+                if let Some(ref et) = prev_etag {
+                    req = req.header("If-Match", et.clone());
+                }
+                let resp = send(&req)?;
+                if resp.status == 412 {
+                    return Err(format!(
+                        "Xbox Connected Storage conflict on container {container} (HTTP 412 Precondition Failed): remote save changed on another device; run sync --pull first"
+                    ));
+                }
+                Self::check_status(&resp, "commit container")?;
+                self.container_atoms
+                    .lock()
+                    .unwrap()
+                    .insert(container.clone(), atoms);
+                if let Some(new_etag) = resp.header("etag").map(str::trim).filter(|s| !s.is_empty())
+                {
+                    self.container_etags
+                        .lock()
+                        .unwrap()
+                        .insert(container, new_etag.to_owned());
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn finalize_baseline(
+        &self,
+        _title_id: &str,
+        _scid: &str,
+        baseline: &mut BTreeMap<String, BlobMeta>,
+    ) {
+        let c_atoms = self.container_atoms.lock().unwrap();
+        let c_etags = self.container_etags.lock().unwrap();
+        for (rel, meta) in baseline.iter_mut() {
+            if let Ok((container, atom_name)) = Self::split_container_blob(rel) {
+                if let Some(atom_spec) = c_atoms.get(&container).and_then(|m| m.get(&atom_name)) {
+                    meta.etag = Some(match c_etags.get(&container) {
+                        Some(ce) => format!("{ce}|{atom_spec}"),
+                        None => atom_spec.clone(),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1537,5 +1849,29 @@ impl XboxTitleStorageClient {
                 resp.status
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso8601_epoch_roundtrip_and_atom_uuid_v4() {
+        for ts in [0u64, 951_782_400, 1_798_588_800, 1_798_651_234] {
+            let formatted = format_iso8601_epoch(ts);
+            assert_eq!(parse_iso8601_epoch(&formatted), Some(ts), "{formatted}");
+        }
+        let u1 = generate_atom_uuid();
+        let u2 = generate_atom_uuid();
+        assert_ne!(u1, u2);
+        assert_eq!(u1.len(), 36);
+        let b = u1.as_bytes();
+        assert_eq!(b[8], b'-');
+        assert_eq!(b[13], b'-');
+        assert_eq!(b[18], b'-');
+        assert_eq!(b[23], b'-');
+        assert_eq!(b[14], b'4');
+        assert!(matches!(b[19], b'8' | b'9' | b'a' | b'b'));
     }
 }

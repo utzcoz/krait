@@ -621,6 +621,260 @@ fn xbox_connected_storage_real_atoms_pfn_pagination_and_etag_skip() {
 }
 
 #[test]
+fn xbox_connected_storage_opt_in_atom_push_commit_and_412_conflict() {
+    #[derive(Default)]
+    struct MockState {
+        containers: std::collections::BTreeMap<
+            String,
+            (String, std::collections::BTreeMap<String, String>),
+        >,
+        atoms: std::collections::HashMap<String, Vec<u8>>,
+        last_put_query: Option<String>,
+        last_if_match: Option<String>,
+        deleted_containers: Vec<String>,
+        container_gets: usize,
+    }
+
+    let state = Arc::new(Mutex::new(MockState::default()));
+    {
+        let mut st = state.lock().unwrap();
+        let mut atoms = std::collections::BTreeMap::new();
+        atoms.insert(
+            "Data".to_owned(),
+            "11111111-2222-3333-4444-555555555555,binary".to_owned(),
+        );
+        st.containers
+            .insert("World1".to_owned(), ("\"e1\"".to_owned(), atoms));
+        st.atoms.insert(
+            "11111111-2222-3333-4444-555555555555,binary".to_owned(),
+            b"v1".to_vec(),
+        );
+    }
+
+    let state_c = Arc::clone(&state);
+    let (base_url, server) = spawn_mock_server(move |req| {
+        let mut st = state_c.lock().unwrap();
+        if req.method == "GET" && req.path.contains("/scids/scid-w?maxItems=100") {
+            let blobs: Vec<serde_json::Value> = st
+                .containers
+                .iter()
+                .map(|(name, (etag, _))| {
+                    serde_json::json!({
+                        "fileName": format!("{name},savedgame"),
+                        "displayName": name,
+                        "etag": etag,
+                        "clientFileTime": "2026-12-30T12:00:00Z",
+                        "size": 2
+                    })
+                })
+                .collect();
+            let body =
+                serde_json::json!({ "blobs": blobs, "pagingInfo": { "continuationToken": null } });
+            return (200, vec![], serde_json::to_vec(&body).unwrap());
+        }
+        if req.method == "GET" && req.path.contains("/World1%2Csavedgame?maxItems=100") {
+            st.container_gets += 1;
+            if let Some((_, atoms)) = st.containers.get("World1") {
+                let body = serde_json::json!({ "atoms": atoms });
+                return (200, vec![], serde_json::to_vec(&body).unwrap());
+            }
+            return (404, vec![], vec![]);
+        }
+        if req.method == "GET" && req.path.ends_with(",binary") {
+            let spec = req.path.rsplit('/').next().unwrap_or("");
+            if let Some(bytes) = st.atoms.get(spec) {
+                return (200, vec![], bytes.clone());
+            }
+            return (404, vec![], vec![]);
+        }
+        if req.method == "PUT" && req.path.ends_with(",binary") {
+            let spec = req.path.rsplit('/').next().unwrap_or("").to_owned();
+            st.atoms.insert(spec, req.body.clone());
+            return (201, vec![], vec![]);
+        }
+        if req.method == "PUT" && req.path.contains("/World1%2Csavedgame") {
+            let if_match = req.headers.get("if-match").cloned();
+            st.last_put_query = req.path.split_once('?').map(|(_, q)| q.to_owned());
+            st.last_if_match = if_match.clone();
+            let Some((cur_etag, _)) = st.containers.get("World1").cloned() else {
+                return (404, vec![], vec![]);
+            };
+            if if_match.as_deref() != Some(cur_etag.as_str()) {
+                return (412, vec![], b"precondition failed".to_vec());
+            }
+            let val: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let mut next_atoms = std::collections::BTreeMap::new();
+            for (k, v) in val["atoms"].as_object().unwrap() {
+                next_atoms.insert(k.clone(), v.as_str().unwrap().to_owned());
+            }
+            let next_etag = "\"e2\"".to_owned();
+            st.containers
+                .insert("World1".to_owned(), (next_etag.clone(), next_atoms));
+            return (200, vec![("ETag".to_owned(), next_etag)], vec![]);
+        }
+        if req.method == "DELETE" && req.path.contains("/World1%2Csavedgame") {
+            let if_match = req.headers.get("if-match").cloned();
+            let cur_etag = st.containers.get("World1").map(|(e, _)| e.clone());
+            if cur_etag.as_deref() != if_match.as_deref() {
+                return (412, vec![], b"precondition failed".to_vec());
+            }
+            st.containers.remove("World1");
+            st.deleted_containers.push("World1".to_owned());
+            return (204, vec![], vec![]);
+        }
+        (404, vec![], vec![])
+    });
+
+    let root = temp_dir("xbl_cs_write");
+    let make_auth = || XboxAuthContext {
+        xuid: "2533276054864201".to_owned(),
+        gamertag: "SamplePlayer".to_owned(),
+        authorization: "XBL3.0 x=uhs;devtok".to_owned(),
+        scid: "scid-w".to_owned(),
+        title_id: "12345678".to_owned(),
+        not_after_epoch: None,
+        pfn: Some("SamplePub.SampleTitle_abc123def4567".to_owned()),
+    };
+
+    // 1. Initial read-only pull downloads World1/Data.
+    let ro_backend = XboxConnectedStorageBackend::new(make_auth(), Some(base_url.clone()));
+    let r_pull = sync_saves(
+        &root,
+        "12345678",
+        "scid-w",
+        &ro_backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert_eq!(r_pull.downloaded, vec!["World1/Data"]);
+    assert_eq!(fs::read(root.join("World1/Data")).unwrap(), b"v1");
+
+    // 2. Mutate locally; default backend refuses push.
+    fs::write(root.join("World1/Data"), b"v2-linux").unwrap();
+    let err = sync_saves(
+        &root,
+        "12345678",
+        "scid-w",
+        &ro_backend,
+        SyncDirection::PushOnly,
+        ConflictPolicy::KeepLocal,
+    )
+    .unwrap_err();
+    assert!(err.contains("--allow-cloud-write"), "unexpected err: {err}");
+
+    // 3. Opt-in backend uploads atom, commits container with If-Match, and backs up locally.
+    let rw_backend = XboxConnectedStorageBackend::new(make_auth(), Some(base_url.clone()))
+        .with_retail_write(true);
+    let r_push = sync_saves(
+        &root,
+        "12345678",
+        "scid-w",
+        &rw_backend,
+        SyncDirection::PushOnly,
+        ConflictPolicy::KeepLocal,
+    )
+    .unwrap();
+    assert_eq!(r_push.uploaded, vec!["World1/Data"]);
+
+    let backup_dir = root.join(".krait_backups");
+    let backup_entry = fs::read_dir(&backup_dir).unwrap().next().unwrap().unwrap();
+    assert_eq!(
+        fs::read(backup_entry.path().join("World1/Data")).unwrap(),
+        b"v2-linux"
+    );
+
+    let new_spec = {
+        let st = state.lock().unwrap();
+        assert_eq!(st.last_if_match.as_deref(), Some("\"e1\""));
+        let q = st.last_put_query.as_deref().unwrap_or("");
+        assert!(q.contains("clientFileTime="), "missing clientFileTime: {q}");
+        assert!(q.contains("displayName=World1"), "missing displayName: {q}");
+        let spec = st.containers["World1"].1["Data"].clone();
+        assert_ne!(spec, "11111111-2222-3333-4444-555555555555,binary");
+        assert_eq!(st.atoms[&spec], b"v2-linux");
+        spec
+    };
+
+    // 4. Status immediately after push matches new ETag fast path without extra container GET.
+    let gets_before = state.lock().unwrap().container_gets;
+    let status = compute_sync_status(&root, "12345678", "scid-w", &rw_backend).unwrap();
+    assert!(status.to_upload.is_empty());
+    assert!(status.to_download.is_empty());
+    assert_eq!(status.unchanged, 1);
+    assert_eq!(state.lock().unwrap().container_gets, gets_before);
+
+    // 5. Simulate concurrent remote edit causing HTTP 412 on push.
+    {
+        let mut st = state.lock().unwrap();
+        let mut atoms = std::collections::BTreeMap::new();
+        atoms.insert("Data".to_owned(), new_spec.clone());
+        st.containers
+            .insert("World1".to_owned(), ("\"e3\"".to_owned(), atoms));
+    }
+    let stale_backend = XboxConnectedStorageBackend::new(make_auth(), Some(base_url.clone()))
+        .with_retail_write(true);
+    krait_cloud::CloudSaveBackend::fetch_manifest(&stale_backend, "12345678", "scid-w").unwrap();
+    // Bump server ETag behind the backend's back while preserving stale baseline ETag.
+    {
+        let mut st = state.lock().unwrap();
+        let mut atoms = std::collections::BTreeMap::new();
+        atoms.insert("Data".to_owned(), new_spec);
+        st.containers
+            .insert("World1".to_owned(), ("\"e4\"".to_owned(), atoms));
+    }
+    // Use direct commit with stale ETag against server returning 412.
+    let upload_err = krait_cloud::CloudSaveBackend::upload_blob(
+        &stale_backend,
+        "12345678",
+        "scid-w",
+        "World1/Data",
+        b"v3-conflict",
+    )
+    .unwrap();
+    assert_eq!(upload_err.rel_path, "World1/Data");
+    let commit_err = krait_cloud::CloudSaveBackend::commit_manifest(
+        &stale_backend,
+        "12345678",
+        "scid-w",
+        &krait_cloud::SaveManifest::empty("12345678", "scid-w"),
+    )
+    .unwrap_err();
+    assert!(
+        commit_err.contains("HTTP 412 Precondition Failed"),
+        "unexpected 412 error: {commit_err}"
+    );
+
+    // 6. Pull fresh ETag "e4", remove local save, and verify bidirectional sync deletes container.
+    let fresh_backend = XboxConnectedStorageBackend::new(make_auth(), Some(base_url.clone()))
+        .with_retail_write(true);
+    let _ = sync_saves(
+        &root,
+        "12345678",
+        "scid-w",
+        &fresh_backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    fs::remove_file(root.join("World1/Data")).unwrap();
+    let r_del = sync_saves(
+        &root,
+        "12345678",
+        "scid-w",
+        &fresh_backend,
+        SyncDirection::Bidirectional,
+        ConflictPolicy::KeepLocal,
+    )
+    .unwrap();
+    assert_eq!(r_del.deleted_remote, vec!["World1/Data"]);
+    assert_eq!(state.lock().unwrap().deleted_containers, vec!["World1"]);
+
+    stop_server(&base_url, server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn achievement_store_rules_and_cross_machine_sync() {
     let root = temp_dir("ach_store");
     let dir_a = root.join("a");

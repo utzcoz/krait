@@ -75,6 +75,7 @@ enum ToolKind {
     Audit,
     Verify,
     CloudPull,
+    CloudPush,
     CloudStatus,
     Checkpoint,
     Bake,
@@ -125,6 +126,7 @@ pub struct KraitGuiApp {
     cloud_remote_input: Entity<TextInput>,
     show_add_modal: bool,
     confirm_uninstall_id: Option<String>,
+    confirm_push_id: Option<String>,
     toast: Option<String>,
     proton_detected: Option<PathBuf>,
     running_game: Option<RunningGame>,
@@ -237,6 +239,7 @@ impl KraitGuiApp {
             cloud_remote_input,
             show_add_modal: false,
             confirm_uninstall_id: None,
+            confirm_push_id: None,
             toast: None,
             proton_detected,
             running_game: None,
@@ -523,13 +526,25 @@ impl KraitGuiApp {
                                 self.audit_outputs.insert(game_id, text);
                                 self.detail_tab = DetailTab::Audit;
                             }
-                            ToolKind::CloudPull | ToolKind::CloudStatus | ToolKind::Checkpoint => {
-                                if matches!(kind, ToolKind::CloudPull | ToolKind::CloudStatus) {
+                            ToolKind::CloudPull
+                            | ToolKind::CloudPush
+                            | ToolKind::CloudStatus
+                            | ToolKind::Checkpoint => {
+                                if matches!(
+                                    kind,
+                                    ToolKind::CloudPull
+                                        | ToolKind::CloudPush
+                                        | ToolKind::CloudStatus
+                                ) {
                                     self.cloud_status_outputs.insert(game_id.clone(), text);
                                     self.detail_tab = DetailTab::Saves;
                                 }
+                                if matches!(kind, ToolKind::CloudPush) {
+                                    self.confirm_push_id = None;
+                                }
                                 let label = match kind {
                                     ToolKind::CloudPull => "Cloud save pull completed.",
+                                    ToolKind::CloudPush => "Cloud save push completed.",
                                     ToolKind::CloudStatus => "Cloud save status updated.",
                                     _ => "Checkpoint saved.",
                                 };
@@ -562,7 +577,13 @@ impl KraitGuiApp {
                         self.toast = Some(format!("{kind:?} failed: {e}"));
                         if matches!(kind, ToolKind::Audit | ToolKind::Verify | ToolKind::Bake) {
                             self.audit_outputs.insert(game_id, format!("ERROR:\n{e}"));
-                        } else if matches!(kind, ToolKind::CloudPull | ToolKind::CloudStatus) {
+                        } else if matches!(
+                            kind,
+                            ToolKind::CloudPull | ToolKind::CloudPush | ToolKind::CloudStatus
+                        ) {
+                            if matches!(kind, ToolKind::CloudPush) {
+                                self.confirm_push_id = None;
+                            }
                             self.cloud_status_outputs
                                 .insert(game_id, format!("ERROR:\n{e}"));
                             self.detail_tab = DetailTab::Saves;
@@ -630,6 +651,7 @@ impl KraitGuiApp {
         self.selected_game_id = Some(game_id);
         self.detail_tab = DetailTab::Overview;
         self.confirm_uninstall_id = None;
+        self.confirm_push_id = None;
         cx.notify();
     }
 
@@ -1031,6 +1053,32 @@ impl KraitGuiApp {
                         "sync".to_owned(),
                         target,
                         "--pull".to_owned(),
+                        "--data-dir".to_owned(),
+                        data_dir.to_string_lossy().into_owned(),
+                        format!("--conflict={policy}"),
+                    ];
+                    if !cfg.cloud_remote.trim().is_empty() {
+                        args.push("--remote".to_owned());
+                        args.push(cfg.cloud_remote.trim().to_owned());
+                    }
+                    run_krait_subcommand(&args)
+                }
+                ToolKind::CloudPush => {
+                    let target = entry
+                        .install_dir
+                        .as_ref()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| entry.title_id.clone());
+                    let policy = if cfg.sync_conflict.trim().eq_ignore_ascii_case("newer") {
+                        "newest"
+                    } else {
+                        cfg.sync_conflict.trim()
+                    };
+                    let mut args = vec![
+                        "sync".to_owned(),
+                        target,
+                        "--push".to_owned(),
+                        "--allow-cloud-write".to_owned(),
                         "--data-dir".to_owned(),
                         data_dir.to_string_lossy().into_owned(),
                         format!("--conflict={policy}"),
@@ -1861,6 +1909,7 @@ impl KraitGuiApp {
                             cx.listener(|this, _, _, cx| {
                                 this.selected_game_id = None;
                                 this.confirm_uninstall_id = None;
+                                this.confirm_push_id = None;
                                 cx.notify();
                             }),
                         ),
@@ -2357,7 +2406,9 @@ impl KraitGuiApp {
                     let cloud_out = self.cloud_status_outputs.get(&entry.id).cloned();
                     let saves_dir = self.settings.data_dir.join("saves").join(&entry.title_id);
                     let g_pull = gid.clone();
+                    let g_push = gid.clone();
                     let g_stat = gid.clone();
+                    let push_armed = self.confirm_push_id.as_deref() == Some(gid.as_str());
                     let sync_badge = if save_sum.synced_count > 0 {
                         format!("Synced ({})", save_sum.synced_count)
                     } else {
@@ -2434,6 +2485,29 @@ impl KraitGuiApp {
                                                 );
                                             })),
                                         )
+                                        .child(if push_armed {
+                                            theme::danger_button(
+                                                "sv-push-confirm",
+                                                "Confirm Push to Cloud",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_push_id = None;
+                                                this.run_game_tool(
+                                                    g_push.clone(),
+                                                    ToolKind::CloudPush,
+                                                    cx,
+                                                );
+                                            }))
+                                        } else {
+                                            theme::secondary_button(
+                                                "sv-push",
+                                                "Push Local Saves",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_push_id = Some(g_push.clone());
+                                                cx.notify();
+                                            }))
+                                        })
                                         .child(
                                             theme::secondary_button(
                                                 "sv-open",

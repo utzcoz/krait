@@ -171,13 +171,23 @@ pub fn build_backend(
     remote_spec: &str,
     auth: Option<&XboxAuthContext>,
 ) -> Result<Box<dyn CloudSaveBackend>, String> {
+    build_backend_with_options(remote_spec, auth, false)
+}
+
+pub fn build_backend_with_options(
+    remote_spec: &str,
+    auth: Option<&XboxAuthContext>,
+    allow_retail_write: bool,
+) -> Result<Box<dyn CloudSaveBackend>, String> {
     let spec = RemoteSpec::parse(remote_spec)?;
     match spec {
         RemoteSpec::XboxLive => {
             let ctx = auth.cloned().ok_or(
                 "Xbox Live cloud sync requires an active session (run `krait-run xodus-auth` and `krait-run xodus-token`)",
             )?;
-            Ok(Box::new(XboxConnectedStorageBackend::new(ctx, None)))
+            Ok(Box::new(
+                XboxConnectedStorageBackend::new(ctx, None).with_retail_write(allow_retail_write),
+            ))
         }
         RemoteSpec::LocalDir(path) => Ok(Box::new(LocalDirBackend::new(path))),
         RemoteSpec::WebDav {
@@ -357,6 +367,9 @@ pub fn handle_sync_command(args: &[String]) -> Result<i32, String> {
     let mut policy = ConflictPolicy::Newest;
     let mut data_dir = default_data_dir();
     let mut json_out = false;
+    let mut allow_cloud_write = env::var("KRAIT_CLOUD_ALLOW_WRITE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     let mut i = 0;
     while i < args.len() {
@@ -367,6 +380,8 @@ pub fn handle_sync_command(args: &[String]) -> Result<i32, String> {
             direction = SyncDirection::PushOnly;
         } else if a == "--status" {
             status_only = true;
+        } else if a == "--allow-cloud-write" {
+            allow_cloud_write = true;
         } else if a == "--json" {
             json_out = true;
         } else if a == "--remote" {
@@ -417,7 +432,7 @@ pub fn handle_sync_command(args: &[String]) -> Result<i32, String> {
     } else {
         initial_auth
     };
-    let backend = build_backend(&remote_spec, auth.as_ref())?;
+    let backend = build_backend_with_options(&remote_spec, auth.as_ref(), allow_cloud_write)?;
 
     if status_only {
         let status =
@@ -1155,6 +1170,31 @@ mod tests {
         .collect();
         assert!(handle_checkpoint_command(&bad_args).is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_command_accepts_allow_cloud_write_flag() {
+        let root = temp_root("allow_write");
+        let data = root.join("data");
+        let remote = root.join("remote");
+        let saves = data.join("saves/12345678");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("slot.bin"), b"opt-in").unwrap();
+
+        let args: Vec<String> = [
+            "12345678",
+            "--push",
+            "--allow-cloud-write",
+            "--remote",
+            &remote.to_string_lossy(),
+            "--data-dir",
+            &data.to_string_lossy(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(handle_sync_command(&args).unwrap(), 0);
         let _ = fs::remove_dir_all(&root);
     }
 }
