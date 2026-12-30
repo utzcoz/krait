@@ -898,6 +898,27 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
     Ok(count)
 }
 
+const CHECKPOINT_PROFILE_FILES: &[&str] = &["profile.json", "gamerpic.png", "user.json"];
+
+fn copy_profile_files(src: &Path, dst: &Path) -> Result<usize, String> {
+    if !src.is_dir() {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    for fname in CHECKPOINT_PROFILE_FILES {
+        let sp = src.join(fname);
+        if sp.is_file() {
+            fs::create_dir_all(dst)
+                .map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+            let dp = dst.join(fname);
+            fs::copy(&sp, &dp)
+                .map_err(|e| format!("failed to copy {} -> {}: {e}", sp.display(), dp.display()))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 pub fn handle_checkpoint_command(args: &[String]) -> Result<i32, String> {
     let mut target: Option<String> = None;
     let mut mode = "list";
@@ -942,7 +963,7 @@ pub fn handle_checkpoint_command(args: &[String]) -> Result<i32, String> {
     let tgt = target.ok_or("checkpoint requires a game directory or TitleId")?;
     let ctx = TitleSyncContext::from_target(&tgt, &data_dir, None)?;
     let cp_root = data_dir.join("checkpoints").join(&ctx.title_id);
-    let profile_dir = data_dir.join("profile");
+    let profile_dir = data_dir.join("profiles").join("default");
 
     match mode {
         "save" => {
@@ -958,7 +979,7 @@ pub fn handle_checkpoint_command(args: &[String]) -> Result<i32, String> {
             let mut file_count = 0usize;
             file_count += copy_dir_recursive(&ctx.save_dir, &cp_dir.join("saves"))?;
             file_count += copy_dir_recursive(&ctx.achievements_dir, &cp_dir.join("achievements"))?;
-            file_count += copy_dir_recursive(&profile_dir, &cp_dir.join("profile"))?;
+            file_count += copy_profile_files(&profile_dir, &cp_dir.join("profile"))?;
             let created_at = krait_cloud::unix_now_secs();
             let meta = serde_json::json!({
                 "title_id": ctx.title_id,
@@ -997,7 +1018,6 @@ pub fn handle_checkpoint_command(args: &[String]) -> Result<i32, String> {
             for (sub, dest) in [
                 ("saves", &ctx.save_dir),
                 ("achievements", &ctx.achievements_dir),
-                ("profile", &profile_dir),
             ] {
                 let src = cp_dir.join(sub);
                 if src.is_dir() {
@@ -1008,6 +1028,8 @@ pub fn handle_checkpoint_command(args: &[String]) -> Result<i32, String> {
                     restored += copy_dir_recursive(&src, dest)?;
                 }
             }
+            // Restore only non-secret profile metadata so active Xodus sessions remain intact.
+            restored += copy_profile_files(&cp_dir.join("profile"), &profile_dir)?;
             if json_out {
                 let meta = serde_json::json!({
                     "title_id": ctx.title_id,
@@ -1238,13 +1260,15 @@ mod tests {
         let data = root.join("data");
         let saves = data.join("saves/12345678");
         let ach = data.join("achievements/12345678");
-        let prof = data.join("profile");
+        let prof = data.join("profiles/default");
         fs::create_dir_all(&saves).unwrap();
         fs::create_dir_all(&ach).unwrap();
         fs::create_dir_all(&prof).unwrap();
         fs::write(saves.join("slot.dat"), b"v1-save").unwrap();
         fs::write(ach.join("state.json"), b"{\"a\":1}").unwrap();
-        fs::write(prof.join("user.json"), b"{\"name\":\"Krait\"}").unwrap();
+        fs::write(prof.join("profile.json"), b"{\"gamertag\":\"Krait\"}").unwrap();
+        fs::write(prof.join("gamerpic.png"), b"\x89PNG-pic").unwrap();
+        fs::write(prof.join("xodus_session.json"), b"{\"token\":\"secret\"}").unwrap();
 
         let save_args: Vec<String> = [
             "12345678",
@@ -1258,6 +1282,10 @@ mod tests {
         .map(str::to_owned)
         .collect();
         assert_eq!(handle_checkpoint_command(&save_args).unwrap(), 0);
+        // Secret session token files must never be copied into checkpoints.
+        assert!(!data
+            .join("checkpoints/12345678/boss_gate/profile/xodus_session.json")
+            .exists());
 
         let list_args: Vec<String> = [
             "12345678",
@@ -1271,10 +1299,12 @@ mod tests {
         .collect();
         assert_eq!(handle_checkpoint_command(&list_args).unwrap(), 0);
 
-        // Mutate live state then restore checkpoint.
+        // Mutate live state then restore checkpoint; session token file must survive intact.
         fs::write(saves.join("slot.dat"), b"corrupted").unwrap();
         fs::write(ach.join("state.json"), b"{}").unwrap();
-        fs::write(prof.join("user.json"), b"{}").unwrap();
+        fs::write(prof.join("profile.json"), b"{}").unwrap();
+        fs::write(prof.join("gamerpic.png"), b"stale").unwrap();
+        fs::write(prof.join("xodus_session.json"), b"{\"token\":\"live\"}").unwrap();
 
         let restore_args: Vec<String> = [
             "12345678",
@@ -1291,8 +1321,13 @@ mod tests {
         assert_eq!(fs::read(saves.join("slot.dat")).unwrap(), b"v1-save");
         assert_eq!(fs::read(ach.join("state.json")).unwrap(), b"{\"a\":1}");
         assert_eq!(
-            fs::read(prof.join("user.json")).unwrap(),
-            b"{\"name\":\"Krait\"}"
+            fs::read(prof.join("profile.json")).unwrap(),
+            b"{\"gamertag\":\"Krait\"}"
+        );
+        assert_eq!(fs::read(prof.join("gamerpic.png")).unwrap(), b"\x89PNG-pic");
+        assert_eq!(
+            fs::read(prof.join("xodus_session.json")).unwrap(),
+            b"{\"token\":\"live\"}"
         );
 
         let bad_args: Vec<String> = [

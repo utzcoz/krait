@@ -58,6 +58,18 @@ pub fn has_kernel_userns_overlay() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
+fn escape_fuse_opt(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\\' || ch == ',' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn mirror_readonly_symlinks(src: &Path, dst: &Path, skip_root: &Path) -> io::Result<()> {
     let canonical_skip = fs::canonicalize(skip_root).ok();
     fs::create_dir_all(dst)?;
@@ -70,10 +82,26 @@ fn mirror_readonly_symlinks(src: &Path, dst: &Path, skip_root: &Path) -> io::Res
             }
         }
         let dst_path = dst.join(entry.file_name());
-        if dst_path.exists() || dst_path.symlink_metadata().is_ok() {
+        let ftype = entry.file_type()?;
+        if let Ok(meta) = fs::symlink_metadata(&dst_path) {
+            if meta.file_type().is_symlink() {
+                if ftype.is_dir() {
+                    let _ = fs::remove_file(&dst_path);
+                    mirror_readonly_symlinks(&src_path, &dst_path, skip_root)?;
+                } else {
+                    let abs = fs::canonicalize(&src_path)?;
+                    if fs::read_link(&dst_path).ok().as_deref() != Some(abs.as_path()) {
+                        let _ = fs::remove_file(&dst_path);
+                        symlink(abs, dst_path)?;
+                    }
+                }
+                continue;
+            }
+            if meta.is_dir() && ftype.is_dir() {
+                mirror_readonly_symlinks(&src_path, &dst_path, skip_root)?;
+            }
             continue;
         }
-        let ftype = entry.file_type()?;
         if ftype.is_dir() {
             mirror_readonly_symlinks(&src_path, &dst_path, skip_root)?;
         } else {
@@ -156,9 +184,9 @@ pub fn prepare_prefix_with_options(
             }
             let opts = format!(
                 "lowerdir={},upperdir={},workdir={}",
-                source_game_dir.display(),
-                upper_dir.display(),
-                work_dir.display()
+                escape_fuse_opt(source_game_dir),
+                escape_fuse_opt(&upper_dir),
+                escape_fuse_opt(&work_dir)
             );
             let status = Command::new("fuse-overlayfs")
                 .args(["-o", &opts])
@@ -184,9 +212,9 @@ pub fn prepare_prefix_with_options(
             if has_fuse_overlayfs() {
                 let opts = format!(
                     "lowerdir={},upperdir={},workdir={}",
-                    source_game_dir.display(),
-                    upper_dir.display(),
-                    work_dir.display()
+                    escape_fuse_opt(source_game_dir),
+                    escape_fuse_opt(&upper_dir),
+                    escape_fuse_opt(&work_dir)
                 );
                 let ok = Command::new("fuse-overlayfs")
                     .args(["-o", &opts])
@@ -297,5 +325,52 @@ mod tests {
         let err = prepare_prefix_with_options(&base, "00000001", &base, OverlayMode::None, false)
             .expect_err("expected refusal without unsafe_rw_game_dir");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn symlink_overlay_refreshes_stale_symlinks_and_preserves_regular_files() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("krait_overlay_refresh_{stamp}"));
+        let src = base.join("src");
+        let data = base.join("data");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("game.exe"), b"payload-v2").unwrap();
+        fs::write(src.join("sub/a.dat"), b"a").unwrap();
+
+        let layout = prepare_prefix(&data, "12345678", &src, OverlayMode::Symlink).unwrap();
+        // Inject a stale/broken symlink, a regular game-written file, and a new source file inside sub/.
+        let _ = fs::remove_file(layout.merged_dir.join("game.exe"));
+        symlink(
+            base.join("deleted/old.exe"),
+            layout.merged_dir.join("game.exe"),
+        )
+        .unwrap();
+        fs::write(layout.merged_dir.join("user_cfg.ini"), b"local-write").unwrap();
+        fs::write(src.join("user_cfg.ini"), b"source-default").unwrap();
+        fs::write(src.join("sub/b.dat"), b"b").unwrap();
+
+        let _ = prepare_prefix(&data, "12345678", &src, OverlayMode::Symlink).unwrap();
+        assert_eq!(
+            fs::read(layout.merged_dir.join("game.exe")).unwrap(),
+            b"payload-v2"
+        );
+        assert_eq!(
+            fs::read(layout.merged_dir.join("user_cfg.ini")).unwrap(),
+            b"local-write"
+        );
+        assert_eq!(fs::read(layout.merged_dir.join("sub/b.dat")).unwrap(), b"b");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn escapes_fuse_overlayfs_commas_and_backslashes() {
+        assert_eq!(
+            escape_fuse_opt(Path::new("/tmp/Game,Edition\\v1")),
+            r"/tmp/Game\,Edition\\v1"
+        );
     }
 }
