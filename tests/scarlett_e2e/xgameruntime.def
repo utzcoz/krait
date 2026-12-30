@@ -1,0 +1,19 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY xgameruntime.dll
+EXPORTS
+    XGameRuntimeInitialize
+    XGameRuntimeUninitialize
+    XUserAddAsync
+    XUserAddResult
+    XUserGetId
+    XUserCloseHandle
+    XGameSaveInitializeProvider
+    XGameSaveCloseProvider
+    XGameSaveCreateContainer
+    XGameSaveCloseContainer
+    XGameSaveCreateUpdate
+    XGameSaveSubmitBlobWrite
+    XGameSaveSubmitUpdate
+    XGameSaveCloseUpdate
+    XGameSaveReadBlobData
+    XNetworkingGetConnectivityHint

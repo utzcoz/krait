@@ -7,7 +7,7 @@
 
 ## 1. Automated Test Suites
 
-### 1.1 Rust Workspace (`213` Tests Across 21 Workspace Crates)
+### 1.1 Rust Workspace (`255` Tests Across 21 Workspace Crates)
 Executed on both host Vulkan and headless Mesa `lavapipe` (`VK_ICD_FILENAMES` + `VK_DRIVER_FILES`):
 - Core ABI, memory & topology: `krait-abi`, `krait-xmem`, `krait-kernelx`, `krait-telemetry`
 - GDK, input, networking & live: `krait-xgameruntime` (incl. atomic `XGameSave`, recursive quota accounting, invite/protocol URI dispatch, nested slash-delimited containers, PLM state machine & deferrals, and offline connectivity hints), `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi` (incl. online Social/Presence hydration, RealTimeActivity callbacks, event injection, and loopback WebSocket handshake), `krait-xal`
@@ -15,7 +15,7 @@ Executed on both host Vulkan and headless Mesa `lavapipe` (`VK_ICD_FILENAMES` + 
 - Graphics, ML & console OS: `krait-xg`, `krait-d3d12`, `krait-directml` (26 ops + Vulkan 1.3 compute parity on host & `lavapipe`), `krait-console-os` (incl. expanded `d3d11_x`, `acp`, `combase_x`, `ws2_32_x`, `toolhelpx`, `dbghelpx`, `dxcompiler_xs`)
 - Tooling & launcher: `krait-inspect` (incl. `<ExtendedAttribute Name="Scid" ... />`), `krait-play` (`KPG1` virtual gamepad, Win32 bridge protocol, PNG & `P6` PPM capture/downscaling, playbook & policy tests), `krait-run` (incl. `social` and `checkpoint` CLIs, recursive bundled-DLL preservation, offline `libHttpClient` staging, and Proton GStreamer/Media Foundation handler patching), `krait-gui` (XDG persistence, local scanner/merge/filter, Xbox API JSON parsing, `axel` progress parsing, launch args & uninstall checks)
 
-### 1.2 CMake / CTest Suite (`15` Tests)
+### 1.2 CMake / CTest Suite (`18` Tests)
 
 Cross-compiled with system LLVM (`clang`, `llvm-dlltool`, `lld-link`) and executed on both host Vulkan and Mesa `lavapipe`:
 
@@ -33,6 +33,7 @@ Cross-compiled with system LLVM (`clang`, `llvm-dlltool`, `lld-link`) and execut
 | `shader_corpus_test` | GFX10.3 microcode decoding, direct SPIR-V 1.6 / HLSL translation, `spirv-val`, and cache tests |
 | `dstorage_unit_test` / `dstorage_pe_execute` | `io_uring`, `zlib`, multi-tile **GDeflate** roundtrip/error/queue tests, BCPack Vulkan compute, and PE32+ execution |
 | `audio_unit_test` | `XAudio2`, `XMA2`, `Opus`, `7.1.4` downmix, and 3D Spatial Audio binaural panning/ITD/EOS tests |
+| `scarlett_e2e_verify` / `scarlett_e2e_series_x` / `scarlett_e2e_series_s` | End-to-end `IMAGE_SUBSYSTEM_XBOX (14)` PE32+ suite executed via `krait-run --runtime=native` across `kernelx`, `WinPixEventRuntime`, `xg_x`, `d3d12_x`, `dstorage_x` GDeflate, `xaudio2_x` + Spatial Audio, and `xgameruntime` on Series X and Series S profiles |
 
 ---
 

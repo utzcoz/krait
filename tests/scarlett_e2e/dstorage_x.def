@@ -1,0 +1,15 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY dstorage_x.dll
+EXPORTS
+    DStorageSetConfiguration
+    DStorageCreateCompressionCodec
+    DStorageCodecCompressBufferBound
+    DStorageCodecCompressBuffer
+    DStorageCodecDecompressBuffer
+    DStorageReleaseCodec
+    DStorageGetFactory
+    DStorageCreateQueue
+    DStorageCreateStatusArray
+    DStorageReleaseStatusArray
+    DStorageReleaseQueue
+    DStorageReleaseFactory

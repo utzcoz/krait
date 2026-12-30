@@ -22,8 +22,10 @@ constexpr uint16_t kSubsystemGui = 2;
 constexpr uint16_t kSubsystemCui = 3;
 
 constexpr uint32_t kDirImport = 1;
+constexpr uint32_t kDirException = 3;
 constexpr uint32_t kDirBaseReloc = 5;
 constexpr uint32_t kDirTls = 9;
+constexpr uint32_t kDirDelayImport = 13;
 constexpr size_t kStubSlotSize = 64;
 
 constexpr uint32_t kScnMemExecute = 0x20000000u;
@@ -176,6 +178,7 @@ LoadedPe::LoadedPe(LoadedPe&& other) noexcept
     : mapped_base(other.mapped_base), image_size(other.image_size), preferred_image_base(other.preferred_image_base),
       entry_point_rva(other.entry_point_rva), subsystem(other.subsystem),
       unresolved_imports(std::move(other.unresolved_imports)), resolved_import_count(other.resolved_import_count),
+      delay_import_count(other.delay_import_count), exception_entry_count(other.exception_entry_count),
       tls_callbacks(std::move(other.tls_callbacks)), stub_page(other.stub_page), stub_page_size(other.stub_page_size),
       stub_state(other.stub_state) {
     other.mapped_base = nullptr;
@@ -201,6 +204,8 @@ LoadedPe& LoadedPe::operator=(LoadedPe&& other) noexcept {
         subsystem = other.subsystem;
         unresolved_imports = std::move(other.unresolved_imports);
         resolved_import_count = other.resolved_import_count;
+        delay_import_count = other.delay_import_count;
+        exception_entry_count = other.exception_entry_count;
         tls_callbacks = std::move(other.tls_callbacks);
         stub_page = other.stub_page;
         stub_page_size = other.stub_page_size;
@@ -229,14 +234,50 @@ void SymbolTable::RegisterOrdinal(const std::string& dll, uint16_t ordinal, void
     ordinals_[NormalizeDll(dll) + "::#" + std::to_string(ordinal)] = addr;
 }
 
+void SymbolTable::RegisterAlias(const std::string& alias_dll, const std::string& target_dll) {
+    aliases_[NormalizeDll(alias_dll)] = NormalizeDll(target_dll);
+}
+
+std::vector<std::string> SymbolTable::ResolveCandidateDlls(const std::string& dll) const {
+    const std::string norm = NormalizeDll(dll);
+    std::vector<std::string> candidates;
+    auto push_unique = [&](const std::string& name) {
+        if (std::find(candidates.begin(), candidates.end(), name) == candidates.end()) {
+            candidates.push_back(name);
+        }
+    };
+    push_unique(norm);
+    if (auto it = aliases_.find(norm); it != aliases_.end()) {
+        push_unique(it->second);
+    }
+    if (norm.rfind("api-ms-win-core-", 0) == 0 || norm.rfind("ext-ms-win-", 0) == 0) {
+        push_unique("kernelx.dll");
+        push_unique("xmem.dll");
+    }
+    if (std::find(candidates.begin(), candidates.end(), "kernelx.dll") != candidates.end()) {
+        push_unique("xmem.dll");
+    }
+    return candidates;
+}
+
 void* SymbolTable::LookupNamed(const std::string& dll, const std::string& symbol) const {
-    auto it = named_.find(NormalizeDll(dll) + "::" + symbol);
-    return it == named_.end() ? nullptr : it->second;
+    for (const std::string& candidate : ResolveCandidateDlls(dll)) {
+        auto it = named_.find(candidate + "::" + symbol);
+        if (it != named_.end()) {
+            return it->second;
+        }
+    }
+    return nullptr;
 }
 
 void* SymbolTable::LookupOrdinal(const std::string& dll, uint16_t ordinal) const {
-    auto it = ordinals_.find(NormalizeDll(dll) + "::#" + std::to_string(ordinal));
-    return it == ordinals_.end() ? nullptr : it->second;
+    for (const std::string& candidate : ResolveCandidateDlls(dll)) {
+        auto it = ordinals_.find(candidate + "::#" + std::to_string(ordinal));
+        if (it != ordinals_.end()) {
+            return it->second;
+        }
+    }
+    return nullptr;
 }
 
 bool PeLoader::LoadFile(const std::string& path, const SymbolTable& symbols, LoadedPe& out, std::string& error) {
@@ -404,8 +445,55 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
         }
     }
 
-    const ImageDataDirectory imp_dir = get_dir(kDirImport);
     std::vector<std::pair<uint32_t, uint32_t>> pending_stubs; /* (iat_rva, unresolved_idx) */
+    auto resolve_import_table = [&](const std::string& dll_name, uint32_t lookup_rva, uint32_t iat_rva,
+                                    bool is_delay) -> bool {
+        size_t idx = 0;
+        while (static_cast<size_t>(lookup_rva) + (idx + 1) * 8 <= size_of_image &&
+               static_cast<size_t>(iat_rva) + (idx + 1) * 8 <= size_of_image) {
+            const uint64_t entry = ReadU64(image.mapped_base + lookup_rva + idx * 8);
+            if (entry == 0) {
+                break;
+            }
+            void* resolved = nullptr;
+            if ((entry & (1ULL << 63)) != 0) {
+                const uint16_t ordinal = static_cast<uint16_t>(entry & 0xFFFFu);
+                resolved = symbols.LookupOrdinal(dll_name, ordinal);
+                if (!resolved) {
+                    const uint32_t slot = static_cast<uint32_t>(image.unresolved_imports.size());
+                    image.unresolved_imports.push_back(UnresolvedImport{dll_name, "#" + std::to_string(ordinal), 0, 0});
+                    pending_stubs.emplace_back(static_cast<uint32_t>(iat_rva + idx * 8), slot);
+                }
+            } else {
+                const uint32_t ibn_rva = static_cast<uint32_t>(entry & 0x7FFFFFFFu);
+                if (ibn_rva + 2 >= size_of_image) {
+                    error = "import-by-name RVA out of bounds";
+                    return false;
+                }
+                const char* sym_name = reinterpret_cast<const char*>(image.mapped_base + ibn_rva + 2);
+                resolved = symbols.LookupNamed(dll_name, sym_name);
+                if (!resolved) {
+                    const uint32_t slot = static_cast<uint32_t>(image.unresolved_imports.size());
+                    image.unresolved_imports.push_back(UnresolvedImport{dll_name, sym_name, 0, 0});
+                    pending_stubs.emplace_back(static_cast<uint32_t>(iat_rva + idx * 8), slot);
+                }
+            }
+            if (resolved) {
+                image.resolved_import_count += 1;
+                if (is_delay) {
+                    image.delay_import_count += 1;
+                }
+            } else {
+                resolved = reinterpret_cast<void*>(&MissingImportStub);
+            }
+            const uint64_t ptr_val = reinterpret_cast<uint64_t>(resolved);
+            std::memcpy(image.mapped_base + iat_rva + idx * 8, &ptr_val, sizeof(ptr_val));
+            idx += 1;
+        }
+        return true;
+    };
+
+    const ImageDataDirectory imp_dir = get_dir(kDirImport);
     if (imp_dir.rva != 0 && imp_dir.size >= 20) {
         if (static_cast<size_t>(imp_dir.rva) + imp_dir.size > size_of_image) {
             error = "import directory out of bounds";
@@ -425,49 +513,72 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                 error = "import descriptor RVA out of bounds";
                 return false;
             }
-            const char* dll_name_cstr = reinterpret_cast<const char*>(image.mapped_base + name_rva);
-            const std::string dll_name(dll_name_cstr);
+            const std::string dll_name(reinterpret_cast<const char*>(image.mapped_base + name_rva));
             const uint32_t lookup_rva = orig_thunk_rva != 0 ? orig_thunk_rva : iat_rva;
-            size_t idx = 0;
-            while (lookup_rva + (idx + 1) * 8 <= size_of_image && iat_rva + (idx + 1) * 8 <= size_of_image) {
-                const uint64_t entry = ReadU64(image.mapped_base + lookup_rva + idx * 8);
-                if (entry == 0) {
-                    break;
-                }
-                void* resolved = nullptr;
-                if ((entry & (1ULL << 63)) != 0) {
-                    const uint16_t ordinal = static_cast<uint16_t>(entry & 0xFFFFu);
-                    resolved = symbols.LookupOrdinal(dll_name, ordinal);
-                    if (!resolved) {
-                        const uint32_t slot = static_cast<uint32_t>(image.unresolved_imports.size());
-                        image.unresolved_imports.push_back(
-                            UnresolvedImport{dll_name, "#" + std::to_string(ordinal), 0, 0});
-                        pending_stubs.emplace_back(static_cast<uint32_t>(iat_rva + idx * 8), slot);
-                    }
-                } else {
-                    const uint32_t ibn_rva = static_cast<uint32_t>(entry & 0x7FFFFFFFu);
-                    if (ibn_rva + 2 >= size_of_image) {
-                        error = "import-by-name RVA out of bounds";
-                        return false;
-                    }
-                    const char* sym_name = reinterpret_cast<const char*>(image.mapped_base + ibn_rva + 2);
-                    resolved = symbols.LookupNamed(dll_name, sym_name);
-                    if (!resolved) {
-                        const uint32_t slot = static_cast<uint32_t>(image.unresolved_imports.size());
-                        image.unresolved_imports.push_back(UnresolvedImport{dll_name, sym_name, 0, 0});
-                        pending_stubs.emplace_back(static_cast<uint32_t>(iat_rva + idx * 8), slot);
-                    }
-                }
-                if (resolved) {
-                    image.resolved_import_count += 1;
-                } else {
-                    resolved = reinterpret_cast<void*>(&MissingImportStub);
-                }
-                const uint64_t ptr_val = reinterpret_cast<uint64_t>(resolved);
-                std::memcpy(image.mapped_base + iat_rva + idx * 8, &ptr_val, sizeof(ptr_val));
-                idx += 1;
+            if (!resolve_import_table(dll_name, lookup_rva, iat_rva, false)) {
+                return false;
             }
         }
+    }
+
+    const ImageDataDirectory delay_dir = get_dir(kDirDelayImport);
+    if (delay_dir.rva != 0 && delay_dir.size >= 32) {
+        if (static_cast<size_t>(delay_dir.rva) + delay_dir.size > size_of_image) {
+            error = "delay-import directory out of bounds";
+            return false;
+        }
+        size_t pos = 0;
+        while (pos + 32 <= delay_dir.size) {
+            const uint8_t* desc = image.mapped_base + delay_dir.rva + pos;
+            const uint32_t attrs = ReadU32(desc);
+            const uint32_t raw_name = ReadU32(desc + 4);
+            const uint32_t raw_iat = ReadU32(desc + 12);
+            const uint32_t raw_int = ReadU32(desc + 16);
+            pos += 32;
+            if (raw_name == 0 && raw_iat == 0 && raw_int == 0) {
+                break;
+            }
+            auto to_rva = [&](uint32_t field, uint32_t& out_rva) -> bool {
+                if (field == 0) {
+                    out_rva = 0;
+                    return true;
+                }
+                if ((attrs & 1u) != 0) {
+                    out_rva = field;
+                    return true;
+                }
+                if (image_base <= 0xFFFFFFFFULL && field >= static_cast<uint32_t>(image_base)) {
+                    out_rva = field - static_cast<uint32_t>(image_base);
+                    return true;
+                }
+                return false;
+            };
+            uint32_t dll_rva = 0;
+            uint32_t iat_rva = 0;
+            uint32_t int_rva = 0;
+            if (!to_rva(raw_name, dll_rva) || !to_rva(raw_iat, iat_rva) || !to_rva(raw_int, int_rva)) {
+                error = "invalid legacy VA in delay-import descriptor";
+                return false;
+            }
+            if (dll_rva >= size_of_image || iat_rva >= size_of_image || (int_rva != 0 && int_rva >= size_of_image)) {
+                error = "delay-import descriptor RVA out of bounds";
+                return false;
+            }
+            const std::string dll_name(reinterpret_cast<const char*>(image.mapped_base + dll_rva));
+            const uint32_t lookup_rva = int_rva != 0 ? int_rva : iat_rva;
+            if (!resolve_import_table(dll_name, lookup_rva, iat_rva, true)) {
+                return false;
+            }
+        }
+    }
+
+    const ImageDataDirectory exc_dir = get_dir(kDirException);
+    if (exc_dir.rva != 0 && exc_dir.size >= 12) {
+        if (static_cast<size_t>(exc_dir.rva) + exc_dir.size > size_of_image) {
+            error = "exception (.pdata) directory out of bounds";
+            return false;
+        }
+        image.exception_entry_count = exc_dir.size / 12u;
     }
 
     if (!pending_stubs.empty()) {
@@ -562,6 +673,8 @@ bool PeLoader::WriteImportReport(LoadedPe& image, const std::string& output_path
     out << "{\n";
     out << "  \"subsystem\": " << image.subsystem << ",\n";
     out << "  \"resolved_count\": " << image.resolved_import_count << ",\n";
+    out << "  \"delay_import_count\": " << image.delay_import_count << ",\n";
+    out << "  \"exception_entry_count\": " << image.exception_entry_count << ",\n";
     out << "  \"unresolved\": [";
     for (size_t i = 0; i < image.unresolved_imports.size(); ++i) {
         if (i > 0) {

@@ -51,6 +51,7 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
                           reinterpret_cast<void*>(&KraitQueryPerformanceFrequency));
     symbols.RegisterNamed("kernelx.dll", "KraitSleep", reinterpret_cast<void*>(&KraitSleep));
     symbols.RegisterNamed("kernelx.dll", "KraitTestReport", reinterpret_cast<void*>(&KraitTestReport));
+    symbols.RegisterNamed("kernelx.dll", "KraitOrdinalPing", reinterpret_cast<void*>(&KraitOrdinalPing));
     symbols.RegisterOrdinal("kernelx.dll", 42, reinterpret_cast<void*>(&KraitOrdinalPing));
 
     symbols.RegisterNamed("xmem.dll", "XMemVirtualAlloc", reinterpret_cast<void*>(&XMemVirtualAlloc));
@@ -243,6 +244,19 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageGetFactory", reinterpret_cast<void*>(&DStorageGetFactory));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageReleaseFactory",
                           reinterpret_cast<void*>(&DStorageReleaseFactory));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageSetConfiguration",
+                          reinterpret_cast<void*>(&DStorageSetConfiguration));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageSetConfiguration1",
+                          reinterpret_cast<void*>(&DStorageSetConfiguration1));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCreateCompressionCodec",
+                          reinterpret_cast<void*>(&DStorageCreateCompressionCodec));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageReleaseCodec", reinterpret_cast<void*>(&DStorageReleaseCodec));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCodecCompressBufferBound",
+                          reinterpret_cast<void*>(&DStorageCodecCompressBufferBound));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCodecCompressBuffer",
+                          reinterpret_cast<void*>(&DStorageCodecCompressBuffer));
+    symbols.RegisterNamed("dstorage_xs.dll", "DStorageCodecDecompressBuffer",
+                          reinterpret_cast<void*>(&DStorageCodecDecompressBuffer));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageSetStagingBufferSize",
                           reinterpret_cast<void*>(&DStorageSetStagingBufferSize));
     symbols.RegisterNamed("dstorage_xs.dll", "DStorageOpenFile", reinterpret_cast<void*>(&DStorageOpenFile));
@@ -291,6 +305,57 @@ void RegisterCoreSymbols(krait::SymbolTable& symbols) {
     symbols.RegisterNamed("xaudio2_9.dll", "X3DAudioInitialize", reinterpret_cast<void*>(&X3DAudioInitialize));
     symbols.RegisterNamed("xaudio2_9.dll", "X3DAudioRelease", reinterpret_cast<void*>(&X3DAudioRelease));
     symbols.RegisterNamed("xaudio2_9.dll", "X3DAudioCalculate", reinterpret_cast<void*>(&X3DAudioCalculate));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioClientCreate",
+                          reinterpret_cast<void*>(&KraitSpatialAudioClientCreate));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioClientRelease",
+                          reinterpret_cast<void*>(&KraitSpatialAudioClientRelease));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioGetMaxDynamicObjectCount",
+                          reinterpret_cast<void*>(&KraitSpatialAudioGetMaxDynamicObjectCount));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioIsFormatSupported",
+                          reinterpret_cast<void*>(&KraitSpatialAudioIsFormatSupported));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioGetNativeStaticMask",
+                          reinterpret_cast<void*>(&KraitSpatialAudioGetNativeStaticMask));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioActivateStream",
+                          reinterpret_cast<void*>(&KraitSpatialAudioActivateStream));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioStreamRelease",
+                          reinterpret_cast<void*>(&KraitSpatialAudioStreamRelease));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioStreamStart",
+                          reinterpret_cast<void*>(&KraitSpatialAudioStreamStart));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioStreamStop",
+                          reinterpret_cast<void*>(&KraitSpatialAudioStreamStop));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioStreamBeginUpdatingObjects",
+                          reinterpret_cast<void*>(&KraitSpatialAudioStreamBeginUpdatingObjects));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioStreamEndUpdatingObjects",
+                          reinterpret_cast<void*>(&KraitSpatialAudioStreamEndUpdatingObjects));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioActivateObject",
+                          reinterpret_cast<void*>(&KraitSpatialAudioActivateObject));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioObjectRelease",
+                          reinterpret_cast<void*>(&KraitSpatialAudioObjectRelease));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioObjectSetPosition",
+                          reinterpret_cast<void*>(&KraitSpatialAudioObjectSetPosition));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioObjectSetVolume",
+                          reinterpret_cast<void*>(&KraitSpatialAudioObjectSetVolume));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioObjectSetEndOfStream",
+                          reinterpret_cast<void*>(&KraitSpatialAudioObjectSetEndOfStream));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioObjectGetBuffer",
+                          reinterpret_cast<void*>(&KraitSpatialAudioObjectGetBuffer));
+    symbols.RegisterNamed("xaudio2_9.dll", "KraitSpatialAudioStreamRenderStereo",
+                          reinterpret_cast<void*>(&KraitSpatialAudioStreamRenderStereo));
+
+    symbols.RegisterAlias("d3d12_x.dll", "d3d12_xs.dll");
+    symbols.RegisterAlias("d3d12.dll", "d3d12_xs.dll");
+    symbols.RegisterAlias("xg_x.dll", "xg_xs.dll");
+    symbols.RegisterAlias("xg.dll", "xg_xs.dll");
+    symbols.RegisterAlias("dstorage_x.dll", "dstorage_xs.dll");
+    symbols.RegisterAlias("dstorage.dll", "dstorage_xs.dll");
+    symbols.RegisterAlias("dstoragecore.dll", "dstorage_xs.dll");
+    symbols.RegisterAlias("xaudio2_x.dll", "xaudio2_9.dll");
+    symbols.RegisterAlias("xaudio2_9redist.dll", "xaudio2_9.dll");
+    symbols.RegisterAlias("xaudio2_8.dll", "xaudio2_9.dll");
+    symbols.RegisterAlias("winpixeventruntime.dll", "pixevt.dll");
+    symbols.RegisterAlias("gameinputredist.dll", "gameinput.dll");
+    symbols.RegisterAlias("kernelbase.dll", "kernelx.dll");
+    symbols.RegisterAlias("kernel32.dll", "kernelx.dll");
 }
 
 } // namespace
@@ -318,7 +383,10 @@ int main(int argc, char** argv) {
 
     krait::KraitLogger::Instance().Log(krait::LogChannel::Loader, krait::LogLevel::Info,
                                        std::string("executing PE32+ image subsystem=") +
-                                           std::to_string(image.subsystem));
+                                           std::to_string(image.subsystem) +
+                                           " resolved=" + std::to_string(image.resolved_import_count) +
+                                           " delay=" + std::to_string(image.delay_import_count) +
+                                           " pdata=" + std::to_string(image.exception_entry_count));
 
     const int32_t rc = krait::PeLoader::Execute(image);
     if (const char* report_path = std::getenv("KRAIT_IMPORT_REPORT")) {

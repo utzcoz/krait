@@ -1,0 +1,24 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY xaudio2_x.dll
+EXPORTS
+    XAudio2Create
+    XAudio2Release
+    XAudio2CreateMasteringVoice
+    XAudio2CreateSourceVoice
+    XAudio2DestroyVoice
+    XAudio2SubmitSourceBuffer
+    XAudio2StartVoice
+    XAudio2RenderFrames
+    KraitSpatialAudioClientCreate
+    KraitSpatialAudioClientRelease
+    KraitSpatialAudioActivateStream
+    KraitSpatialAudioStreamRelease
+    KraitSpatialAudioStreamStart
+    KraitSpatialAudioStreamBeginUpdatingObjects
+    KraitSpatialAudioStreamEndUpdatingObjects
+    KraitSpatialAudioActivateObject
+    KraitSpatialAudioObjectRelease
+    KraitSpatialAudioObjectSetPosition
+    KraitSpatialAudioObjectSetVolume
+    KraitSpatialAudioObjectGetBuffer
+    KraitSpatialAudioStreamRenderStereo

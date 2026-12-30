@@ -1,0 +1,20 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY d3d12_x.dll
+EXPORTS
+    D3D12XboxCreateDevice
+    D3D12XGetCaps
+    D3D12XConfigureVirtualMemory
+    D3D12XCreatePlacedResource
+    D3D12XCreateCommandQueue
+    D3D12XCreateCommandList
+    D3D12XCreateFence
+    D3D12XClearRenderTarget
+    D3D12XWriteBufferImmediate
+    D3D12XCloseCommandList
+    D3D12XExecuteCommandLists
+    D3D12XSignalFence
+    D3D12XWaitForFence
+    D3D12XGetFenceCompletedValue
+    D3D12XPresentX
+    D3D12XGetRuntimeStats
+    D3D12XRelease

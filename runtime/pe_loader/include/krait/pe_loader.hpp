@@ -33,6 +33,8 @@ struct LoadedPe {
     uint16_t subsystem = 0;
     std::vector<UnresolvedImport> unresolved_imports;
     size_t resolved_import_count = 0;
+    size_t delay_import_count = 0;
+    size_t exception_entry_count = 0;
     std::vector<uint64_t> tls_callbacks;
     uint8_t* stub_page = nullptr;
     size_t stub_page_size = 0;
@@ -50,14 +52,17 @@ class SymbolTable {
   public:
     void RegisterNamed(const std::string& dll, const std::string& symbol, void* addr);
     void RegisterOrdinal(const std::string& dll, uint16_t ordinal, void* addr);
+    void RegisterAlias(const std::string& alias_dll, const std::string& target_dll);
     void* LookupNamed(const std::string& dll, const std::string& symbol) const;
     void* LookupOrdinal(const std::string& dll, uint16_t ordinal) const;
 
   private:
     static std::string NormalizeDll(const std::string& dll);
+    std::vector<std::string> ResolveCandidateDlls(const std::string& dll) const;
 
     std::unordered_map<std::string, void*> named_;
     std::unordered_map<std::string, void*> ordinals_;
+    std::unordered_map<std::string, std::string> aliases_;
 };
 
 class PeLoader {

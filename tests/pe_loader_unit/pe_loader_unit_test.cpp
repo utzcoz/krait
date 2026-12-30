@@ -205,6 +205,64 @@ int main() {
     KRAIT_CHECK(report.find("pix_breadcrumb=LoaderTest") != std::string::npos);
     KRAIT_CHECK(report.find("<pe_image>+0x1010") != std::string::npos);
 
+    // Verify console DLL alias registration and GameCore API-set fallback.
+    krait::SymbolTable alias_syms;
+    int dummy_d3d = 1;
+    int dummy_xa = 2;
+    int dummy_kx = 3;
+    int dummy_xm = 4;
+    alias_syms.RegisterNamed("d3d12_xs.dll", "D3D12XboxCreateDevice", &dummy_d3d);
+    alias_syms.RegisterNamed("xaudio2_9.dll", "XAudio2Create", &dummy_xa);
+    alias_syms.RegisterNamed("kernelx.dll", "KraitQueryPerformanceCounter", &dummy_kx);
+    alias_syms.RegisterNamed("xmem.dll", "XMemVirtualAlloc", &dummy_xm);
+    alias_syms.RegisterAlias("d3d12_x.dll", "d3d12_xs.dll");
+    alias_syms.RegisterAlias("xaudio2_x.dll", "xaudio2_9.dll");
+    KRAIT_CHECK(alias_syms.LookupNamed("d3d12_x.dll", "D3D12XboxCreateDevice") == &dummy_d3d);
+    KRAIT_CHECK(alias_syms.LookupNamed("XAUDIO2_X.DLL", "XAudio2Create") == &dummy_xa);
+    KRAIT_CHECK(alias_syms.LookupNamed("api-ms-win-core-memory-l1-1-0.dll", "XMemVirtualAlloc") == &dummy_xm);
+    KRAIT_CHECK(alias_syms.LookupNamed("api-ms-win-core-profile-l1-1-0.dll", "KraitQueryPerformanceCounter") ==
+                &dummy_kx);
+
+    // Build a synthetic PE32+ with delay-load imports (one resolved via API-set, one unresolved) and .pdata.
+    auto delay_pe = BuildSyntheticPeWithTlsAndMissingImport();
+    constexpr uint32_t kDataRva = 0x2000u;
+    constexpr uint32_t kTextRva = 0x1000u;
+    constexpr size_t kOptOff = 0x40u + 4u + 20u;
+    // Directory 3: Exception (.pdata), 1 entry (12 bytes) at kDataRva + 0x300
+    WriteU32(delay_pe, kOptOff + 112 + 3 * 8, kDataRva + 0x300);
+    WriteU32(delay_pe, kOptOff + 112 + 3 * 8 + 4, 12);
+    WriteU32(delay_pe, kDataRva + 0x300, kTextRva);
+    WriteU32(delay_pe, kDataRva + 0x304, kTextRva + 0x20);
+    WriteU32(delay_pe, kDataRva + 0x308, kDataRva + 0x320);
+
+    // Directory 13: Delay-load import descriptor (RVA-based, attrs = 1) at kDataRva + 0x400
+    WriteU32(delay_pe, kOptOff + 112 + 13 * 8, kDataRva + 0x400);
+    WriteU32(delay_pe, kOptOff + 112 + 13 * 8 + 4, 64);
+    WriteU32(delay_pe, kDataRva + 0x400 + 0, 1u);                // grAttrs = dlattrRva
+    WriteU32(delay_pe, kDataRva + 0x400 + 4, kDataRva + 0x480);  // rvaDLLName
+    WriteU32(delay_pe, kDataRva + 0x400 + 12, kDataRva + 0x460); // rvaIAT (null-terminated at +0x470)
+    WriteU32(delay_pe, kDataRva + 0x400 + 16, kDataRva + 0x440); // rvaINT (null-terminated at +0x450)
+    WriteU64(delay_pe, kDataRva + 0x440, kDataRva + 0x4B0);
+    WriteU64(delay_pe, kDataRva + 0x448, kDataRva + 0x4D0);
+    WriteU64(delay_pe, kDataRva + 0x460, kDataRva + 0x4B0);
+    WriteU64(delay_pe, kDataRva + 0x468, kDataRva + 0x4D0);
+    std::memcpy(delay_pe.data() + kDataRva + 0x480, "api-ms-win-core-profile-l1-1-0.dll", 35);
+    std::memcpy(delay_pe.data() + kDataRva + 0x4B2, "KraitQueryPerformanceCounter", 29);
+    std::memcpy(delay_pe.data() + kDataRva + 0x4D2, "MissingDelayFunc", 17);
+
+    krait::LoadedPe delay_img;
+    KRAIT_CHECK(krait::PeLoader::LoadBuffer(delay_pe.data(), delay_pe.size(), alias_syms, delay_img, error));
+    KRAIT_CHECK(delay_img.delay_import_count == 1);
+    KRAIT_CHECK(delay_img.exception_entry_count == 1);
+    KRAIT_CHECK(delay_img.unresolved_imports.size() == 2); // 1 normal + 1 delay-load
+    const auto delay_report_path = std::filesystem::temp_directory_path() / "krait_pe_loader_delay_report.json";
+    KRAIT_CHECK(krait::PeLoader::WriteImportReport(delay_img, delay_report_path.string()));
+    std::ifstream delay_in(delay_report_path);
+    const std::string delay_json((std::istreambuf_iterator<char>(delay_in)), std::istreambuf_iterator<char>());
+    KRAIT_CHECK(delay_json.find("\"delay_import_count\": 1") != std::string::npos);
+    KRAIT_CHECK(delay_json.find("\"exception_entry_count\": 1") != std::string::npos);
+    std::filesystem::remove(delay_report_path);
+
     std::puts("pe_loader_unit_test passed");
     return 0;
 }

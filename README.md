@@ -27,7 +27,7 @@ Krait operates strictly within clean-room boundaries: it contains **zero** Micro
 ## Key Capabilities
 
 ### Loader, KernelX & Unified Memory
-- **`IMAGE_SUBSYSTEM_XBOX` (`14`) PE32+ Loading:** Native host loader (`runtime/pe_loader/`) and upstreamable Wine patchset (`wine-patches/`) supporting GameCore API-set redirections, import/ordinal resolution, and structured import-gap reporting (`unimplemented_imports.json`).
+- **`IMAGE_SUBSYSTEM_XBOX` (`14`) PE32+ Loading:** Native host loader (`runtime/pe_loader/`) and upstreamable Wine patchset (`wine-patches/`) supporting GameCore API-set redirections, console DLL alias resolution (`d3d12_x`, `xg_x`, `dstorage_x`, `xaudio2_x`, `WinPixEventRuntime`, `GameInputRedist`), import/delay-load/ordinal resolution, `.pdata` exception-table validation, and structured import-gap reporting (`unimplemented_imports.json`).
 - **Zen 2 Topology & UMA Registry:** `crates/krait-kernelx/` (`dlls/kernelx/`) and `crates/krait-xmem/` (`dlls/xmem/`) expose selectable Series X / Series S hardware profiles, 7-core / 14-thread affinity mapping, high-resolution QPC timing, events, TLS slots, `XMemVirtualAlloc`/`Free`/`Protect`/`Query`, allocation hooks (`XMemAllocDefault`/`XMemFreeDefault`/`XMemSetAllocationHooks`/`XMemGetAllocationSize`), and page-level dirty-range tracking.
 - **Telemetry & Crash Diagnostics:** `crates/krait-telemetry/` (`dlls/etwplus/`, `dlls/pixevt/`), freestanding PE32+ shims (`etwplus.dll` with 14 ETW exports, `pixevt.dll` and `WinPixEventRuntime.dll` with 20 PIX exports), and the chained `SIGSEGV`/`SIGBUS` crash handler emit faulting RIP/VA, `UmaRegionRegistry` annotations, and active PIX event breadcrumbs (with optional `VK_EXT_debug_utils` labels via `KRAIT_PIX_LABELS=1`).
 
@@ -332,7 +332,7 @@ cargo build -p krait-gui --features x11
 | `vkd3d-patches/` | Upstreamable `LGPL-2.1-or-later` `vkd3d-proton` header (`vkd3d_proton_xs.h`) and patches |
 | `xodus-patches/` | `GPL-3.0-only` patches applied when building `third_party/xodus` via `scripts/build_xodus.sh` (non-interactive downloads and `xsts` token subcommand) |
 | `third_party/xodus/` | Optional `GPL-3.0` git submodule (`xodus-gaming/xodus`, initialize with `git submodule update --init --recursive`) |
-| `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`gst_codec_unit`, `pe_subsystem`, `pe_loader_unit`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`) |
+| `tests/` | Clean-room unit and `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`gst_codec_unit`, `pe_subsystem`, `pe_loader_unit`, `kernelx_unit`, `gdk_unit`, `d3d12x_smoke`, `shader_corpus`, `dstorage_bench`, `audio_xma2_opus`, `scarlett_e2e`) |
 | `scripts/` | Build-time SPIR-V header generator, PE subsystem tool, `build_xodus.sh`, `download_game.sh`, `package_release.sh`, `check_format.sh`, and `check_hygiene.sh` |
 | `packaging/` | Freedesktop desktop entry (`io.github.krait.Krait.desktop`) bundled into Linux release archives |
 | `docs/` | Subsystem design specifications ([docs/README.md](./docs/README.md)) |

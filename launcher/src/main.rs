@@ -1201,7 +1201,8 @@ fn run() -> Result<i32, String> {
             let mut cmd = Command::new(host);
             cmd.arg(&exe_path)
                 .env("KRAIT_PROFILE", profile.as_env())
-                .env("KRAIT_GAME_DIR", &layout.game_drive_dir)
+                .env("KRAIT_TITLE_ID", &title_id)
+                .env("KRAIT_GAME_DIR", effective_game_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
                 .env("KRAIT_ACHIEVEMENTS_DIR", &sync_ctx.achievements_dir)
                 .env("KRAIT_EVENT_SPOOL", &sync_ctx.event_spool)
