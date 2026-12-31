@@ -7,6 +7,7 @@ pub mod gamesave;
 pub mod multiplayer;
 pub mod party;
 pub mod services;
+pub mod udp_transport;
 
 pub use core::*;
 pub use gamechat2::*;
@@ -14,6 +15,7 @@ pub use gamesave::*;
 pub use multiplayer::*;
 pub use party::*;
 pub use services::*;
+pub use udp_transport::*;
 
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NO_MEMORY, KRAIT_STATUS_SUCCESS};
 use krait_xgameruntime::{KraitAsyncBlock, XAsyncComplete};

@@ -1245,7 +1245,7 @@ fn test_aggregate_device() {
         );
         let mut gp = GameInputGamepadState::default();
         assert_eq!((rd_vtbl(rd).GetGamepadState)(rd, &mut gp), 1);
-        assert_eq!(gp.buttons, KRAIT_BTN_Y);
+        assert_eq!(gp.buttons, KRAIT_BTN_A | KRAIT_BTN_Y);
         assert_eq!((rd_vtbl(rd).Release)(rd), 0);
 
         assert_eq!((dev_vtbl(agg).Release)(agg), 0);
@@ -1844,4 +1844,109 @@ fn gameinput_v4_class_factory_system_buttons_pnp_and_evdev_mapper() {
     assert_ne!(sample.gamepad.buttons & KRAIT_BTN_DPAD_LEFT, 0);
     assert!((sample.gamepad.right_trigger - 1.0).abs() < 0.001);
     assert_eq!(sample.system_buttons, GAMEINPUT_SYSTEM_BUTTON_GUIDE);
+}
+
+#[test]
+fn gameinput_v31_v4_aggregate_merge_and_mapper() {
+    struct DetachGuard(u32);
+    impl Drop for DetachGuard {
+        fn drop(&mut self) {
+            VirtualGamepad::detach(self.0);
+        }
+    }
+    let _guard = lock_global();
+    let d1 = DetachGuard(VirtualGamepad::attach());
+    let d2 = DetachGuard(VirtualGamepad::attach());
+    unsafe {
+        let gi = create_gi();
+        let vt = gi_vtbl(gi);
+
+        // v3.1 and v4 QueryInterface parity
+        let mut v31: *mut std::ffi::c_void = ptr::null_mut();
+        assert_eq!(
+            (vt.QueryInterface)(gi, &IID_IGAMEINPUT_V3_1, &mut v31),
+            S_OK
+        );
+        let mut v4: *mut std::ffi::c_void = ptr::null_mut();
+        assert_eq!((vt.QueryInterface)(gi, &IID_IGAMEINPUT_V4, &mut v4), S_OK);
+
+        VirtualGamepad::inject_state(
+            d1.0,
+            KraitGamepadState {
+                buttons: KRAIT_BTN_A,
+                left_trigger: 0.25,
+                left_thumbstick_x: 1.0,
+                ..Default::default()
+            },
+        );
+        VirtualGamepad::inject_state(
+            d2.0,
+            KraitGamepadState {
+                buttons: KRAIT_BTN_B,
+                left_trigger: 0.85,
+                left_thumbstick_x: -0.3,
+                right_thumbstick_y: -1.0,
+                ..Default::default()
+            },
+        );
+
+        let mut agg: *mut IGameInputDeviceObj = ptr::null_mut();
+        assert_eq!(
+            (vt.CreateAggregateDevice)(gi, GAMEINPUT_KIND_GAMEPAD, &mut agg),
+            S_OK
+        );
+        let mut reading: *mut IGameInputReadingObj = ptr::null_mut();
+        assert_eq!(
+            (vt.GetCurrentReading)(gi, GAMEINPUT_KIND_GAMEPAD, agg, &mut reading),
+            S_OK
+        );
+        let rvt = rd_vtbl(reading);
+        let mut merged = GameInputGamepadState::default();
+        assert_eq!((rvt.GetGamepadState)(reading, &mut merged), 1);
+        assert_ne!(merged.buttons & GAMEINPUT_GAMEPAD_A, 0);
+        assert_ne!(merged.buttons & GAMEINPUT_GAMEPAD_B, 0);
+        assert!((merged.left_trigger - 0.85).abs() < 1e-4);
+        assert!((merged.left_thumbstick_x - 1.0).abs() < 1e-4);
+        assert!((merged.right_thumbstick_y - (-1.0)).abs() < 1e-4);
+
+        // Device/reading v1 QI, battery, haptic state, and IGameInputMapper
+        let dvt = dev_vtbl(agg);
+        let mut dev_v1: *mut std::ffi::c_void = ptr::null_mut();
+        assert_eq!(
+            (dvt.QueryInterface)(agg, &IID_IGAMEINPUT_DEVICE_V1, &mut dev_v1),
+            S_OK
+        );
+        let mut rd_v1: *mut std::ffi::c_void = ptr::null_mut();
+        assert_eq!(
+            (rvt.QueryInterface)(reading, &IID_IGAMEINPUT_READING_V1, &mut rd_v1),
+            S_OK
+        );
+        let mut bat = GameInputBatteryState::default();
+        (dvt.GetBatteryState)(agg, &mut bat);
+        let hap = GameInputHapticFeedbackParams {
+            waveform_index: 1,
+            duration: 1000,
+            intensity: 0.75,
+            play_count: 1,
+            repeat_delay: 0,
+        };
+        let _ = (dvt.SetHapticMotorState)(agg, 0, &hap);
+
+        let mut mapper: *mut IGameInputMapperObj = ptr::null_mut();
+        let _ = GameInputDeviceCreateMapper(agg, &mut mapper);
+        if !mapper.is_null() {
+            let mvt = &*(*mapper).vtbl;
+            let mut bm = GameInputButtonMapping::default();
+            let _ = (mvt.GetGamepadButtonMappingInfo)(mapper, GAMEINPUT_GAMEPAD_A, &mut bm);
+            (mvt.Release)(mapper);
+        }
+
+        (rvt.Release)(rd_v1 as *mut IGameInputReadingObj);
+        (rvt.Release)(reading);
+        (dvt.Release)(dev_v1 as *mut IGameInputDeviceObj);
+        (dvt.Release)(agg);
+        (vt.Release)(v4 as *mut IGameInputObj);
+        (vt.Release)(v31 as *mut IGameInputObj);
+        (vt.Release)(gi);
+    }
 }

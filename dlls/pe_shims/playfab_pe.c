@@ -10,6 +10,8 @@ extern int32_t HeapFree(void* heap, uint32_t flags, void* ptr);
 extern void OutputDebugStringA(const char* msg);
 extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
 extern int32_t CreateDirectoryA(const char* path, void* security_attrs);
+extern void* LoadLibraryA(const char* name);
+extern void* GetProcAddress(void* mod, const char* proc);
 typedef struct KraitPfCriticalSection {
     uint64_t opaque[5];
 } KraitPfCriticalSection;
@@ -104,6 +106,282 @@ typedef struct KraitPfServiceConfig {
 
 static void pf_complete_async(KraitPfAsyncBlock* async) {
     krait_pe_async_complete((KraitPeAsyncBlock*)async, 0, 0u);
+}
+
+/* ---- Optional dynamic WinHTTP REST transport (gated on KRAIT_PLAYFAB_ONLINE=1) ---- */
+typedef void* (*PfWhOpenFn)(const uint16_t*, uint32_t, const uint16_t*, const uint16_t*, uint32_t);
+typedef void* (*PfWhConnectFn)(void*, const uint16_t*, uint16_t, uint32_t);
+typedef void* (*PfWhOpenReqFn)(void*, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+                               const uint16_t* const*, uint32_t);
+typedef int32_t (*PfWhSendReqFn)(void*, const uint16_t*, uint32_t, void*, uint32_t, uint32_t, uintptr_t);
+typedef int32_t (*PfWhRecvRespFn)(void*, void*);
+typedef int32_t (*PfWhCloseFn)(void*);
+
+static int32_t g_pf_wh_init = 0;
+static PfWhOpenFn g_pf_wh_open = (PfWhOpenFn)0;
+static PfWhConnectFn g_pf_wh_connect = (PfWhConnectFn)0;
+static PfWhOpenReqFn g_pf_wh_open_req = (PfWhOpenReqFn)0;
+static PfWhSendReqFn g_pf_wh_send_req = (PfWhSendReqFn)0;
+static PfWhRecvRespFn g_pf_wh_recv_resp = (PfWhRecvRespFn)0;
+static PfWhCloseFn g_pf_wh_close = (PfWhCloseFn)0;
+
+static void pf_ascii_to_w(uint16_t* dst, size_t cap, const char* src) {
+    size_t i = 0u;
+    if (!dst || cap == 0u) {
+        return;
+    }
+    if (src) {
+        while (src[i] != '\0' && i + 1u < cap) {
+            dst[i] = (uint16_t)(unsigned char)src[i];
+            ++i;
+        }
+    }
+    dst[i] = 0u;
+}
+
+static int pf_try_live_http_post(const char* path, const char* body_json) {
+    char flag[16];
+    char endpoint[256];
+    char host[192];
+    uint16_t whost[192];
+    uint16_t wpath[192];
+    uint16_t wpost[8] = {'P', 'O', 'S', 'T', 0u};
+    uint16_t wagent[16] = {'K', 'r', 'a', 'i', 't', '/', '1', '.', '0', 0u};
+    uint16_t whdrs[40] = {'C', 'o', 'n', 't', 'e', 'n', 't', '-', 'T', 'y', 'p', 'e', ':', ' ',  'a',  'p', 'p',
+                          'l', 'i', 'c', 'a', 't', 'i', 'o', 'n', '/', 'j', 's', 'o', 'n', '\r', '\n', 0u};
+    uint32_t fn, en, i = 0u, hlen = 0u, req_flags = 0u;
+    uint16_t port = 443u;
+    const char* p;
+    void* ses;
+    void* con;
+    void* req;
+    int32_t ok = 0;
+
+    fn = GetEnvironmentVariableA("KRAIT_PLAYFAB_ONLINE", flag, (uint32_t)sizeof(flag));
+    if (fn == 0u || flag[0] != '1') {
+        return 0;
+    }
+    en = GetEnvironmentVariableA("KRAIT_PLAYFAB_ENDPOINT", endpoint, (uint32_t)sizeof(endpoint));
+    if (en == 0u || en >= (uint32_t)sizeof(endpoint)) {
+        return 0;
+    }
+    endpoint[en] = '\0';
+    p = endpoint;
+    if (p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p') {
+        if (p[4] == 's' && p[5] == ':' && p[6] == '/' && p[7] == '/') {
+            p += 8;
+            port = 443u;
+            req_flags = 0x00800000u; /* WINHTTP_FLAG_SECURE */
+        } else if (p[4] == ':' && p[5] == '/' && p[6] == '/') {
+            p += 7;
+            port = 80u;
+            req_flags = 0u;
+        }
+    }
+    while (p[i] != '\0' && p[i] != '/' && p[i] != ':' && hlen + 1u < sizeof(host)) {
+        host[hlen++] = p[i++];
+    }
+    host[hlen] = '\0';
+    if (hlen == 0u) {
+        return 0;
+    }
+    if (p[i] == ':') {
+        uint32_t parsed = 0u;
+        ++i;
+        while (p[i] >= '0' && p[i] <= '9') {
+            parsed = parsed * 10u + (uint32_t)(p[i] - '0');
+            ++i;
+        }
+        if (parsed > 0u && parsed <= 65535u) {
+            port = (uint16_t)parsed;
+        }
+    }
+    if (!__atomic_load_n(&g_pf_wh_init, __ATOMIC_ACQUIRE)) {
+        void* wh = LoadLibraryA("winhttp.dll");
+        if (wh) {
+            g_pf_wh_open = (PfWhOpenFn)(uintptr_t)GetProcAddress(wh, "WinHttpOpen");
+            g_pf_wh_connect = (PfWhConnectFn)(uintptr_t)GetProcAddress(wh, "WinHttpConnect");
+            g_pf_wh_open_req = (PfWhOpenReqFn)(uintptr_t)GetProcAddress(wh, "WinHttpOpenRequest");
+            g_pf_wh_send_req = (PfWhSendReqFn)(uintptr_t)GetProcAddress(wh, "WinHttpSendRequest");
+            g_pf_wh_recv_resp = (PfWhRecvRespFn)(uintptr_t)GetProcAddress(wh, "WinHttpReceiveResponse");
+            g_pf_wh_close = (PfWhCloseFn)(uintptr_t)GetProcAddress(wh, "WinHttpCloseHandle");
+        }
+        __atomic_store_n(&g_pf_wh_init, 1, __ATOMIC_RELEASE);
+    }
+    if (!g_pf_wh_open || !g_pf_wh_connect || !g_pf_wh_open_req || !g_pf_wh_send_req || !g_pf_wh_recv_resp ||
+        !g_pf_wh_close) {
+        return 0;
+    }
+    pf_ascii_to_w(whost, 192u, host);
+    pf_ascii_to_w(wpath, 192u, path ? path : "/");
+    ses = g_pf_wh_open(wagent, 0u, (const uint16_t*)0, (const uint16_t*)0, 0u);
+    if (!ses) {
+        return 0;
+    }
+    con = g_pf_wh_connect(ses, whost, port, 0u);
+    if (con) {
+        req = g_pf_wh_open_req(con, wpost, wpath, (const uint16_t*)0, (const uint16_t*)0, (const uint16_t* const*)0,
+                               req_flags);
+        if (req) {
+            uint32_t blen = (uint32_t)pf_strlen(body_json ? body_json : "{}");
+            if (g_pf_wh_send_req(req, whdrs, (uint32_t)-1, (void*)(body_json ? body_json : "{}"), blen, blen, 0u)) {
+                ok = g_pf_wh_recv_resp(req, (void*)0);
+            }
+            g_pf_wh_close(req);
+        }
+        g_pf_wh_close(con);
+    }
+    g_pf_wh_close(ses);
+    return ok ? 1 : 0;
+}
+
+/* ---- Optional dynamic ws2_32.dll KPF1 UDP framing (gated on KRAIT_PARTY_LAN_PORT) ---- */
+typedef struct PfSockAddrIn {
+    int16_t sin_family;
+    uint16_t sin_port;
+    uint32_t sin_addr;
+    uint8_t sin_zero[8];
+} PfSockAddrIn;
+
+typedef int32_t (*PfWsaStartupFn)(uint16_t, void*);
+typedef uintptr_t (*PfSocketFn)(int32_t, int32_t, int32_t);
+typedef int32_t (*PfBindFn)(uintptr_t, const PfSockAddrIn*, int32_t);
+typedef int32_t (*PfIoctlFn)(uintptr_t, long, uint32_t*);
+typedef int32_t (*PfSendToFn)(uintptr_t, const void*, int32_t, int32_t, const PfSockAddrIn*, int32_t);
+typedef int32_t (*PfRecvFromFn)(uintptr_t, void*, int32_t, int32_t, PfSockAddrIn*, int32_t*);
+
+static int32_t g_pf_udp_init = 0;
+static uintptr_t g_pf_udp_sock = ~(uintptr_t)0;
+static uint16_t g_pf_udp_port = 0u;
+static PfSendToFn g_pf_sendto = (PfSendToFn)0;
+static PfRecvFromFn g_pf_recvfrom = (PfRecvFromFn)0;
+static uint8_t g_pf_loop_ring[16][272];
+static uint32_t g_pf_loop_len[16];
+static uint32_t g_pf_loop_head = 0u;
+static uint32_t g_pf_loop_tail = 0u;
+
+static uint16_t pf_htons(uint16_t v) {
+    return (uint16_t)((v >> 8) | (v << 8));
+}
+
+static void pf_udp_ensure_init(void) {
+    char pbuf[16];
+    uint32_t pn, i = 0u, port = 0u;
+    void* ws;
+    PfWsaStartupFn wsa_start;
+    PfSocketFn sock_fn;
+    PfBindFn bind_fn;
+    PfIoctlFn ioctl_fn;
+    uint8_t wsa_data[512];
+    PfSockAddrIn addr;
+    uint32_t nonblock = 1u;
+
+    if (__atomic_load_n(&g_pf_udp_init, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    pn = GetEnvironmentVariableA("KRAIT_PARTY_LAN_PORT", pbuf, (uint32_t)sizeof(pbuf));
+    if (pn > 0u && pn < (uint32_t)sizeof(pbuf)) {
+        pbuf[pn] = '\0';
+        while (pbuf[i] >= '0' && pbuf[i] <= '9') {
+            port = port * 10u + (uint32_t)(pbuf[i] - '0');
+            ++i;
+        }
+        if (port > 0u && port <= 65535u) {
+            ws = LoadLibraryA("ws2_32.dll");
+            if (ws) {
+                wsa_start = (PfWsaStartupFn)(uintptr_t)GetProcAddress(ws, "WSAStartup");
+                sock_fn = (PfSocketFn)(uintptr_t)GetProcAddress(ws, "socket");
+                bind_fn = (PfBindFn)(uintptr_t)GetProcAddress(ws, "bind");
+                ioctl_fn = (PfIoctlFn)(uintptr_t)GetProcAddress(ws, "ioctlsocket");
+                g_pf_sendto = (PfSendToFn)(uintptr_t)GetProcAddress(ws, "sendto");
+                g_pf_recvfrom = (PfRecvFromFn)(uintptr_t)GetProcAddress(ws, "recvfrom");
+                if (wsa_start && sock_fn && bind_fn && ioctl_fn && g_pf_sendto && g_pf_recvfrom) {
+                    pf_zero(wsa_data, sizeof(wsa_data));
+                    if (wsa_start(0x0202u, wsa_data) == 0) {
+                        uintptr_t s = sock_fn(2, 2, 17); /* AF_INET, SOCK_DGRAM, IPPROTO_UDP */
+                        if (s != ~(uintptr_t)0) {
+                            pf_zero(&addr, sizeof(addr));
+                            addr.sin_family = 2;
+                            addr.sin_port = pf_htons((uint16_t)port);
+                            addr.sin_addr = 0x0100007Fu; /* 127.0.0.1 in network byte order */
+                            if (bind_fn(s, &addr, (int32_t)sizeof(addr)) == 0) {
+                                ioctl_fn(s, (long)0x8004667Eu, &nonblock);
+                                g_pf_udp_sock = s;
+                                g_pf_udp_port = (uint16_t)port;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    __atomic_store_n(&g_pf_udp_init, 1, __ATOMIC_RELEASE);
+}
+
+static void pf_udp_send_framed(uint16_t channel, uint32_t sender_id, const uint8_t* data, uint32_t len) {
+    uint8_t frame[272];
+    uint32_t pay_len = len > 256u ? 256u : len;
+    frame[0] = 'K';
+    frame[1] = 'P';
+    frame[2] = 'F';
+    frame[3] = '1';
+    frame[4] = 1u;
+    frame[5] = 0u;
+    frame[6] = (uint8_t)(channel & 0xFFu);
+    frame[7] = (uint8_t)((channel >> 8) & 0xFFu);
+    frame[8] = (uint8_t)(sender_id & 0xFFu);
+    frame[9] = (uint8_t)((sender_id >> 8) & 0xFFu);
+    frame[10] = (uint8_t)((sender_id >> 16) & 0xFFu);
+    frame[11] = (uint8_t)((sender_id >> 24) & 0xFFu);
+    frame[12] = (uint8_t)(pay_len & 0xFFu);
+    frame[13] = (uint8_t)((pay_len >> 8) & 0xFFu);
+    frame[14] = (uint8_t)((pay_len >> 16) & 0xFFu);
+    frame[15] = (uint8_t)((pay_len >> 24) & 0xFFu);
+    if (data && pay_len > 0u) {
+        pf_copy(frame + 16, data, pay_len);
+    }
+    pf_udp_ensure_init();
+    if (g_pf_udp_sock != ~(uintptr_t)0 && g_pf_sendto && g_pf_udp_port != 0u) {
+        PfSockAddrIn dst;
+        pf_zero(&dst, sizeof(dst));
+        dst.sin_family = 2;
+        dst.sin_port = pf_htons(g_pf_udp_port);
+        dst.sin_addr = 0x0100007Fu;
+        (void)g_pf_sendto(g_pf_udp_sock, frame, (int32_t)(16u + pay_len), 0, &dst, (int32_t)sizeof(dst));
+        return;
+    }
+    {
+        uint32_t next = (g_pf_loop_head + 1u) & 15u;
+        if (next != g_pf_loop_tail) {
+            pf_copy(g_pf_loop_ring[g_pf_loop_head], frame, 16u + pay_len);
+            g_pf_loop_len[g_pf_loop_head] = 16u + pay_len;
+            g_pf_loop_head = next;
+        }
+    }
+}
+
+static uint32_t pf_udp_poll_framed(uint8_t* out_buf, uint32_t cap) {
+    pf_udp_ensure_init();
+    if (g_pf_udp_sock != ~(uintptr_t)0 && g_pf_recvfrom) {
+        PfSockAddrIn src;
+        int32_t slen = (int32_t)sizeof(src);
+        int32_t n = g_pf_recvfrom(g_pf_udp_sock, out_buf, (int32_t)cap, 0, &src, &slen);
+        if (n >= 16 && out_buf[0] == 'K' && out_buf[1] == 'P' && out_buf[2] == 'F' && out_buf[3] == '1') {
+            return (uint32_t)n;
+        }
+        return 0u;
+    }
+    if (g_pf_loop_tail != g_pf_loop_head) {
+        uint32_t n = g_pf_loop_len[g_pf_loop_tail];
+        if (n <= cap && out_buf) {
+            pf_copy(out_buf, g_pf_loop_ring[g_pf_loop_tail], n);
+        } else {
+            n = 0u;
+        }
+        g_pf_loop_tail = (g_pf_loop_tail + 1u) & 15u;
+        return n;
+    }
+    return 0u;
 }
 
 static int32_t pf_zero_struct_result(size_t buf_size, void* buf, void** out_result, size_t* out_used,
@@ -810,6 +1088,9 @@ int32_t ChatManagerProcessIncomingPacket(void* endpoint, uint32_t byte_count, co
     if (byte_count > 0u && !buffer) {
         return kGcInvalidArg;
     }
+    if (byte_count > 0u) {
+        pf_udp_send_framed(2u, (uint32_t)(uintptr_t)endpoint, buffer, byte_count);
+    }
     gc_lock();
     if (byte_count > 0u && g_gc_pending_df_cnt < KGC_MAX_QUEUE) {
         uint8_t* copy = (uint8_t*)gc_alloc(byte_count);
@@ -832,6 +1113,8 @@ int32_t ChatManagerProcessIncomingPacket(void* endpoint, uint32_t byte_count, co
 }
 int32_t ChatManagerStartProcessingStateChanges(uint32_t* count, const void*** changes) {
     uint32_t i;
+    uint8_t udp_buf[272];
+    (void)pf_udp_poll_framed(udp_buf, (uint32_t)sizeof(udp_buf));
     gc_lock();
     if (g_gc_proc_sc_cnt == 0u && g_gc_pending_sc_cnt > 0u) {
         g_gc_proc_sc_cnt = g_gc_pending_sc_cnt;
@@ -1624,6 +1907,7 @@ int32_t PFCatalogSearchItemsResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
 int32_t PFCloudScriptExecuteEntityCloudScriptAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
     (void)p0;
     (void)p1;
+    (void)pf_try_live_http_post("/CloudScript/ExecuteEntityCloudScript", "{}");
     pf_complete_async(p2);
     return 0;
 }
@@ -1641,6 +1925,7 @@ int32_t PFCloudScriptExecuteEntityCloudScriptResultSize(KraitPfAsyncBlock* p0, s
 int32_t PFDataGetObjectsAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
     (void)p0;
     (void)p1;
+    (void)pf_try_live_http_post("/Object/GetObjects", "{}");
     pf_complete_async(p2);
     return 0;
 }
@@ -1658,7 +1943,7 @@ int32_t PFDataGetObjectsResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
 int32_t PFDataSetObjectsAsync(void* p0, const char* p1, const char* p2, KraitPfAsyncBlock* p3) {
     (void)p0;
     (void)p1;
-    (void)p2;
+    (void)pf_try_live_http_post("/Object/SetObjects", p2 ? p2 : "{}");
     pf_complete_async(p3);
     return 0;
 }
@@ -2300,6 +2585,7 @@ int32_t PFPlayerDataManagementClientUpdateUserDataResult(KraitPfAsyncBlock* p0) 
 int32_t PFProfilesGetProfileAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
     (void)p0;
     (void)p1;
+    (void)pf_try_live_http_post("/Profile/GetProfile", "{}");
     pf_complete_async(p2);
     return 0;
 }
@@ -2503,6 +2789,8 @@ int32_t PartyEndpointGetUniqueIdentifier(void) {
     return 0;
 }
 int32_t PartyEndpointSendMessage(void) {
+    const uint8_t ping[1] = {0x01u};
+    pf_udp_send_framed(1u, 1u, ping, 1u);
     return 0;
 }
 int32_t PartyFinishProcessingStateChanges(void) {
@@ -2613,7 +2901,9 @@ int32_t PartySetThreadAffinityMask(void) {
     return 0;
 }
 int32_t PartyStartProcessingStateChanges(void* party, uint32_t* count, const void* const** changes) {
+    uint8_t udp_buf[272];
     (void)party;
+    (void)pf_udp_poll_framed(udp_buf, (uint32_t)sizeof(udp_buf));
     if (count) {
         *count = 0u;
     }
@@ -2712,8 +3002,24 @@ int32_t PartyXblStartProcessingStateChanges(void* handle, uint32_t* count, const
         return 0;                                                                                                      \
     }
 
-KRAIT_PF_JSON_API(PFAuthenticationLoginWithXboxAsync, PFAuthenticationLoginWithXboxGetResultSize,
-                  PFAuthenticationLoginWithXboxGetResult)
+int32_t PFAuthenticationLoginWithXboxAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
+    (void)p0;
+    (void)p1;
+    (void)pf_try_live_http_post("/Client/LoginWithXbox", "{}");
+    pf_complete_async(p2);
+    return 0;
+}
+int32_t PFAuthenticationLoginWithXboxGetResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
+    (void)p0;
+    if (p1) {
+        *p1 = 64u;
+    }
+    return 0;
+}
+int32_t PFAuthenticationLoginWithXboxGetResult(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {
+    (void)p0;
+    return pf_zero_struct_result(p1, p2, p3, p4, 64u);
+}
 KRAIT_PF_JSON_API(PFAuthenticationLoginWithSteamAsync, PFAuthenticationLoginWithSteamGetResultSize,
                   PFAuthenticationLoginWithSteamGetResult)
 KRAIT_PF_JSON_API(PFAuthenticationLoginWithOpenIdConnectAsync, PFAuthenticationLoginWithOpenIdConnectGetResultSize,

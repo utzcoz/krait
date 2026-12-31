@@ -8,6 +8,7 @@ pub mod profile;
 pub mod social;
 pub mod spool;
 pub mod sync;
+pub mod wgs;
 pub mod xbl_sign;
 pub mod xbox_auth;
 
@@ -41,6 +42,13 @@ pub use sync::{
     compute_sync_status, scan_local_saves, sync_saves, BlobMeta, CloudSaveBackend, ConflictPolicy,
     LocalDirBackend, RemoteSpec, SaveManifest, SyncConflict, SyncDirection, SyncReport, SyncState,
     SyncStatus, WebDavBackend, XboxConnectedStorageBackend, XboxTitleStorageClient,
+};
+pub use wgs::{
+    decode_container_index, decode_containers_index, encode_container_index,
+    encode_containers_index, export_krait_saves_to_wgs, format_guid_mixed_hex,
+    import_wgs_to_krait_saves, read_wgs_directory, write_wgs_directory, WgsArchive, WgsBlob,
+    WgsContainer, WgsTransferReport, WGS_CONTAINER_INDEX_VERSION, WGS_INDEX_VERSION_V13,
+    WGS_INDEX_VERSION_V14,
 };
 pub use xbl_sign::{
     canonical_signing_buffer, current_filetime, unix_secs_to_filetime, XblRequestSigner,

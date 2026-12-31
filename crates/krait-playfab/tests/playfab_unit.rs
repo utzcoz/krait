@@ -1533,3 +1533,38 @@ fn playfab_unified_sdk_v2_namespaces_and_core_logins() {
         PFServiceConfigCloseHandle(cfg);
     }
 }
+
+#[test]
+fn playfab_kpf1_udp_loopback_roundtrip() {
+    let a = KraitUdpMesh::bind("127.0.0.1:0").expect("bind mesh A");
+    let b = KraitUdpMesh::bind("127.0.0.1:0").expect("bind mesh B");
+    let b_addr = b.local_addr().unwrap();
+
+    a.send_frame(b_addr, KPF_CHANNEL_PARTY, 42, b"party-ping")
+        .unwrap();
+    a.send_frame(b_addr, KPF_CHANNEL_GAMECHAT2, 77, b"chat-hello")
+        .unwrap();
+
+    let mut received = Vec::new();
+    for _ in 0..50 {
+        while let Some((frame, _src)) = b.try_recv_frame().unwrap() {
+            received.push(frame);
+        }
+        if received.len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0].channel, KPF_CHANNEL_PARTY);
+    assert_eq!(received[0].sender_id, 42);
+    assert_eq!(received[0].payload, b"party-ping");
+    assert_eq!(received[1].channel, KPF_CHANNEL_GAMECHAT2);
+    assert_eq!(received[1].sender_id, 77);
+    assert_eq!(received[1].payload, b"chat-hello");
+
+    assert!(decode_kpf_frame(b"BAD!").is_err());
+    let mut bad_ver = encode_kpf_frame(KPF_CHANNEL_PARTY, 1, b"x").unwrap();
+    bad_ver[4] = 99;
+    assert!(decode_kpf_frame(&bad_ver).is_err());
+}

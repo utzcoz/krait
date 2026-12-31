@@ -402,6 +402,23 @@ impl Drop for SessionMonitor {
     }
 }
 
+fn remote_needs_xbox_session(explicit: Option<&str>) -> bool {
+    let raw = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("KRAIT_CLOUD_REMOTE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    match raw {
+        Some(spec) => matches!(RemoteSpec::parse(&spec), Ok(RemoteSpec::XboxLive)),
+        None => true,
+    }
+}
+
 pub fn handle_sync_command(args: &[String]) -> Result<i32, String> {
     let mut target: Option<String> = None;
     let mut direction = SyncDirection::Bidirectional;
@@ -465,7 +482,11 @@ pub fn handle_sync_command(args: &[String]) -> Result<i32, String> {
 
     let tgt = target.ok_or("sync requires a game directory or TitleId")?;
     let mut ctx = TitleSyncContext::from_target(&tgt, &data_dir, scid.as_deref())?;
-    let session = resolve_online_session(&data_dir);
+    let session = if remote_needs_xbox_session(remote.as_deref()) {
+        resolve_online_session(&data_dir)
+    } else {
+        None
+    };
     let initial_auth = session
         .as_ref()
         .map(|s| auth_from_session_with_pfn(s, &ctx.title_id, &ctx.scid, ctx.pfn.clone()));
@@ -673,7 +694,11 @@ pub fn handle_achievements_command(args: &[String]) -> Result<i32, String> {
     }
 
     if do_sync {
-        let session = resolve_online_session(&data_dir);
+        let session = if remote_needs_xbox_session(remote.as_deref()) {
+            resolve_online_session(&data_dir)
+        } else {
+            None
+        };
         let auth = session
             .as_ref()
             .map(|s| auth_from_session(s, &ctx.title_id, &ctx.scid));

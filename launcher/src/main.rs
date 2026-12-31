@@ -133,7 +133,7 @@ impl Drop for ChildKillGuard {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--nvapi] [--pe-shims-dir <path>] [--extra-pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--gst-plugins-dir <path>] [--no-media-codec] [--start-xodus-service] [--cloud-sync] [--allow-cloud-write] [--cloud-remote <spec>] [--sync-conflict=newest|local|remote|both] [--scid <uuid>] [--no-notifications] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run sync <game-dir-or-title-id> [--pull|--push|--status] [--allow-cloud-write] [--remote <spec>] [--scid <uuid>] [--conflict=newest|local|remote|both] [--data-dir <path>] [--json]\n  krait-run achievements <game-dir-or-title-id> [--list] [--unlocked] [--sync] [--remote <spec>] [--unlock <id> [--name <n>] [--description <d>] [--gamerscore <g>]] [--progress <id> <pct>] [--reset] [--scid <uuid>] [--data-dir <path>] [--no-notifications] [--json]\n  krait-run social [--friends] [--presence] [--xuid <xuid>] [--data-dir <path>] [--json]\n  krait-run checkpoint <game-dir-or-title-id> [--save|--restore|--list] [--name <label>] [--data-dir <path>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-token [--relying-party <url>] [--data-dir <path>]\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
+    "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--nvapi] [--pe-shims-dir <path>] [--extra-pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--gst-plugins-dir <path>] [--no-media-codec] [--start-xodus-service] [--cloud-sync] [--allow-cloud-write] [--cloud-remote <spec>] [--sync-conflict=newest|local|remote|both] [--scid <uuid>] [--no-notifications] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run sync <game-dir-or-title-id> [--pull|--push|--status] [--allow-cloud-write] [--remote <spec>] [--scid <uuid>] [--conflict=newest|local|remote|both] [--data-dir <path>] [--json]\n  krait-run achievements <game-dir-or-title-id> [--list] [--unlocked] [--sync] [--remote <spec>] [--unlock <id> [--name <n>] [--description <d>] [--gamerscore <g>]] [--progress <id> <pct>] [--reset] [--scid <uuid>] [--data-dir <path>] [--no-notifications] [--json]\n  krait-run social [--friends] [--presence] [--xuid <xuid>] [--data-dir <path>] [--json]\n  krait-run checkpoint <game-dir-or-title-id> [--save|--restore|--list] [--name <label>] [--data-dir <path>] [--json]\n  krait-run wgs-import <wgs-dir> <game-dir-or-title-id> [--data-dir <path>] [--json]\n  krait-run wgs-export <game-dir-or-title-id> <wgs-dir> [--scid <uuid>] [--data-dir <path>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-token [--relying-party <url>] [--data-dir <path>]\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
 }
 
 fn find_inspect_bin() -> Option<PathBuf> {
@@ -605,6 +605,64 @@ fn run() -> Result<i32, String> {
 
     if args[0] == "social" {
         return handle_social_command(&args[1..]);
+    }
+    if args[0] == "wgs-import" || args[0] == "wgs-export" {
+        let is_import = args[0] == "wgs-import";
+        let mut positional: Vec<String> = Vec::new();
+        let mut data_dir = default_data_dir();
+        let mut scid_override: Option<String> = None;
+        let mut json_out = false;
+        let mut j = 1;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--data-dir" => {
+                    j += 1;
+                    data_dir = PathBuf::from(args.get(j).ok_or("--data-dir requires a path")?);
+                }
+                "--scid" => {
+                    j += 1;
+                    scid_override = Some(args.get(j).ok_or("--scid requires a UUID")?.clone());
+                }
+                "--json" => json_out = true,
+                flag if flag.starts_with("--") => {
+                    return Err(format!("unknown flag for {}: {flag}", args[0]));
+                }
+                val => positional.push(val.to_owned()),
+            }
+            j += 1;
+        }
+        if positional.len() != 2 {
+            return Err(format!(
+                "{} requires 2 positional arguments\n{}",
+                args[0],
+                usage()
+            ));
+        }
+        let (wgs_dir, target) = if is_import {
+            (PathBuf::from(&positional[0]), positional[1].as_str())
+        } else {
+            (PathBuf::from(&positional[1]), positional[0].as_str())
+        };
+        let sync_ctx = TitleSyncContext::from_target(target, &data_dir, scid_override.as_deref())?;
+        let report = if is_import {
+            krait_cloud::import_wgs_to_krait_saves(&wgs_dir, &sync_ctx.save_dir)
+                .map_err(|e| format!("wgs-import failed: {e}"))?
+        } else {
+            krait_cloud::export_krait_saves_to_wgs(&sync_ctx.save_dir, &wgs_dir, &sync_ctx.scid)
+                .map_err(|e| format!("wgs-export failed: {e}"))?
+        };
+        if json_out {
+            println!(
+                "{{\"containers\":{},\"blobs\":{},\"bytes\":{}}}",
+                report.containers, report.blobs, report.bytes
+            );
+        } else {
+            println!(
+                "{}: {} container(s), {} blob(s), {} byte(s)",
+                args[0], report.containers, report.blobs, report.bytes
+            );
+        }
+        return Ok(0);
     }
 
     if args[0] == "checkpoint" {

@@ -210,6 +210,8 @@ static const GiGuid GI_IID_V2 = {
     0xB03661A3u, 0x4137u, 0x4608u, {0x97u, 0x13u, 0x30u, 0x99u, 0x2Bu, 0x5Du, 0x90u, 0x35u}};
 static const GiGuid GI_IID_V3 = {
     0xC44772B4u, 0x5248u, 0x4719u, {0xA8u, 0x24u, 0x41u, 0xAAu, 0x3Cu, 0x6Eu, 0xA1u, 0x46u}};
+static const GiGuid GI_IID_V3_1 = {
+    0x20EFB127u, 0xB677u, 0x493Du, {0x87u, 0x2Eu, 0x3Cu, 0x8Fu, 0x10u, 0xA4u, 0xB9u, 0xC2u}};
 static const GiGuid GI_IID_V4 = {
     0xD55883C5u, 0x6359u, 0x482Au, {0xB9u, 0x35u, 0x52u, 0xBBu, 0x4Du, 0x7Fu, 0xB2u, 0x57u}};
 static const GiGuid GI_IID_CLASS_FACTORY = {
@@ -362,7 +364,7 @@ static int32_t gi_main_qi(GiObj* self, const GiGuid* riid, void** out) {
         return 0;
     }
     if (gi_guid_eq(riid, &GI_IID_V1) || gi_guid_eq(riid, &GI_IID_V2) || gi_guid_eq(riid, &GI_IID_V3) ||
-        gi_guid_eq(riid, &GI_IID_V4)) {
+        gi_guid_eq(riid, &GI_IID_V3_1) || gi_guid_eq(riid, &GI_IID_V4)) {
         gi_add_ref(self);
         *out = &self->v1_vtbl;
         return 0;

@@ -917,6 +917,7 @@ unsafe extern "win64" fn gi_query_interface(
     if id == IID_IGAMEINPUT_V1
         || id == IID_IGAMEINPUT_V2
         || id == IID_IGAMEINPUT_V3
+        || id == IID_IGAMEINPUT_V3_1
         || id == IID_IGAMEINPUT_V4
     {
         gi_add_ref(this);
@@ -952,9 +953,88 @@ unsafe extern "win64" fn gi_get_current_reading(
     }
     *out_reading = std::ptr::null_mut();
     let (filter_dev, agg_mask) = device_filter_from_ptr(device);
+    let agg_dev_id = if !device.is_null() && (*device).is_aggregate {
+        Some((*device).device_id)
+    } else {
+        None
+    };
     let effective_kind = input_kind & agg_mask;
     let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
-    let best = if let Some(dev_id) = filter_dev {
+    let best = if let Some(dev_id) = agg_dev_id {
+        let Some(rec) = st.devices.get(&dev_id) else {
+            return GAMEINPUT_E_DEVICE_NOT_FOUND;
+        };
+        if !rec.connected {
+            return GAMEINPUT_E_DEVICE_DISCONNECTED;
+        }
+        let mut merged: Option<ReadingSnapshot> = None;
+        let mut latest_seq = 0u64;
+        let mut latest_ts = 0u64;
+        for src in st
+            .devices
+            .values()
+            .filter(|r| r.connected && !r.is_aggregate)
+        {
+            let Some(snap) = src
+                .history
+                .iter()
+                .rev()
+                .find(|s| (s.kind & effective_kind) != 0)
+            else {
+                continue;
+            };
+            if snap.sequence >= latest_seq {
+                latest_seq = snap.sequence;
+                latest_ts = snap.timestamp_us;
+            }
+            match merged.as_mut() {
+                None => {
+                    let mut m = (**snap).clone();
+                    m.device_id = dev_id;
+                    merged = Some(m);
+                }
+                Some(m) => {
+                    m.kind |= snap.kind & effective_kind;
+                    if let Some(sg) = snap.gamepad {
+                        let mg = m.gamepad.get_or_insert_with(Default::default);
+                        mg.buttons |= sg.buttons;
+                        mg.left_trigger = mg.left_trigger.max(sg.left_trigger);
+                        mg.right_trigger = mg.right_trigger.max(sg.right_trigger);
+                        if sg.left_thumbstick_x.abs() > mg.left_thumbstick_x.abs() {
+                            mg.left_thumbstick_x = sg.left_thumbstick_x;
+                        }
+                        if sg.left_thumbstick_y.abs() > mg.left_thumbstick_y.abs() {
+                            mg.left_thumbstick_y = sg.left_thumbstick_y;
+                        }
+                        if sg.right_thumbstick_x.abs() > mg.right_thumbstick_x.abs() {
+                            mg.right_thumbstick_x = sg.right_thumbstick_x;
+                        }
+                        if sg.right_thumbstick_y.abs() > mg.right_thumbstick_y.abs() {
+                            mg.right_thumbstick_y = sg.right_thumbstick_y;
+                        }
+                    }
+                    for k in &snap.keys {
+                        if !m.keys.iter().any(|ek| ek.virtual_key == k.virtual_key) {
+                            m.keys.push(*k);
+                        }
+                    }
+                    if let Some(sm) = snap.mouse {
+                        let mm = m.mouse.get_or_insert_with(Default::default);
+                        mm.buttons |= sm.buttons;
+                        mm.position_x = mm.position_x.saturating_add(sm.position_x);
+                        mm.position_y = mm.position_y.saturating_add(sm.position_y);
+                        mm.wheel_x = mm.wheel_x.saturating_add(sm.wheel_x);
+                        mm.wheel_y = mm.wheel_y.saturating_add(sm.wheel_y);
+                    }
+                }
+            }
+        }
+        if let Some(ref mut m) = merged {
+            m.sequence = latest_seq;
+            m.timestamp_us = latest_ts;
+        }
+        merged.map(Arc::new)
+    } else if let Some(dev_id) = filter_dev {
         let Some(rec) = st.devices.get(&dev_id) else {
             return GAMEINPUT_E_DEVICE_NOT_FOUND;
         };
@@ -1680,7 +1760,7 @@ unsafe extern "win64" fn dev_query_interface(
         return E_POINTER;
     }
     let id = *riid;
-    if id == IID_IUNKNOWN || id == IID_IGAMEINPUT_DEVICE {
+    if id == IID_IUNKNOWN || id == IID_IGAMEINPUT_DEVICE || id == IID_IGAMEINPUT_DEVICE_V1 {
         dev_add_ref(this);
         *out_ppv = this.cast();
         return S_OK;
@@ -2097,7 +2177,7 @@ unsafe extern "win64" fn rd_query_interface(
         return E_POINTER;
     }
     let id = *riid;
-    if id == IID_IUNKNOWN || id == IID_IGAMEINPUT_READING {
+    if id == IID_IUNKNOWN || id == IID_IGAMEINPUT_READING || id == IID_IGAMEINPUT_READING_V1 {
         rd_add_ref(this);
         *out_ppv = this.cast();
         return S_OK;
@@ -2863,6 +2943,7 @@ pub unsafe extern "win64" fn GameInputInitialize(
     let is_v1234 = id == IID_IGAMEINPUT_V1
         || id == IID_IGAMEINPUT_V2
         || id == IID_IGAMEINPUT_V3
+        || id == IID_IGAMEINPUT_V3_1
         || id == IID_IGAMEINPUT_V4;
     if !is_v0 && !is_v1234 {
         return E_NOINTERFACE;
