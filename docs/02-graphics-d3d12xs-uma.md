@@ -14,7 +14,7 @@ flowchart TD
     D3D12XS["krait-d3d12 (Flat C Exports, Headless ash Device)"]
     D3D11X["d3d11_x (CPU/State Tracking in krait-console-os)"]
     XGXS["krait-xg (GFX10.3 Tiling & Detiler)"]
-    DML["krait-directml (5-Op Vulkan 1.3 Compute + 26-Op CPU Fallback)"]
+    DML["krait-directml (14-Mode Vulkan 1.3 Compute + 26-Op CPU Fallback)"]
     UMA["Two-Tier UMA Memory Manager (UmaRegionRegistry)"]
 
     Game --> D3D12XS
@@ -103,7 +103,7 @@ Implements clean-room `LINEAR`, `4KB`/`64KB` `S`/`D`/`R`, and `_T`/`_X` pipe-XOR
 ## 6. DirectML Vulkan 1.3 Compute & WinML (`crates/krait-directml/`)
 
 - Implements `IDMLDevice`, `IDMLDevice1`, `IDMLOperator`, `IDMLCompiledOperator`, `IDMLOperatorInitializer`, `IDMLBindingTable`, `IDMLCommandRecorder`, and WinML runtime primitives (`MLCreateOperatorRegistry`, `LearningModel*`, `TensorFloat*`).
-- **Vulkan 1.3 Compute Backend (`src/vulkan_compute.rs`):** Uses `ash` 0.38 with an embedded, `spirv-val`-verified SPIR-V 1.3 compute shader (`local_size_x = 64`, push constants, `std430` storage buffers) respecting `KRAIT_GPU_INDEX`. Executes **5 `FLOAT32` ops** (`ReLU`, `LeakyReLU`, `Add`, `Mul`, `Clip`) on the GPU (host Vulkan or Mesa `lavapipe`), falling back seamlessly to CPU when unavailable or ineligible.
+- **Vulkan 1.3 Compute Backend (`src/vulkan_compute.rs`):** Uses `ash` 0.38 with a build-time `glslangValidator` + `spirv-val`-verified SPIR-V 1.3 compute shader (`shaders/dml_ops.comp`, `local_size_x = 64`, 32-byte push constants, `std430` storage buffers) respecting `KRAIT_GPU_INDEX`. Executes **14 operator modes** (`ReLU`, `LeakyReLU`, `Add`, `Mul`, `Clip`, `Subtract`, `Divide`, `Sigmoid`, `Tanh`, `GELU`, `Softmax`, `GEMM`, `Reduce`, and `Cast` for `F32`/`F16`/`I32`) on the GPU (host Vulkan or Mesa `lavapipe`), falling back seamlessly to CPU when unavailable or ineligible.
 - Exports `DMLGetLastDispatchBackend()` (`0` = none, `1` = CPU, `2` = Vulkan compute) for telemetry and parity testing.
 - Supports **26 operators** on the CPU fallback path including elementwise ops, activations (`ReLU`, `LeakyReLU`, `Sigmoid`, `Tanh`, `Clip`, `Softmax`, `GELU`), `GEMM`, `Convolution`, `MaxPooling`, `AveragePooling`, `BatchNormalization`, `LayerNormalization`, `Reduce`, `Cast`, `Resample`, `Join`, `Slice`, and `Transpose`.
 

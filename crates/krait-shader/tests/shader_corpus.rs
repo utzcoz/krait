@@ -1881,3 +1881,139 @@ fn hardening_bounds_depth_cache_key_raw_isa_high_regs_branches_and_ir_fold() {
         assert_eq!(fir.insts[1].format, Gfx10Format::Vop1);
     }
 }
+
+#[test]
+fn raw_rdna2_extended_formats_and_ir_driven_spirv_lowering() {
+    let mut asm = Gfx10Assembler::new();
+    let none = Gfx10Operand::none();
+    asm.emit(
+        Gfx10Opcode::S_CMP_EQ_I32,
+        none,
+        Gfx10Operand::sgpr(0),
+        Gfx10Operand::sgpr(1),
+        none,
+        0,
+        0,
+    );
+    asm.emit(
+        Gfx10Opcode::S_MOVK_I32,
+        Gfx10Operand::sgpr(2),
+        none,
+        none,
+        none,
+        42,
+        0,
+    );
+    asm.emit(
+        Gfx10Opcode::V_CMP_LT_F32,
+        none,
+        Gfx10Operand::vgpr(0),
+        Gfx10Operand::vgpr(1),
+        none,
+        0,
+        0,
+    );
+    asm.emit(
+        Gfx10Opcode::V_PK_ADD_F16,
+        Gfx10Operand::vgpr(2),
+        Gfx10Operand::vgpr(0),
+        Gfx10Operand::vgpr(1),
+        Gfx10Operand::vgpr(3),
+        0,
+        0,
+    );
+    asm.emit(
+        Gfx10Opcode::S_LOAD_DWORD,
+        Gfx10Operand::sgpr(4),
+        Gfx10Operand::sgpr(2),
+        none,
+        none,
+        16,
+        0,
+    );
+    asm.emit(
+        Gfx10Opcode::IMAGE_SAMPLE,
+        Gfx10Operand::vgpr(4),
+        Gfx10Operand::vgpr(0),
+        none,
+        none,
+        0,
+        0,
+    );
+    asm.emit(
+        Gfx10Opcode::DS_WRITE_B32,
+        Gfx10Operand::vgpr(0),
+        Gfx10Operand::vgpr(1),
+        Gfx10Operand::vgpr(2),
+        none,
+        8,
+        0,
+    );
+    asm.emit4(
+        Gfx10Opcode::EXP_MRT0,
+        none,
+        Gfx10Operand::vgpr(0),
+        Gfx10Operand::vgpr(1),
+        Gfx10Operand::vgpr(2),
+        Gfx10Operand::vgpr(3),
+        0,
+        0,
+    );
+    asm.emit_op(Gfx10Opcode::S_ENDPGM);
+
+    let raw = asm.encode_raw_rdna2();
+    assert!(!raw.is_empty());
+    let dec = Gfx10Decoder::decode_raw_rdna2(&raw).expect("decode extended raw RDNA2");
+    assert_eq!(dec.len(), 9);
+    assert_eq!(dec[0].format, Gfx10Format::Sopc);
+    assert_eq!(dec[1].format, Gfx10Format::Sopk);
+    assert_eq!(dec[1].imm, 42);
+    assert_eq!(dec[2].format, Gfx10Format::Vopc);
+    assert_eq!(dec[3].format, Gfx10Format::Vop3p);
+    assert_eq!(dec[4].format, Gfx10Format::Smem);
+    assert_eq!(dec[4].imm, 16);
+    assert_eq!(dec[5].format, Gfx10Format::Mimg);
+    assert_eq!(dec[6].format, Gfx10Format::Ds);
+    assert_eq!(dec[6].imm, 8);
+    assert_eq!(dec[7].format, Gfx10Format::Exp);
+    assert_eq!(dec[8].opcode, Gfx10Opcode::S_ENDPGM);
+
+    // FLAT load (0x37) and MTBUF store (0x3A) raw decoding
+    let flat_mtbuf: [u32; 4] = [
+        0x37u32 << 26,
+        0x0000_0201,
+        (0x3Au32 << 26) | (4u32 << 15),
+        0x0000_0302,
+    ];
+    let mut fm_bytes = Vec::with_capacity(16);
+    for w in flat_mtbuf {
+        fm_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let fm_dec = Gfx10Decoder::decode_raw_rdna2(&fm_bytes).expect("decode FLAT/MTBUF");
+    assert_eq!(fm_dec[0].opcode, Gfx10Opcode::BUFFER_LOAD_DWORD);
+    assert_eq!(fm_dec[1].opcode, Gfx10Opcode::BUFFER_STORE_DWORD);
+
+    // IR-driven Mesh, VRS Tier 2, Sampler Feedback, and Ray Query emission
+    for (stage, uses_vrs, uses_sf, uses_rq) in [
+        (ShaderStage::Mesh, false, false, false),
+        (ShaderStage::Vertex, true, false, false),
+        (ShaderStage::Compute, false, true, false),
+        (ShaderStage::Compute, false, false, true),
+    ] {
+        let pc = ParsedShaderContainer {
+            stage,
+            wave_size: 32,
+            workgroup_size: [1, 1, 1],
+            ..Default::default()
+        };
+        let mut ir = SsaIrBuilder::build(&pc, &[]).expect("build IR");
+        ir.stage = stage;
+        ir.uses_vrs = uses_vrs;
+        ir.uses_sampler_feedback = uses_sf;
+        ir.uses_ray_query = uses_rq;
+        let res = DirectSpirvEmitter::emit_from_module(&ir);
+        assert!(res.ok, "failed for {stage:?}: {}", res.error);
+        assert!(res.spirv_words.len() > 8);
+        assert!(HlslLifterCompiler::validate_spirv(&res.spirv_words).is_ok());
+    }
+}

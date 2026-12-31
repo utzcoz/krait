@@ -653,6 +653,166 @@ fn try_raw_sub_op(op: Gfx10Opcode) -> Option<u32> {
         BUFFER_STORE_DWORD => 0x1C,
         BUFFER_STORE_DWORDX4 => 0x1E,
         BUFFER_ATOMIC_ADD => 0x32,
+        // SOPC
+        S_CMP_EQ_I32 => 0x00,
+        S_CMP_LG_I32 => 0x01,
+        S_CMP_GT_I32 => 0x02,
+        S_CMP_LT_I32 => 0x04,
+        S_CMP_EQ_U32 => 0x06,
+        S_CMP_GT_U32 => 0x08,
+        S_CMP_LT_U32 => 0x0A,
+        // SOPK
+        S_MOVK_I32 => 0x00,
+        S_CMPK_EQ_I32 => 0x02,
+        S_CMPK_LT_I32 => 0x06,
+        S_ADDK_I32 => 0x0F,
+        S_MULK_I32 => 0x10,
+        // VOPC
+        V_CMP_LT_F32 => 0x11,
+        V_CMP_EQ_F32 => 0x12,
+        V_CMP_LE_F32 => 0x13,
+        V_CMP_GT_F32 => 0x14,
+        V_CMP_GE_F32 => 0x16,
+        V_CMP_LT_I32 => 0x81,
+        V_CMP_EQ_I32 => 0x82,
+        V_CMP_GT_I32 => 0x84,
+        V_CMP_LT_U32 => 0xC1,
+        V_CMP_EQ_U32 => 0xC2,
+        V_CMP_GT_U32 => 0xC4,
+        // VOP3P
+        V_PK_ADD_F16 => 0x03,
+        V_PK_MUL_F16 => 0x04,
+        V_PK_FMA_F16 => 0x05,
+        V_PK_ADD_U16 => 0x0E,
+        V_DOT2_F32_F16 => 0x13,
+        V_DOT4_I32_I8 => 0x1C,
+        // SMEM
+        S_LOAD_DWORD => 0x00,
+        S_LOAD_DWORDX2 => 0x01,
+        S_LOAD_DWORDX4 => 0x02,
+        S_BUFFER_LOAD_DWORD => 0x08,
+        // MIMG
+        IMAGE_LOAD => 0x00,
+        IMAGE_STORE => 0x08,
+        IMAGE_SAMPLE => 0x20,
+        IMAGE_BVH_INTERSECT_RAY => 0x66,
+        // DS
+        DS_ADD_U32 => 0x00,
+        DS_WRITE_B32 => 0x0D,
+        DS_READ_B32 => 0x36,
+        DS_SWIZZLE_B32 => 0x3D,
+        // EXP
+        EXP_MRT0 => 0x00,
+        EXP_MRT1 => 0x01,
+        EXP_MRTZ => 0x08,
+        EXP_POS0 => 0x0C,
+        EXP_PRIM => 0x14,
+        EXP_PARAM0 => 0x20,
+        EXP_PARAM1 => 0x21,
+        _ => return None,
+    })
+}
+
+fn decode_sopc_op(op: u32) -> Option<Gfx10Opcode> {
+    use Gfx10Opcode::*;
+    Some(match op {
+        0x00 => S_CMP_EQ_I32,
+        0x01 => S_CMP_LG_I32,
+        0x02 => S_CMP_GT_I32,
+        0x04 => S_CMP_LT_I32,
+        0x06 => S_CMP_EQ_U32,
+        0x08 => S_CMP_GT_U32,
+        0x0A => S_CMP_LT_U32,
+        _ => return None,
+    })
+}
+
+fn decode_sopk_op(op: u32) -> Option<Gfx10Opcode> {
+    use Gfx10Opcode::*;
+    Some(match op {
+        0x00 => S_MOVK_I32,
+        0x02 => S_CMPK_EQ_I32,
+        0x06 => S_CMPK_LT_I32,
+        0x0F => S_ADDK_I32,
+        0x10 => S_MULK_I32,
+        _ => return None,
+    })
+}
+
+fn decode_vopc_op(op: u32) -> Option<Gfx10Opcode> {
+    use Gfx10Opcode::*;
+    Some(match op {
+        0x11 => V_CMP_LT_F32,
+        0x12 => V_CMP_EQ_F32,
+        0x13 => V_CMP_LE_F32,
+        0x14 => V_CMP_GT_F32,
+        0x16 => V_CMP_GE_F32,
+        0x81 => V_CMP_LT_I32,
+        0x82 => V_CMP_EQ_I32,
+        0x84 => V_CMP_GT_I32,
+        0xC1 => V_CMP_LT_U32,
+        0xC2 => V_CMP_EQ_U32,
+        0xC4 => V_CMP_GT_U32,
+        _ => return None,
+    })
+}
+
+fn decode_vop3p_op(op: u32) -> Option<Gfx10Opcode> {
+    use Gfx10Opcode::*;
+    Some(match op {
+        0x03 => V_PK_ADD_F16,
+        0x04 => V_PK_MUL_F16,
+        0x05 => V_PK_FMA_F16,
+        0x0E => V_PK_ADD_U16,
+        0x13 => V_DOT2_F32_F16,
+        0x1C => V_DOT4_I32_I8,
+        _ => return None,
+    })
+}
+
+fn decode_smem_op(op: u32) -> Option<Gfx10Opcode> {
+    use Gfx10Opcode::*;
+    Some(match op {
+        0x00 => S_LOAD_DWORD,
+        0x01 => S_LOAD_DWORDX2,
+        0x02 => S_LOAD_DWORDX4,
+        0x08 => S_BUFFER_LOAD_DWORD,
+        _ => return None,
+    })
+}
+
+fn decode_mimg_op(op: u32) -> Option<Gfx10Opcode> {
+    use Gfx10Opcode::*;
+    Some(match op {
+        0x00 => IMAGE_LOAD,
+        0x08 => IMAGE_STORE,
+        0x20 => IMAGE_SAMPLE,
+        0x66 => IMAGE_BVH_INTERSECT_RAY,
+        _ => return None,
+    })
+}
+
+fn decode_ds_op(op: u32) -> Option<Gfx10Opcode> {
+    use Gfx10Opcode::*;
+    Some(match op {
+        0x00 => DS_ADD_U32,
+        0x0D => DS_WRITE_B32,
+        0x36 => DS_READ_B32,
+        0x3D => DS_SWIZZLE_B32,
+        _ => return None,
+    })
+}
+
+fn decode_exp_tgt(tgt: u32) -> Option<Gfx10Opcode> {
+    use Gfx10Opcode::*;
+    Some(match tgt {
+        0x00 => EXP_MRT0,
+        0x01 => EXP_MRT1,
+        0x08 => EXP_MRTZ,
+        0x0C => EXP_POS0,
+        0x14 => EXP_PRIM,
+        0x20 => EXP_PARAM0,
+        0x21 => EXP_PARAM1,
         _ => return None,
     })
 }
@@ -1030,7 +1190,85 @@ impl Gfx10Assembler {
                     out.extend_from_slice(&dw0.to_le_bytes());
                     out.extend_from_slice(&dw1.to_le_bytes());
                 }
-                _ => return Vec::new(),
+                Gfx10Format::Sopc => {
+                    let (s0, l0) = encode_raw_src(ins.src[0]);
+                    let (s1, l1) = encode_raw_src(ins.src[1]);
+                    let dw = (0x17Eu32 << 23)
+                        | ((subop & 0x7F) << 16)
+                        | ((s1 & 0xFF) << 8)
+                        | (s0 & 0xFF);
+                    out.extend_from_slice(&dw.to_le_bytes());
+                    if !push_shared_lit(&mut out, [l0, l1, None]) {
+                        return Vec::new();
+                    }
+                }
+                Gfx10Format::Sopk => {
+                    let dw = (0xBu32 << 28)
+                        | ((subop & 0x1F) << 23)
+                        | ((dst_raw & 0x7F) << 16)
+                        | ((ins.imm as u32) & 0xFFFF);
+                    out.extend_from_slice(&dw.to_le_bytes());
+                }
+                Gfx10Format::Vopc => {
+                    let (s0, l0) = encode_raw_src(ins.src[0]);
+                    let v1 = (ins.src[1].value & 0xFF) as u32;
+                    let dw = (0x3Eu32 << 25) | ((subop & 0xFF) << 17) | (v1 << 9) | (s0 & 0x1FF);
+                    out.extend_from_slice(&dw.to_le_bytes());
+                    if !push_shared_lit(&mut out, [l0, None, None]) {
+                        return Vec::new();
+                    }
+                }
+                Gfx10Format::Vop3p => {
+                    let (s0, l0) = encode_raw_src(ins.src[0]);
+                    let (s1, l1) = encode_raw_src(ins.src[1]);
+                    let (s2, l2) = encode_raw_src(ins.src[2]);
+                    let dw0 = (0x33u32 << 26) | ((subop & 0x7F) << 16) | (dst_raw & 0xFF);
+                    let dw1 = (s0 & 0x1FF) | ((s1 & 0x1FF) << 9) | ((s2 & 0x1FF) << 18);
+                    out.extend_from_slice(&dw0.to_le_bytes());
+                    out.extend_from_slice(&dw1.to_le_bytes());
+                    if !push_shared_lit(&mut out, [l0, l1, l2]) {
+                        return Vec::new();
+                    }
+                }
+                Gfx10Format::Smem => {
+                    let sbase = (ins.src[0].value & 0x3F) as u32;
+                    let dw0 =
+                        (0x3Du32 << 26) | ((subop & 0xFF) << 18) | ((dst_raw & 0x7F) << 6) | sbase;
+                    let dw1 = (ins.imm as u32) & 0x1F_FFFF;
+                    out.extend_from_slice(&dw0.to_le_bytes());
+                    out.extend_from_slice(&dw1.to_le_bytes());
+                }
+                Gfx10Format::Mimg => {
+                    let vaddr = (ins.src[0].value & 0xFF) as u32;
+                    let vdata = if ins.opcode == Gfx10Opcode::IMAGE_STORE {
+                        (ins.src[1].value & 0xFF) as u32
+                    } else {
+                        dst_raw & 0xFF
+                    };
+                    let dw0 = (0x3Cu32 << 26) | ((subop & 0x7F) << 18);
+                    let dw1 = vaddr | (vdata << 8) | ((dst_raw & 0xFF) << 24);
+                    out.extend_from_slice(&dw0.to_le_bytes());
+                    out.extend_from_slice(&dw1.to_le_bytes());
+                }
+                Gfx10Format::Ds => {
+                    let addr = (ins.src[0].value & 0xFF) as u32;
+                    let data0 = (ins.src[1].value & 0xFF) as u32;
+                    let dw0 =
+                        (0x36u32 << 26) | ((subop & 0xFF) << 18) | ((ins.imm as u32) & 0xFFFF);
+                    let dw1 = addr | (data0 << 8) | ((dst_raw & 0xFF) << 24);
+                    out.extend_from_slice(&dw0.to_le_bytes());
+                    out.extend_from_slice(&dw1.to_le_bytes());
+                }
+                Gfx10Format::Exp => {
+                    let v0 = (ins.src[0].value & 0xFF) as u32;
+                    let v1 = (ins.src[1].value & 0xFF) as u32;
+                    let v2 = (ins.src[2].value & 0xFF) as u32;
+                    let v3 = (ins.src[3].value & 0xFF) as u32;
+                    let dw0 = (0x3Eu32 << 26) | ((subop & 0x3F) << 4) | 0x0F;
+                    let dw1 = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
+                    out.extend_from_slice(&dw0.to_le_bytes());
+                    out.extend_from_slice(&dw1.to_le_bytes());
+                }
             }
         }
         out
@@ -1139,6 +1377,19 @@ impl Gfx10Decoder {
                 ins.opcode = decode_sopp_op((dw0 >> 16) & 0x7F)
                     .ok_or_else(|| "unknown raw RDNA2 SOPP opcode".to_owned())?;
                 ins.imm = (dw0 & 0xFFFF) as u16 as i16 as i32;
+            } else if (dw0 >> 23) == 0x17E {
+                ins.format = Gfx10Format::Sopc;
+                ins.opcode = decode_sopc_op((dw0 >> 16) & 0x7F)
+                    .ok_or_else(|| "unknown raw RDNA2 SOPC opcode".to_owned())?;
+                ins.src[0] = decode_raw_src(dw0 & 0xFF, data, &mut pos, &mut shared_lit)?;
+                ins.src[1] = decode_raw_src((dw0 >> 8) & 0xFF, data, &mut pos, &mut shared_lit)?;
+                ins.src_count = 2;
+            } else if (dw0 >> 28) == 0xB {
+                ins.format = Gfx10Format::Sopk;
+                ins.opcode = decode_sopk_op((dw0 >> 23) & 0x1F)
+                    .ok_or_else(|| "unknown raw RDNA2 SOPK opcode".to_owned())?;
+                ins.dst = Gfx10Operand::sgpr((dw0 >> 16) & 0x7F);
+                ins.imm = (dw0 & 0xFFFF) as u16 as i16 as i32;
             } else if (dw0 >> 23) == 0x17D {
                 ins.format = Gfx10Format::Sop1;
                 ins.opcode = decode_sop1_op((dw0 >> 8) & 0xFF)
@@ -1165,6 +1416,13 @@ impl Gfx10Decoder {
                 };
                 ins.src[0] = decode_raw_src(dw0 & 0x1FF, data, &mut pos, &mut shared_lit)?;
                 ins.src_count = 1;
+            } else if (dw0 >> 25) == 0x3E {
+                ins.format = Gfx10Format::Vopc;
+                ins.opcode = decode_vopc_op((dw0 >> 17) & 0xFF)
+                    .ok_or_else(|| "unknown raw RDNA2 VOPC opcode".to_owned())?;
+                ins.src[0] = decode_raw_src(dw0 & 0x1FF, data, &mut pos, &mut shared_lit)?;
+                ins.src[1] = Gfx10Operand::vgpr((dw0 >> 9) & 0xFF);
+                ins.src_count = 2;
             } else if (dw0 >> 31) == 0 && (dw0 >> 25) != 0x3E {
                 ins.format = Gfx10Format::Vop2;
                 ins.opcode = decode_vop2_op((dw0 >> 25) & 0x3F)
@@ -1173,6 +1431,110 @@ impl Gfx10Decoder {
                 ins.src[0] = decode_raw_src(dw0 & 0x1FF, data, &mut pos, &mut shared_lit)?;
                 ins.src[1] = Gfx10Operand::vgpr((dw0 >> 9) & 0xFF);
                 ins.src_count = 2;
+            } else if (dw0 >> 26) == 0x33 {
+                if pos + 4 > data.len() {
+                    return Err("truncated VOP3P instruction".to_owned());
+                }
+                let dw1 = read_u32_le(data, pos);
+                pos += 4;
+                ins.format = Gfx10Format::Vop3p;
+                ins.opcode = decode_vop3p_op((dw0 >> 16) & 0x7F)
+                    .ok_or_else(|| "unknown raw RDNA2 VOP3P opcode".to_owned())?;
+                ins.dst = Gfx10Operand::vgpr(dw0 & 0xFF);
+                ins.src[0] = decode_raw_src(dw1 & 0x1FF, data, &mut pos, &mut shared_lit)?;
+                ins.src[1] = decode_raw_src((dw1 >> 9) & 0x1FF, data, &mut pos, &mut shared_lit)?;
+                ins.src[2] = decode_raw_src((dw1 >> 18) & 0x1FF, data, &mut pos, &mut shared_lit)?;
+                ins.src_count = 3;
+            } else if (dw0 >> 26) == 0x3D {
+                if pos + 4 > data.len() {
+                    return Err("truncated SMEM instruction".to_owned());
+                }
+                let dw1 = read_u32_le(data, pos);
+                pos += 4;
+                ins.format = Gfx10Format::Smem;
+                ins.opcode = decode_smem_op((dw0 >> 18) & 0xFF)
+                    .ok_or_else(|| "unknown raw RDNA2 SMEM opcode".to_owned())?;
+                ins.dst = Gfx10Operand::sgpr((dw0 >> 6) & 0x7F);
+                ins.src[0] = Gfx10Operand::sgpr(dw0 & 0x3F);
+                ins.src_count = 1;
+                ins.imm = (dw1 & 0x1F_FFFF) as i32;
+            } else if (dw0 >> 26) == 0x3C {
+                if pos + 4 > data.len() {
+                    return Err("truncated MIMG instruction".to_owned());
+                }
+                let dw1 = read_u32_le(data, pos);
+                pos += 4;
+                ins.format = Gfx10Format::Mimg;
+                ins.opcode = decode_mimg_op((dw0 >> 18) & 0x7F)
+                    .ok_or_else(|| "unknown raw RDNA2 MIMG opcode".to_owned())?;
+                let vaddr = dw1 & 0xFF;
+                let vdata = (dw1 >> 8) & 0xFF;
+                if ins.opcode == Gfx10Opcode::IMAGE_STORE {
+                    ins.dst = Gfx10Operand::vgpr((dw1 >> 24) & 0xFF);
+                    ins.src[0] = Gfx10Operand::vgpr(vaddr);
+                    ins.src[1] = Gfx10Operand::vgpr(vdata);
+                    ins.src_count = 2;
+                } else {
+                    ins.dst = Gfx10Operand::vgpr(vdata);
+                    ins.src[0] = Gfx10Operand::vgpr(vaddr);
+                    ins.src_count = 1;
+                }
+            } else if (dw0 >> 26) == 0x36 {
+                if pos + 4 > data.len() {
+                    return Err("truncated DS instruction".to_owned());
+                }
+                let dw1 = read_u32_le(data, pos);
+                pos += 4;
+                ins.format = Gfx10Format::Ds;
+                ins.opcode = decode_ds_op((dw0 >> 18) & 0xFF)
+                    .ok_or_else(|| "unknown raw RDNA2 DS opcode".to_owned())?;
+                ins.imm = (dw0 & 0xFFFF) as u16 as i16 as i32;
+                ins.dst = Gfx10Operand::vgpr((dw1 >> 24) & 0xFF);
+                ins.src[0] = Gfx10Operand::vgpr(dw1 & 0xFF);
+                ins.src[1] = Gfx10Operand::vgpr((dw1 >> 8) & 0xFF);
+                ins.src_count = 2;
+            } else if (dw0 >> 26) == 0x3E {
+                if pos + 4 > data.len() {
+                    return Err("truncated EXP instruction".to_owned());
+                }
+                let dw1 = read_u32_le(data, pos);
+                pos += 4;
+                ins.format = Gfx10Format::Exp;
+                ins.opcode = decode_exp_tgt((dw0 >> 4) & 0x3F)
+                    .ok_or_else(|| "unknown raw RDNA2 EXP target".to_owned())?;
+                ins.src[0] = Gfx10Operand::vgpr(dw1 & 0xFF);
+                ins.src[1] = Gfx10Operand::vgpr((dw1 >> 8) & 0xFF);
+                ins.src[2] = Gfx10Operand::vgpr((dw1 >> 16) & 0xFF);
+                ins.src[3] = Gfx10Operand::vgpr((dw1 >> 24) & 0xFF);
+                ins.src_count = 4;
+            } else if (dw0 >> 26) == 0x37 || (dw0 >> 26) == 0x3A {
+                // FLAT (0x37) and MTBUF (0x3A) lowered cleanly to MUBUF load/store.
+                if pos + 4 > data.len() {
+                    return Err("truncated FLAT/MTBUF instruction".to_owned());
+                }
+                let dw1 = read_u32_le(data, pos);
+                pos += 4;
+                let is_store = if (dw0 >> 26) == 0x37 {
+                    ((dw0 >> 18) & 0x7F) >= 0x1C
+                } else {
+                    ((dw0 >> 15) & 0x07) >= 4
+                };
+                ins.format = Gfx10Format::Mubuf;
+                ins.opcode = if is_store {
+                    Gfx10Opcode::BUFFER_STORE_DWORD
+                } else {
+                    Gfx10Opcode::BUFFER_LOAD_DWORD
+                };
+                ins.imm = (dw0 & 0xFFF) as i32;
+                ins.src[0] = Gfx10Operand::vgpr(dw1 & 0xFF);
+                if is_store {
+                    ins.dst = Gfx10Operand::vgpr((dw1 >> 24) & 0xFF);
+                    ins.src[1] = Gfx10Operand::vgpr((dw1 >> 8) & 0xFF);
+                    ins.src_count = 2;
+                } else {
+                    ins.dst = Gfx10Operand::vgpr((dw1 >> 8) & 0xFF);
+                    ins.src_count = 1;
+                }
             } else if (dw0 >> 26) == 0x35 {
                 if pos + 4 > data.len() {
                     return Err("truncated VOP3 instruction".to_owned());

@@ -1,0 +1,161 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-only
+// Core Vulkan 1.3 DirectML compute kernel covering 14 operator modes with float16/int32 cast
+// via uint storage reinterpretation (no float16_t extension required).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InA {
+    uint a[];
+};
+layout(set = 0, binding = 1, std430) readonly buffer InB {
+    uint b[];
+};
+layout(set = 0, binding = 2, std430) writeonly buffer Out {
+    uint o[];
+};
+
+layout(push_constant) uniform Params {
+    uint count;
+    uint op_kind;
+    uint dim0;
+    uint dim1;
+    uint dim2;
+    uint sub_op;
+    float param0;
+    float param1;
+} pc;
+
+float load_f32_a(uint i) { return uintBitsToFloat(a[i]); }
+float load_f32_b(uint i) { return uintBitsToFloat(b[i]); }
+void store_f32(uint i, float v) { o[i] = floatBitsToUint(v); }
+
+float op_sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+float op_tanh(float x) {
+    float cx = clamp(x, -20.0, 20.0);
+    float e2 = exp(2.0 * cx);
+    return (e2 - 1.0) / (e2 + 1.0);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+
+    if (pc.op_kind <= 9u) {
+        float x = load_f32_a(idx);
+        float y = 0.0;
+        if (pc.op_kind == 0u) {
+            // ReLU
+            y = max(x, 0.0);
+        } else if (pc.op_kind == 1u) {
+            // LeakyReLU
+            y = (x >= 0.0) ? x : (x * pc.param0);
+        } else if (pc.op_kind == 2u) {
+            // Add
+            y = x + load_f32_b(idx);
+        } else if (pc.op_kind == 3u) {
+            // Mul
+            y = x * load_f32_b(idx);
+        } else if (pc.op_kind == 4u) {
+            // Clip
+            y = clamp(x, pc.param0, pc.param1);
+        } else if (pc.op_kind == 5u) {
+            // Subtract
+            y = x - load_f32_b(idx);
+        } else if (pc.op_kind == 6u) {
+            // Divide
+            y = x / load_f32_b(idx);
+        } else if (pc.op_kind == 7u) {
+            // Sigmoid
+            y = op_sigmoid(x);
+        } else if (pc.op_kind == 8u) {
+            // Tanh
+            y = op_tanh(x);
+        } else {
+            // GELU (tanh approximation matching CPU reference)
+            const float SQRT_2_OVER_PI = 0.7978846;
+            float inner = SQRT_2_OVER_PI * (x + 0.044715 * x * x * x);
+            y = 0.5 * x * (1.0 + op_tanh(inner));
+        }
+        store_f32(idx, y);
+        return;
+    }
+
+    if (pc.op_kind == 10u) {
+        // Softmax over row length dim0 (full tensor when dim0 == count)
+        uint row_len = max(pc.dim0, 1u);
+        uint row_start = (idx / row_len) * row_len;
+        uint row_end = min(row_start + row_len, pc.count);
+        float max_v = load_f32_a(row_start);
+        for (uint i = row_start + 1u; i < row_end; ++i) {
+            max_v = max(max_v, load_f32_a(i));
+        }
+        float sum = 0.0;
+        for (uint i = row_start; i < row_end; ++i) {
+            sum += exp(load_f32_a(i) - max_v);
+        }
+        float denom = (sum > 0.0) ? sum : 1.0;
+        store_f32(idx, exp(load_f32_a(idx) - max_v) / denom);
+        return;
+    }
+
+    if (pc.op_kind == 11u) {
+        // GEMM: C[m * N + n] = alpha * sum_k A[m * K + k] * B[k * N + n]
+        uint n_cols = pc.dim1;
+        uint k_dim = pc.dim2;
+        uint row = idx / n_cols;
+        uint col = idx % n_cols;
+        float acc = 0.0;
+        for (uint k = 0u; k < k_dim; ++k) {
+            acc += load_f32_a(row * k_dim + k) * load_f32_b(k * n_cols + col);
+        }
+        store_f32(idx, acc * pc.param0);
+        return;
+    }
+
+    if (pc.op_kind == 12u) {
+        // Reduce: dim0 elements of InA -> 1 output value per group (sub_op: 0=Sum, 1=Avg, 2=Min, 3=Max)
+        uint len = max(pc.dim0, 1u);
+        uint base = idx * len;
+        float acc = 0.0;
+        if (pc.sub_op == 2u || pc.sub_op == 3u) {
+            acc = load_f32_a(base);
+        }
+        for (uint i = 0u; i < len; ++i) {
+            float v = load_f32_a(base + i);
+            if (pc.sub_op == 0u || pc.sub_op == 1u) {
+                acc += v;
+            } else if (pc.sub_op == 2u) {
+                acc = min(acc, v);
+            } else {
+                acc = max(acc, v);
+            }
+        }
+        if (pc.sub_op == 1u) {
+            acc /= float(len);
+        }
+        store_f32(idx, acc);
+        return;
+    }
+
+    if (pc.op_kind == 13u) {
+        // Cast: 0=F32->F16 (packed uint), 1=F16->F32, 2=F32->I32, 3=I32->F32
+        if (pc.sub_op == 0u) {
+            float lo = load_f32_a(idx * 2u);
+            float hi = ((idx * 2u + 1u) < pc.dim0) ? load_f32_a(idx * 2u + 1u) : 0.0;
+            o[idx] = packHalf2x16(vec2(lo, hi));
+        } else if (pc.sub_op == 1u) {
+            uint packed = a[idx >> 1u];
+            vec2 h = unpackHalf2x16(packed);
+            store_f32(idx, ((idx & 1u) == 0u) ? h.x : h.y);
+        } else if (pc.sub_op == 2u) {
+            o[idx] = uint(int(load_f32_a(idx)));
+        } else {
+            store_f32(idx, float(int(a[idx])));
+        }
+    }
+}

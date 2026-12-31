@@ -27,100 +27,23 @@ pub extern "win64" fn DMLGetLastDispatchBackend() -> u32 {
 struct PushConstants {
     count: u32,
     op_kind: u32,
+    dim0: u32,
+    dim1: u32,
+    dim2: u32,
+    sub_op: u32,
     param0: f32,
     param1: f32,
 }
 
-// Compute shader: local_size_x = 64, std430 buffers at (set=0, binding=0..=2), 16-byte push constants.
-// op_kind: 0=ReLU, 1=LeakyReLU, 2=Add, 3=Mul, 4=Clip.
-const ELEMENTWISE_SPV: &[u32] = &[
-    0x07230203, 0x00010600, 0x0008000B, 0x00000088, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
-    0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
-    0x000A000F, 0x00000005, 0x00000004, 0x6E69616D, 0x00000000, 0x0000000B, 0x00000014, 0x00000024,
-    0x00000054, 0x00000076, 0x00060010, 0x00000004, 0x00000011, 0x00000040, 0x00000001, 0x00000001,
-    0x00030003, 0x00000002, 0x000001C2, 0x00040005, 0x00000004, 0x6E69616D, 0x00000000, 0x00080005,
-    0x0000000B, 0x475F6C67, 0x61626F6C, 0x766E496C, 0x7461636F, 0x496E6F69, 0x00000044, 0x00040005,
-    0x00000012, 0x61726150, 0x0000736D, 0x00050006, 0x00000012, 0x00000000, 0x6E756F63, 0x00000074,
-    0x00050006, 0x00000012, 0x00000001, 0x6B5F706F, 0x00646E69, 0x00050006, 0x00000012, 0x00000002,
-    0x61726170, 0x0000306D, 0x00050006, 0x00000012, 0x00000003, 0x61726170, 0x0000316D, 0x00030005,
-    0x00000014, 0x00006370, 0x00030005, 0x00000022, 0x00416E49, 0x00040006, 0x00000022, 0x00000000,
-    0x00000061, 0x00030005, 0x00000024, 0x00000000, 0x00030005, 0x00000052, 0x00426E49, 0x00040006,
-    0x00000052, 0x00000000, 0x00000062, 0x00030005, 0x00000054, 0x00000000, 0x00030005, 0x00000074,
-    0x0074754F, 0x00040006, 0x00000074, 0x00000000, 0x0000006F, 0x00030005, 0x00000076, 0x00000000,
-    0x00040047, 0x0000000B, 0x0000000B, 0x0000001C, 0x00030047, 0x00000012, 0x00000002, 0x00050048,
-    0x00000012, 0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000012, 0x00000001, 0x00000023,
-    0x00000004, 0x00050048, 0x00000012, 0x00000002, 0x00000023, 0x00000008, 0x00050048, 0x00000012,
-    0x00000003, 0x00000023, 0x0000000C, 0x00040047, 0x00000021, 0x00000006, 0x00000004, 0x00030047,
-    0x00000022, 0x00000002, 0x00040048, 0x00000022, 0x00000000, 0x00000018, 0x00050048, 0x00000022,
-    0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000024, 0x00000018, 0x00040047, 0x00000024,
-    0x00000021, 0x00000000, 0x00040047, 0x00000024, 0x00000022, 0x00000000, 0x00040047, 0x00000051,
-    0x00000006, 0x00000004, 0x00030047, 0x00000052, 0x00000002, 0x00040048, 0x00000052, 0x00000000,
-    0x00000018, 0x00050048, 0x00000052, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000054,
-    0x00000018, 0x00040047, 0x00000054, 0x00000021, 0x00000001, 0x00040047, 0x00000054, 0x00000022,
-    0x00000000, 0x00040047, 0x00000073, 0x00000006, 0x00000004, 0x00030047, 0x00000074, 0x00000002,
-    0x00040048, 0x00000074, 0x00000000, 0x00000019, 0x00050048, 0x00000074, 0x00000000, 0x00000023,
-    0x00000000, 0x00030047, 0x00000076, 0x00000019, 0x00040047, 0x00000076, 0x00000021, 0x00000002,
-    0x00040047, 0x00000076, 0x00000022, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
-    0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040017, 0x00000009, 0x00000006,
-    0x00000003, 0x00040020, 0x0000000A, 0x00000001, 0x00000009, 0x0004003B, 0x0000000A, 0x0000000B,
-    0x00000001, 0x0004002B, 0x00000006, 0x0000000C, 0x00000000, 0x00040020, 0x0000000D, 0x00000001,
-    0x00000006, 0x00030016, 0x00000011, 0x00000020, 0x0006001E, 0x00000012, 0x00000006, 0x00000006,
-    0x00000011, 0x00000011, 0x00040020, 0x00000013, 0x00000009, 0x00000012, 0x0004003B, 0x00000013,
-    0x00000014, 0x00000009, 0x00040015, 0x00000015, 0x00000020, 0x00000001, 0x0004002B, 0x00000015,
-    0x00000016, 0x00000000, 0x00040020, 0x00000017, 0x00000009, 0x00000006, 0x00020014, 0x0000001A,
-    0x0003001D, 0x00000021, 0x00000011, 0x0003001E, 0x00000022, 0x00000021, 0x00040020, 0x00000023,
-    0x0000000C, 0x00000022, 0x0004003B, 0x00000023, 0x00000024, 0x0000000C, 0x00040020, 0x00000026,
-    0x0000000C, 0x00000011, 0x0004002B, 0x00000015, 0x0000002B, 0x00000001, 0x0004002B, 0x00000011,
-    0x00000032, 0x00000000, 0x0004002B, 0x00000006, 0x00000037, 0x00000001, 0x0004002B, 0x00000015,
-    0x00000043, 0x00000002, 0x00040020, 0x00000044, 0x00000009, 0x00000011, 0x0004002B, 0x00000006,
-    0x0000004C, 0x00000002, 0x0003001D, 0x00000051, 0x00000011, 0x0003001E, 0x00000052, 0x00000051,
-    0x00040020, 0x00000053, 0x0000000C, 0x00000052, 0x0004003B, 0x00000053, 0x00000054, 0x0000000C,
-    0x0004002B, 0x00000006, 0x0000005C, 0x00000003, 0x0004002B, 0x00000006, 0x00000068, 0x00000004,
-    0x0004002B, 0x00000015, 0x0000006F, 0x00000003, 0x0003001D, 0x00000073, 0x00000011, 0x0003001E,
-    0x00000074, 0x00000073, 0x00040020, 0x00000075, 0x0000000C, 0x00000074, 0x0004003B, 0x00000075,
-    0x00000076, 0x0000000C, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200F8,
-    0x00000005, 0x000300F7, 0x0000007C, 0x00000000, 0x000300FB, 0x0000000C, 0x0000007D, 0x000200F8,
-    0x0000007D, 0x00050041, 0x0000000D, 0x0000000E, 0x0000000B, 0x0000000C, 0x0004003D, 0x00000006,
-    0x0000000F, 0x0000000E, 0x00050041, 0x00000017, 0x00000018, 0x00000014, 0x00000016, 0x0004003D,
-    0x00000006, 0x00000019, 0x00000018, 0x000500AE, 0x0000001A, 0x0000001B, 0x0000000F, 0x00000019,
-    0x000300F7, 0x0000001D, 0x00000000, 0x000400FA, 0x0000001B, 0x0000001C, 0x0000001D, 0x000200F8,
-    0x0000001C, 0x000200F9, 0x0000007C, 0x000200F8, 0x0000001D, 0x00060041, 0x00000026, 0x00000027,
-    0x00000024, 0x00000016, 0x0000000F, 0x0004003D, 0x00000011, 0x00000028, 0x00000027, 0x00050041,
-    0x00000017, 0x0000002C, 0x00000014, 0x0000002B, 0x0004003D, 0x00000006, 0x0000002D, 0x0000002C,
-    0x000500AA, 0x0000001A, 0x0000002E, 0x0000002D, 0x0000000C, 0x000300F7, 0x00000030, 0x00000000,
-    0x000400FA, 0x0000002E, 0x0000002F, 0x00000034, 0x000200F8, 0x0000002F, 0x0007000C, 0x00000011,
-    0x00000033, 0x00000001, 0x00000028, 0x00000028, 0x00000032, 0x000200F9, 0x00000030, 0x000200F8,
-    0x00000034, 0x000500AA, 0x0000001A, 0x00000038, 0x0000002D, 0x00000037, 0x000300F7, 0x0000003A,
-    0x00000000, 0x000400FA, 0x00000038, 0x00000039, 0x00000049, 0x000200F8, 0x00000039, 0x000500BE,
-    0x0000001A, 0x0000003C, 0x00000028, 0x00000032, 0x000300F7, 0x0000003F, 0x00000000, 0x000400FA,
-    0x0000003C, 0x0000003E, 0x00000041, 0x000200F8, 0x0000003E, 0x000200F9, 0x0000003F, 0x000200F8,
-    0x00000041, 0x00050041, 0x00000044, 0x00000045, 0x00000014, 0x00000043, 0x0004003D, 0x00000011,
-    0x00000046, 0x00000045, 0x00050085, 0x00000011, 0x00000047, 0x00000028, 0x00000046, 0x000200F9,
-    0x0000003F, 0x000200F8, 0x0000003F, 0x000700F5, 0x00000011, 0x00000082, 0x00000028, 0x0000003E,
-    0x00000047, 0x00000041, 0x000200F9, 0x0000003A, 0x000200F8, 0x00000049, 0x000500AA, 0x0000001A,
-    0x0000004D, 0x0000002D, 0x0000004C, 0x000300F7, 0x0000004F, 0x00000000, 0x000400FA, 0x0000004D,
-    0x0000004E, 0x00000059, 0x000200F8, 0x0000004E, 0x00060041, 0x00000026, 0x00000056, 0x00000054,
-    0x00000016, 0x0000000F, 0x0004003D, 0x00000011, 0x00000057, 0x00000056, 0x00050081, 0x00000011,
-    0x00000058, 0x00000028, 0x00000057, 0x000200F9, 0x0000004F, 0x000200F8, 0x00000059, 0x000500AA,
-    0x0000001A, 0x0000005D, 0x0000002D, 0x0000005C, 0x000300F7, 0x0000005F, 0x00000000, 0x000400FA,
-    0x0000005D, 0x0000005E, 0x00000065, 0x000200F8, 0x0000005E, 0x00060041, 0x00000026, 0x00000062,
-    0x00000054, 0x00000016, 0x0000000F, 0x0004003D, 0x00000011, 0x00000063, 0x00000062, 0x00050085,
-    0x00000011, 0x00000064, 0x00000028, 0x00000063, 0x000200F9, 0x0000005F, 0x000200F8, 0x00000065,
-    0x000500AA, 0x0000001A, 0x00000069, 0x0000002D, 0x00000068, 0x000300F7, 0x0000006B, 0x00000000,
-    0x000400FA, 0x00000069, 0x0000006A, 0x0000006B, 0x000200F8, 0x0000006A, 0x00050041, 0x00000044,
-    0x0000006D, 0x00000014, 0x00000043, 0x0004003D, 0x00000011, 0x0000006E, 0x0000006D, 0x00050041,
-    0x00000044, 0x00000070, 0x00000014, 0x0000006F, 0x0004003D, 0x00000011, 0x00000071, 0x00000070,
-    0x0008000C, 0x00000011, 0x00000072, 0x00000001, 0x0000002B, 0x00000028, 0x0000006E, 0x00000071,
-    0x000200F9, 0x0000006B, 0x000200F8, 0x0000006B, 0x000700F5, 0x00000011, 0x00000087, 0x00000028,
-    0x00000065, 0x00000072, 0x0000006A, 0x000200F9, 0x0000005F, 0x000200F8, 0x0000005F, 0x000700F5,
-    0x00000011, 0x00000086, 0x00000064, 0x0000005E, 0x00000087, 0x0000006B, 0x000200F9, 0x0000004F,
-    0x000200F8, 0x0000004F, 0x000700F5, 0x00000011, 0x00000085, 0x00000058, 0x0000004E, 0x00000086,
-    0x0000005F, 0x000200F9, 0x0000003A, 0x000200F8, 0x0000003A, 0x000700F5, 0x00000011, 0x00000084,
-    0x00000082, 0x0000003F, 0x00000085, 0x0000004F, 0x000200F9, 0x00000030, 0x000200F8, 0x00000030,
-    0x000700F5, 0x00000011, 0x00000083, 0x00000033, 0x0000002F, 0x00000084, 0x0000003A, 0x00060041,
-    0x00000026, 0x00000079, 0x00000076, 0x00000016, 0x0000000F, 0x0003003E, 0x00000079, 0x00000083,
-    0x000200F9, 0x0000007C, 0x000200F8, 0x0000007C, 0x000100FD, 0x00010038,
-];
+const DML_OPS_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dml_ops.spv"));
+
+fn load_spv_words() -> Vec<u32> {
+    let mut words = Vec::with_capacity(DML_OPS_SPV_BYTES.len() / 4);
+    for &chunk in DML_OPS_SPV_BYTES.as_chunks::<4>().0 {
+        words.push(u32::from_le_bytes(chunk));
+    }
+    words
+}
 
 struct HostBuffer {
     buffer: vk::Buffer,
@@ -149,7 +72,7 @@ pub struct VulkanComputeBackend {
     buf_a: Option<HostBuffer>,
     buf_b: Option<HostBuffer>,
     buf_out: Option<HostBuffer>,
-    last_bound: Option<(vk::Buffer, vk::Buffer, vk::Buffer, u64)>,
+    last_bound: Option<(vk::Buffer, u64, vk::Buffer, u64, vk::Buffer, u64)>,
     max_workgroup_count_x: u32,
     poisoned: bool,
 }
@@ -308,7 +231,8 @@ impl VulkanComputeBackend {
             .push_constant_ranges(&pc_range);
         guard.pipe_layout = unsafe { dev.create_pipeline_layout(&pl_info, None) }.ok()?;
 
-        let sm_info = vk::ShaderModuleCreateInfo::default().code(ELEMENTWISE_SPV);
+        let spv_words = load_spv_words();
+        let sm_info = vk::ShaderModuleCreateInfo::default().code(&spv_words);
         guard.shader_module = unsafe { dev.create_shader_module(&sm_info, None) }.ok()?;
         let entry_name = c"main";
         let stage = vk::PipelineShaderStageCreateInfo::default()
@@ -358,11 +282,14 @@ impl VulkanComputeBackend {
     }
 
     fn find_host_mem_type(&self, type_bits: u32) -> Option<u32> {
-        let req = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        for i in 0..self.mem_props.memory_type_count {
-            let flags = self.mem_props.memory_types[i as usize].property_flags;
-            if (type_bits & (1u32 << i)) != 0 && flags.contains(req) {
-                return Some(i);
+        for idx in 0..self.mem_props.memory_type_count {
+            let flags = self.mem_props.memory_types[idx as usize].property_flags;
+            if (type_bits & (1 << idx)) != 0
+                && flags.contains(
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+            {
+                return Some(idx);
             }
         }
         None
@@ -372,14 +299,10 @@ impl VulkanComputeBackend {
         device: &ash::Device,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         slot: &mut Option<HostBuffer>,
-        needed: u64,
+        min_bytes: u64,
     ) -> Option<vk::Buffer> {
-        let target = needed
-            .checked_next_power_of_two()
-            .unwrap_or(needed)
-            .max(256);
-        if let Some(ref hb) = slot {
-            if hb.capacity >= needed {
+        if let Some(hb) = slot.as_ref() {
+            if hb.capacity >= min_bytes {
                 return Some(hb.buffer);
             }
         }
@@ -392,36 +315,26 @@ impl VulkanComputeBackend {
                 device.free_memory(old.memory, None);
             }
         }
-        let b_info = vk::BufferCreateInfo::default()
-            .size(target)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = unsafe { device.create_buffer(&b_info, None) }.ok()?;
+        let alloc_size = min_bytes.max(256).next_power_of_two();
+        let bci = vk::BufferCreateInfo::default()
+            .size(alloc_size)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER);
+        let buffer = unsafe { device.create_buffer(&bci, None) }.ok()?;
         let req = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let mut mem_idx = None;
-        for i in 0..mem_props.memory_type_count {
-            let flags = mem_props.memory_types[i as usize].property_flags;
-            if (req.memory_type_bits & (1u32 << i)) != 0 && flags.contains(wanted) {
-                mem_idx = Some(i);
-                break;
-            }
-        }
-        let Some(mem_idx) = mem_idx else {
-            unsafe {
-                device.destroy_buffer(buffer, None);
-            }
-            return None;
-        };
-        let a_info = vk::MemoryAllocateInfo::default()
+        let mem_type = (0..mem_props.memory_type_count).find(|&idx| {
+            let flags = mem_props.memory_types[idx as usize].property_flags;
+            (req.memory_type_bits & (1 << idx)) != 0
+                && flags.contains(
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+        })?;
+        let mai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
-            .memory_type_index(mem_idx);
-        let memory = match unsafe { device.allocate_memory(&a_info, None) } {
+            .memory_type_index(mem_type);
+        let memory = match unsafe { device.allocate_memory(&mai, None) } {
             Ok(m) => m,
             Err(_) => {
-                unsafe {
-                    device.destroy_buffer(buffer, None);
-                }
+                unsafe { device.destroy_buffer(buffer, None) };
                 return None;
             }
         };
@@ -432,91 +345,93 @@ impl VulkanComputeBackend {
             }
             return None;
         }
-        let Ok(ptr) =
-            (unsafe { device.map_memory(memory, 0, target, vk::MemoryMapFlags::empty()) })
-        else {
-            unsafe {
-                device.destroy_buffer(buffer, None);
-                device.free_memory(memory, None);
+        let mapped = match unsafe {
+            device.map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty())
+        } {
+            Ok(p) => p.cast::<u8>(),
+            Err(_) => {
+                unsafe {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                }
+                return None;
             }
-            return None;
         };
         *slot = Some(HostBuffer {
             buffer,
             memory,
-            capacity: target,
-            mapped: ptr.cast::<u8>(),
+            capacity: alloc_size,
+            mapped,
         });
         Some(buffer)
     }
 
-    fn upload(hb: &HostBuffer, bytes: &[u8]) -> bool {
-        if hb.mapped.is_null() || (bytes.len() as u64) > hb.capacity {
+    fn upload(hb: &HostBuffer, src: &[u8]) -> bool {
+        if src.len() as u64 > hb.capacity || hb.mapped.is_null() {
             return false;
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), hb.mapped, bytes.len());
+            std::ptr::copy_nonoverlapping(src.as_ptr(), hb.mapped, src.len());
         }
         true
     }
 
-    fn download(hb: &HostBuffer, out: &mut [u8]) -> bool {
-        if hb.mapped.is_null() || (out.len() as u64) > hb.capacity {
+    fn download(hb: &HostBuffer, dst: &mut [u8]) -> bool {
+        if dst.len() as u64 > hb.capacity || hb.mapped.is_null() {
             return false;
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(hb.mapped, out.as_mut_ptr(), out.len());
+            std::ptr::copy_nonoverlapping(hb.mapped, dst.as_mut_ptr(), dst.len());
         }
         true
     }
 
-    fn dispatch_elementwise(
+    fn dispatch_op(
         &mut self,
         pc: PushConstants,
         in_a: &[u8],
-        in_b: Option<&[u8]>,
+        in_a_bytes: usize,
+        in_b: Option<(&[u8], usize)>,
         out: &mut [u8],
+        out_bytes: usize,
     ) -> bool {
-        if self.poisoned {
+        if self.poisoned || pc.count == 0 {
             return false;
         }
-        let count = pc.count;
-        let groups = count.div_ceil(64);
+        let groups = pc.count.div_ceil(64);
         if groups == 0 || groups > self.max_workgroup_count_x {
             return false;
         }
-        let Some(byte_len) = (count as usize).checked_mul(4) else {
-            return false;
-        };
-        if count == 0 || in_a.len() < byte_len || out.len() < byte_len {
+        if in_a.len() < in_a_bytes || out.len() < out_bytes {
             return false;
         }
-        if let Some(b_slice) = in_b {
-            if b_slice.len() < byte_len {
+        if let Some((b_slice, b_bytes)) = in_b {
+            if b_slice.len() < b_bytes {
                 return false;
             }
         }
         if self.find_host_mem_type(u32::MAX).is_none() {
             return false;
         }
-        let needed = byte_len as u64;
+        let a_range = (in_a_bytes as u64).max(4);
+        let o_range = (out_bytes as u64).max(4);
         let Some(buf_a) =
-            Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_a, needed)
+            Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_a, a_range)
         else {
             return false;
         };
-        let buf_b = if in_b.is_some() {
-            let Some(bb) =
-                Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_b, needed)
+        let (buf_b, b_range) = if let Some((_, b_bytes)) = in_b {
+            let br = (b_bytes as u64).max(4);
+            let Some(bb) = Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_b, br)
             else {
                 return false;
             };
-            bb
+            (bb, br)
         } else {
-            buf_a
+            (buf_a, a_range)
         };
         let Some(buf_out) =
-            Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_out, needed)
+            Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_out, o_range)
         else {
             return false;
         };
@@ -524,32 +439,32 @@ impl VulkanComputeBackend {
         let (Some(hb_a), Some(hb_out)) = (self.buf_a.as_ref(), self.buf_out.as_ref()) else {
             return false;
         };
-        if !Self::upload(hb_a, &in_a[..byte_len]) {
+        if !Self::upload(hb_a, &in_a[..in_a_bytes]) {
             return false;
         }
-        if let Some(b_slice) = in_b {
+        if let Some((b_slice, b_bytes)) = in_b {
             let Some(hb_b) = self.buf_b.as_ref() else {
                 return false;
             };
-            if !Self::upload(hb_b, &b_slice[..byte_len]) {
+            if !Self::upload(hb_b, &b_slice[..b_bytes]) {
                 return false;
             }
         }
 
-        let bind_key = (buf_a, buf_b, buf_out, needed);
+        let bind_key = (buf_a, a_range, buf_b, b_range, buf_out, o_range);
         if self.last_bound != Some(bind_key) {
             let bi_a = [vk::DescriptorBufferInfo::default()
                 .buffer(buf_a)
                 .offset(0)
-                .range(needed)];
+                .range(a_range)];
             let bi_b = [vk::DescriptorBufferInfo::default()
                 .buffer(buf_b)
                 .offset(0)
-                .range(needed)];
+                .range(b_range)];
             let bi_o = [vk::DescriptorBufferInfo::default()
                 .buffer(buf_out)
                 .offset(0)
-                .range(needed)];
+                .range(o_range)];
             let writes = [
                 vk::WriteDescriptorSet::default()
                     .dst_set(self.desc_set)
@@ -650,7 +565,7 @@ impl VulkanComputeBackend {
             }
         }
 
-        Self::download(hb_out, &mut out[..byte_len])
+        Self::download(hb_out, &mut out[..out_bytes])
     }
 }
 
@@ -693,23 +608,173 @@ pub fn try_dispatch_elementwise_vulkan(
     inputs: &[&[u8]],
     output: &mut [u8],
 ) -> bool {
+    if inputs.is_empty() {
+        return false;
+    }
+
+    // Cast (F32 <-> I32 or F32 <-> F16)
+    if desc.op_type == DML_OPERATOR_CAST {
+        let Some(n) = crate::ops::checked_tensor_element_count(&desc.output_desc) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        let (sub_op, count, in_bytes, out_bytes, dim0) =
+            match (desc.src_data_type, desc.dst_data_type) {
+                (DML_TENSOR_DATA_TYPE_FLOAT32, DML_TENSOR_DATA_TYPE_FLOAT16) => {
+                    let words = n.div_ceil(2);
+                    (0u32, words, n * 4, words * 4, n as u32)
+                }
+                (DML_TENSOR_DATA_TYPE_FLOAT16, DML_TENSOR_DATA_TYPE_FLOAT32) => {
+                    let words = n.div_ceil(2);
+                    (1u32, n, words * 4, n * 4, n as u32)
+                }
+                (DML_TENSOR_DATA_TYPE_FLOAT32, DML_TENSOR_DATA_TYPE_INT32) => {
+                    (2u32, n, n * 4, n * 4, n as u32)
+                }
+                (DML_TENSOR_DATA_TYPE_INT32, DML_TENSOR_DATA_TYPE_FLOAT32) => {
+                    (3u32, n, n * 4, n * 4, n as u32)
+                }
+                _ => return false,
+            };
+        let Ok(count_u32) = u32::try_from(count) else {
+            return false;
+        };
+        let Some(mutex) = backend() else {
+            return false;
+        };
+        let Ok(mut guard) = mutex.lock() else {
+            return false;
+        };
+        return guard.dispatch_op(
+            PushConstants {
+                count: count_u32,
+                op_kind: 13,
+                dim0,
+                dim1: 0,
+                dim2: 0,
+                sub_op,
+                param0: 0.0,
+                param1: 0.0,
+            },
+            inputs[0],
+            in_bytes,
+            None,
+            output,
+            out_bytes,
+        );
+    }
+
     if desc.output_desc.data_type != DML_TENSOR_DATA_TYPE_FLOAT32
         || desc.input_descs[0].data_type != DML_TENSOR_DATA_TYPE_FLOAT32
-        || inputs.is_empty()
     {
         return false;
     }
-    let (op_kind, needs_b, param0, param1) = match desc.op_type {
-        DML_OPERATOR_ELEMENT_WISE_RELU | DML_OPERATOR_ACTIVATION_RELU => (0u32, false, 0.0, 0.0),
-        DML_OPERATOR_ACTIVATION_LEAKY_RELU => (1u32, false, desc.alpha, 0.0),
-        DML_OPERATOR_ELEMENT_WISE_ADD => (2u32, true, 0.0, 0.0),
-        DML_OPERATOR_ELEMENT_WISE_MULTIPLY => (3u32, true, 0.0, 0.0),
+
+    // GEMM (2D, no C bias — C bias falls back cleanly to CPU)
+    if desc.op_type == DML_OPERATOR_GEMM {
+        if inputs.len() != 2 || desc.input_descs[1].data_type != DML_TENSOR_DATA_TYPE_FLOAT32 {
+            return false;
+        }
+        if desc.input_descs[0].dimension_count != 2 || desc.input_descs[1].dimension_count != 2 {
+            return false;
+        }
+        let m = desc.input_descs[0].sizes[0] as usize;
+        let k = desc.input_descs[0].sizes[1] as usize;
+        let k2 = desc.input_descs[1].sizes[0] as usize;
+        let n = desc.input_descs[1].sizes[1] as usize;
+        if m == 0 || k == 0 || n == 0 || k != k2 {
+            return false;
+        }
+        let (Some(a_el), Some(b_el), Some(o_el)) =
+            (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
+        else {
+            return false;
+        };
+        let Ok(count) = u32::try_from(o_el) else {
+            return false;
+        };
+        let Some(mutex) = backend() else {
+            return false;
+        };
+        let Ok(mut guard) = mutex.lock() else {
+            return false;
+        };
+        return guard.dispatch_op(
+            PushConstants {
+                count,
+                op_kind: 11,
+                dim0: m as u32,
+                dim1: n as u32,
+                dim2: k as u32,
+                sub_op: 0,
+                param0: desc.alpha,
+                param1: 0.0,
+            },
+            inputs[0],
+            a_el * 4,
+            Some((inputs[1], b_el * 4)),
+            output,
+            o_el * 4,
+        );
+    }
+
+    // Reduce (all elements -> 1 scalar)
+    if desc.op_type == DML_OPERATOR_REDUCE {
+        let Some(in_count) = crate::ops::checked_tensor_element_count(&desc.input_descs[0]) else {
+            return false;
+        };
+        if in_count == 0 || desc.reduce_function > DML_REDUCE_FUNCTION_MAX {
+            return false;
+        }
+        let Ok(dim0) = u32::try_from(in_count) else {
+            return false;
+        };
+        let Some(mutex) = backend() else {
+            return false;
+        };
+        let Ok(mut guard) = mutex.lock() else {
+            return false;
+        };
+        return guard.dispatch_op(
+            PushConstants {
+                count: 1,
+                op_kind: 12,
+                dim0,
+                dim1: 0,
+                dim2: 0,
+                sub_op: desc.reduce_function,
+                param0: 0.0,
+                param1: 0.0,
+            },
+            inputs[0],
+            in_count * 4,
+            None,
+            output,
+            4,
+        );
+    }
+
+    let (op_kind, needs_b, param0, param1, dim0) = match desc.op_type {
+        DML_OPERATOR_ELEMENT_WISE_RELU | DML_OPERATOR_ACTIVATION_RELU => (0u32, false, 0.0, 0.0, 0),
+        DML_OPERATOR_ACTIVATION_LEAKY_RELU => (1u32, false, desc.alpha, 0.0, 0),
+        DML_OPERATOR_ELEMENT_WISE_ADD => (2u32, true, 0.0, 0.0, 0),
+        DML_OPERATOR_ELEMENT_WISE_MULTIPLY => (3u32, true, 0.0, 0.0, 0),
         DML_OPERATOR_ELEMENT_WISE_CLIP => {
             if desc.clip_min.is_nan() || desc.clip_max.is_nan() || desc.clip_min > desc.clip_max {
                 return false;
             }
-            (4u32, false, desc.clip_min, desc.clip_max)
+            (4u32, false, desc.clip_min, desc.clip_max, 0)
         }
+        DML_OPERATOR_ELEMENT_WISE_SUBTRACT => (5u32, true, 0.0, 0.0, 0),
+        DML_OPERATOR_ELEMENT_WISE_DIVIDE => (6u32, true, 0.0, 0.0, 0),
+        DML_OPERATOR_ELEMENT_WISE_SIGMOID | DML_OPERATOR_ACTIVATION_SIGMOID => {
+            (7u32, false, 0.0, 0.0, 0)
+        }
+        DML_OPERATOR_ELEMENT_WISE_TANH => (8u32, false, 0.0, 0.0, 0),
+        DML_OPERATOR_ACTIVATION_GELU => (9u32, false, 0.0, 0.0, 0),
+        DML_OPERATOR_ACTIVATION_SOFTMAX => (10u32, false, 0.0, 0.0, 0),
         _ => return false,
     };
     if needs_b
@@ -720,24 +785,38 @@ pub fn try_dispatch_elementwise_vulkan(
     let Some(count_usize) = crate::ops::checked_tensor_element_count(&desc.output_desc) else {
         return false;
     };
+    let Some(byte_len) = count_usize.checked_mul(4) else {
+        return false;
+    };
     let Ok(count) = u32::try_from(count_usize) else {
         return false;
     };
+    let row_len = if op_kind == 10 { count } else { dim0 };
     let Some(mutex) = backend() else {
         return false;
     };
     let Ok(mut guard) = mutex.lock() else {
         return false;
     };
-    guard.dispatch_elementwise(
+    guard.dispatch_op(
         PushConstants {
             count,
             op_kind,
+            dim0: row_len,
+            dim1: 0,
+            dim2: 0,
+            sub_op: 0,
             param0,
             param1,
         },
         inputs[0],
-        if needs_b { Some(inputs[1]) } else { None },
+        byte_len,
+        if needs_b {
+            Some((inputs[1], byte_len))
+        } else {
+            None
+        },
         output,
+        byte_len,
     )
 }

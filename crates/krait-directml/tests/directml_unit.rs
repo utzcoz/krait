@@ -370,7 +370,10 @@ fn test_dml_expanded_operators_and_vulkan_compute_parity() {
         assert!((gv[1] - (-0.158_808)).abs() < 1e-3);
         assert!((gv[2] - 0.0).abs() < 1e-5);
         assert!((gv[3] - 1.954_598).abs() < 1e-3);
-        assert_eq!(DMLGetLastDispatchBackend(), DML_DISPATCH_BACKEND_CPU);
+        assert!(matches!(
+            DMLGetLastDispatchBackend(),
+            DML_DISPATCH_BACKEND_CPU | DML_DISPATCH_BACKEND_VULKAN_COMPUTE
+        ));
 
         // MaxPool 2x2 and AvgPool 2x2 on 1x1x4x4 -> 1x1x2x2
         let pool_in = to_bytes(&[
@@ -1061,4 +1064,146 @@ fn test_dml_device_child_winml_com_and_ops_regressions() {
         from_bytes(&p_up),
         vec![1.0, 2.0, 2.0, 3.0, 4.0, 4.0, 3.0, 4.0, 4.0]
     );
+}
+
+#[test]
+fn directml_vulkan_compute_extended_ops_match_cpu() {
+    let input_a: Vec<f32> = vec![-2.0, -0.5, 0.0, 0.5, 1.5, 3.0];
+    let input_b: Vec<f32> = vec![1.0, 2.0, 4.0, 0.5, 2.0, 1.5];
+    let a_bytes = to_bytes(&input_a);
+    let b_bytes = to_bytes(&input_b);
+    let n = input_a.len();
+
+    let approx_eq = |gpu: &[f32], cpu: &[f32]| {
+        assert_eq!(gpu.len(), cpu.len());
+        for (g, c) in gpu.iter().zip(cpu.iter()) {
+            assert!((g - c).abs() < 1e-3, "gpu={g} cpu={c}");
+        }
+    };
+
+    for op_type in [
+        DML_OPERATOR_ELEMENT_WISE_SUBTRACT,
+        DML_OPERATOR_ELEMENT_WISE_DIVIDE,
+        DML_OPERATOR_ELEMENT_WISE_SIGMOID,
+        DML_OPERATOR_ELEMENT_WISE_TANH,
+        DML_OPERATOR_ACTIVATION_GELU,
+        DML_OPERATOR_ACTIVATION_SOFTMAX,
+    ] {
+        let mut d = DmlOperatorDesc {
+            op_type,
+            ..Default::default()
+        };
+        d.input_descs[0].dimension_count = 1;
+        d.input_descs[0].sizes[0] = n as u32;
+        d.input_descs[1].dimension_count = 1;
+        d.input_descs[1].sizes[0] = n as u32;
+        d.output_desc.dimension_count = 1;
+        d.output_desc.sizes[0] = n as u32;
+        let two_in = matches!(
+            op_type,
+            DML_OPERATOR_ELEMENT_WISE_SUBTRACT | DML_OPERATOR_ELEMENT_WISE_DIVIDE
+        );
+        let ins: Vec<&[u8]> = if two_in {
+            vec![&a_bytes, &b_bytes]
+        } else {
+            vec![&a_bytes]
+        };
+        let mut cpu_out = vec![0u8; n * 4];
+        let mut gpu_out = vec![0u8; n * 4];
+        assert!(execute_operator_cpu(&d, &ins, &mut cpu_out));
+        assert!(try_dispatch_elementwise_vulkan(&d, &ins, &mut gpu_out));
+        approx_eq(&from_bytes(&gpu_out), &from_bytes(&cpu_out));
+    }
+
+    // GEMM 2x3 * 3x2
+    let mut g = DmlOperatorDesc {
+        op_type: DML_OPERATOR_GEMM,
+        alpha: 2.0,
+        ..Default::default()
+    };
+    g.input_descs[0].dimension_count = 2;
+    g.input_descs[0].sizes = [2, 3, 1, 1];
+    g.input_descs[1].dimension_count = 2;
+    g.input_descs[1].sizes = [3, 2, 1, 1];
+    g.output_desc.dimension_count = 2;
+    g.output_desc.sizes = [2, 2, 1, 1];
+    let mut g_cpu = vec![0u8; 16];
+    let mut g_gpu = vec![0u8; 16];
+    assert!(execute_operator_cpu(&g, &[&a_bytes, &b_bytes], &mut g_cpu));
+    assert!(try_dispatch_elementwise_vulkan(
+        &g,
+        &[&a_bytes, &b_bytes],
+        &mut g_gpu
+    ));
+    approx_eq(&from_bytes(&g_gpu), &from_bytes(&g_cpu));
+
+    // Reduce (Sum, Average, Min, Max)
+    for func in [
+        DML_REDUCE_FUNCTION_SUM,
+        DML_REDUCE_FUNCTION_AVERAGE,
+        DML_REDUCE_FUNCTION_MIN,
+        DML_REDUCE_FUNCTION_MAX,
+    ] {
+        let mut r = DmlOperatorDesc {
+            op_type: DML_OPERATOR_REDUCE,
+            reduce_function: func,
+            ..Default::default()
+        };
+        r.input_descs[0].dimension_count = 1;
+        r.input_descs[0].sizes[0] = n as u32;
+        r.output_desc.dimension_count = 1;
+        r.output_desc.sizes[0] = 1;
+        let mut r_cpu = vec![0u8; 4];
+        let mut r_gpu = vec![0u8; 4];
+        assert!(execute_operator_cpu(&r, &[&a_bytes], &mut r_cpu));
+        assert!(try_dispatch_elementwise_vulkan(&r, &[&a_bytes], &mut r_gpu));
+        approx_eq(&from_bytes(&r_gpu), &from_bytes(&r_cpu));
+    }
+
+    // Cast F32 -> F16 -> F32 round-trip and F32 -> I32
+    let mut c16 = DmlOperatorDesc {
+        op_type: DML_OPERATOR_CAST,
+        src_data_type: DML_TENSOR_DATA_TYPE_FLOAT32,
+        dst_data_type: DML_TENSOR_DATA_TYPE_FLOAT16,
+        ..Default::default()
+    };
+    c16.input_descs[0].dimension_count = 1;
+    c16.input_descs[0].sizes[0] = n as u32;
+    c16.output_desc.dimension_count = 1;
+    c16.output_desc.sizes[0] = n as u32;
+    let mut f16_bytes = vec![0u8; n.div_ceil(2) * 4];
+    assert!(try_dispatch_elementwise_vulkan(
+        &c16,
+        &[&a_bytes],
+        &mut f16_bytes
+    ));
+    c16.src_data_type = DML_TENSOR_DATA_TYPE_FLOAT16;
+    c16.dst_data_type = DML_TENSOR_DATA_TYPE_FLOAT32;
+    let mut rt_bytes = vec![0u8; n * 4];
+    assert!(try_dispatch_elementwise_vulkan(
+        &c16,
+        &[&f16_bytes],
+        &mut rt_bytes
+    ));
+    approx_eq(&from_bytes(&rt_bytes), &input_a);
+
+    let mut ci = DmlOperatorDesc {
+        op_type: DML_OPERATOR_CAST,
+        src_data_type: DML_TENSOR_DATA_TYPE_FLOAT32,
+        dst_data_type: DML_TENSOR_DATA_TYPE_INT32,
+        ..Default::default()
+    };
+    ci.input_descs[0].dimension_count = 1;
+    ci.input_descs[0].sizes[0] = n as u32;
+    ci.output_desc.dimension_count = 1;
+    ci.output_desc.sizes[0] = n as u32;
+    let mut ci_cpu = vec![0u8; n * 4];
+    let mut ci_gpu = vec![0u8; n * 4];
+    assert!(execute_operator_cpu(&ci, &[&a_bytes], &mut ci_cpu));
+    assert!(try_dispatch_elementwise_vulkan(
+        &ci,
+        &[&a_bytes],
+        &mut ci_gpu
+    ));
+    assert_eq!(ci_gpu, ci_cpu);
 }

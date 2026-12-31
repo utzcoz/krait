@@ -4,20 +4,21 @@ use ash::vk;
 use krait_abi::{
     KRAIT_CONSOLE_DEVICE_SERIES_S, KRAIT_CONSOLE_DEVICE_SERIES_X, KRAIT_MEM_COMMIT,
     KRAIT_MEM_GRAPHICS, KRAIT_MEM_RELEASE, KRAIT_MEM_RESERVE, KRAIT_PAGE_READWRITE,
-    KRAIT_STATUS_SUCCESS,
+    KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS,
 };
 use krait_d3d12::{
-    as_device, as_queue, as_resource, D3D12XCloseCommandList, D3D12XConfigureVirtualMemory,
-    D3D12XCreateCommandList, D3D12XCreateCommandQueue, D3D12XCreateComputePipelineStateSpirv,
-    D3D12XCreateFence, D3D12XCreatePlacedResource, D3D12XDispatch, D3D12XExecuteCommandLists,
-    D3D12XGetCaps, D3D12XGetFenceCompletedValue, D3D12XPresentX, D3D12XQueryInterface,
-    D3D12XRegisterFrameEvents, D3D12XRelease, D3D12XResetCommandList,
+    as_device, as_queue, as_resource, build_vk_hdr_metadata, D3D12XAttachWsiSurface,
+    D3D12XCloseCommandList, D3D12XConfigureVirtualMemory, D3D12XCreateCommandList,
+    D3D12XCreateCommandQueue, D3D12XCreateComputePipelineStateSpirv, D3D12XCreateFence,
+    D3D12XCreatePlacedResource, D3D12XDetachWsiSurface, D3D12XDispatch, D3D12XExecuteCommandLists,
+    D3D12XGetCaps, D3D12XGetFenceCompletedValue, D3D12XGetWsiPresentCount, D3D12XPresentX,
+    D3D12XQueryInterface, D3D12XRegisterFrameEvents, D3D12XRelease, D3D12XResetCommandList,
     D3D12XSetComputeRoot32BitConstants, D3D12XSetComputeRootBufferView, D3D12XSetPipelineState,
     D3D12XSignalFence, D3D12XUploadTiledTexture, D3D12XWaitFrameEvent, D3D12XWriteBufferImmediate,
-    D3D12XboxCreateDevice, KraitD3D12XCaps, KraitGuid, KraitPresentParamsX, KraitResourceDescX,
-    UmaMemoryManager, UmaTier, KRAIT_D3D12_RES_BUFFER, KRAIT_D3D12_RES_TEXTURE2D,
-    KRAIT_E_NOINTERFACE, KRAIT_FRAME_EVENT_PRESENT_COMPLETE, KRAIT_FRAME_EVENT_VSYNC,
-    KRAIT_IID_ID3D12_DEVICE_X,
+    D3D12XboxCreateDevice, KraitD3D12CommandQueueXHandle, KraitD3D12DeviceXHandle, KraitD3D12XCaps,
+    KraitGuid, KraitHdr10Metadata, KraitPresentParamsX, KraitResourceDescX, UmaMemoryManager,
+    UmaTier, KRAIT_D3D12_RES_BUFFER, KRAIT_D3D12_RES_TEXTURE2D, KRAIT_E_NOINTERFACE,
+    KRAIT_FRAME_EVENT_PRESENT_COMPLETE, KRAIT_FRAME_EVENT_VSYNC, KRAIT_IID_ID3D12_DEVICE_X,
 };
 use krait_kernelx::krait_kernelx_init_from_env;
 use krait_telemetry::{PIXBeginEvent, PIXEndEvent};
@@ -862,4 +863,50 @@ fn d3d12x_unit_suite() {
     }
     test_xg_round_trip_all_modes();
     test_uma_tier2_dirty_tracking_and_readback();
+}
+
+#[test]
+fn d3d12x_hdr_metadata_conversion_and_wsi_null_guard() {
+    let hdr = KraitHdr10Metadata {
+        red_primary: [34000, 16000],
+        green_primary: [13250, 34500],
+        blue_primary: [7500, 3000],
+        white_point: [15635, 16450],
+        max_mastering_luminance: 1000,
+        min_mastering_luminance: 500,
+        max_content_light_level: 1000,
+        max_frame_average_light_level: 400,
+    };
+    let vk_meta = build_vk_hdr_metadata(&hdr);
+    assert!((vk_meta.display_primary_red.x - 0.68).abs() < 1e-4);
+    assert!((vk_meta.display_primary_green.y - 0.69).abs() < 1e-4);
+    assert!((vk_meta.white_point.x - 0.3127).abs() < 1e-4);
+    assert!((vk_meta.max_luminance - 1000.0).abs() < 1e-4);
+    assert!((vk_meta.min_luminance - 0.05).abs() < 1e-4);
+    assert!((vk_meta.max_content_light_level - 1000.0).abs() < 1e-4);
+    assert!((vk_meta.max_frame_average_light_level - 400.0).abs() < 1e-4);
+
+    unsafe {
+        krait_kernelx_init_from_env();
+        let mut dev_h: KraitD3D12DeviceXHandle = ptr::null_mut();
+        assert_eq!(
+            D3D12XboxCreateDevice(0, KRAIT_CONSOLE_DEVICE_SERIES_X, &mut dev_h),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut q: KraitD3D12CommandQueueXHandle = ptr::null_mut();
+        assert_eq!(
+            D3D12XCreateCommandQueue(dev_h, &mut q),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(D3D12XAttachWsiSurface(q, 0), KRAIT_STATUS_INVALID_PARAMETER);
+        let mut count = 99u64;
+        assert_eq!(
+            D3D12XGetWsiPresentCount(q, &mut count),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(count, 0);
+        assert_eq!(D3D12XDetachWsiSurface(q), KRAIT_STATUS_SUCCESS);
+        D3D12XRelease(q);
+        D3D12XRelease(dev_h);
+    }
 }

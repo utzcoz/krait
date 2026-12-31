@@ -9,7 +9,7 @@ use crate::{
     KRAIT_IID_ID3D12_DEVICE_X, KRAIT_IID_ID3D12_FENCE_X, KRAIT_IID_ID3D12_PIPELINE_STATE_X,
     KRAIT_IID_ID3D12_RESOURCE_X, KRAIT_IID_IUNKNOWN,
 };
-use ash::vk;
+use ash::vk::{self, Handle};
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use krait_kernelx::log::{KraitLogger, LogChannel, LogLevel};
 use krait_xg::{AddrLibGfx10, KraitXgTexture2DDesc, KraitXgTextureLayout};
@@ -1768,6 +1768,7 @@ struct CommandQueueInner {
     last_present_mode_name: &'static str,
     has_last_hdr: bool,
     last_hdr: KraitHdr10Metadata,
+    wsi: Option<crate::wsi::WsiSwapchain>,
     present_list: Option<D3D12GraphicsCommandListXProxy>,
     present_pool: DescriptorPoolChain,
 }
@@ -1913,10 +1914,37 @@ impl D3D12CommandQueueXProxy {
                 last_present_mode_name: "FIFO",
                 has_last_hdr: false,
                 last_hdr: KraitHdr10Metadata::default(),
+                wsi: None,
                 present_list: Some(present_list),
                 present_pool,
             }),
         })
+    }
+
+    pub fn attach_wsi_swapchain(&self, raw_swapchain: u64) -> bool {
+        let sw = vk::SwapchainKHR::from_raw(raw_swapchain);
+        let enable_hdr = self.state.caps.has_hdr_metadata != 0;
+        let Some(wsi) = crate::wsi::WsiSwapchain::from_existing(
+            &self.state.instance,
+            &self.state.device,
+            sw,
+            enable_hdr,
+        ) else {
+            return false;
+        };
+        lock_or_recover(&self.inner).wsi = Some(wsi);
+        true
+    }
+
+    pub fn detach_wsi_swapchain(&self) {
+        lock_or_recover(&self.inner).wsi = None;
+    }
+
+    pub fn wsi_present_count(&self) -> u64 {
+        lock_or_recover(&self.inner)
+            .wsi
+            .as_ref()
+            .map_or(0, crate::wsi::WsiSwapchain::present_count)
     }
 
     pub fn last_present_mode_name(&self) -> &'static str {
@@ -2095,6 +2123,12 @@ impl D3D12CommandQueueXProxy {
         } else {
             (now.saturating_sub(t_start)) as f64 / 1e6
         };
+        if let Some(ref mut wsi) = inner.wsi {
+            if params.has_hdr_metadata != 0 {
+                let _ = wsi.apply_hdr_metadata(&params.hdr);
+            }
+            let _ = wsi.present_image(self.queue, 0);
+        }
         inner.last_present_ns = now;
         inner.frame_index += 1;
         drop(inner);

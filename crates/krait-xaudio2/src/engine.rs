@@ -16,6 +16,7 @@ use crate::abi::{
 };
 use crate::decoders::{DecodedPcm, XboxOpusDecoder, Xma2Decoder};
 use crate::dsp::downmix_frame_to_stereo;
+use crate::output_sink::{AudioSinkBackend, LinuxAudioSink};
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -111,6 +112,7 @@ struct EngineState {
     submix_voices: Vec<usize>,
     source_voices: Vec<usize>,
     live_voices: HashMap<usize, Arc<XAudio2Voice>>,
+    sink: Option<LinuxAudioSink>,
 }
 
 struct DecodeQueueState {
@@ -142,6 +144,11 @@ impl XAudio2Engine {
             work_cv: Condvar::new(),
             done_cv: Condvar::new(),
         });
+        let auto_sink = if std::env::var("KRAIT_AUDIO_OUTPUT").as_deref() == Ok("1") {
+            Some(LinuxAudioSink::open(48_000, 2))
+        } else {
+            None
+        };
         let engine = Arc::new(Self {
             state: Mutex::new(EngineState {
                 master_channels: 2,
@@ -150,6 +157,7 @@ impl XAudio2Engine {
                 submix_voices: Vec::new(),
                 source_voices: Vec::new(),
                 live_voices: HashMap::new(),
+                sink: auto_sink,
             }),
             decode: Arc::clone(&decode),
             worker: Mutex::new(None),
@@ -1141,5 +1149,48 @@ pub unsafe extern "win64" fn XAudio2RenderFrames(
         }
     }
 
+    if mixed > 0 {
+        let mut st = lock_unpoisoned(&eng.state);
+        if let Some(sink) = st.sink.as_mut() {
+            let need = (mixed as usize) * 2;
+            let _ = sink.write_interleaved_f32(&out[..need]);
+        }
+    }
+
     mixed
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XAudio2SetAudioOutputEnabled(
+    engine: KraitXAudio2Handle,
+    enable: i32,
+) -> i32 {
+    let Some(eng) = borrow_engine(engine) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let mut st = lock_unpoisoned(&eng.state);
+    if enable != 0 {
+        if st.sink.is_none() {
+            let rate = if st.master_sample_rate > 0 {
+                st.master_sample_rate
+            } else {
+                48_000
+            };
+            st.sink = Some(LinuxAudioSink::open(rate, 2));
+        }
+    } else {
+        st.sink = None;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XAudio2GetAudioSinkBackend(engine: KraitXAudio2Handle) -> u32 {
+    let Some(eng) = borrow_engine(engine) else {
+        return AudioSinkBackend::Null as u32;
+    };
+    let st = lock_unpoisoned(&eng.state);
+    st.sink
+        .as_ref()
+        .map_or(AudioSinkBackend::Null as u32, |s| s.backend() as u32)
 }

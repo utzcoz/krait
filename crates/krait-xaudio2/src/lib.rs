@@ -5,6 +5,7 @@ pub mod abi;
 pub mod decoders;
 pub mod dsp;
 pub mod engine;
+pub mod output_sink;
 pub mod spatial;
 
 pub use abi::*;
@@ -15,10 +16,13 @@ pub use dsp::{
 };
 pub use engine::{
     XAudio2Create, XAudio2CreateMasteringVoice, XAudio2CreateSourceVoice, XAudio2CreateSubmixVoice,
-    XAudio2DestroyVoice, XAudio2FlushAsyncDecode, XAudio2GetLastVolumeMeterRms, XAudio2Release,
-    XAudio2RenderFrames, XAudio2SetEffectChain, XAudio2SetOutputVoice, XAudio2SetVoiceVolume,
-    XAudio2StartVoice, XAudio2StopVoice, XAudio2SubmitSourceBuffer, XAudio2SubmitSourceBufferAsync,
+    XAudio2DestroyVoice, XAudio2FlushAsyncDecode, XAudio2GetAudioSinkBackend,
+    XAudio2GetLastVolumeMeterRms, XAudio2Release, XAudio2RenderFrames,
+    XAudio2SetAudioOutputEnabled, XAudio2SetEffectChain, XAudio2SetOutputVoice,
+    XAudio2SetVoiceVolume, XAudio2StartVoice, XAudio2StopVoice, XAudio2SubmitSourceBuffer,
+    XAudio2SubmitSourceBufferAsync,
 };
+pub use output_sink::{AudioSinkBackend, LinuxAudioSink};
 pub use spatial::{
     KraitSpatialAudioActivateObject, KraitSpatialAudioActivateStream,
     KraitSpatialAudioClientCreate, KraitSpatialAudioClientRelease,

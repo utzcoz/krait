@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    let src = "shaders/dml_ops.comp";
+    println!("cargo:rerun-if-changed={src}");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let out_path = out_dir.join("dml_ops.spv");
+
+    let compile = Command::new("glslangValidator")
+        .args(["-V", "--target-env", "vulkan1.3", "-S", "comp", src, "-o"])
+        .arg(&out_path)
+        .output()
+        .expect("failed to execute glslangValidator");
+    if !compile.status.success() {
+        panic!(
+            "glslangValidator failed for {src}:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr)
+        );
+    }
+
+    let validate = Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&out_path)
+        .output()
+        .expect("failed to execute spirv-val");
+    if !validate.status.success() {
+        panic!(
+            "spirv-val failed for dml_ops.spv:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&validate.stdout),
+            String::from_utf8_lossy(&validate.stderr)
+        );
+    }
+}

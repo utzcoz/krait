@@ -848,3 +848,29 @@ fn voice_submix_teardown_and_stream_before_object_release_safety() {
         KraitSpatialAudioClientRelease(client);
     }
 }
+
+#[test]
+fn linux_audio_sink_null_fallback_and_engine_toggle() {
+    let mut null_sink = LinuxAudioSink::open_null(48_000, 2);
+    assert_eq!(null_sink.backend(), AudioSinkBackend::Null);
+    assert_eq!(null_sink.write_interleaved_f32(&[0.0; 128]).unwrap(), 64);
+    assert_eq!(null_sink.frames_written(), 64);
+
+    unsafe {
+        std::env::set_var("KRAIT_AUDIO_SINK", "null");
+        let mut eng: KraitXAudio2Handle = ptr::null_mut();
+        assert_eq!(XAudio2Create(&mut eng, 0), KRAIT_STATUS_SUCCESS);
+        assert_eq!(
+            XAudio2GetAudioSinkBackend(eng),
+            AudioSinkBackend::Null as u32
+        );
+        assert_eq!(XAudio2SetAudioOutputEnabled(eng, 1), KRAIT_STATUS_SUCCESS);
+        assert_eq!(
+            XAudio2GetAudioSinkBackend(eng),
+            AudioSinkBackend::Null as u32
+        );
+        assert_eq!(XAudio2SetAudioOutputEnabled(eng, 0), KRAIT_STATUS_SUCCESS);
+        XAudio2Release(eng);
+        std::env::remove_var("KRAIT_AUDIO_SINK");
+    }
+}

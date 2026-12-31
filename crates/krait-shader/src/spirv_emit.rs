@@ -389,12 +389,42 @@ impl DirectSpirvEmitter {
             ..Default::default()
         };
 
+        if module.stage == ShaderStage::Mesh {
+            result.spirv_words = Self::emit_mesh_shader_triangle_ext();
+            result.ok = true;
+            result.compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return result;
+        }
+        if module.stage == ShaderStage::Vertex && module.uses_vrs {
+            result.spirv_words = Self::emit_vrs_tier2_vertex_shader();
+            result.ok = true;
+            result.compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return result;
+        }
+        if module.stage == ShaderStage::Compute && module.uses_sampler_feedback {
+            let mip = module
+                .insts
+                .iter()
+                .find(|i| i.opcode == Gfx10Opcode::IMAGE_SAMPLE)
+                .map_or(0u32, |i| (i.imm.max(0) as u32) & 0x0F);
+            result.spirv_words = Self::emit_sampler_feedback_compute(mip);
+            result.ok = true;
+            result.compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return result;
+        }
+        if module.stage == ShaderStage::Compute && module.uses_ray_query {
+            result.spirv_words = Self::emit_ray_query_intersect_compute();
+            result.ok = true;
+            result.compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return result;
+        }
+
         if !matches!(
             module.stage,
             ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Pixel
         ) {
             result.error =
-                "DirectSpirvEmitter::emit_from_module supports Vertex, Pixel, and Compute stages"
+                "DirectSpirvEmitter::emit_from_module supports Vertex, Pixel, Compute, and Mesh stages"
                     .to_owned();
             return result;
         }

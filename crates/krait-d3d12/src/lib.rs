@@ -5,6 +5,7 @@ pub mod device;
 pub mod objects;
 pub mod stats;
 pub mod uma_manager;
+pub mod wsi;
 
 pub use device::{DescriptorPoolChain, DeviceState, KraitD3D12XCaps};
 pub use objects::{
@@ -16,6 +17,7 @@ pub use stats::{KraitRuntimeStats, KraitRuntimeStatsSnapshot};
 pub use uma_manager::{
     UmaBufferBinding, UmaManagerStats, UmaMemoryManager, UmaTier, UmaTrackerMode,
 };
+pub use wsi::{build_vk_hdr_metadata, WsiSwapchain};
 
 use ash::vk;
 use krait_abi::{
@@ -964,5 +966,44 @@ pub unsafe extern "win64" fn D3D12XGetRuntimeStats(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     *out_stats = KraitRuntimeStats::instance().snapshot();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn D3D12XAttachWsiSurface(
+    queue: KraitD3D12CommandQueueXHandle,
+    vk_swapchain_handle: u64,
+) -> i32 {
+    let Some(q) = as_queue(queue) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    if q.attach_wsi_swapchain(vk_swapchain_handle) {
+        KRAIT_STATUS_SUCCESS
+    } else {
+        KRAIT_STATUS_INVALID_PARAMETER
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn D3D12XDetachWsiSurface(queue: KraitD3D12CommandQueueXHandle) -> i32 {
+    let Some(q) = as_queue(queue) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    q.detach_wsi_swapchain();
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn D3D12XGetWsiPresentCount(
+    queue: KraitD3D12CommandQueueXHandle,
+    out_count: *mut u64,
+) -> i32 {
+    if out_count.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let Some(q) = as_queue(queue) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    *out_count = q.wsi_present_count();
     KRAIT_STATUS_SUCCESS
 }
