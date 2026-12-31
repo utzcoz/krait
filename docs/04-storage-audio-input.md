@@ -2,7 +2,7 @@
 
 > **Back to:** [Design Index](./README.md)
 > **Modules:** `crates/krait-dstorage/`, `crates/krait-xaudio2/`, `crates/krait-gameinput/`, `crates/krait-console-os/`
-> **Scope:** This document describes Krait's **experimental native Rust crates** executed under `--runtime=native` (`krait-host` / CTest). Under `--runtime=proton`, `dstorage_pe.c` handles uncompressed CPU memory/file copies and returns `E_NOTIMPL` on compressed or GPU-destined requests; `xaudio2_x.dll` is a silent stub; and `GameInput*.dll` reads `KPG1` virtual gamepad files or falls back to physical XInput controllers, rumble, keyboard, and mouse via `xinput1_4.dll`/`user32.dll`.
+> **Scope:** This document describes Krait's **experimental native Rust crates** executed under `--runtime=native` (`krait-host` / CTest) alongside the **freestanding PE32+ shims** staged under `--runtime=proton`. Under `--runtime=proton`, `dstorage_pe.c` implements DirectStorage 1.2/1.3 (`IDStorageFactory`, `IDStorageQueue`/`1`/`2`/`3`, `IDStorageCustomDecompressionQueue`/`1`, `IDStorageCompressionCodec`), D3D12 upload-buffer GPU copies (`BUFFER`, `TEXTURE_REGION`, `MULTIPLE_SUBRESOURCES`, `MULTIPLE_SUBRESOURCES_RANGE`), and freestanding 32-stream bit-interleaved GDeflate 1.0 + RFC 1950 Zlib decompression via `krait_gdeflate_pe.h`; `xaudio2_x.dll` is a silent stub; and `GameInput*.dll` reads `KPG1` virtual gamepad files or falls back to physical XInput controllers, rumble, keyboard, and mouse via `xinput1_4.dll`/`user32.dll`.
 
 ---
 
@@ -18,7 +18,7 @@ flowchart LR
     Router{"Compression Format"}
     Raw["NONE: Direct Staging Copy"]
     Zlib["ZLIB (RFC 1950): flate2"]
-    GDeflate["GDEFLATE (0x04, 0xFB): Single-Stream RFC 1951 Tiles"]
+    GDeflate["GDEFLATE 1.0 (0x04, 0xFB): 32-Stream Bit-Interleaved (CPU / Vulkan Compute)"]
     BCPack["Synthetic BCPK rANS: Vulkan 1.3 Compute"]
     Detile["GFX10.3 Detile Compute Pass"]
     Dest["Destination VkBuffer / VkImage + Fence Signal"]
@@ -52,7 +52,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **`NONE`** | Direct copy into CPU or GPU destination buffer | Builtin |
 | **`ZLIB` (RFC 1950)** | Multi-threaded inflation | `flate2` (pure-Rust `miniz_oxide`) |
-| **`GDEFLATE`** (`KRAIT_DSTORAGE_COMPRESSION_GDEFLATE = 3`) | `{0x04, 0xFB}` header magic with 64 KiB tiles compressed as single-stream RFC 1951 raw deflate via `flate2` (parallel decode capped at 4 threads). Not yet wire-compatible with Microsoft's 32-stream bit-interleaved GDeflate format. | `crates/krait-dstorage/src/codecs.rs` |
+| **`GDEFLATE`** (`KRAIT_DSTORAGE_COMPRESSION_GDEFLATE = 3` in native crate; `1` in DirectStorage PE32+) | Microsoft `TileStream` `{0x04, 0xFB}` 64 KiB tiles (`tile_size_idx = 1`, `tile_offsets[0]` = last tile compressed size) with **32-stream bit-interleaved** `BTYPE=00/01/10` + DEFLATE64 extensions. Decoded via core Vulkan 1.3 compute shader `shaders/gdeflate_decode.comp` (with multi-threaded CPU fallback) in `krait-dstorage`, and via freestanding C11 `dlls/pe_shims/krait_gdeflate_pe.h` in `dstorage_pe.c`. | `crates/krait-dstorage/src/gdeflate.rs`, `shaders/gdeflate_decode.comp`, `dlls/pe_shims/krait_gdeflate_pe.h` |
 | **`BCPACK`** | Synthetic `"BCPK"` v1 container decoded via Vulkan 1.3 byte-level rANS compute shader into **BC1, BC3, BC4, BC5, BC6H, BC7** output buffers, chained with GFX10.3 detiling. Not wire-compatible with retail Xbox BC-block BCPack. | `crates/krait-dstorage/src/bcpack.rs` |
 
 ---

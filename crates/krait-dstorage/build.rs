@@ -37,4 +37,9 @@ fn compile_and_validate(src: &str, stage: &str, out_name: &str) {
 
 fn main() {
     compile_and_validate("shaders/bcpack_decode.comp", "comp", "bcpack_decode.spv");
+    compile_and_validate(
+        "shaders/gdeflate_decode.comp",
+        "comp",
+        "gdeflate_decode.spv",
+    );
 }

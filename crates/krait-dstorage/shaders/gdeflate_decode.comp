@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#version 450
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcBuffer {
+    uint src_words[];
+};
+
+layout(std430, binding = 1) buffer DstBuffer {
+    uint dst_words[];
+};
+
+layout(std430, binding = 2) writeonly buffer StatusBuffer {
+    uint status_words[];
+};
+
+layout(push_constant) uniform GdeflateParams {
+    uint num_tiles;
+    uint out_byte_size;
+    uint src_byte_size;
+    uint data_offset;
+} pc;
+
+shared uint s_bits_lo[32];
+shared uint s_bits_hi[32];
+shared uint s_bit_cnt[32];
+shared uint s_prefix[32];
+shared uint s_refill_total;
+shared uint s_word_pos;
+shared uint s_tile_start;
+shared uint s_tile_end;
+shared uint s_out_base;
+shared uint s_out_len;
+shared uint s_out_pos;
+shared uint s_fail;
+shared uint s_bfinal;
+shared uint s_btype;
+shared uint s_block_len;
+shared uint s_hlit;
+shared uint s_hdist;
+shared uint s_hclen;
+shared uint s_eob;
+
+/* Canonical Huffman tables (kept compact in shared memory, well under 16 KiB). */
+shared uint s_cl_max_bits;
+shared uint s_cl_count[8];
+shared uint s_cl_first_code[8];
+shared uint s_cl_first_sym[8];
+shared uint s_cl_syms[19];
+
+shared uint s_ll_max_bits;
+shared uint s_ll_count[16];
+shared uint s_ll_first_code[16];
+shared uint s_ll_first_sym[16];
+shared uint s_ll_syms[288];
+
+shared uint s_d_max_bits;
+shared uint s_d_count[16];
+shared uint s_d_first_code[16];
+shared uint s_d_first_sym[16];
+shared uint s_d_syms[32];
+
+shared uint s_code_lens[320];
+shared uint s_cl_lens[19];
+shared uint s_sym_out[32];
+shared uint s_extra_out[32];
+shared uint s_op_kind[32];    /* 0 = none, 1 = lit, 2 = match */
+shared uint s_op_val[32];     /* literal byte or match length */
+shared uint s_pending_dist[32];
+shared uint s_next_pending[32];
+shared uint s_resolved_dist[32];
+
+/* Byte-aligned write via atomicOr into pre-zeroed DstBuffer. */
+void write_byte(uint byte_idx, uint val) {
+    uint wi = byte_idx >> 2;
+    uint shift = (byte_idx & 3u) * 8u;
+    atomicOr(dst_words[wi], (val & 0xFFu) << shift);
+}
+
+uint read_byte_dst(uint byte_idx) {
+    uint wi = byte_idx >> 2;
+    uint shift = (byte_idx & 3u) * 8u;
+    return (dst_words[wi] >> shift) & 0xFFu;
+}
+
+uint read_src_byte(uint byte_off) {
+    if (byte_off >= pc.src_byte_size) {
+        return 0u;
+    }
+    return (src_words[byte_off >> 2] >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_src_u32_unaligned(uint byte_off) {
+    uint b0 = read_src_byte(byte_off + 0u);
+    uint b1 = read_src_byte(byte_off + 1u);
+    uint b2 = read_src_byte(byte_off + 2u);
+    uint b3 = read_src_byte(byte_off + 3u);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+uint read_src_u32_at_tile(uint word_idx) {
+    uint byte_off = s_tile_start + word_idx * 4u;
+    if (byte_off >= s_tile_end) {
+        return 0u;
+    }
+    uint avail = s_tile_end - byte_off;
+    uint b0 = (avail > 0u) ? read_src_byte(byte_off + 0u) : 0u;
+    uint b1 = (avail > 1u) ? read_src_byte(byte_off + 1u) : 0u;
+    uint b2 = (avail > 2u) ? read_src_byte(byte_off + 2u) : 0u;
+    uint b3 = (avail > 3u) ? read_src_byte(byte_off + 3u) : 0u;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+void push_word(uint lane, uint w) {
+    uint cnt = s_bit_cnt[lane];
+    if (cnt == 0u) {
+        s_bits_lo[lane] = w;
+        s_bits_hi[lane] = 0u;
+    } else if (cnt < 32u) {
+        s_bits_lo[lane] |= (w << cnt);
+        s_bits_hi[lane] = (w >> (32u - cnt));
+    }
+    s_bit_cnt[lane] = cnt + 32u;
+}
+
+uint peek_bits(uint lane, uint n) {
+    if (n == 0u) {
+        return 0u;
+    }
+    uint mask = (n == 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    return s_bits_lo[lane] & mask;
+}
+
+void drop_bits(uint lane, uint n) {
+    if (n == 0u) {
+        return;
+    }
+    if (n >= 32u) {
+        s_bits_lo[lane] = s_bits_hi[lane];
+        s_bits_hi[lane] = 0u;
+    } else {
+        s_bits_lo[lane] = (s_bits_lo[lane] >> n) | (s_bits_hi[lane] << (32u - n));
+        s_bits_hi[lane] = (s_bits_hi[lane] >> n);
+    }
+    s_bit_cnt[lane] -= n;
+}
+
+uint take_bits(uint lane, uint n) {
+    if (s_bit_cnt[lane] < n) {
+        s_fail = 1u;
+        return 0u;
+    }
+    uint v = peek_bits(lane, n);
+    drop_bits(lane, n);
+    return v;
+}
+
+void refill_all(uint lane) {
+    uint need = (s_bit_cnt[lane] < 32u) ? 1u : 0u;
+    s_prefix[lane] = need;
+    barrier();
+    if (lane == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 32u; ++i) {
+            uint n = s_prefix[i];
+            s_prefix[i] = acc;
+            acc += n;
+        }
+        s_refill_total = acc;
+    }
+    barrier();
+    uint my_off = s_prefix[lane];
+    uint count = s_refill_total;
+    if (need != 0u) {
+        uint w = read_src_u32_at_tile(s_word_pos + my_off);
+        push_word(lane, w);
+    }
+    barrier();
+    if (lane == 0u) {
+        s_word_pos += count;
+    }
+    barrier();
+}
+
+uint cl_order(uint idx) {
+    const uint ord[19] = uint[19](
+        16u, 17u, 18u, 0u, 8u, 7u, 9u, 6u, 10u, 5u, 11u, 4u, 12u, 3u, 13u, 2u, 14u, 1u, 15u
+    );
+    return ord[idx];
+}
+
+uint len_base(uint idx) {
+    const uint t[29] = uint[29](
+        3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 13u, 15u, 17u, 19u, 23u, 27u, 31u,
+        35u, 43u, 51u, 59u, 67u, 83u, 99u, 115u, 131u, 163u, 195u, 227u, 3u
+    );
+    return t[idx];
+}
+
+uint len_extra(uint idx) {
+    const uint t[29] = uint[29](
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 1u, 1u, 1u, 2u, 2u, 2u, 2u,
+        3u, 3u, 3u, 3u, 4u, 4u, 4u, 4u, 5u, 5u, 5u, 5u, 16u
+    );
+    return t[idx];
+}
+
+uint dist_base(uint idx) {
+    const uint t[32] = uint[32](
+        1u, 2u, 3u, 4u, 5u, 7u, 9u, 13u, 17u, 25u, 33u, 49u, 65u, 97u, 129u, 193u,
+        257u, 385u, 513u, 769u, 1025u, 1537u, 2049u, 3073u, 4097u, 6145u, 8193u,
+        12289u, 16385u, 24577u, 32769u, 49153u
+    );
+    return t[idx];
+}
+
+uint dist_extra(uint idx) {
+    const uint t[32] = uint[32](
+        0u, 0u, 0u, 0u, 1u, 1u, 2u, 2u, 3u, 3u, 4u, 4u, 5u, 5u, 6u, 6u,
+        7u, 7u, 8u, 8u, 9u, 9u, 10u, 10u, 11u, 11u, 12u, 12u, 13u, 13u, 14u, 14u
+    );
+    return t[idx];
+}
+
+bool build_cl_table() {
+    uint max_b = 0u;
+    for (uint i = 0u; i <= 7u; ++i) {
+        s_cl_count[i] = 0u;
+        s_cl_first_code[i] = 0u;
+        s_cl_first_sym[i] = 0u;
+    }
+    for (uint s = 0u; s < 19u; ++s) {
+        uint l = s_cl_lens[s];
+        if (l > 7u) {
+            return false;
+        }
+        if (l > 0u) {
+            s_cl_count[l] += 1u;
+            if (l > max_b) {
+                max_b = l;
+            }
+        }
+    }
+    uint code = 0u;
+    uint sym_off = 0u;
+    int left = 1;
+    uint fill[8];
+    fill[0] = 0u;
+    for (uint b = 1u; b <= 7u; ++b) {
+        left = (left << 1) - int(s_cl_count[b]);
+        if (left < 0) {
+            return false;
+        }
+        code = (code + s_cl_count[b - 1u]) << 1;
+        s_cl_first_code[b] = code;
+        s_cl_first_sym[b] = sym_off;
+        fill[b] = sym_off;
+        sym_off += s_cl_count[b];
+    }
+    for (uint s = 0u; s < 19u; ++s) {
+        uint l = s_cl_lens[s];
+        if (l > 0u) {
+            s_cl_syms[fill[l]] = s;
+            fill[l] += 1u;
+        }
+    }
+    s_cl_max_bits = max_b;
+    return true;
+}
+
+bool build_ll_table(uint num_syms) {
+    uint max_b = 0u;
+    for (uint i = 0u; i <= 15u; ++i) {
+        s_ll_count[i] = 0u;
+        s_ll_first_code[i] = 0u;
+        s_ll_first_sym[i] = 0u;
+    }
+    for (uint s = 0u; s < num_syms; ++s) {
+        uint l = s_code_lens[s];
+        if (l > 15u) {
+            return false;
+        }
+        if (l > 0u) {
+            s_ll_count[l] += 1u;
+            if (l > max_b) {
+                max_b = l;
+            }
+        }
+    }
+    uint code = 0u;
+    uint sym_off = 0u;
+    int left = 1;
+    uint fill[16];
+    fill[0] = 0u;
+    for (uint b = 1u; b <= 15u; ++b) {
+        left = (left << 1) - int(s_ll_count[b]);
+        if (left < 0) {
+            return false;
+        }
+        code = (code + s_ll_count[b - 1u]) << 1;
+        s_ll_first_code[b] = code;
+        s_ll_first_sym[b] = sym_off;
+        fill[b] = sym_off;
+        sym_off += s_ll_count[b];
+    }
+    for (uint s = 0u; s < num_syms; ++s) {
+        uint l = s_code_lens[s];
+        if (l > 0u) {
+            s_ll_syms[fill[l]] = s;
+            fill[l] += 1u;
+        }
+    }
+    s_ll_max_bits = max_b;
+    return true;
+}
+
+bool build_d_table(uint offset, uint num_syms) {
+    uint max_b = 0u;
+    for (uint i = 0u; i <= 15u; ++i) {
+        s_d_count[i] = 0u;
+        s_d_first_code[i] = 0u;
+        s_d_first_sym[i] = 0u;
+    }
+    for (uint s = 0u; s < num_syms; ++s) {
+        uint l = s_code_lens[offset + s];
+        if (l > 15u) {
+            return false;
+        }
+        if (l > 0u) {
+            s_d_count[l] += 1u;
+            if (l > max_b) {
+                max_b = l;
+            }
+        }
+    }
+    uint code = 0u;
+    uint sym_off = 0u;
+    int left = 1;
+    uint fill[16];
+    fill[0] = 0u;
+    for (uint b = 1u; b <= 15u; ++b) {
+        left = (left << 1) - int(s_d_count[b]);
+        if (left < 0) {
+            return false;
+        }
+        code = (code + s_d_count[b - 1u]) << 1;
+        s_d_first_code[b] = code;
+        s_d_first_sym[b] = sym_off;
+        fill[b] = sym_off;
+        sym_off += s_d_count[b];
+    }
+    for (uint s = 0u; s < num_syms; ++s) {
+        uint l = s_code_lens[offset + s];
+        if (l > 0u) {
+            s_d_syms[fill[l]] = s;
+            fill[l] += 1u;
+        }
+    }
+    s_d_max_bits = max_b;
+    return true;
+}
+
+uint decode_cl(uint lane) {
+    if (s_cl_max_bits == 0u) {
+        s_fail = 1u;
+        return 0u;
+    }
+    uint lo = s_bits_lo[lane];
+    uint code = 0u;
+    for (uint len = 1u; len <= s_cl_max_bits; ++len) {
+        if (s_bit_cnt[lane] < len) {
+            s_fail = 1u;
+            return 0u;
+        }
+        code = (code << 1) | (lo & 1u);
+        lo >>= 1;
+        uint c = s_cl_count[len];
+        uint base = s_cl_first_code[len];
+        if (c > 0u && code >= base && code < base + c) {
+            uint idx = s_cl_first_sym[len] + (code - base);
+            drop_bits(lane, len);
+            return s_cl_syms[idx];
+        }
+    }
+    s_fail = 1u;
+    return 0u;
+}
+
+uint decode_ll(uint lane) {
+    if (s_ll_max_bits == 0u) {
+        s_fail = 1u;
+        return 0u;
+    }
+    uint lo = s_bits_lo[lane];
+    uint code = 0u;
+    for (uint len = 1u; len <= s_ll_max_bits; ++len) {
+        if (s_bit_cnt[lane] < len) {
+            s_fail = 1u;
+            return 0u;
+        }
+        code = (code << 1) | (lo & 1u);
+        lo >>= 1;
+        uint c = s_ll_count[len];
+        uint base = s_ll_first_code[len];
+        if (c > 0u && code >= base && code < base + c) {
+            uint idx = s_ll_first_sym[len] + (code - base);
+            drop_bits(lane, len);
+            return s_ll_syms[idx];
+        }
+    }
+    s_fail = 1u;
+    return 0u;
+}
+
+uint decode_d(uint lane) {
+    if (s_d_max_bits == 0u) {
+        s_fail = 1u;
+        return 0u;
+    }
+    uint lo = s_bits_lo[lane];
+    uint code = 0u;
+    for (uint len = 1u; len <= s_d_max_bits; ++len) {
+        if (s_bit_cnt[lane] < len) {
+            s_fail = 1u;
+            return 0u;
+        }
+        code = (code << 1) | (lo & 1u);
+        lo >>= 1;
+        uint c = s_d_count[len];
+        uint base = s_d_first_code[len];
+        if (c > 0u && code >= base && code < base + c) {
+            uint idx = s_d_first_sym[len] + (code - base);
+            drop_bits(lane, len);
+            return s_d_syms[idx];
+        }
+    }
+    s_fail = 1u;
+    return 0u;
+}
+
+void main() {
+    uint tile_idx = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (tile_idx >= pc.num_tiles) {
+        return;
+    }
+
+    s_bits_lo[lane] = 0u;
+    s_bits_hi[lane] = 0u;
+    s_bit_cnt[lane] = 0u;
+    s_pending_dist[lane] = 0u;
+    s_next_pending[lane] = 0u;
+    s_op_kind[lane] = 0u;
+    s_op_val[lane] = 0u;
+
+    if (lane == 0u) {
+        s_word_pos = 0u;
+        s_out_pos = 0u;
+        s_fail = 0u;
+        s_out_base = tile_idx * 65536u;
+        uint rem_out = (pc.out_byte_size > s_out_base) ? (pc.out_byte_size - s_out_base) : 0u;
+        s_out_len = min(rem_out, 65536u);
+
+        uint payload_len = (pc.src_byte_size > pc.data_offset) ? (pc.src_byte_size - pc.data_offset) : 0u;
+        uint last_sz = read_src_u32_unaligned(8u);
+        uint start = 0u;
+        uint end = 0u;
+        if (pc.num_tiles == 1u) {
+            start = 0u;
+            end = last_sz;
+        } else {
+            start = (tile_idx == 0u) ? 0u : read_src_u32_unaligned(8u + tile_idx * 4u);
+            if (tile_idx + 1u < pc.num_tiles) {
+                end = read_src_u32_unaligned(8u + (tile_idx + 1u) * 4u);
+            } else {
+                end = start + last_sz;
+            }
+        }
+        if (start > end || end > payload_len || (end - start) < 128u) {
+            s_fail = 1u;
+        }
+        s_tile_start = pc.data_offset + start;
+        s_tile_end = pc.data_offset + end;
+    }
+    barrier();
+    if (s_fail != 0u) {
+        if (lane == 0u) {
+            status_words[tile_idx] = 1u;
+        }
+        return;
+    }
+
+    for (;;) {
+        refill_all(lane);
+        if (lane == 0u) {
+            uint hdr = take_bits(0u, 3u);
+            s_bfinal = hdr & 1u;
+            s_btype = (hdr >> 1) & 3u;
+            if (s_btype == 3u) {
+                s_fail = 1u;
+            }
+        }
+        barrier();
+        if (s_fail != 0u) {
+            break;
+        }
+
+        if (s_btype == 0u) {
+            refill_all(lane);
+            if (lane == 0u) {
+                s_block_len = take_bits(0u, 16u);
+                if (s_out_pos + s_block_len > s_out_len) {
+                    s_fail = 1u;
+                }
+            }
+            barrier();
+            if (s_fail != 0u) {
+                break;
+            }
+            uint rem = s_block_len;
+            while (rem > 0u) {
+                refill_all(lane);
+                uint n = min(rem, 32u);
+                if (lane < n) {
+                    uint b = take_bits(lane, 8u);
+                    write_byte(s_out_base + s_out_pos + lane, b);
+                }
+                barrier();
+                if (s_fail != 0u) {
+                    break;
+                }
+                if (lane == 0u) {
+                    s_out_pos += n;
+                }
+                barrier();
+                rem -= n;
+            }
+            if (s_fail != 0u) {
+                break;
+            }
+        } else {
+            if (s_btype == 1u) {
+                if (lane == 0u) {
+                    for (uint i = 0u; i <= 143u; ++i) {
+                        s_code_lens[i] = 8u;
+                    }
+                    for (uint i = 144u; i <= 255u; ++i) {
+                        s_code_lens[i] = 9u;
+                    }
+                    for (uint i = 256u; i <= 279u; ++i) {
+                        s_code_lens[i] = 7u;
+                    }
+                    for (uint i = 280u; i <= 287u; ++i) {
+                        s_code_lens[i] = 8u;
+                    }
+                    for (uint i = 0u; i < 32u; ++i) {
+                        s_code_lens[288u + i] = 5u;
+                    }
+                    if (!build_ll_table(288u) || !build_d_table(288u, 32u)) {
+                        s_fail = 1u;
+                    }
+                }
+                barrier();
+            } else {
+                refill_all(lane);
+                if (lane == 0u) {
+                    uint dh = take_bits(0u, 14u);
+                    s_hlit = (dh & 31u) + 257u;
+                    s_hdist = ((dh >> 5) & 31u) + 1u;
+                    s_hclen = ((dh >> 10) & 15u) + 4u;
+                    if (s_hlit > 286u || s_hdist > 32u || s_hclen > 19u) {
+                        s_fail = 1u;
+                    }
+                    for (uint i = 0u; i < 19u; ++i) {
+                        s_cl_lens[i] = 0u;
+                    }
+                }
+                barrier();
+                if (s_fail != 0u) {
+                    break;
+                }
+                refill_all(lane);
+                if (lane < s_hclen) {
+                    s_cl_lens[cl_order(lane)] = take_bits(lane, 3u);
+                }
+                barrier();
+                if (lane == 0u) {
+                    if (!build_cl_table()) {
+                        s_fail = 1u;
+                    }
+                }
+                barrier();
+                if (s_fail != 0u) {
+                    break;
+                }
+                uint total_codes = s_hlit + s_hdist;
+                uint decoded = 0u;
+                while (decoded < total_codes) {
+                    refill_all(lane);
+                    uint active_cnt = min(total_codes - decoded, 32u);
+                    if (lane < active_cnt) {
+                        uint sym = decode_cl(lane);
+                        uint extra = 0u;
+                        if (sym == 16u) {
+                            extra = take_bits(lane, 2u);
+                        } else if (sym == 17u) {
+                            extra = take_bits(lane, 3u);
+                        } else if (sym == 18u) {
+                            extra = take_bits(lane, 7u);
+                        }
+                        s_sym_out[lane] = sym;
+                        s_extra_out[lane] = extra;
+                    }
+                    barrier();
+                    if (s_fail != 0u) {
+                        break;
+                    }
+                    if (lane == 0u) {
+                        uint dec = decoded;
+                        for (uint k = 0u; k < active_cnt; ++k) {
+                            if (dec >= total_codes) {
+                                break;
+                            }
+                            uint sym = s_sym_out[k];
+                            uint extra = s_extra_out[k];
+                            if (sym < 16u) {
+                                s_code_lens[dec] = sym;
+                                dec += 1u;
+                            } else if (sym == 16u) {
+                                uint rep = 3u + extra;
+                                if (dec == 0u || dec + rep > total_codes) {
+                                    s_fail = 1u;
+                                    break;
+                                }
+                                uint prev = s_code_lens[dec - 1u];
+                                for (uint r = 0u; r < rep; ++r) {
+                                    s_code_lens[dec + r] = prev;
+                                }
+                                dec += rep;
+                            } else if (sym == 17u) {
+                                uint rep = 3u + extra;
+                                if (dec + rep > total_codes) {
+                                    s_fail = 1u;
+                                    break;
+                                }
+                                for (uint r = 0u; r < rep; ++r) {
+                                    s_code_lens[dec + r] = 0u;
+                                }
+                                dec += rep;
+                            } else if (sym == 18u) {
+                                uint rep = 11u + extra;
+                                if (dec + rep > total_codes) {
+                                    s_fail = 1u;
+                                    break;
+                                }
+                                for (uint r = 0u; r < rep; ++r) {
+                                    s_code_lens[dec + r] = 0u;
+                                }
+                                dec += rep;
+                            } else {
+                                s_fail = 1u;
+                                break;
+                            }
+                        }
+                        s_block_len = dec;
+                    }
+                    barrier();
+                    if (s_fail != 0u) {
+                        break;
+                    }
+                    decoded = s_block_len;
+                }
+                if (s_fail != 0u) {
+                    break;
+                }
+                if (lane == 0u) {
+                    if (!build_ll_table(s_hlit) || !build_d_table(s_hlit, s_hdist)) {
+                        s_fail = 1u;
+                    }
+                }
+                barrier();
+            }
+            if (s_fail != 0u) {
+                break;
+            }
+
+            if (lane == 0u) {
+                s_eob = 0u;
+            }
+            s_pending_dist[lane] = 0u;
+            s_op_kind[lane] = 0u;
+            barrier();
+
+            for (;;) {
+                refill_all(lane);
+                s_next_pending[lane] = 0u;
+                s_resolved_dist[lane] = 0u;
+                barrier();
+
+                /* Lanes pending distance resolve first (parallel); free lanes decode serially on lane 0
+                   to preserve exact EOB stop semantics across lanes. */
+                if (s_pending_dist[lane] != 0u) {
+                    uint dsym = decode_d(lane);
+                    if (dsym >= 32u) {
+                        s_fail = 1u;
+                    } else {
+                        uint dex = take_bits(lane, dist_extra(dsym));
+                        s_resolved_dist[lane] = dist_base(dsym) + dex;
+                    }
+                }
+                barrier();
+                if (s_fail != 0u) {
+                    break;
+                }
+
+                /* Flush previous round's ops in lane order now that distances are resolved. */
+                if (lane == 0u) {
+                    for (uint k = 0u; k < 32u; ++k) {
+                        uint kind = s_op_kind[k];
+                        if (kind == 1u) {
+                            if (s_out_pos >= s_out_len) {
+                                s_fail = 1u;
+                                break;
+                            }
+                            write_byte(s_out_base + s_out_pos, s_op_val[k]);
+                            s_out_pos += 1u;
+                        } else if (kind == 2u) {
+                            uint mlen = s_op_val[k];
+                            uint dist = s_resolved_dist[k];
+                            if (dist == 0u || dist > s_out_pos || s_out_pos + mlen > s_out_len) {
+                                s_fail = 1u;
+                                break;
+                            }
+                            for (uint r = 0u; r < mlen; ++r) {
+                                uint b = read_byte_dst(s_out_base + s_out_pos - dist);
+                                write_byte(s_out_base + s_out_pos, b);
+                                s_out_pos += 1u;
+                            }
+                        }
+                    }
+                }
+                barrier();
+                if (s_fail != 0u) {
+                    break;
+                }
+
+                /* Decode new LitLen symbols for non-pending lanes in lane order so EOB stops later lanes. */
+                s_op_kind[lane] = 0u;
+                s_op_val[lane] = 0u;
+                barrier();
+                if (lane == 0u) {
+                    for (uint k = 0u; k < 32u; ++k) {
+                        if (s_pending_dist[k] == 0u && s_eob == 0u) {
+                            uint sym = decode_ll(k);
+                            if (s_fail != 0u) {
+                                break;
+                            }
+                            if (sym < 256u) {
+                                s_op_kind[k] = 1u;
+                                s_op_val[k] = sym;
+                            } else if (sym == 256u) {
+                                s_eob = 1u;
+                            } else if (sym <= 285u) {
+                                uint li = sym - 257u;
+                                uint ex = take_bits(k, len_extra(li));
+                                if (s_fail != 0u) {
+                                    break;
+                                }
+                                s_op_kind[k] = 2u;
+                                s_op_val[k] = len_base(li) + ex;
+                                s_next_pending[k] = 1u;
+                            } else {
+                                s_fail = 1u;
+                                break;
+                            }
+                        }
+                    }
+                }
+                barrier();
+                if (s_fail != 0u) {
+                    break;
+                }
+
+                s_pending_dist[lane] = s_next_pending[lane];
+                barrier();
+
+                if (s_eob != 0u) {
+                    uint any_p = 0u;
+                    for (uint k = 0u; k < 32u; ++k) {
+                        any_p |= s_pending_dist[k];
+                    }
+                    if (any_p != 0u) {
+                        refill_all(lane);
+                        s_resolved_dist[lane] = 0u;
+                        barrier();
+                        if (s_pending_dist[lane] != 0u) {
+                            uint dsym = decode_d(lane);
+                            if (dsym >= 32u) {
+                                s_fail = 1u;
+                            } else {
+                                uint dex = take_bits(lane, dist_extra(dsym));
+                                s_resolved_dist[lane] = dist_base(dsym) + dex;
+                            }
+                        }
+                        barrier();
+                        if (s_fail != 0u) {
+                            break;
+                        }
+                    }
+                    if (lane == 0u) {
+                        for (uint k = 0u; k < 32u; ++k) {
+                            uint kind = s_op_kind[k];
+                            if (kind == 1u) {
+                                if (s_out_pos >= s_out_len) {
+                                    s_fail = 1u;
+                                    break;
+                                }
+                                write_byte(s_out_base + s_out_pos, s_op_val[k]);
+                                s_out_pos += 1u;
+                            } else if (kind == 2u) {
+                                uint mlen = s_op_val[k];
+                                uint dist = s_resolved_dist[k];
+                                if (dist == 0u || dist > s_out_pos || s_out_pos + mlen > s_out_len) {
+                                    s_fail = 1u;
+                                    break;
+                                }
+                                for (uint r = 0u; r < mlen; ++r) {
+                                    uint b = read_byte_dst(s_out_base + s_out_pos - dist);
+                                    write_byte(s_out_base + s_out_pos, b);
+                                    s_out_pos += 1u;
+                                }
+                            }
+                        }
+                    }
+                    barrier();
+                    break;
+                }
+            }
+            if (s_fail != 0u) {
+                break;
+            }
+        }
+
+        if (s_bfinal != 0u) {
+            break;
+        }
+    }
+
+    if (lane == 0u) {
+        if (s_fail != 0u || s_out_pos != s_out_len) {
+            status_words[tile_idx] = 1u;
+        } else {
+            status_words[tile_idx] = 0u;
+        }
+    }
+}

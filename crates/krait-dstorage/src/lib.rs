@@ -4,6 +4,7 @@
 pub mod abi;
 pub mod bcpack;
 pub mod codecs;
+pub mod gdeflate;
 pub mod io_uring_backend;
 pub mod queue;
 
@@ -16,6 +17,13 @@ pub use codecs::{
     dstorage_gdeflate_compress, dstorage_gdeflate_decompress, dstorage_zlib_compress,
     dstorage_zlib_decompress, gdeflate_expected_uncompressed_len, zlib_compress_bound,
     GDEFLATE_TILE_SIZE,
+};
+pub use gdeflate::{
+    gdeflate_compress, gdeflate_compress_bound, gdeflate_compress_with_btype,
+    gdeflate_decompress_cpu, gdeflate_decompress_tile, gdeflate_encode_tile,
+    gdeflate_encode_tile_with_btype, gdeflate_parse_header, gdeflate_tile_span, GdeflateBlockType,
+    GdeflateGpuDecoder, GdeflateTileStreamInfo, GDEFLATE_ID, GDEFLATE_MAGIC, GDEFLATE_NUM_STREAMS,
+    GDEFLATE_TILE_SIZE_IDX_64K,
 };
 pub use io_uring_backend::{
     dstorage_last_read_used_fixed_buffers, dstorage_last_read_used_io_uring, IoUringBackend,

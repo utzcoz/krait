@@ -675,6 +675,13 @@ fn gdeflate_multitile_codec_queue_and_config_api_roundtrip() {
         .collect();
     let gd_comp = dstorage_gdeflate_compress(&gd_src).expect("gdeflate compress");
     assert!(gd_comp.len() > 12 && gd_comp[0] == 0x04 && gd_comp[1] == 0xFB);
+    let flags = u32::from_le_bytes([gd_comp[4], gd_comp[5], gd_comp[6], gd_comp[7]]);
+    assert_eq!(flags & 0x3, GDEFLATE_TILE_SIZE_IDX_64K);
+    assert_eq!(
+        ((flags >> 2) & 0x3_FFFF) as usize,
+        gd_src.len() % GDEFLATE_TILE_SIZE
+    );
+    assert_eq!(flags >> 20, 0);
 
     let mut gd_dec = vec![0u8; gd_src.len()];
     assert!(dstorage_gdeflate_decompress(&gd_comp, &mut gd_dec));
@@ -917,5 +924,335 @@ fn bounds_checks_error_clearing_bcpack_corruption_and_barrier_ordering() {
         DStorageReleaseQueue(bq);
         DStorageReleaseFactory(bf);
         std::env::remove_var("KRAIT_DSTORAGE_MAX_INFLIGHT_MB");
+    }
+}
+
+fn make_prng_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x & 0xFF) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn gdeflate_32stream_all_block_types_edge_cases_and_gpu_parity() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("gd32_matrix");
+
+    let empty = Vec::new();
+    let empty_comp = gdeflate_compress(&empty).expect("compress empty");
+    assert_eq!(
+        empty_comp,
+        vec![0x04, 0xFB, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
+    );
+    let info_empty = gdeflate_parse_header(&empty_comp).expect("parse empty");
+    assert_eq!(info_empty.num_tiles, 0);
+    assert_eq!(info_empty.uncompressed_len, 0);
+    assert!(gdeflate_decompress_cpu(&empty_comp, &mut []));
+
+    let sizes = [1usize, 31, 32, 33, 127, 4096, 65_536, 65_537, 150 * 1024];
+    let mut long_rep = vec![0x41u8; 65_536];
+    long_rep[0] = 0x5A;
+    long_rep[1] = 0x59;
+    long_rep[40_000] = 0x5A;
+    long_rep[40_001] = 0x59;
+
+    unsafe {
+        let env = TestEnv::new();
+        for btype in [
+            GdeflateBlockType::Stored,
+            GdeflateBlockType::Static,
+            GdeflateBlockType::Dynamic,
+        ] {
+            for &sz in &sizes {
+                let data: Vec<u8> = (0..sz)
+                    .map(|i| ((i * 17 + (i >> 5) * 9) % 251) as u8)
+                    .collect();
+                let comp = gdeflate_compress_with_btype(&data, btype).expect("compress");
+                let info = gdeflate_parse_header(&comp).expect("header");
+                assert_eq!(info.uncompressed_len, sz as u64);
+                let flags = u32::from_le_bytes([comp[4], comp[5], comp[6], comp[7]]);
+                assert_eq!(flags & 0x3, GDEFLATE_TILE_SIZE_IDX_64K);
+                assert_eq!(((flags >> 2) & 0x3_FFFF) as usize, sz % GDEFLATE_TILE_SIZE);
+                assert_eq!(flags >> 20, 0);
+                // tile_offsets[0] must store compressed byte length of the last tile.
+                let last_span = gdeflate_tile_span(&comp, &info, info.num_tiles - 1).expect("span");
+                let off0 = u32::from_le_bytes([comp[8], comp[9], comp[10], comp[11]]) as usize;
+                assert_eq!(off0, last_span.1 - last_span.0);
+
+                // CPU decode check.
+                let mut cpu_out = vec![0u8; sz];
+                assert!(
+                    gdeflate_decompress_cpu(&comp, &mut cpu_out),
+                    "CPU fail btype={btype:?} sz={sz}"
+                );
+                assert_eq!(cpu_out, data, "CPU mismatch btype={btype:?} sz={sz}");
+
+                // Vulkan 1.3 GPU compute decode check via DStorage queue.
+                if sz == 33 || sz == 4096 || sz == 65_536 || sz == 65_537 {
+                    let fpath = tmp.path.join(format!("gd_{btype:?}_{sz}.bin"));
+                    write_file(&fpath, &comp);
+                    let fc = path_cstr(&fpath);
+                    let mut fh: KraitDStorageFileHandle = ptr::null_mut();
+                    assert_eq!(
+                        DStorageOpenFile(env.factory, fc.as_ptr(), &mut fh),
+                        KRAIT_STATUS_SUCCESS
+                    );
+                    let mut gpu_out = vec![0u8; sz];
+                    let req = KraitDStorageRequest {
+                        file: fh,
+                        file_size: comp.len() as u32,
+                        compression: KRAIT_DSTORAGE_COMPRESSION_GDEFLATE,
+                        dst_buffer: gpu_out.as_mut_ptr().cast::<c_void>(),
+                        dst_size: gpu_out.len() as u32,
+                        ..Default::default()
+                    };
+                    assert_eq!(DStorageEnqueueRequest(env.q_rt, &req), KRAIT_STATUS_SUCCESS);
+                    assert_eq!(
+                        DStorageEnqueueStatus(env.q_rt, env.status, 0),
+                        KRAIT_STATUS_SUCCESS
+                    );
+                    DStorageSubmit(env.q_rt);
+                    assert_eq!(DStorageIsComplete(env.status, 0), 1);
+                    assert_eq!(
+                        DStorageGetHResult(env.status, 0),
+                        KRAIT_STATUS_SUCCESS,
+                        "GPU fail btype={btype:?} sz={sz}"
+                    );
+                    assert_eq!(gpu_out, data, "GPU mismatch btype={btype:?} sz={sz}");
+                    DStorageCloseFile(fh);
+                }
+            }
+
+            // DEFLATE64 long match (> 258 bytes) & far distance (> 32 KiB).
+            let comp_rep = gdeflate_compress_with_btype(&long_rep, btype).expect("compress rep");
+            if btype != GdeflateBlockType::Stored {
+                assert!(
+                    comp_rep.len() < long_rep.len() / 2,
+                    "expected real compression for btype={btype:?}: {} bytes",
+                    comp_rep.len()
+                );
+            }
+            let mut rep_out = vec![0u8; long_rep.len()];
+            assert!(gdeflate_decompress_cpu(&comp_rep, &mut rep_out));
+            assert_eq!(rep_out, long_rep);
+        }
+
+        // Incompressible pseudo-random payload selects smallest valid encoding cleanly.
+        let prng = make_prng_bytes(70_000, 0xCAFE_BABE_1234_5678);
+        let comp_prng = gdeflate_compress(&prng).expect("compress prng");
+        assert!(comp_prng.len() as u64 <= gdeflate_compress_bound(prng.len() as u64));
+        let mut prng_out = vec![0u8; prng.len()];
+        assert!(gdeflate_decompress_cpu(&comp_prng, &mut prng_out));
+        assert_eq!(prng_out, prng);
+
+        // GPU decode directly into a Vulkan image (64x64 RGBA8 = 16384 bytes).
+        const W: u32 = 64;
+        const H: u32 = 64;
+        let tex_bytes: Vec<u8> = (0..(W * H * 4) as usize)
+            .map(|i| ((i * 23 + 5) & 0xFF) as u8)
+            .collect();
+        let tex_comp = gdeflate_compress(&tex_bytes).expect("compress tex");
+        let tex_path = tmp.path.join("gd_tex.bin");
+        write_file(&tex_path, &tex_comp);
+        let tc = path_cstr(&tex_path);
+        let mut tf: KraitDStorageFileHandle = ptr::null_mut();
+        assert_eq!(
+            DStorageOpenFile(env.factory, tc.as_ptr(), &mut tf),
+            KRAIT_STATUS_SUCCESS
+        );
+        let tex_uma = XMemVirtualAlloc(
+            ptr::null_mut(),
+            262_144,
+            KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE | KRAIT_MEM_GRAPHICS,
+            KRAIT_PAGE_READWRITE,
+        );
+        let rdesc = KraitResourceDescX {
+            resource_type: KRAIT_D3D12_RES_TEXTURE2D,
+            width: W,
+            height: H,
+            mip_levels: 1,
+            format: krait_xg::KRAIT_XG_FMT_R8G8B8A8_UNORM,
+            swizzle_mode: KRAIT_XG_SWIZZLE_LINEAR,
+            ..Default::default()
+        };
+        let mut gpu_img: KraitD3D12ResourceXHandle = ptr::null_mut();
+        assert_eq!(
+            D3D12XCreatePlacedResource(env.dev_h, tex_uma as u64, &rdesc, &mut gpu_img),
+            KRAIT_STATUS_SUCCESS
+        );
+        let treq = KraitDStorageRequest {
+            file: tf,
+            file_size: tex_comp.len() as u32,
+            compression: KRAIT_DSTORAGE_COMPRESSION_GDEFLATE,
+            tex_width: W,
+            tex_height: H,
+            dst_resource: gpu_img,
+            dst_size: tex_bytes.len() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            DStorageEnqueueRequest(env.q_rt, &treq),
+            KRAIT_STATUS_SUCCESS
+        );
+        DStorageSubmit(env.q_rt);
+
+        let dev_obj = &*env.dev_h.cast::<ComObject>();
+        let dev_state = match &dev_obj.inner {
+            ComProxyInner::Device(d) => &d.state,
+            _ => panic!("expected device proxy"),
+        };
+        let img_obj = &*gpu_img.cast::<ComObject>();
+        let img_proxy = match &img_obj.inner {
+            ComProxyInner::Resource(r) => r,
+            _ => panic!("expected resource proxy"),
+        };
+        let bci = vk::BufferCreateInfo::default()
+            .size(tex_bytes.len() as u64)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let rb_buf = dev_state.device.create_buffer(&bci, None).expect("rb_buf");
+        let mr = dev_state.device.get_buffer_memory_requirements(rb_buf);
+        let mt = dev_state
+            .find_memory_type(
+                mr.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .expect("mem type");
+        let rb_mem = dev_state
+            .device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(mr.size)
+                    .memory_type_index(mt),
+                None,
+            )
+            .expect("rb_mem");
+        dev_state
+            .device
+            .bind_buffer_memory(rb_buf, rb_mem, 0)
+            .expect("bind");
+        assert!(dev_state.run_immediate(|cmd| {
+            let barrier = [vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(img_proxy.current_layout())
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(img_proxy.vk_image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1),
+                )];
+            dev_state.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barrier,
+            );
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: W,
+                    height: H,
+                    depth: 1,
+                })];
+            dev_state.device.cmd_copy_image_to_buffer(
+                cmd,
+                img_proxy.vk_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                rb_buf,
+                &region,
+            );
+        }));
+        let mapped = dev_state
+            .device
+            .map_memory(
+                rb_mem,
+                0,
+                tex_bytes.len() as u64,
+                vk::MemoryMapFlags::empty(),
+            )
+            .expect("map");
+        let rb_slice = std::slice::from_raw_parts(mapped.cast::<u8>(), tex_bytes.len());
+        assert_eq!(rb_slice, tex_bytes.as_slice());
+        dev_state.device.unmap_memory(rb_mem);
+        dev_state.device.destroy_buffer(rb_buf, None);
+        dev_state.device.free_memory(rb_mem, None);
+        D3D12XRelease(gpu_img);
+        XMemVirtualFree(tex_uma, 0, KRAIT_MEM_RELEASE);
+        DStorageCloseFile(tf);
+
+        // Malformed TileStream headers must be rejected cleanly.
+        let mut bad_idx = empty_comp.clone();
+        bad_idx[4] = 0; // tile_size_idx != 1
+        assert!(gdeflate_parse_header(&bad_idx).is_none());
+        let mut bad_res = empty_comp.clone();
+        bad_res[7] = 1; // reserved != 0
+        assert!(gdeflate_parse_header(&bad_res).is_none());
+        let mut bad_btype =
+            gdeflate_compress_with_btype(b"hello world!", GdeflateBlockType::Stored)
+                .expect("stored");
+        // Set btype bits [2:1] = 3 on lane 0's first word.
+        bad_btype[12] |= 0x06;
+        let mut out_dummy = vec![0u8; 16];
+        assert!(!gdeflate_decompress_cpu(&bad_btype, &mut out_dummy));
+        // Out-of-bounds offset table entry.
+        let mut bad_off = gdeflate_compress(&vec![0u8; 70_000]).expect("2 tiles");
+        bad_off[12..16].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let mut out_big = vec![0u8; 70_000];
+        assert!(!gdeflate_decompress_cpu(&bad_off, &mut out_big));
+
+        // Verify disable_gpu_decompression forces CPU path cleanly.
+        let cfg_cpu = KraitDStorageConfiguration {
+            disable_gpu_decompression: 1,
+            ..Default::default()
+        };
+        assert_eq!(DStorageSetConfiguration(&cfg_cpu), KRAIT_STATUS_SUCCESS);
+        let cpu_path = tmp.path.join("gd_cpu_only.bin");
+        let cpu_src = make_prng_bytes(1024, 0x1122_3344_5566_7788);
+        let cpu_comp = gdeflate_compress(&cpu_src).expect("compress");
+        write_file(&cpu_path, &cpu_comp);
+        let cc = path_cstr(&cpu_path);
+        let mut cf: KraitDStorageFileHandle = ptr::null_mut();
+        assert_eq!(
+            DStorageOpenFile(env.factory, cc.as_ptr(), &mut cf),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut c_out = vec![0u8; cpu_src.len()];
+        let creq = KraitDStorageRequest {
+            file: cf,
+            file_size: cpu_comp.len() as u32,
+            compression: KRAIT_DSTORAGE_COMPRESSION_GDEFLATE,
+            dst_buffer: c_out.as_mut_ptr().cast::<c_void>(),
+            dst_size: c_out.len() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            DStorageEnqueueRequest(env.q_rt, &creq),
+            KRAIT_STATUS_SUCCESS
+        );
+        DStorageSubmit(env.q_rt);
+        assert_eq!(c_out, cpu_src);
+        DStorageCloseFile(cf);
+        assert_eq!(
+            DStorageSetConfiguration(&KraitDStorageConfiguration::default()),
+            KRAIT_STATUS_SUCCESS
+        );
     }
 }

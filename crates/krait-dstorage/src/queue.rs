@@ -28,8 +28,8 @@ use crate::bcpack::{bcpack_decode_cpu, bcpack_validate_packet, BcpackGpuDecoder}
 use crate::codecs::{
     dstorage_gdeflate_compress, dstorage_gdeflate_decompress, dstorage_zlib_compress,
     dstorage_zlib_decompress, gdeflate_expected_uncompressed_len, zlib_compress_bound,
-    GDEFLATE_TILE_SIZE,
 };
+use crate::gdeflate::{gdeflate_compress_bound, gdeflate_parse_header, GdeflateGpuDecoder};
 use crate::io_uring_backend::IoUringBackend;
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -281,6 +281,7 @@ struct DStorageFactory {
     workers: WorkerPool,
     queues: Mutex<Vec<Arc<DStorageQueue>>>,
     bcpack_gpu: BcpackGpuDecoder,
+    gdeflate_gpu: GdeflateGpuDecoder,
 }
 
 impl DStorageFactory {
@@ -301,6 +302,7 @@ impl DStorageFactory {
             workers: WorkerPool::new(4),
             queues: Mutex::new(Vec::new()),
             bcpack_gpu: BcpackGpuDecoder::new(),
+            gdeflate_gpu: GdeflateGpuDecoder::new(),
         })
     }
 
@@ -309,6 +311,13 @@ impl DStorageFactory {
             return true;
         }
         self.bcpack_gpu.initialize(Arc::clone(dev_state))
+    }
+
+    fn ensure_gdeflate_gpu(&self, dev_state: &Arc<DeviceState>) -> bool {
+        if self.gdeflate_gpu.is_for_device(dev_state) {
+            return true;
+        }
+        self.gdeflate_gpu.initialize(Arc::clone(dev_state))
     }
 }
 
@@ -666,54 +675,203 @@ fn execute_single_request(factory: &DStorageFactory, queue: &DStorageQueue, item
     }
 
     if req.compression == KRAIT_DSTORAGE_COMPRESSION_GDEFLATE {
-        if let Some(res) = dst_res.filter(|_| req.dst_buffer.is_null()) {
-            let mut decoded = vec![0u8; req.dst_size as usize];
-            if !dstorage_gdeflate_decompress(&compressed, &mut decoded) {
-                record_err(
-                    KRAIT_STATUS_INVALID_PARAMETER,
-                    "GDeflate decompression failed",
-                );
-                return;
-            }
-            let Some(dev_state) = queue.device_state.as_ref() else {
-                record_err(KRAIT_STATUS_NOT_SUPPORTED, "GPU resource upload failed");
-                return;
-            };
-            if !upload_bytes_to_resource(
-                dev_state,
-                res,
-                req.dst_offset,
-                &decoded,
-                req.tex_width,
-                req.tex_height,
-            ) {
-                record_err(KRAIT_STATUS_NOT_SUPPORTED, "GPU resource upload failed");
-                return;
-            }
-        } else {
-            if (req.dst_size as usize) > isize::MAX as usize {
-                record_err(
-                    KRAIT_STATUS_INVALID_PARAMETER,
-                    "destination buffer too large",
-                );
-                return;
-            }
-            UmaRegionRegistry::instance().mark_cpu_range_writable_before_kernel_io(
-                req.dst_buffer as u64,
-                req.dst_size as u64,
+        let Some(info) = gdeflate_parse_header(&compressed) else {
+            record_err(
+                KRAIT_STATUS_INVALID_PARAMETER,
+                "invalid GDeflate TileStream header",
             );
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(req.dst_buffer.cast::<u8>(), req.dst_size as usize)
-            };
-            if !dstorage_gdeflate_decompress(&compressed, dst) {
-                record_err(
-                    KRAIT_STATUS_INVALID_PARAMETER,
-                    "GDeflate decompression failed",
-                );
-                return;
+            return;
+        };
+        let disable_gpu = lock_unpoisoned(global_config_lock()).disable_gpu_decompression != 0;
+        let mut gpu_decoded = false;
+
+        if !disable_gpu && info.num_tiles > 0 && info.uncompressed_len > 0 {
+            if let Some(dev_state) = queue.device_state.as_ref() {
+                if factory.ensure_gdeflate_gpu(dev_state) {
+                    let src_sz = ((compressed.len() + 3) & !3) as u64;
+                    let dst_sz = ((info.uncompressed_len as usize + 3) & !3) as u64;
+                    let st_sz = (info.num_tiles * 4) as u64;
+                    let usage =
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+                    if let (Some(s_buf), Some(d_buf), Some(st_buf)) = (
+                        StagingBuffer::create(dev_state, src_sz.max(4), usage),
+                        StagingBuffer::create(dev_state, dst_sz.max(4), usage),
+                        StagingBuffer::create(dev_state, st_sz.max(4), usage),
+                    ) {
+                        unsafe {
+                            std::ptr::write_bytes(s_buf.ptr, 0, src_sz.max(4) as usize);
+                            std::ptr::copy_nonoverlapping(
+                                compressed.as_ptr(),
+                                s_buf.ptr,
+                                compressed.len(),
+                            );
+                            std::ptr::write_bytes(d_buf.ptr, 0, dst_sz.max(4) as usize);
+                            std::ptr::write_bytes(st_buf.ptr, 0, st_sz.max(4) as usize);
+                        }
+                        let mut rec_ok = true;
+                        let run_ok = dev_state.run_immediate(|cmd| {
+                            if !factory.gdeflate_gpu.record_decode(
+                                cmd,
+                                s_buf.buf,
+                                0,
+                                src_sz.max(4),
+                                d_buf.buf,
+                                0,
+                                dst_sz.max(4),
+                                st_buf.buf,
+                                0,
+                                st_sz.max(4),
+                                &info,
+                            ) {
+                                rec_ok = false;
+                                return;
+                            }
+                            if let Some(res) = dst_res.filter(|_| req.dst_buffer.is_null()) {
+                                let bmb = [vk::BufferMemoryBarrier::default()
+                                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .buffer(d_buf.buf)
+                                    .offset(0)
+                                    .size(info.uncompressed_len)];
+                                unsafe {
+                                    dev_state.device.cmd_pipeline_barrier(
+                                        cmd,
+                                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                                        vk::PipelineStageFlags::TRANSFER,
+                                        vk::DependencyFlags::empty(),
+                                        &[],
+                                        &bmb,
+                                        &[],
+                                    );
+                                }
+                                if res.vk_image != vk::Image::null() {
+                                    let w = if req.tex_width > 0 {
+                                        req.tex_width
+                                    } else {
+                                        res.desc.width
+                                    };
+                                    let h = if req.tex_height > 0 {
+                                        req.tex_height
+                                    } else {
+                                        res.desc.height
+                                    };
+                                    record_buffer_to_image_upload(
+                                        dev_state, cmd, d_buf.buf, 0, res, w, h,
+                                    );
+                                } else if res.vk_buffer != vk::Buffer::null() {
+                                    let copy_sz = if req.dst_size > 0 {
+                                        (req.dst_size as u64).min(info.uncompressed_len)
+                                    } else {
+                                        info.uncompressed_len
+                                    };
+                                    let copy = [vk::BufferCopy {
+                                        src_offset: 0,
+                                        dst_offset: res.buffer_offset + req.dst_offset,
+                                        size: copy_sz,
+                                    }];
+                                    unsafe {
+                                        dev_state.device.cmd_copy_buffer(
+                                            cmd,
+                                            d_buf.buf,
+                                            res.vk_buffer,
+                                            &copy,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                        if run_ok && rec_ok {
+                            let st_words = unsafe {
+                                std::slice::from_raw_parts(st_buf.ptr.cast::<u32>(), info.num_tiles)
+                            };
+                            if st_words.iter().all(|&s| s == 0) {
+                                if !req.dst_buffer.is_null() {
+                                    if (req.dst_size as u64) < info.uncompressed_len {
+                                        record_err(
+                                            KRAIT_STATUS_INVALID_PARAMETER,
+                                            "GDeflate destination buffer too small",
+                                        );
+                                        factory.gdeflate_gpu.reset_pools();
+                                        return;
+                                    }
+                                    let copy_sz = info.uncompressed_len as usize;
+                                    UmaRegionRegistry::instance()
+                                        .mark_cpu_range_writable_before_kernel_io(
+                                            req.dst_buffer as u64,
+                                            copy_sz as u64,
+                                        );
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            d_buf.ptr,
+                                            req.dst_buffer.cast::<u8>(),
+                                            copy_sz,
+                                        );
+                                    }
+                                }
+                                gpu_decoded = true;
+                            }
+                        }
+                        factory.gdeflate_gpu.reset_pools();
+                    }
+                }
             }
         }
-        KraitRuntimeStats::instance().record_dstorage_bytes(req.dst_size as u64);
+
+        if !gpu_decoded {
+            if let Some(res) = dst_res.filter(|_| req.dst_buffer.is_null()) {
+                let mut decoded = vec![0u8; req.dst_size as usize];
+                if !dstorage_gdeflate_decompress(&compressed, &mut decoded) {
+                    record_err(
+                        KRAIT_STATUS_INVALID_PARAMETER,
+                        "GDeflate decompression failed",
+                    );
+                    return;
+                }
+                let Some(dev_state) = queue.device_state.as_ref() else {
+                    record_err(KRAIT_STATUS_NOT_SUPPORTED, "GPU resource upload failed");
+                    return;
+                };
+                if !upload_bytes_to_resource(
+                    dev_state,
+                    res,
+                    req.dst_offset,
+                    &decoded,
+                    req.tex_width,
+                    req.tex_height,
+                ) {
+                    record_err(KRAIT_STATUS_NOT_SUPPORTED, "GPU resource upload failed");
+                    return;
+                }
+            } else {
+                if (req.dst_size as usize) > isize::MAX as usize {
+                    record_err(
+                        KRAIT_STATUS_INVALID_PARAMETER,
+                        "destination buffer too large",
+                    );
+                    return;
+                }
+                UmaRegionRegistry::instance().mark_cpu_range_writable_before_kernel_io(
+                    req.dst_buffer as u64,
+                    req.dst_size as u64,
+                );
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        req.dst_buffer.cast::<u8>(),
+                        req.dst_size as usize,
+                    )
+                };
+                if !dstorage_gdeflate_decompress(&compressed, dst) {
+                    record_err(
+                        KRAIT_STATUS_INVALID_PARAMETER,
+                        "GDeflate decompression failed",
+                    );
+                    return;
+                }
+            }
+        }
+        KraitRuntimeStats::instance().record_dstorage_bytes(info.uncompressed_len);
         return;
     }
 
@@ -1187,6 +1345,7 @@ pub unsafe extern "win64" fn DStorageReleaseFactory(factory: KraitDStorageFactor
     }
     let f = Arc::from_raw(factory.cast::<DStorageFactory>());
     f.bcpack_gpu.shutdown();
+    f.gdeflate_gpu.shutdown();
     drop(f);
 }
 
@@ -1249,22 +1408,7 @@ pub unsafe extern "win64" fn DStorageCodecCompressBufferBound(
     }
     let c = &*codec.cast::<DStorageCodec>();
     match c.format {
-        KRAIT_DSTORAGE_COMPRESSION_GDEFLATE => {
-            let Some(padded) = uncompressed_size.checked_add((GDEFLATE_TILE_SIZE - 1) as u64)
-            else {
-                return 0;
-            };
-            let tiles = if uncompressed_size == 0 {
-                1u64
-            } else {
-                padded / (GDEFLATE_TILE_SIZE as u64)
-            };
-            if tiles > 0xFFFF {
-                return 0;
-            }
-            let overhead = 8 + tiles * (4 + 64);
-            uncompressed_size.checked_add(overhead).unwrap_or(0)
-        }
+        KRAIT_DSTORAGE_COMPRESSION_GDEFLATE => gdeflate_compress_bound(uncompressed_size),
         KRAIT_DSTORAGE_COMPRESSION_ZLIB => zlib_compress_bound(uncompressed_size),
         _ => uncompressed_size,
     }

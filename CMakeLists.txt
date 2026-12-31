@@ -78,6 +78,12 @@ set_tests_properties(gst_codec_unit_test PROPERTIES
     ENVIRONMENT "LD_LIBRARY_PATH=/nonexistent/krait_gst_iso"
 )
 
+add_executable(dstorage_gdeflate_unit_test
+    tests/dstorage_gdeflate_unit/dstorage_gdeflate_unit_test.c
+)
+target_compile_options(dstorage_gdeflate_unit_test PRIVATE -Wno-pedantic)
+add_test(NAME dstorage_gdeflate_unit_test COMMAND dstorage_gdeflate_unit_test)
+
 add_subdirectory(dlls/pe_shims)
 add_subdirectory(tests/pe_subsystem)
 add_subdirectory(tests/gdk_unit)
