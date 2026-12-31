@@ -498,14 +498,44 @@ pub fn wait_wine_wineserver(prefix_dir: &Path) {
     );
 }
 
-fn is_target_mf_bytestream_section(line: &str) -> bool {
+const MF_ASF_HANDLER_CLSID: &str = "{41457294-644c-4298-a28a-bd69f2c0cf3b}";
+
+const MF_ASF_HANDLER_KEYS: &[&str] = &[
+    ".asf",
+    ".wma",
+    ".wmv",
+    "video/x-ms-asf",
+    "video/x-ms-wmv",
+    "audio/x-ms-wma",
+    "application/vnd.ms-asf",
+];
+
+#[derive(Clone, Copy)]
+struct MfRule {
+    keys: &'static [&'static str],
+    clsid: &'static str,
+}
+
+fn mf_rules(include_asf: bool) -> Vec<MfRule> {
+    let mut rules = vec![MfRule {
+        keys: MF_MP4_HANDLER_KEYS,
+        clsid: MF_MP4_HANDLER_CLSID,
+    }];
+    if include_asf {
+        rules.push(MfRule {
+            keys: MF_ASF_HANDLER_KEYS,
+            clsid: MF_ASF_HANDLER_CLSID,
+        });
+    }
+    rules
+}
+
+fn mf_rule_for_section<'a>(line: &str, rules: &'a [MfRule]) -> Option<&'a MfRule> {
     let trimmed = line.trim();
     if !trimmed.starts_with('[') {
-        return false;
+        return None;
     }
-    let Some(end_bracket) = trimmed.find(']') else {
-        return false;
-    };
+    let end_bracket = trimmed.find(']')?;
     let lower = trimmed[1..end_bracket].to_ascii_lowercase();
     let prefixes = [
         "software\\\\microsoft\\\\windows media foundation\\\\bytestreamhandlers\\\\",
@@ -513,24 +543,24 @@ fn is_target_mf_bytestream_section(line: &str) -> bool {
     ];
     for prefix in prefixes {
         if let Some(key) = lower.strip_prefix(prefix) {
-            return MF_MP4_HANDLER_KEYS.contains(&key);
+            return rules.iter().find(|r| r.keys.contains(&key));
         }
     }
-    false
+    None
 }
 
-fn mf_content_needs_patch(content: &str) -> bool {
-    let mut in_target_section = false;
-    let target_prefix = format!("\"{MF_MP4_HANDLER_CLSID}\"=");
+fn mf_content_needs_patch(content: &str, rules: &[MfRule]) -> bool {
+    let mut current: Option<&MfRule> = None;
     let decodebin_needle = format!("\"{MF_DECODEBIN_HANDLER_CLSID}\"");
     for raw_line in content.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.trim_start().starts_with('[') {
-            in_target_section = is_target_mf_bytestream_section(line);
+            current = mf_rule_for_section(line, rules);
             continue;
         }
-        if in_target_section {
+        if let Some(rule) = current {
             let lower = line.trim_start().to_ascii_lowercase();
+            let target_prefix = format!("\"{}\"=", rule.clsid.to_ascii_lowercase());
             if lower.starts_with(&target_prefix) && !lower.contains(&decodebin_needle) {
                 return true;
             }
@@ -540,18 +570,33 @@ fn mf_content_needs_patch(content: &str) -> bool {
 }
 
 pub fn proton_mf_bytestream_needs_patch(system_reg: &Path) -> io::Result<bool> {
+    proton_mf_bytestream_needs_patch_with(system_reg, false)
+}
+
+pub fn proton_mf_bytestream_needs_patch_with(
+    system_reg: &Path,
+    include_asf: bool,
+) -> io::Result<bool> {
     let content = fs::read_to_string(system_reg)?;
-    Ok(mf_content_needs_patch(&content))
+    Ok(mf_content_needs_patch(&content, &mf_rules(include_asf)))
 }
 
 pub fn patch_proton_mf_bytestream_handlers(system_reg: &Path) -> io::Result<bool> {
+    patch_proton_mf_bytestream_handlers_with(system_reg, false)
+}
+
+pub fn patch_proton_mf_bytestream_handlers_with(
+    system_reg: &Path,
+    include_asf: bool,
+) -> io::Result<bool> {
+    let rules = mf_rules(include_asf);
     let content = fs::read_to_string(system_reg)?;
-    if !mf_content_needs_patch(&content) {
+    if !mf_content_needs_patch(&content, &rules) {
         return Ok(false);
     }
     let had_trailing_newline = content.ends_with('\n');
     let mut out_lines = Vec::new();
-    let mut in_target_section = false;
+    let mut current: Option<&MfRule> = None;
     let mut changed = false;
 
     for raw_line in content.split('\n') {
@@ -561,14 +606,14 @@ pub fn patch_proton_mf_bytestream_handlers(system_reg: &Path) -> io::Result<bool
             (raw_line, "")
         };
         if line.trim_start().starts_with('[') {
-            in_target_section = is_target_mf_bytestream_section(line);
+            current = mf_rule_for_section(line, &rules);
             out_lines.push(format!("{line}{cr}"));
             continue;
         }
-        if in_target_section {
+        if let Some(rule) = current {
             let trimmed = line.trim_start();
             let lower = trimmed.to_ascii_lowercase();
-            let target_prefix = format!("\"{MF_MP4_HANDLER_CLSID}\"=");
+            let target_prefix = format!("\"{}\"=", rule.clsid.to_ascii_lowercase());
             if lower.starts_with(&target_prefix)
                 && !lower.contains(&format!("\"{MF_DECODEBIN_HANDLER_CLSID}\""))
             {
@@ -614,6 +659,23 @@ pub fn patch_proton_mf_bytestream_handlers(system_reg: &Path) -> io::Result<bool
         return Err(e);
     }
     Ok(true)
+}
+
+pub fn proton_has_gst_asf_demux(proton_dir: &Path) -> bool {
+    [
+        "files/lib/x86_64-linux-gnu/gstreamer-1.0/libgstasf.so",
+        "files/lib64/gstreamer-1.0/libgstasf.so",
+        "files/lib/gstreamer-1.0/libgstasf.so",
+    ]
+    .iter()
+    .any(|rel| proton_dir.join(rel).is_file())
+}
+
+pub fn asf_decodebin_routing_enabled(proton_dir: &Path) -> bool {
+    let disabled = env::var("KRAIT_NO_ASF_DECODEBIN")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    !disabled && proton_has_gst_asf_demux(proton_dir)
 }
 
 pub fn invalidate_stale_gst_registry(prefix_dir: &Path, plugin_so: &Path) {
@@ -1022,6 +1084,62 @@ mod tests {
         assert!(patched
             .contains("\"{42c9b9f5-16fc-47ef-af22-da05f7c842e3}\"=\"WAV Byte Stream Handler\""));
         assert!(!patch_proton_mf_bytestream_handlers(&reg).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn asf_handlers_rewritten_only_when_enabled_and_idempotent() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_mf_asf_{stamp}"));
+        fs::create_dir_all(&root).unwrap();
+        let reg = root.join("system.reg");
+        let initial = "\
+[Software\\\\Microsoft\\\\Windows Media Foundation\\\\ByteStreamHandlers\\\\.wmv] 1\n\
+\"{41457294-644C-4298-A28A-BD69F2C0CF3B}\"=\"ASF Byte Stream Handler\"\n\
+\n\
+[Software\\\\Microsoft\\\\Windows Media Foundation\\\\ByteStreamHandlers\\\\audio/x-ms-wma] 1\n\
+\"{41457294-644c-4298-a28a-bd69f2c0cf3b}\"=\"ASF Byte Stream Handler\"\n\
+\n\
+[Software\\\\Microsoft\\\\Windows Media Foundation\\\\ByteStreamHandlers\\\\.mp4] 1\n\
+\"{271c3902-6095-4c45-a22f-20091816ee9e}\"=\"MPEG4 Byte Stream Handler\"\n\
+\n\
+[Software\\\\Microsoft\\\\Windows Media Foundation\\\\ByteStreamHandlers\\\\.wav] 1\n\
+\"{42c9b9f5-16fc-47ef-af22-da05f7c842e3}\"=\"WAV Byte Stream Handler\"\n\
+";
+        fs::write(&reg, initial).unwrap();
+        assert!(patch_proton_mf_bytestream_handlers_with(&reg, false).unwrap());
+        let mp4_only = fs::read_to_string(&reg).unwrap();
+        assert_eq!(mp4_only.matches(MF_DECODEBIN_HANDLER_LINE).count(), 1);
+        assert!(mp4_only.to_ascii_lowercase().contains(MF_ASF_HANDLER_CLSID));
+        assert!(!proton_mf_bytestream_needs_patch(&reg).unwrap());
+        assert!(proton_mf_bytestream_needs_patch_with(&reg, true).unwrap());
+
+        assert!(patch_proton_mf_bytestream_handlers_with(&reg, true).unwrap());
+        let patched = fs::read_to_string(&reg).unwrap();
+        assert_eq!(patched.matches(MF_DECODEBIN_HANDLER_LINE).count(), 3);
+        assert!(!patched.to_ascii_lowercase().contains(MF_ASF_HANDLER_CLSID));
+        assert!(patched
+            .contains("\"{42c9b9f5-16fc-47ef-af22-da05f7c842e3}\"=\"WAV Byte Stream Handler\""));
+        assert!(!patch_proton_mf_bytestream_handlers_with(&reg, true).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_proton_gst_asf_demuxer() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_gst_asf_{stamp}"));
+        fs::create_dir_all(&root).unwrap();
+        assert!(!proton_has_gst_asf_demux(&root));
+        let plugin_dir = root.join("files/lib/x86_64-linux-gnu/gstreamer-1.0");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("libgstasf.so"), b"ELF").unwrap();
+        assert!(proton_has_gst_asf_demux(&root));
         let _ = fs::remove_dir_all(&root);
     }
 

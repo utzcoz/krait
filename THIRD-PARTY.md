@@ -17,7 +17,7 @@ Krait is licensed under **GPL-3.0-only** ([LICENSE](./LICENSE)). Below is the in
 | [image](https://github.com/image-rs/image) (`0.25`) / [png](https://github.com/image-rs/image-png) (`0.17`) | MIT OR Apache-2.0 | PNG encoding and decoding (`krait-gui`, `krait-play`) |
 | [libc](https://github.com/rust-lang/libc) (`0.2`) | MIT OR Apache-2.0 | Linux syscall and C ABI bindings |
 | [cc](https://github.com/rust-lang/cc-rs) (`1`) / [pkg-config](https://github.com/rust-lang/pkg-config-rs) (`0.3`) | MIT OR Apache-2.0 | Build-time C compilation and `pkg-config` discovery (`krait-xaudio2`) |
-| [FFmpeg (`libavcodec`, `libavutil`)](https://ffmpeg.org/) | LGPL-2.1-or-later | `XMA2` (`AV_CODEC_ID_XMA2`) audio decoding (`krait-xaudio2`) and dynamic host-FFmpeg video decoding (`runtime/gst_codec/`) |
+| [FFmpeg (`libavcodec`, `libavutil`)](https://ffmpeg.org/) | LGPL-2.1-or-later | `XMA2` (`AV_CODEC_ID_XMA2`) audio decoding (`krait-xaudio2`) and dynamic host-FFmpeg audio/video decoding (`runtime/gst_codec/`) |
 | [Opus (`libopus`)](https://opus-codec.org/) | BSD-3-Clause | Xbox Opus audio stream decoding (`krait-xaudio2`) |
 | [GStreamer 1.x](https://gstreamer.freedesktop.org/) | LGPL-2.1-or-later | Dynamic `RTLD_NOLOAD` plugin ABI interoperability with Proton's `winegstreamer` (`runtime/gst_codec/`) |
 | [xodus-gaming/xodus](https://github.com/xodus-gaming/xodus) | GPL-3.0 | Optional git submodule (`third_party/xodus/`) with Krait patches in `xodus-patches/` for Xbox PC SISU auth and `MSIXVC` streaming/extraction |

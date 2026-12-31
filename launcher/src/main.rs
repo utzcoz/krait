@@ -26,12 +26,12 @@ use krait_run::overlay::{
     cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_layers, OverlayMode,
 };
 use krait_run::proton::{
-    apply_nvapi_env, apply_shader_cache_env, collect_bundled_dll_names_recursive,
-    find_gst_plugins_dir, find_pe_shims_dir, find_proton_dir, find_steam_client_dir,
-    find_xodus_service_binary, invalidate_stale_gst_registry, merge_colon_path,
-    merge_winedlloverrides, patch_proton_mf_bytestream_handlers, proton_mf_bytestream_needs_patch,
-    proton_uses_mediaconv, remove_skipped_shims, stage_pe_shims_with_skip, wait_proton_wineserver,
-    wait_wine_wineserver,
+    apply_nvapi_env, apply_shader_cache_env, asf_decodebin_routing_enabled,
+    collect_bundled_dll_names_recursive, find_gst_plugins_dir, find_pe_shims_dir, find_proton_dir,
+    find_steam_client_dir, find_xodus_service_binary, invalidate_stale_gst_registry,
+    merge_colon_path, merge_winedlloverrides, patch_proton_mf_bytestream_handlers_with,
+    proton_mf_bytestream_needs_patch_with, proton_uses_mediaconv, remove_skipped_shims,
+    stage_pe_shims_with_skip, wait_proton_wineserver, wait_wine_wineserver,
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
@@ -1594,12 +1594,16 @@ fn run() -> Result<i32, String> {
                     &layout.prefix_dir,
                     &gdir.join("libgstkraitavdec.so"),
                 );
+                let include_asf = asf_decodebin_routing_enabled(&pdir);
                 if proton_uses_mediaconv(&pdir)
                     && system_reg.is_file()
-                    && proton_mf_bytestream_needs_patch(&system_reg).unwrap_or(false)
+                    && proton_mf_bytestream_needs_patch_with(&system_reg, include_asf)
+                        .unwrap_or(false)
                 {
                     wait_proton_wineserver(&pdir, &layout.prefix_dir);
-                    if let Err(e) = patch_proton_mf_bytestream_handlers(&system_reg) {
+                    if let Err(e) =
+                        patch_proton_mf_bytestream_handlers_with(&system_reg, include_asf)
+                    {
                         eprintln!(
                             "warning: failed to update Media Foundation handlers in {}: {e}",
                             system_reg.display()

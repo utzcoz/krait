@@ -75,7 +75,7 @@ bash scripts/check_hygiene.sh
 - `crates/` — Rust compatibility crates (`krait-abi`, `krait-xmem`, `krait-telemetry`, `krait-kernelx`, `krait-xgameruntime`, `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi`, `krait-xal`, `krait-playfab`, `krait-gamingservices`, `krait-directml`, `krait-console-os`, `krait-cloud`, `krait-xg`, `krait-d3d12`, `krait-xaudio2`, `krait-dstorage`, `krait-shader`, `krait-pe-loader`).
 - `tools/krait-inspect/` — Pure-Rust PE32/PE32+ analyzer, `MicrosoftGame.config` parser, recursive export auditor, import matrix diffing, and C++20 tracing stub generator.
 - `tools/krait-play/` — Zero-device-permission gameplay automation CLI/daemon, virtual gamepad/bridge controller, PNG/`P6` PPM capture and downscaling, and playbook runner.
-- `runtime/gst_codec/` — 10-codec host-FFmpeg GStreamer video decoder plugin (`libgstkraitavdec.so`).
+- `runtime/gst_codec/` — 20-decoder host-FFmpeg GStreamer audio/video decoder plugin (`libgstkraitavdec.so`).
 - `dlls/pe_shims/` — Freestanding C PE32+ override DLLs (63 shims) and opt-in playtest PE binaries.
 - `launcher/`, `gui/`, `xodus-patches/`, `third_party/xodus/` — Compatibility runtime components (see [docs/README.md](./docs/README.md)).
 

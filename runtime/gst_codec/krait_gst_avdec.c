@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// GStreamer 1.x video decoder plugin backed by host FFmpeg libraries loaded
+// GStreamer 1.x audio/video decoder plugin backed by host FFmpeg libraries loaded
 // dynamically by absolute library directory so Steam/Proton LD_LIBRARY_PATH
 // entries cannot shadow host codec support.
 //
@@ -23,7 +23,9 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
 #include <libavutil/mem.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/pixfmt.h>
+#include <libavutil/samplefmt.h>
 
 #if !defined(KRAIT_HOST_AVCODEC_LIBDIR) || !defined(KRAIT_HOST_AVUTIL_LIBDIR)
 #error "KRAIT_HOST_AVCODEC_LIBDIR and KRAIT_HOST_AVUTIL_LIBDIR must be defined"
@@ -224,6 +226,11 @@ typedef struct {
     void (*av_freep)(void* ptr);
 } KraitFfmpegApi;
 
+#define KRAIT_SH_NONE 0
+#define KRAIT_SH_XIPH 1
+#define KRAIT_SH_FIRST 2
+#define KRAIT_SH_FLAC 3
+
 typedef struct {
     const char* gst_name;
     const char* type_name;
@@ -232,7 +239,9 @@ typedef struct {
     const char* sink_caps;
     enum AVCodecID default_codec_id;
     int is_wmv;
-    int is_theora;
+    int is_audio;
+    int streamheader_mode;
+    const char* classification;
     KraitGstStaticPadTemplate sink_tmpl;
     KraitGstStaticPadTemplate src_tmpl;
     KraitGType parent_type;
@@ -264,6 +273,14 @@ typedef struct {
     uint8_t* in_buf;
     size_t in_buf_cap;
 
+    int sample_rate;
+    int channels;
+    int block_align;
+    int bit_rate;
+    int out_rate;
+    int out_channels;
+    uint64_t out_channel_mask;
+
     int out_width;
     int out_height;
     int src_caps_sent;
@@ -275,7 +292,7 @@ static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static KraitGstApi g_gst = {0};
 static KraitFfmpegApi g_ff = {0};
 
-#define KRAIT_NUM_CODEC_SPECS 10
+#define KRAIT_NUM_CODEC_SPECS 20
 
 static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
     {
@@ -286,7 +303,8 @@ static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
         .sink_caps = "video/x-h264, stream-format=(string)byte-stream, alignment=(string)au",
         .default_codec_id = AV_CODEC_ID_H264,
         .is_wmv = 0,
-        .is_theora = 0,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Video",
     },
     {
         .gst_name = "kraitavdec_hevc",
@@ -296,7 +314,8 @@ static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
         .sink_caps = "video/x-h265, stream-format=(string)byte-stream, alignment=(string)au",
         .default_codec_id = AV_CODEC_ID_HEVC,
         .is_wmv = 0,
-        .is_theora = 0,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Video",
     },
     {
         .gst_name = "kraitavdec_mpeg4",
@@ -306,7 +325,8 @@ static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
         .sink_caps = "video/mpeg, mpegversion=(int)4, systemstream=(boolean)false",
         .default_codec_id = AV_CODEC_ID_MPEG4,
         .is_wmv = 0,
-        .is_theora = 0,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Video",
     },
     {
         .gst_name = "kraitavdec_mpeg2",
@@ -316,7 +336,8 @@ static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
         .sink_caps = "video/mpeg, mpegversion=(int){ 1, 2 }, systemstream=(boolean)false",
         .default_codec_id = AV_CODEC_ID_MPEG2VIDEO,
         .is_wmv = 0,
-        .is_theora = 0,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Video",
     },
     {
         .gst_name = "kraitavdec_wmv",
@@ -326,7 +347,8 @@ static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
         .sink_caps = "video/x-wmv, wmvversion=(int){ 1, 2, 3 }",
         .default_codec_id = AV_CODEC_ID_WMV3,
         .is_wmv = 1,
-        .is_theora = 0,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Video",
     },
     {
         .gst_name = "kraitavdec_vp8",
@@ -336,7 +358,8 @@ static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
         .sink_caps = "video/x-vp8",
         .default_codec_id = AV_CODEC_ID_VP8,
         .is_wmv = 0,
-        .is_theora = 0,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Video",
     },
     {
         .gst_name = "kraitavdec_vp9",
@@ -346,7 +369,8 @@ static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
         .sink_caps = "video/x-vp9",
         .default_codec_id = AV_CODEC_ID_VP9,
         .is_wmv = 0,
-        .is_theora = 0,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Video",
     },
     {
         .gst_name = "kraitavdec_theora",
@@ -356,7 +380,8 @@ static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
         .sink_caps = "video/x-theora",
         .default_codec_id = AV_CODEC_ID_THEORA,
         .is_wmv = 0,
-        .is_theora = 1,
+        .streamheader_mode = KRAIT_SH_XIPH,
+        .classification = "Codec/Decoder/Video",
     },
     {
         .gst_name = "kraitavdec_av1",
@@ -366,7 +391,8 @@ static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
         .sink_caps = "video/x-av1",
         .default_codec_id = AV_CODEC_ID_AV1,
         .is_wmv = 0,
-        .is_theora = 0,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Video",
     },
     {
         .gst_name = "kraitavdec_mjpeg",
@@ -376,7 +402,128 @@ static KraitCodecSpec g_specs[KRAIT_NUM_CODEC_SPECS] = {
         .sink_caps = "image/jpeg",
         .default_codec_id = AV_CODEC_ID_MJPEG,
         .is_wmv = 0,
-        .is_theora = 0,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Video",
+    },
+    {
+        .gst_name = "kraitavdec_aac",
+        .type_name = "KraitAvDecAac",
+        .long_name = "Krait FFmpeg AAC Decoder",
+        .description = "Decodes AAC audio via host libavcodec",
+        .sink_caps = "audio/mpeg, mpegversion=(int){ 2, 4 }",
+        .default_codec_id = AV_CODEC_ID_AAC,
+        .is_wmv = 0,
+        .is_audio = 1,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Audio",
+    },
+    {
+        .gst_name = "kraitavdec_mpega",
+        .type_name = "KraitAvDecMpegAudio",
+        .long_name = "Krait FFmpeg MPEG Audio Decoder",
+        .description = "Decodes MPEG-1 Layer 1/2/3 audio via host libavcodec",
+        .sink_caps = "audio/mpeg, mpegversion=(int)1",
+        .default_codec_id = AV_CODEC_ID_MP3,
+        .is_wmv = 0,
+        .is_audio = 1,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Audio",
+    },
+    {
+        .gst_name = "kraitavdec_wma",
+        .type_name = "KraitAvDecWma",
+        .long_name = "Krait FFmpeg WMA Decoder",
+        .description = "Decodes WMA v1/v2/Pro/Lossless audio via host libavcodec",
+        .sink_caps = "audio/x-wma, wmaversion=(int){ 1, 2, 3, 4 }",
+        .default_codec_id = AV_CODEC_ID_WMAV2,
+        .is_wmv = 0,
+        .is_audio = 1,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Audio",
+    },
+    {
+        .gst_name = "kraitavdec_ac3",
+        .type_name = "KraitAvDecAc3",
+        .long_name = "Krait FFmpeg AC-3 Decoder",
+        .description = "Decodes AC-3 audio via host libavcodec",
+        .sink_caps = "audio/x-ac3",
+        .default_codec_id = AV_CODEC_ID_AC3,
+        .is_wmv = 0,
+        .is_audio = 1,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Audio",
+    },
+    {
+        .gst_name = "kraitavdec_eac3",
+        .type_name = "KraitAvDecEac3",
+        .long_name = "Krait FFmpeg E-AC-3 Decoder",
+        .description = "Decodes E-AC-3 audio via host libavcodec",
+        .sink_caps = "audio/x-eac3",
+        .default_codec_id = AV_CODEC_ID_EAC3,
+        .is_wmv = 0,
+        .is_audio = 1,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Audio",
+    },
+    {
+        .gst_name = "kraitavdec_opus",
+        .type_name = "KraitAvDecOpus",
+        .long_name = "Krait FFmpeg Opus Decoder",
+        .description = "Decodes Opus audio via host libavcodec",
+        .sink_caps = "audio/x-opus",
+        .default_codec_id = AV_CODEC_ID_OPUS,
+        .is_wmv = 0,
+        .is_audio = 1,
+        .streamheader_mode = KRAIT_SH_FIRST,
+        .classification = "Codec/Decoder/Audio",
+    },
+    {
+        .gst_name = "kraitavdec_vorbis",
+        .type_name = "KraitAvDecVorbis",
+        .long_name = "Krait FFmpeg Vorbis Decoder",
+        .description = "Decodes Vorbis audio via host libavcodec",
+        .sink_caps = "audio/x-vorbis",
+        .default_codec_id = AV_CODEC_ID_VORBIS,
+        .is_wmv = 0,
+        .is_audio = 1,
+        .streamheader_mode = KRAIT_SH_XIPH,
+        .classification = "Codec/Decoder/Audio",
+    },
+    {
+        .gst_name = "kraitavdec_flac",
+        .type_name = "KraitAvDecFlac",
+        .long_name = "Krait FFmpeg FLAC Decoder",
+        .description = "Decodes FLAC audio via host libavcodec",
+        .sink_caps = "audio/x-flac",
+        .default_codec_id = AV_CODEC_ID_FLAC,
+        .is_wmv = 0,
+        .is_audio = 1,
+        .streamheader_mode = KRAIT_SH_FLAC,
+        .classification = "Codec/Decoder/Audio",
+    },
+    {
+        .gst_name = "kraitavdec_alac",
+        .type_name = "KraitAvDecAlac",
+        .long_name = "Krait FFmpeg ALAC Decoder",
+        .description = "Decodes ALAC audio via host libavcodec",
+        .sink_caps = "audio/x-alac",
+        .default_codec_id = AV_CODEC_ID_ALAC,
+        .is_wmv = 0,
+        .is_audio = 1,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Audio",
+    },
+    {
+        .gst_name = "kraitavdec_adpcm",
+        .type_name = "KraitAvDecAdpcm",
+        .long_name = "Krait FFmpeg ADPCM Decoder",
+        .description = "Decodes Microsoft and IMA WAV ADPCM audio via host libavcodec",
+        .sink_caps = "audio/x-adpcm, layout=(string){ microsoft, dvi }",
+        .default_codec_id = AV_CODEC_ID_ADPCM_MS,
+        .is_wmv = 0,
+        .is_audio = 1,
+        .streamheader_mode = KRAIT_SH_NONE,
+        .classification = "Codec/Decoder/Audio",
     },
 };
 
@@ -969,7 +1116,27 @@ static int krait_open_codec_locked(KraitAvDecState* st) {
         return -1;
     }
     ctx->thread_count = 0;
-    if (st->width > 0 && st->height > 0) {
+    if (st->spec->is_audio) {
+        if (st->sample_rate > 0) {
+            ctx->sample_rate = st->sample_rate;
+        }
+        if (st->channels > 0) {
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
+            ctx->ch_layout.order = AV_CHANNEL_ORDER_UNSPEC;
+            ctx->ch_layout.nb_channels = st->channels;
+#else
+            ctx->channels = st->channels;
+#endif
+        }
+        if (st->block_align > 0) {
+            ctx->block_align = st->block_align;
+        }
+        if (st->bit_rate > 0) {
+            ctx->bit_rate = st->bit_rate;
+        }
+        ctx->pkt_timebase.num = 1;
+        ctx->pkt_timebase.den = 1000000000;
+    } else if (st->width > 0 && st->height > 0) {
         ctx->width = st->width;
         ctx->height = st->height;
     }
@@ -1044,7 +1211,255 @@ static KraitGBoolean krait_push_caps_and_segment(void* srcpad, void* caps, void*
     return ok;
 }
 
+static int krait_pack_audio_f32(const AVFrame* f, int channels, float* dst, size_t dst_floats) {
+    if (!f || !dst || channels <= 0 || channels > 32 || f->nb_samples <= 0) {
+        return -1;
+    }
+    size_t ns = (size_t)f->nb_samples;
+    size_t ch = (size_t)channels;
+    if (ns > SIZE_MAX / ch || dst_floats < ns * ch) {
+        return -1;
+    }
+    uint8_t* const* planes = f->extended_data ? f->extended_data : f->data;
+    int planar = 0;
+    switch (f->format) {
+    case AV_SAMPLE_FMT_FLTP:
+    case AV_SAMPLE_FMT_S16P:
+    case AV_SAMPLE_FMT_S32P:
+    case AV_SAMPLE_FMT_DBLP:
+    case AV_SAMPLE_FMT_U8P:
+        planar = 1;
+        break;
+    case AV_SAMPLE_FMT_FLT:
+    case AV_SAMPLE_FMT_S16:
+    case AV_SAMPLE_FMT_S32:
+    case AV_SAMPLE_FMT_DBL:
+    case AV_SAMPLE_FMT_U8:
+        break;
+    default:
+        return -1;
+    }
+    if (!planes[0]) {
+        return -1;
+    }
+    if (planar) {
+        if (channels > AV_NUM_DATA_POINTERS && !f->extended_data) {
+            return -1;
+        }
+        for (size_t c = 0; c < ch; ++c) {
+            if (!planes[c]) {
+                return -1;
+            }
+        }
+    }
+    for (size_t s = 0; s < ns; ++s) {
+        for (size_t c = 0; c < ch; ++c) {
+            size_t idx = planar ? s : s * ch + c;
+            const uint8_t* base = planar ? planes[c] : planes[0];
+            float v = 0.0f;
+            switch (f->format) {
+            case AV_SAMPLE_FMT_FLT:
+            case AV_SAMPLE_FMT_FLTP: {
+                float x = 0.0f;
+                memcpy(&x, base + idx * sizeof(x), sizeof(x));
+                v = x;
+                break;
+            }
+            case AV_SAMPLE_FMT_S16:
+            case AV_SAMPLE_FMT_S16P: {
+                int16_t x = 0;
+                memcpy(&x, base + idx * sizeof(x), sizeof(x));
+                v = (float)x / 32768.0f;
+                break;
+            }
+            case AV_SAMPLE_FMT_S32:
+            case AV_SAMPLE_FMT_S32P: {
+                int32_t x = 0;
+                memcpy(&x, base + idx * sizeof(x), sizeof(x));
+                v = (float)((double)x / 2147483648.0);
+                break;
+            }
+            case AV_SAMPLE_FMT_DBL:
+            case AV_SAMPLE_FMT_DBLP: {
+                double x = 0.0;
+                memcpy(&x, base + idx * sizeof(x), sizeof(x));
+                v = (float)x;
+                break;
+            }
+            default: {
+                v = ((float)base[idx] - 128.0f) / 128.0f;
+                break;
+            }
+            }
+            dst[s * ch + c] = v;
+        }
+    }
+    return 0;
+}
+
+static void* krait_make_audio_caps(int rate, int channels, uint64_t mask) {
+    char caps_str[256];
+    int n = snprintf(caps_str, sizeof(caps_str),
+                     "audio/x-raw, format=(string)F32LE, layout=(string)interleaved, rate=(int)%d, channels=(int)%d",
+                     rate, channels);
+    if (n <= 0 || (size_t)n >= sizeof(caps_str)) {
+        return NULL;
+    }
+    if (channels > 2 && mask != 0) {
+        int m = snprintf(caps_str + n, sizeof(caps_str) - (size_t)n, ", channel-mask=(bitmask)0x%016llx",
+                         (unsigned long long)mask);
+        if (m <= 0 || (size_t)m >= sizeof(caps_str) - (size_t)n) {
+            return NULL;
+        }
+    }
+    return g_gst.gst_caps_from_string(caps_str);
+}
+
+static int krait_frame_channels(const AVFrame* f) {
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
+    return f->ch_layout.nb_channels;
+#else
+    return f->channels;
+#endif
+}
+
+static uint64_t krait_frame_channel_mask(const AVFrame* f) {
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
+    return f->ch_layout.order == AV_CHANNEL_ORDER_NATIVE ? f->ch_layout.u.mask : 0;
+#else
+    return f->channel_layout;
+#endif
+}
+
+static int krait_drain_audio_frames(KraitAvDecState* st) {
+    int last_flow = KRAIT_GST_FLOW_OK;
+    AVFrame* local_frame = g_ff.av_frame_alloc();
+    if (!local_frame) {
+        return KRAIT_GST_FLOW_ERROR;
+    }
+
+    for (;;) {
+        void* out_buf = NULL;
+        void* out_caps = NULL;
+        void* pending_seg = NULL;
+        void* srcpad = NULL;
+        int rate = 0;
+        int channels = 0;
+        int need_caps = 0;
+        uint64_t mask = 0;
+        uint64_t pts = KRAIT_GST_CLOCK_TIME_NONE;
+        uint64_t dur = 0;
+
+        pthread_mutex_lock(&st->lock);
+        if (!st->ctx || !st->frame) {
+            pthread_mutex_unlock(&st->lock);
+            break;
+        }
+        if (g_ff.avcodec_receive_frame(st->ctx, st->frame) < 0) {
+            pthread_mutex_unlock(&st->lock);
+            break;
+        }
+        g_ff.av_frame_move_ref(local_frame, st->frame);
+
+        channels = krait_frame_channels(local_frame);
+        mask = krait_frame_channel_mask(local_frame);
+        rate = local_frame->sample_rate > 0 ? local_frame->sample_rate : st->ctx->sample_rate;
+        if (channels <= 0 || channels > 32 || rate <= 0 || local_frame->nb_samples <= 0) {
+            pthread_mutex_unlock(&st->lock);
+            g_ff.av_frame_unref(local_frame);
+            last_flow = KRAIT_GST_FLOW_ERROR;
+            break;
+        }
+        srcpad = st->srcpad;
+        need_caps = (!st->src_caps_sent || rate != st->out_rate || channels != st->out_channels);
+
+        if (local_frame->pts != AV_NOPTS_VALUE && local_frame->pts >= 0) {
+            pts = (uint64_t)local_frame->pts;
+            st->last_pts = pts;
+        } else if (st->last_pts != KRAIT_GST_CLOCK_TIME_NONE) {
+            pts = st->last_pts;
+        }
+        dur = (uint64_t)local_frame->nb_samples * 1000000000ULL / (uint64_t)rate;
+        pthread_mutex_unlock(&st->lock);
+
+        if (need_caps) {
+            out_caps = krait_make_audio_caps(rate, channels, mask);
+            if (!out_caps) {
+                g_ff.av_frame_unref(local_frame);
+                last_flow = KRAIT_GST_FLOW_ERROR;
+                break;
+            }
+        }
+
+        size_t floats = (size_t)local_frame->nb_samples * (size_t)channels;
+        out_buf = g_gst.gst_buffer_new_allocate(NULL, floats * sizeof(float), NULL);
+        if (!out_buf) {
+            g_ff.av_frame_unref(local_frame);
+            if (out_caps) {
+                g_gst.gst_mini_object_unref(out_caps);
+            }
+            last_flow = KRAIT_GST_FLOW_ERROR;
+            break;
+        }
+
+        KraitGstMapInfo out_map;
+        memset(&out_map, 0, sizeof(out_map));
+        int pack_ok = -1;
+        if (g_gst.gst_buffer_map(out_buf, &out_map, KRAIT_GST_MAP_WRITE)) {
+            pack_ok =
+                krait_pack_audio_f32(local_frame, channels, (float*)(void*)out_map.data, out_map.size / sizeof(float));
+            g_gst.gst_buffer_unmap(out_buf, &out_map);
+        }
+        g_ff.av_frame_unref(local_frame);
+
+        if (pack_ok != 0) {
+            g_gst.gst_mini_object_unref(out_buf);
+            if (out_caps) {
+                g_gst.gst_mini_object_unref(out_caps);
+            }
+            last_flow = KRAIT_GST_FLOW_ERROR;
+            break;
+        }
+
+        if (need_caps) {
+            pthread_mutex_lock(&st->lock);
+            st->out_rate = rate;
+            st->out_channels = channels;
+            st->out_channel_mask = mask;
+            st->src_caps_sent = 1;
+            if (st->pending_segment) {
+                pending_seg = st->pending_segment;
+                st->pending_segment = NULL;
+            }
+            pthread_mutex_unlock(&st->lock);
+        }
+
+        if (out_caps || pending_seg) {
+            if (!krait_push_caps_and_segment(srcpad, out_caps, pending_seg)) {
+                g_gst.gst_mini_object_unref(out_buf);
+                last_flow = KRAIT_GST_FLOW_ERROR;
+                break;
+            }
+        }
+
+        krait_gst_buf_set_u64(out_buf, KRAIT_GST_BUF_PTS_OFFSET, pts);
+        krait_gst_buf_set_u64(out_buf, KRAIT_GST_BUF_DTS_OFFSET, KRAIT_GST_CLOCK_TIME_NONE);
+        krait_gst_buf_set_u64(out_buf, KRAIT_GST_BUF_DURATION_OFFSET, dur);
+
+        last_flow = g_gst.gst_pad_push(srcpad, out_buf);
+        if (last_flow != KRAIT_GST_FLOW_OK) {
+            break;
+        }
+    }
+
+    g_ff.av_frame_free(&local_frame);
+    return last_flow;
+}
+
 static int krait_drain_frames(KraitAvDecState* st) {
+    if (st->spec->is_audio) {
+        return krait_drain_audio_frames(st);
+    }
     int last_flow = KRAIT_GST_FLOW_OK;
     AVFrame* local_frame = g_ff.av_frame_alloc();
     if (!local_frame) {
@@ -1288,6 +1703,82 @@ static int krait_pack_xiph_extradata(const uint8_t* const* packets, const size_t
     return 0;
 }
 
+static void krait_apply_streamheader(KraitAvDecState* st, const uint8_t* const* ptrs, const size_t* lens,
+                                     unsigned int n) {
+    switch (st->spec->streamheader_mode) {
+    case KRAIT_SH_XIPH:
+        (void)krait_pack_xiph_extradata(ptrs, lens, n, &st->extradata, &st->extradata_size);
+        break;
+    case KRAIT_SH_FIRST:
+        if (n >= 1 && ptrs[0] && lens[0] > 0) {
+            st->extradata = (uint8_t*)malloc(lens[0]);
+            if (st->extradata) {
+                memcpy(st->extradata, ptrs[0], lens[0]);
+                st->extradata_size = lens[0];
+            }
+        }
+        break;
+    case KRAIT_SH_FLAC:
+        if (n >= 1 && ptrs[0]) {
+            size_t off = 0;
+            if (lens[0] >= 51 && ptrs[0][0] == 0x7F && memcmp(ptrs[0] + 1, "FLAC", 4) == 0) {
+                off = 17;
+            } else if (lens[0] >= 42 && memcmp(ptrs[0], "fLaC", 4) == 0) {
+                off = 8;
+            }
+            if (off > 0) {
+                st->extradata = (uint8_t*)malloc(34);
+                if (st->extradata) {
+                    memcpy(st->extradata, ptrs[0] + off, 34);
+                    st->extradata_size = 34;
+                }
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void krait_parse_audio_caps(KraitAvDecState* st, const void* s) {
+    int v = 0;
+    const char* name = st->spec->gst_name;
+    if (g_gst.gst_structure_get_int(s, "rate", &v) && v > 0) {
+        st->sample_rate = v;
+    }
+    if (g_gst.gst_structure_get_int(s, "channels", &v) && v > 0) {
+        st->channels = v;
+    }
+    if (g_gst.gst_structure_get_int(s, "block_align", &v) && v > 0) {
+        st->block_align = v;
+    }
+    if (g_gst.gst_structure_get_int(s, "bitrate", &v) && v > 0) {
+        st->bit_rate = v;
+    }
+    if (strcmp(name, "kraitavdec_aac") == 0) {
+        const char* fmt = g_gst.gst_structure_get_string(s, "stream-format");
+        if (fmt && strcmp(fmt, "loas") == 0) {
+            st->codec_id = AV_CODEC_ID_AAC_LATM;
+        }
+    } else if (strcmp(name, "kraitavdec_mpega") == 0) {
+        int layer = 3;
+        (void)g_gst.gst_structure_get_int(s, "layer", &layer);
+        st->codec_id = layer == 1 ? AV_CODEC_ID_MP1 : (layer == 2 ? AV_CODEC_ID_MP2 : AV_CODEC_ID_MP3);
+    } else if (strcmp(name, "kraitavdec_wma") == 0) {
+        int ver = 2;
+        (void)g_gst.gst_structure_get_int(s, "wmaversion", &ver);
+        st->codec_id = ver == 1   ? AV_CODEC_ID_WMAV1
+                       : ver == 3 ? AV_CODEC_ID_WMAPRO
+                       : ver == 4 ? AV_CODEC_ID_WMALOSSLESS
+                                  : AV_CODEC_ID_WMAV2;
+    } else if (strcmp(name, "kraitavdec_adpcm") == 0) {
+        const char* layout = g_gst.gst_structure_get_string(s, "layout");
+        if (layout && strcmp(layout, "dvi") == 0) {
+            st->codec_id = AV_CODEC_ID_ADPCM_IMA_WAV;
+        }
+    }
+}
+
 static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
     uint32_t etype = krait_gst_event_type(event);
 
@@ -1310,6 +1801,13 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
         st->fps_den = 1;
         st->par_num = 1;
         st->par_den = 1;
+        st->sample_rate = 0;
+        st->channels = 0;
+        st->block_align = 0;
+        st->bit_rate = 0;
+        st->out_rate = 0;
+        st->out_channels = 0;
+        st->out_channel_mask = 0;
         st->codec_id = st->spec->default_codec_id;
         free(st->extradata);
         st->extradata = NULL;
@@ -1352,6 +1850,9 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
                         st->codec_id = AV_CODEC_ID_WMV3;
                     }
                 }
+                if (st->spec->is_audio) {
+                    krait_parse_audio_caps(st, s);
+                }
                 const void* cd_val = g_gst.gst_structure_get_value(s, "codec_data");
                 if (cd_val) {
                     int cd_type_ok = !g_gst.g_type_check_value_holds || !g_gst.gst_buffer_get_type ||
@@ -1377,7 +1878,8 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
                             g_gst.gst_buffer_unmap(cd_buf, &cm);
                         }
                     }
-                } else if (st->spec->is_theora && g_gst.gst_value_array_get_size && g_gst.gst_value_array_get_value) {
+                } else if (st->spec->streamheader_mode != KRAIT_SH_NONE && g_gst.gst_value_array_get_size &&
+                           g_gst.gst_value_array_get_value) {
                     const void* sh_val = g_gst.gst_structure_get_value(s, "streamheader");
                     if (sh_val) {
                         int sh_type_ok = !g_gst.g_type_check_value_holds || !g_gst.gst_value_array_get_type ||
@@ -1409,7 +1911,7 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
                                     mapped++;
                                 }
                                 if (mapped == n) {
-                                    (void)krait_pack_xiph_extradata(ptrs, lens, n, &st->extradata, &st->extradata_size);
+                                    krait_apply_streamheader(st, ptrs, lens, n);
                                 }
                                 for (unsigned int k = 0; k < mapped; ++k) {
                                     g_gst.gst_buffer_unmap(bufs[k], &maps[k]);
@@ -1422,7 +1924,7 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
         }
 
         open_ok = caps_ok && (krait_open_codec_locked(st) == 0);
-        if (open_ok && st->width > 0 && st->height > 0) {
+        if (open_ok && !st->spec->is_audio && st->width > 0 && st->height > 0) {
             out_caps = krait_make_nv12_caps(st->width, st->height, st->fps_num, st->fps_den, st->par_num, st->par_den);
             if (out_caps) {
                 st->out_width = st->width;
@@ -1558,7 +2060,7 @@ static KraitGBoolean krait_src_event_impl(KraitAvDecState* st, void* event) {
             (KraitGObjFinalizeFunc*)((uint8_t*)g_class + KRAIT_GOBJ_CLASS_FINALIZE_OFFSET);                            \
         sp->parent_finalize = *fin_slot;                                                                               \
         *fin_slot = krait_finalize_##idx;                                                                              \
-        g_gst.gst_element_class_set_static_metadata(g_class, sp->long_name, "Codec/Decoder/Video", sp->description,    \
+        g_gst.gst_element_class_set_static_metadata(g_class, sp->long_name, sp->classification, sp->description,       \
                                                     "Krait <krait@example.org>");                                      \
         g_gst.gst_element_class_add_static_pad_template(g_class, &sp->sink_tmpl);                                      \
         g_gst.gst_element_class_add_static_pad_template(g_class, &sp->src_tmpl);                                       \
@@ -1597,6 +2099,16 @@ DEFINE_SPEC_TRAMPOLINES(6)
 DEFINE_SPEC_TRAMPOLINES(7)
 DEFINE_SPEC_TRAMPOLINES(8)
 DEFINE_SPEC_TRAMPOLINES(9)
+DEFINE_SPEC_TRAMPOLINES(10)
+DEFINE_SPEC_TRAMPOLINES(11)
+DEFINE_SPEC_TRAMPOLINES(12)
+DEFINE_SPEC_TRAMPOLINES(13)
+DEFINE_SPEC_TRAMPOLINES(14)
+DEFINE_SPEC_TRAMPOLINES(15)
+DEFINE_SPEC_TRAMPOLINES(16)
+DEFINE_SPEC_TRAMPOLINES(17)
+DEFINE_SPEC_TRAMPOLINES(18)
+DEFINE_SPEC_TRAMPOLINES(19)
 
 static int krait_gst_plugin_init(void* plugin) {
     if (krait_gst_load_runtime() != 0) {
@@ -1621,13 +2133,17 @@ static int krait_gst_plugin_init(void* plugin) {
     }
 
     void (*class_inits[KRAIT_NUM_CODEC_SPECS])(void*, void*) = {
-        krait_class_init_0, krait_class_init_1, krait_class_init_2, krait_class_init_3, krait_class_init_4,
-        krait_class_init_5, krait_class_init_6, krait_class_init_7, krait_class_init_8, krait_class_init_9,
+        krait_class_init_0,  krait_class_init_1,  krait_class_init_2,  krait_class_init_3,  krait_class_init_4,
+        krait_class_init_5,  krait_class_init_6,  krait_class_init_7,  krait_class_init_8,  krait_class_init_9,
+        krait_class_init_10, krait_class_init_11, krait_class_init_12, krait_class_init_13, krait_class_init_14,
+        krait_class_init_15, krait_class_init_16, krait_class_init_17, krait_class_init_18, krait_class_init_19,
     };
     void (*inst_inits[KRAIT_NUM_CODEC_SPECS])(void*, void*) = {
-        krait_instance_init_0, krait_instance_init_1, krait_instance_init_2, krait_instance_init_3,
-        krait_instance_init_4, krait_instance_init_5, krait_instance_init_6, krait_instance_init_7,
-        krait_instance_init_8, krait_instance_init_9,
+        krait_instance_init_0,  krait_instance_init_1,  krait_instance_init_2,  krait_instance_init_3,
+        krait_instance_init_4,  krait_instance_init_5,  krait_instance_init_6,  krait_instance_init_7,
+        krait_instance_init_8,  krait_instance_init_9,  krait_instance_init_10, krait_instance_init_11,
+        krait_instance_init_12, krait_instance_init_13, krait_instance_init_14, krait_instance_init_15,
+        krait_instance_init_16, krait_instance_init_17, krait_instance_init_18, krait_instance_init_19,
     };
 
     int registered = 0;
@@ -1647,7 +2163,8 @@ static int krait_gst_plugin_init(void* plugin) {
         sp->src_tmpl.direction = KRAIT_GST_PAD_SRC;
         sp->src_tmpl.presence = KRAIT_GST_PAD_ALWAYS;
         sp->src_tmpl.static_caps.caps = NULL;
-        sp->src_tmpl.static_caps.string = "video/x-raw, format=(string)NV12";
+        sp->src_tmpl.static_caps.string = sp->is_audio ? "audio/x-raw, format=(string)F32LE, layout=(string)interleaved"
+                                                       : "video/x-raw, format=(string)NV12";
 
         KraitGTypeInfo info;
         memset(&info, 0, sizeof(info));
@@ -1669,7 +2186,7 @@ static KraitGstPluginDesc g_plugin_desc = {
     .major_version = KRAIT_GST_VERSION_MAJOR,
     .minor_version = KRAIT_GST_VERSION_MINOR,
     .name = "kraitavdec",
-    .description = "Krait FFmpeg video decoder plugin",
+    .description = "Krait FFmpeg audio/video decoder plugin",
     .plugin_init = krait_gst_plugin_init,
     .version = "0.1.0",
     .license = "GPL",
@@ -1755,6 +2272,255 @@ static int krait_self_test_decode_16x16(enum AVCodecID cid, const uint8_t* data,
     g_ff.avcodec_free_context(&ctx);
     return rc;
 }
+
+static int krait_self_test_audio_pack(void) {
+    float out[8];
+    AVFrame f;
+
+    /* FLTP stereo -> interleaved. */
+    {
+        float l[2] = {0.25f, 0.5f};
+        float r[2] = {-0.25f, -0.5f};
+        memset(&f, 0, sizeof(f));
+        f.format = AV_SAMPLE_FMT_FLTP;
+        f.nb_samples = 2;
+        f.data[0] = (uint8_t*)l;
+        f.data[1] = (uint8_t*)r;
+        if (krait_pack_audio_f32(&f, 2, out, 8) != 0 || out[0] != 0.25f || out[1] != -0.25f || out[2] != 0.5f ||
+            out[3] != -0.5f) {
+            return 40;
+        }
+    }
+    /* S16 interleaved. */
+    {
+        int16_t s[2] = {-32768, 16384};
+        memset(&f, 0, sizeof(f));
+        f.format = AV_SAMPLE_FMT_S16;
+        f.nb_samples = 1;
+        f.data[0] = (uint8_t*)s;
+        if (krait_pack_audio_f32(&f, 2, out, 8) != 0 || out[0] != -1.0f || out[1] != 0.5f) {
+            return 41;
+        }
+    }
+    /* S16 planar. */
+    {
+        int16_t l[1] = {8192};
+        int16_t r[1] = {-8192};
+        memset(&f, 0, sizeof(f));
+        f.format = AV_SAMPLE_FMT_S16P;
+        f.nb_samples = 1;
+        f.data[0] = (uint8_t*)l;
+        f.data[1] = (uint8_t*)r;
+        if (krait_pack_audio_f32(&f, 2, out, 8) != 0 || out[0] != 0.25f || out[1] != -0.25f) {
+            return 42;
+        }
+    }
+    /* S32 interleaved. */
+    {
+        int32_t s[2] = {INT32_MIN, 1073741824};
+        memset(&f, 0, sizeof(f));
+        f.format = AV_SAMPLE_FMT_S32;
+        f.nb_samples = 1;
+        f.data[0] = (uint8_t*)s;
+        if (krait_pack_audio_f32(&f, 2, out, 8) != 0 || out[0] != -1.0f || out[1] != 0.5f) {
+            return 43;
+        }
+    }
+    /* U8 interleaved. */
+    {
+        uint8_t s[2] = {0, 128};
+        memset(&f, 0, sizeof(f));
+        f.format = AV_SAMPLE_FMT_U8;
+        f.nb_samples = 1;
+        f.data[0] = s;
+        if (krait_pack_audio_f32(&f, 2, out, 8) != 0 || out[0] != -1.0f || out[1] != 0.0f) {
+            return 44;
+        }
+    }
+    /* DBLP planar. */
+    {
+        double l[1] = {0.5};
+        double r[1] = {-0.125};
+        memset(&f, 0, sizeof(f));
+        f.format = AV_SAMPLE_FMT_DBLP;
+        f.nb_samples = 1;
+        f.data[0] = (uint8_t*)l;
+        f.data[1] = (uint8_t*)r;
+        if (krait_pack_audio_f32(&f, 2, out, 8) != 0 || out[0] != 0.5f || out[1] != -0.125f) {
+            return 45;
+        }
+        /* NULL plane rejected. */
+        f.data[1] = NULL;
+        if (krait_pack_audio_f32(&f, 2, out, 8) == 0) {
+            return 46;
+        }
+        /* Undersized destination rejected. */
+        f.data[1] = (uint8_t*)r;
+        if (krait_pack_audio_f32(&f, 2, out, 1) == 0) {
+            return 47;
+        }
+    }
+    /* Unsupported format rejected. */
+    {
+        memset(&f, 0, sizeof(f));
+        f.format = AV_SAMPLE_FMT_NONE;
+        f.nb_samples = 1;
+        f.data[0] = (uint8_t*)out;
+        if (krait_pack_audio_f32(&f, 2, out, 8) == 0) {
+            return 48;
+        }
+    }
+    return 0;
+}
+
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
+typedef struct {
+    const AVCodec* (*find_encoder)(enum AVCodecID id);
+    int (*send_frame)(AVCodecContext* ctx, const AVFrame* frame);
+    int (*receive_packet)(AVCodecContext* ctx, AVPacket* pkt);
+    int (*frame_get_buffer)(AVFrame* frame, int align);
+    int (*ch_layout_default)(AVChannelLayout* layout, int nb_channels);
+} KraitFfEncApi;
+
+static int krait_ff_sym(void* handle, const char* name, void* out_fn) {
+    void* p = dlsym(handle, name);
+    memcpy(out_fn, &p, sizeof(p));
+    return p != NULL;
+}
+
+static int krait_self_test_flac_roundtrip(void) {
+    KraitFfEncApi e;
+    memset(&e, 0, sizeof(e));
+    if (!krait_ff_sym(g_ff.avcodec_handle, "avcodec_find_encoder", &e.find_encoder) ||
+        !krait_ff_sym(g_ff.avcodec_handle, "avcodec_send_frame", &e.send_frame) ||
+        !krait_ff_sym(g_ff.avcodec_handle, "avcodec_receive_packet", &e.receive_packet) ||
+        !krait_ff_sym(g_ff.avutil_handle, "av_frame_get_buffer", &e.frame_get_buffer) ||
+        !krait_ff_sym(g_ff.avutil_handle, "av_channel_layout_default", &e.ch_layout_default)) {
+        return 0;
+    }
+    const AVCodec* enc = e.find_encoder(AV_CODEC_ID_FLAC);
+    const AVCodec* dec = g_ff.avcodec_find_decoder(AV_CODEC_ID_FLAC);
+    if (!enc || !dec) {
+        return 0;
+    }
+
+    enum { kSamples = 4608, kChannels = 2 };
+    int16_t src[kSamples * kChannels];
+    for (int i = 0; i < kSamples; ++i) {
+        for (int c = 0; c < kChannels; ++c) {
+            src[i * kChannels + c] = (int16_t)(((i * 7 + c * 1000) % 20000) - 10000);
+        }
+    }
+
+    int rc = 50;
+    AVCodecContext* ectx = g_ff.avcodec_alloc_context3(enc);
+    AVCodecContext* dctx = g_ff.avcodec_alloc_context3(dec);
+    AVFrame* in = g_ff.av_frame_alloc();
+    AVFrame* out = g_ff.av_frame_alloc();
+    AVPacket* pkt = g_ff.av_packet_alloc();
+    float* decoded = (float*)calloc((size_t)kSamples * kChannels, sizeof(float));
+    size_t decoded_frames = 0;
+    if (!ectx || !dctx || !in || !out || !pkt || !decoded) {
+        goto done;
+    }
+
+    ectx->sample_fmt = AV_SAMPLE_FMT_S16;
+    ectx->sample_rate = 48000;
+    ectx->time_base.num = 1;
+    ectx->time_base.den = 48000;
+    e.ch_layout_default(&ectx->ch_layout, kChannels);
+    if (g_ff.avcodec_open2(ectx, enc, NULL) < 0) {
+        rc = 51;
+        goto done;
+    }
+
+    in->nb_samples = kSamples;
+    in->format = AV_SAMPLE_FMT_S16;
+    in->sample_rate = 48000;
+    e.ch_layout_default(&in->ch_layout, kChannels);
+    if (e.frame_get_buffer(in, 0) < 0) {
+        rc = 52;
+        goto done;
+    }
+    memcpy(in->data[0], src, sizeof(src));
+
+    dctx->sample_rate = 48000;
+    e.ch_layout_default(&dctx->ch_layout, kChannels);
+    if (ectx->extradata && ectx->extradata_size > 0) {
+        dctx->extradata = (uint8_t*)g_ff.av_mallocz((size_t)ectx->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!dctx->extradata) {
+            goto done;
+        }
+        memcpy(dctx->extradata, ectx->extradata, (size_t)ectx->extradata_size);
+        dctx->extradata_size = ectx->extradata_size;
+    }
+    if (g_ff.avcodec_open2(dctx, dec, NULL) < 0) {
+        rc = 53;
+        goto done;
+    }
+
+    if (e.send_frame(ectx, in) < 0 || e.send_frame(ectx, NULL) < 0) {
+        rc = 54;
+        goto done;
+    }
+    while (e.receive_packet(ectx, pkt) == 0) {
+        if (g_ff.avcodec_send_packet(dctx, pkt) < 0) {
+            g_ff.av_packet_unref(pkt);
+            rc = 55;
+            goto done;
+        }
+        g_ff.av_packet_unref(pkt);
+        while (g_ff.avcodec_receive_frame(dctx, out) == 0) {
+            size_t n = (size_t)out->nb_samples;
+            if (decoded_frames + n > kSamples ||
+                krait_pack_audio_f32(out, kChannels, decoded + decoded_frames * kChannels,
+                                     ((size_t)kSamples - decoded_frames) * kChannels) != 0) {
+                g_ff.av_frame_unref(out);
+                rc = 56;
+                goto done;
+            }
+            decoded_frames += n;
+            g_ff.av_frame_unref(out);
+        }
+    }
+    if (decoded_frames != kSamples) {
+        rc = 57;
+        goto done;
+    }
+    rc = 0;
+    for (int i = 0; i < kSamples * kChannels; ++i) {
+        float want = (float)src[i] / 32768.0f;
+        float diff = decoded[i] - want;
+        if (diff > 1e-6f || diff < -1e-6f) {
+            rc = 58;
+            break;
+        }
+    }
+
+done:
+    free(decoded);
+    if (ectx) {
+        g_ff.avcodec_free_context(&ectx);
+    }
+    if (dctx) {
+        g_ff.avcodec_free_context(&dctx);
+    }
+    if (in) {
+        g_ff.av_frame_free(&in);
+    }
+    if (out) {
+        g_ff.av_frame_free(&out);
+    }
+    if (pkt) {
+        g_ff.av_packet_free(&pkt);
+    }
+    return rc;
+}
+#else
+static int krait_self_test_flac_roundtrip(void) {
+    return 0;
+}
+#endif
 
 KRAIT_EXPORT int krait_avdec_self_test(void) {
     if (krait_ff_load() != 0) {
@@ -1955,6 +2721,30 @@ KRAIT_EXPORT int krait_avdec_self_test(void) {
         f10.linesize[2] = 3;
         if (krait_pack_frame_nv12(&f10, nv12_10, sizeof(nv12_10)) != 0 || nv12_10[0] != 0x80u) {
             return 24;
+        }
+    }
+
+    /* Required host audio decoders. */
+    {
+        enum AVCodecID audio_required[] = {
+            AV_CODEC_ID_AAC,    AV_CODEC_ID_MP3,  AV_CODEC_ID_WMAV2, AV_CODEC_ID_AC3,
+            AV_CODEC_ID_VORBIS, AV_CODEC_ID_FLAC, AV_CODEC_ID_OPUS,
+        };
+        for (size_t i = 0; i < sizeof(audio_required) / sizeof(audio_required[0]); ++i) {
+            if (!g_ff.avcodec_find_decoder(audio_required[i])) {
+                return 30 + (int)i;
+            }
+        }
+    }
+
+    {
+        int arc = krait_self_test_audio_pack();
+        if (arc != 0) {
+            return arc;
+        }
+        arc = krait_self_test_flac_roundtrip();
+        if (arc != 0) {
+            return arc;
         }
     }
 

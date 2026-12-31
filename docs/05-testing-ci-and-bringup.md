@@ -7,7 +7,7 @@
 
 ## 1. Automated Test Suites
 
-### 1.1 Rust Workspace (`381` Tests Across 25 Workspace Crates)
+### 1.1 Rust Workspace (`383` Tests Across 25 Workspace Crates)
 Executed on both host Vulkan and headless Mesa `lavapipe` (`VK_ICD_FILENAMES` + `VK_DRIVER_FILES`):
 - Core ABI, memory, loader & topology: `krait-abi`, `krait-xmem`, `krait-kernelx`, `krait-telemetry`, `krait-pe-loader` (PE32+ loader, TLS callbacks, relocations, delay-load imports, W^X protections, symbol table, and chained `SIGSEGV`/`SIGBUS` crash handler)
 - GDK, input, networking & live: `krait-xgameruntime` (incl. atomic `XGameSave`, recursive quota accounting, invite/protocol URI dispatch, nested slash-delimited containers, PLM state machine & deferrals, and offline connectivity hints), `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi` (incl. online Social/Presence hydration, RealTimeActivity callbacks, event injection, and loopback WebSocket handshake), `krait-xal`
@@ -21,7 +21,7 @@ Cross-compiled with system LLVM (`clang`, `llvm-dlltool`, `lld-link`) and execut
 
 | CTest Target | Coverage |
 | :--- | :--- |
-| `gst_codec_unit_test` | C11 test verifying `libgstkraitavdec.so` descriptor, host FFmpeg dynamic loading under isolated `LD_LIBRARY_PATH`, NV12 stride/plane packing, Theora Xiph extradata packing, and decoding of embedded 16x16 H.264 IDR and VP8 keyframes |
+| `gst_codec_unit_test` | C11 test verifying `libgstkraitavdec.so` descriptor, host FFmpeg dynamic loading under isolated `LD_LIBRARY_PATH`, NV12 stride/plane packing, audio-decoder presence (`AAC`, `MP3`, `WMAv2`, `AC-3`, `Vorbis`, `FLAC`, `Opus`), interleaved `F32LE` packing across `U8`/`S16`/`S32`/`FLT`/`DBL` planar and packed formats, a FLAC encode/decode round trip, Theora Xiph extradata packing, and decoding of embedded 16x16 H.264 IDR and VP8 keyframes |
 | `pe_shims_verify` | Verifies all **63** freestanding PE32+ AMD64 shims import only `kernel32.dll` and expose required exports & minimum counts |
 | `pe_play_shims_verify` | Verifies the 4 opt-in playtest PE32+ DLLs (`xinput1_4.dll`, `xinput1_3.dll`, `xinput9_1_0.dll`, `windows.gaming.input.dll`) and `krait-input-bridge.exe` exports and minimal imports |
 | `pe_subsystem_verify` | Validates synthetic `IMAGE_SUBSYSTEM_XBOX (14)` PE32+ header & metadata (`--runtime=native` testbed) |
