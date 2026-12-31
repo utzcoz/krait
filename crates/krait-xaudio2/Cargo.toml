@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "krait-xaudio2"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offline XAudio2/X3DAudio/Spatial Audio mixer with libopus and FFmpeg XMA2 bridge"
+publish = false
 
 [dependencies]
 krait-abi = { path = "../krait-abi" }

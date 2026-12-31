@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "krait-cloud"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
-description = "Cloud save synchronization, achievement tracking, and desktop notifications for Krait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Xbox Live Connected Storage, Achievements v2, Social, WebDAV, and Policy v1 signing clients"
+publish = false
 
 [dependencies]
 ring = "0.17"

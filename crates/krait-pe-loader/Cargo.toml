@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "krait-pe-loader"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Linux PE32+ host loader (krait-host) and chained SIGSEGV/SIGBUS crash handler"
+publish = false
 
 [[bin]]
 name = "krait-host"

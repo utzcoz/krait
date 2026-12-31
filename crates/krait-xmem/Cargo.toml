@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "krait-xmem"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "XMem virtual allocator, UMA region registry, and page dirty-bitmap tracking"
+publish = false
 
 [dependencies]
 krait-abi = { path = "../krait-abi" }

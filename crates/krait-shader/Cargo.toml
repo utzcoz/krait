@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "krait-shader"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Experimental shader container parser, GFX10.3 IR/SPIR-V 1.6 emitter, disk cache, and krait-shader-bake CLI"
+publish = false
 
 [[bin]]
 name = "krait-shader-bake"

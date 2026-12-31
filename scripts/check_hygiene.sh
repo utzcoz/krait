@@ -146,7 +146,21 @@ if [[ "$MODE" == "commit-msg" ]]; then
         echo "$MARKER_HITS" >&2
         FAIL=1
     fi
-    if [[ "$FAIL" -ne 0 ]]; then
+    MISSING_SPDX=()
+while IFS= read -r src_file; do
+    if [[ -f "$src_file" ]] && ! head -n 5 "$src_file" | grep -q 'SPDX-License-Identifier:'; then
+        MISSING_SPDX+=("$src_file")
+    fi
+done < <(git ls-files -- 'crates/*.rs' 'crates/*.c' 'crates/*.h' 'dlls/*.c' 'dlls/*.h' \
+    'gui/*.rs' 'launcher/*.rs' 'runtime/*.c' 'runtime/*.h' 'scripts/*.sh' \
+    'tests/*.c' 'tests/*.h' 'tests/*.sh' 'tools/*.rs')
+if [[ "${#MISSING_SPDX[@]}" -gt 0 ]]; then
+    echo "error: missing SPDX-License-Identifier header in:" >&2
+    printf '  %s\n' "${MISSING_SPDX[@]}" >&2
+    FAIL=1
+fi
+
+if [[ "$FAIL" -ne 0 ]]; then
         exit 1
     fi
     exit 0
@@ -196,6 +210,7 @@ if [[ "$MODE" == "staged" ]]; then
 fi
 
 FORBIDDEN=$(find . -path ./.git -prune -o -path ./target -prune -o -path ./build -prune -o \
+    -path ./build-release -prune -o -path ./dist -prune -o \
     -path ./.krait-play -prune -o -path ./playtest -prune -o -path ./playbooks -prune -o \
     -path ./captures -prune -o -path ./screenshots -prune -o -path ./recordings -prune -o \
     -path './third_party/*/target' -prune -o \
@@ -212,7 +227,7 @@ if [[ -n "$FORBIDDEN" ]]; then
 fi
 
 SCAN_TARGETS=()
-for path in README.md include crates tools launcher dlls runtime shaders tests wine-patches vkd3d-patches xodus-patches CMakeLists.txt Cargo.toml rust-toolchain.toml; do
+for path in README.md crates tools launcher gui packaging dlls runtime tests xodus-patches CMakeLists.txt Cargo.toml rust-toolchain.toml; do
     if [[ -e "$path" ]]; then
         SCAN_TARGETS+=("$path")
     fi
@@ -229,8 +244,8 @@ if [[ "${#SCAN_TARGETS[@]}" -gt 0 ]]; then
 fi
 
 STAGE_TARGETS=()
-for path in README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md docs \
-            include crates tools launcher dlls runtime shaders tests wine-patches vkd3d-patches xodus-patches CMakeLists.txt Cargo.toml rust-toolchain.toml; do
+for path in README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md SECURITY.md CODE_OF_CONDUCT.md docs \
+            crates tools launcher gui packaging dlls runtime tests xodus-patches CMakeLists.txt Cargo.toml rust-toolchain.toml; do
     if [[ -e "$path" ]]; then
         STAGE_TARGETS+=("$path")
     fi
@@ -247,8 +262,8 @@ if [[ "${#STAGE_TARGETS[@]}" -gt 0 ]]; then
 fi
 
 PRIVACY_TARGETS=()
-for path in README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md docs scripts .github .githooks \
-            include crates tools launcher dlls runtime shaders tests wine-patches vkd3d-patches xodus-patches CMakeLists.txt Cargo.toml rust-toolchain.toml; do
+for path in README.md AGENTS.md CONTRIBUTING.md THIRD-PARTY.md SECURITY.md CODE_OF_CONDUCT.md docs scripts .github .githooks \
+            crates tools launcher gui packaging dlls runtime tests xodus-patches CMakeLists.txt Cargo.toml rust-toolchain.toml; do
     if [[ -e "$path" ]]; then
         PRIVACY_TARGETS+=("$path")
     fi
@@ -258,7 +273,8 @@ if [[ "${#PRIVACY_TARGETS[@]}" -gt 0 ]]; then
     EXCLUDE_ARGS=(
         --exclude='*.exe' --exclude='*.lib' --exclude='*.obj' --exclude='*.o'
         --exclude='*.spv' --exclude='*.a' --exclude='*.so' --exclude='*.png'
-        --exclude='*.jpg' --exclude='*.bin' --exclude='Cargo.lock'
+        --exclude='*.jpg' --exclude='*.jpeg' --exclude='*.webp' --exclude='*.mp4'
+        --exclude='*.mkv' --exclude='*.bin' --exclude='Cargo.lock'
     )
     MATCHES=$(grep -rnIE "${EXCLUDE_ARGS[@]}" "$LOCAL_PATH_RE" "${PRIVACY_TARGETS[@]}" || true)
     if [[ -n "$MATCHES" ]]; then
@@ -290,6 +306,20 @@ if [[ "${#PRIVACY_TARGETS[@]}" -gt 0 ]]; then
         echo "$MATCHES" >&2
         FAIL=1
     fi
+fi
+
+MISSING_SPDX=()
+while IFS= read -r src_file; do
+    if [[ -f "$src_file" ]] && ! head -n 5 "$src_file" | grep -q 'SPDX-License-Identifier:'; then
+        MISSING_SPDX+=("$src_file")
+    fi
+done < <(git ls-files -- 'crates/*.rs' 'crates/*.c' 'crates/*.h' 'dlls/*.c' 'dlls/*.h' \
+    'gui/*.rs' 'launcher/*.rs' 'runtime/*.c' 'runtime/*.h' 'scripts/*.sh' \
+    'tests/*.c' 'tests/*.h' 'tests/*.sh' 'tools/*.rs')
+if [[ "${#MISSING_SPDX[@]}" -gt 0 ]]; then
+    echo "error: missing SPDX-License-Identifier header in:" >&2
+    printf '  %s\n' "${MISSING_SPDX[@]}" >&2
+    FAIL=1
 fi
 
 if [[ "$FAIL" -ne 0 ]]; then

@@ -22,6 +22,8 @@ To build manually against an external clone of `xodus`:
 
 ```bash
 cd /path/to/xodus
-git apply /path/to/krait/xodus-patches/*.patch
+for p in /path/to/krait/xodus-patches/*.patch; do
+    git apply "$p"
+done
 cargo build --release --workspace
 ```

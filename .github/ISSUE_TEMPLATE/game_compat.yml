@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Game Compatibility Report
+description: Report compatibility results for an Xbox PC (GDK/MSIXVC) title under Proton
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share compatibility results for user-owned titles running through `krait-run --runtime=proton`. Do **not** upload game assets, binaries, saves containing personal info, `.cik` keys, or tokens.
+  - type: input
+    id: title
+    attributes:
+      label: Title Name & Store Product ID (if applicable)
+      placeholder: "SampleTitle (optional)"
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Compatibility Status
+      options:
+        - Nothing (crashes or hangs before device creation)
+        - Boots (window/device created, blank or corrupted output)
+        - Intro (renders logos or opening video)
+        - Menu (interactive menu with working input)
+        - In-Game (playable with significant bugs)
+        - Playable (stable gameplay, saves, audio, and input)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: System & Proton Details
+      placeholder: |
+        - Distro / Kernel:
+        - GPU / Vulkan Driver:
+        - Proton Version:
+        - Launch Flags (e.g. --online, --offline, --nvapi, --no-media-codec):
+        - Krait Commit / Version:
+    validations:
+      required: true
+  - type: textarea
+    id: audit
+    attributes:
+      label: Summary from `krait-run audit` & Issues Observed
+      description: Redact any local home paths, usernames, or tokens before pasting.

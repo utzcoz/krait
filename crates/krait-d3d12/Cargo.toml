@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "krait-d3d12"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Experimental headless Vulkan 1.3 D3D12.X prototype and two-tier UMA memory manager"
+publish = false
 
 [dependencies]
 krait-abi = { path = "../krait-abi" }

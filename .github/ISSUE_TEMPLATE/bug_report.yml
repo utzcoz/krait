@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Bug Report
+description: Report a bug, crash, or regression in Krait
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! Please do **not** attach copyrighted game files, Microsoft SDK headers, `.cik` keys, authentication tokens, or personal credentials.
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Runtime / Component
+      options:
+        - krait-run (--runtime=proton)
+        - krait-run (--runtime=native / krait-host)
+        - krait-gui
+        - krait-inspect
+        - krait-play
+        - Build / Packaging / CI
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened and what did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Provide minimal commands or clean-room steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Linux distro, kernel, GPU/driver, Proton version, and Krait version/commit.
+      placeholder: |
+        - Distro:
+        - GPU / Driver:
+        - Proton version (if applicable):
+        - Krait commit / version:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Paste redacted output (remove any home paths, emails, usernames, or tokens).
+      render: shell

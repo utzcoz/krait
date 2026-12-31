@@ -28,3 +28,13 @@ members = [
     "gui",
 ]
 resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/utzcoz/krait"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

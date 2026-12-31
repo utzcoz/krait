@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "krait-abi"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared C-compatible ABI constants, status codes, and struct definitions for Krait"
+publish = false
 
 [dependencies]

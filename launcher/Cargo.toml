@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "krait-run"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
-description = "Krait launcher for Xbox Series X|S and Xbox PC GDK titles on Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "krait-run CLI launcher, overlay/prefix manager, MSIXVC inspector, and runner installer"
+publish = false
 
 [dependencies]
 krait-cloud = { path = "../crates/krait-cloud" }

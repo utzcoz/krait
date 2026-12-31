@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "krait-gui"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native GPUI desktop launcher for Xbox PC (GDK/MSIXVC) and Krait titles"
+publish = false
 
 [features]
 default = ["wayland"]

@@ -24,7 +24,7 @@ if ! command -v clang-format >/dev/null 2>&1; then
 fi
 
 CPP_FILES=()
-for dir in include crates dlls runtime tests vkd3d-patches/include; do
+for dir in crates dlls runtime tests; do
     if [[ -d "$dir" ]]; then
         while IFS= read -r -d '' file; do
             CPP_FILES+=("$file")

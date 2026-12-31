@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "krait-console-os"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Experimental clean-room prototypes for console OS DLLs (ws2_32_x, combase_x, d3d11_x, acp, dxcompiler_xs)"
+publish = false
 
 [dependencies]
 libc = "0.2"
