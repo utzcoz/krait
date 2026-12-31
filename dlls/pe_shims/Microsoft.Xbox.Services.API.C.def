@@ -398,3 +398,16 @@ EXPORTS
     XblUserStatisticsSubscribeToStatisticChange
     XblUserStatisticsUnsubscribeFromStatisticChange
     XblWrapper_XblInitialize
+    XblAchievementsManagerAddLocalUser
+    XblAchievementsManagerDoWork
+    XblAchievementsManagerGetAchievement
+    XblAchievementsManagerGetAchievements
+    XblAchievementsManagerGetAchievementsByState
+    XblAchievementsManagerIsUserInitialized
+    XblAchievementsManagerRemoveLocalUser
+    XblAchievementsManagerResultCloseHandle
+    XblAchievementsManagerResultDuplicateHandle
+    XblAchievementsManagerResultGetAchievements
+    XblAchievementsManagerUpdateAchievement
+    XblNotificationSubscribeToNotificationsAsync
+    XblNotificationUnsubscribeFromNotificationsAsync

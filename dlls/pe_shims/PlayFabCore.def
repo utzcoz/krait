@@ -47,3 +47,16 @@ EXPORTS
     PFTraceSetTraceLevel
     PFUninitializeAsync
     PFUninitializeResult
+    PFAuthenticationLoginWithOpenIdConnectAsync
+    PFAuthenticationLoginWithOpenIdConnectGetResult
+    PFAuthenticationLoginWithOpenIdConnectGetResultSize
+    PFAuthenticationLoginWithSteamAsync
+    PFAuthenticationLoginWithSteamGetResult
+    PFAuthenticationLoginWithSteamGetResultSize
+    PFAuthenticationLoginWithXboxAsync
+    PFAuthenticationLoginWithXboxGetResult
+    PFAuthenticationLoginWithXboxGetResultSize
+    PFEntityGetSecretKey
+    PFEntityGetSecretKeySize
+    PFEntityIsTitlePlayer
+    PFServiceConfigGetCustomData

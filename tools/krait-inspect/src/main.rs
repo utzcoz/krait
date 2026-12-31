@@ -3,6 +3,7 @@
 use krait_inspect::audit::{audit_game_dir, format_audit_json, format_audit_text};
 use krait_inspect::manifest::{parse_microsoft_game_config, GameManifest};
 use krait_inspect::pe::{parse_pe_file, ImportSymbol, ImportedDll, PeReport};
+use krait_inspect::pkg::{format_pkg_json, format_pkg_text, inspect_pkg_file};
 use krait_inspect::stubgen::write_stubs;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -500,7 +501,7 @@ fn resolve_target(path: &Path) -> Result<(PathBuf, Option<GameManifest>), String
 }
 
 fn usage() -> &'static str {
-    "Usage: krait-inspect <exe-or-dir> [--audit] [--json] [--emit-stubs <out-dir>] [--diff-matrix <exports-json>]"
+    "Usage: krait-inspect <exe-or-dir> [--audit] [--inspect-pkg] [--json] [--emit-stubs <out-dir>] [--diff-matrix <exports-json>]"
 }
 
 fn run() -> Result<(), String> {
@@ -512,6 +513,7 @@ fn run() -> Result<(), String> {
 
     let mut target: Option<PathBuf> = None;
     let mut audit_mode = false;
+    let mut inspect_pkg_mode = false;
     let mut json_mode = false;
     let mut emit_stubs_dir: Option<PathBuf> = None;
     let mut diff_matrix_path: Option<PathBuf> = None;
@@ -520,6 +522,7 @@ fn run() -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--audit" => audit_mode = true,
+            "--inspect-pkg" => inspect_pkg_mode = true,
             "--json" => json_mode = true,
             "--emit-stubs" => {
                 i += 1;
@@ -545,6 +548,15 @@ fn run() -> Result<(), String> {
     }
 
     let target_path = target.ok_or_else(|| usage().to_owned())?;
+    if inspect_pkg_mode {
+        let summary = inspect_pkg_file(&target_path)?;
+        if json_mode {
+            print!("{}", format_pkg_json(&summary));
+        } else {
+            print!("{}", format_pkg_text(&summary));
+        }
+        return Ok(());
+    }
     if audit_mode {
         let audit = audit_game_dir(&target_path)?;
         if json_mode {

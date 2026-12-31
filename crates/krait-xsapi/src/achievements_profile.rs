@@ -610,3 +610,400 @@ pub unsafe extern "win64" fn XblProfileGetUserProfilesForSocialGroupResult(
 ) -> i32 {
     XblProfileGetUserProfilesResult(async_blk, profile_count, out_profiles)
 }
+
+// ============================================================================
+// Achievements Manager (11 exports) & Notification subscriptions (2 exports)
+// ============================================================================
+
+pub const KRAIT_XBL_ACH_MGR_EVENT_LOCAL_USER_INITIAL_STATE_SYNCED: u32 = 0;
+pub const KRAIT_XBL_ACH_MGR_EVENT_ACHIEVEMENT_PROGRESS_UPDATED: u32 = 1;
+pub const KRAIT_XBL_ACH_MGR_EVENT_ACHIEVEMENT_UNLOCKED: u32 = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XblAchievementsManagerEvent {
+    pub event_args: *const c_void,
+    pub event_type: u32,
+    pub _pad: u32,
+    pub xbox_user_id: u64,
+}
+
+unsafe impl Send for XblAchievementsManagerEvent {}
+unsafe impl Sync for XblAchievementsManagerEvent {}
+
+struct AchMgrState {
+    users: std::collections::HashSet<u64>,
+    pending_events: Vec<XblAchievementsManagerEvent>,
+    last_events: Vec<XblAchievementsManagerEvent>,
+    notifications_subscribed: bool,
+    notif_next_token: u64,
+    notif_tokens: std::collections::HashSet<u64>,
+}
+
+fn ach_mgr_state() -> &'static std::sync::Mutex<AchMgrState> {
+    static ST: std::sync::OnceLock<std::sync::Mutex<AchMgrState>> = std::sync::OnceLock::new();
+    ST.get_or_init(|| {
+        std::sync::Mutex::new(AchMgrState {
+            users: std::collections::HashSet::new(),
+            pending_events: Vec::new(),
+            last_events: Vec::new(),
+            notifications_subscribed: false,
+            notif_next_token: 0x5000,
+            notif_tokens: std::collections::HashSet::new(),
+        })
+    })
+}
+
+fn resolve_xuid_from_user(user: *mut c_void) -> u64 {
+    if user.is_null() {
+        return 0;
+    }
+    let mut xuid = 0u64;
+    let hr = unsafe { krait_xgameruntime::XUserGetId(user, &mut xuid) };
+    if hr == KRAIT_STATUS_SUCCESS && xuid != 0 {
+        xuid
+    } else {
+        XBL_DEFAULT_XUID
+    }
+}
+
+fn snapshot_achievements_filtered(
+    filter_id: Option<&str>,
+    state_filter: Option<u32>,
+) -> *mut c_void {
+    let (scid_str, items): (String, Vec<(String, u32, bool)>) = {
+        let st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
+        let list = st
+            .achievements
+            .iter()
+            .filter(|(k, (pct, state))| {
+                if let Some(fid) = filter_id {
+                    if k.as_str() != fid {
+                        return false;
+                    }
+                }
+                if let Some(sf) = state_filter {
+                    let cur = if state == "Achieved" || *pct >= 100 {
+                        1u32
+                    } else if *pct > 0 {
+                        3u32
+                    } else {
+                        2u32
+                    };
+                    if cur != sf {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(k, (pct, state))| (k.clone(), *pct, state == "Achieved" || *pct >= 100))
+            .collect();
+        (st.scid.clone(), list)
+    };
+    let scid = CString::new(scid_str).unwrap_or_default();
+    let mut ids = Vec::with_capacity(items.len());
+    for (k, _, _) in &items {
+        ids.push(CString::new(k.as_str()).unwrap_or_default());
+    }
+    let scid_ptr = scid.as_ptr();
+    let mut records = Vec::with_capacity(items.len());
+    for (id_c, (_, pct, unlocked)) in ids.iter().zip(items.iter()) {
+        let progress_state = if *unlocked {
+            1
+        } else if *pct > 0 {
+            3
+        } else {
+            2
+        };
+        records.push(XblAchievementRecord {
+            id: id_c.as_ptr(),
+            service_configuration_id: scid_ptr,
+            name: id_c.as_ptr(),
+            title_associations: ptr::null(),
+            title_associations_count: 0,
+            progress_state,
+            _pad0: 0,
+            progression: XblAchievementProgression {
+                requirements: ptr::null(),
+                requirements_count: 0,
+                time_unlocked: 0,
+            },
+            media_assets: ptr::null(),
+            media_assets_count: 0,
+            platforms_available_on: ptr::null(),
+            platforms_available_on_count: 0,
+            is_secret: false,
+            _pad1: [0; 7],
+            unlocked_description: id_c.as_ptr(),
+            locked_description: id_c.as_ptr(),
+            product_id: scid_ptr,
+            achievement_type: 1,
+            participation_type: 1,
+            available: XblAchievementTimeWindow {
+                start_date: 0,
+                end_date: 0,
+            },
+            rewards: ptr::null(),
+            rewards_count: 0,
+            estimated_unlock_time: 0,
+            deep_link: id_c.as_ptr(),
+            is_revoked: false,
+            _pad2: [0; 7],
+        });
+    }
+    Box::into_raw(Box::new(AchievementsResultObj {
+        inner: Arc::new(AchievementsResultInner { ids, scid, records }),
+    }))
+    .cast()
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerAddLocalUser(
+    user: *mut c_void,
+    _queue: *mut c_void,
+) -> i32 {
+    if user.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let xuid = resolve_xuid_from_user(user);
+    let scid = xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scid
+        .clone();
+    if let Ok(store) = load_achievement_store(&scid) {
+        let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
+        for (id, rec) in &store.data.achievements {
+            let s = match rec.state {
+                krait_cloud::AchievementState::Achieved => "Achieved",
+                krait_cloud::AchievementState::InProgress => "InProgress",
+                krait_cloud::AchievementState::NotStarted => "NotStarted",
+            };
+            st.achievements
+                .insert(id.clone(), (rec.progress_percent, s.to_owned()));
+        }
+    }
+    let mut mgr = ach_mgr_state().lock().unwrap_or_else(|e| e.into_inner());
+    if mgr.users.insert(xuid) {
+        mgr.pending_events.push(XblAchievementsManagerEvent {
+            event_args: ptr::null(),
+            event_type: KRAIT_XBL_ACH_MGR_EVENT_LOCAL_USER_INITIAL_STATE_SYNCED,
+            _pad: 0,
+            xbox_user_id: xuid,
+        });
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerRemoveLocalUser(user: *mut c_void) -> i32 {
+    if user.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let xuid = resolve_xuid_from_user(user);
+    let mut mgr = ach_mgr_state().lock().unwrap_or_else(|e| e.into_inner());
+    mgr.users.remove(&xuid);
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerIsUserInitialized(xbox_user_id: u64) -> u8 {
+    let mgr = ach_mgr_state().lock().unwrap_or_else(|e| e.into_inner());
+    u8::from(mgr.users.contains(&xbox_user_id))
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerDoWork(
+    out_events: *mut *const XblAchievementsManagerEvent,
+    out_event_count: *mut usize,
+) -> i32 {
+    if out_events.is_null() || out_event_count.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let mut mgr = ach_mgr_state().lock().unwrap_or_else(|e| e.into_inner());
+    mgr.last_events = std::mem::take(&mut mgr.pending_events);
+    *out_event_count = mgr.last_events.len();
+    *out_events = if mgr.last_events.is_empty() {
+        ptr::null()
+    } else {
+        mgr.last_events.as_ptr()
+    };
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerGetAchievement(
+    _xbox_user_id: u64,
+    achievement_id: *const c_char,
+    out_result: *mut *mut c_void,
+) -> i32 {
+    if achievement_id.is_null() || out_result.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let id = cstr_to_string(achievement_id);
+    *out_result = snapshot_achievements_filtered(Some(&id), None);
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerGetAchievements(
+    _xbox_user_id: u64,
+    _sort_field: u32,
+    _sort_order: u32,
+    out_result: *mut *mut c_void,
+) -> i32 {
+    if out_result.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_result = snapshot_achievements_filtered(None, None);
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerGetAchievementsByState(
+    _xbox_user_id: u64,
+    _sort_field: u32,
+    _sort_order: u32,
+    achievement_state: u32,
+    out_result: *mut *mut c_void,
+) -> i32 {
+    if out_result.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_result = snapshot_achievements_filtered(None, Some(achievement_state));
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerUpdateAchievement(
+    xbox_user_id: u64,
+    achievement_id: *const c_char,
+    percent_complete: u8,
+) -> i32 {
+    if achievement_id.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let id = cstr_to_string(achievement_id);
+    let pct = u32::from(percent_complete.min(100));
+    let scid = xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scid
+        .clone();
+    let (final_pct, final_state, notify_rec, title_name) = {
+        let _io = achievement_io_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut store) = load_achievement_store(&scid) {
+            let outcome = store.update_progress(&id, pct);
+            if outcome.progress_changed {
+                let _ = store.save();
+            }
+            let st_str = match outcome.record.state {
+                krait_cloud::AchievementState::Achieved => "Achieved",
+                krait_cloud::AchievementState::InProgress => "InProgress",
+                krait_cloud::AchievementState::NotStarted => "NotStarted",
+            };
+            let nrec = if outcome.newly_unlocked {
+                Some(outcome.record.clone())
+            } else {
+                None
+            };
+            (
+                outcome.record.progress_percent,
+                st_str.to_owned(),
+                nrec,
+                store.data.title_name.clone(),
+            )
+        } else {
+            let st_str = if pct >= 100 { "Achieved" } else { "InProgress" };
+            (pct, st_str.to_owned(), None, String::new())
+        }
+    };
+    {
+        let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = st
+            .achievements
+            .entry(id)
+            .or_insert_with(|| (0, "NotStarted".to_owned()));
+        if final_pct >= entry.0 {
+            entry.0 = final_pct;
+            entry.1 = final_state.clone();
+        }
+    }
+    let unlocked = final_state == "Achieved" || final_pct >= 100;
+    if let Some(rec) = notify_rec {
+        let cfg = krait_cloud::NotificationConfig::from_env();
+        let _ = krait_cloud::notify_achievement_unlocked(&cfg, &title_name, &rec);
+    }
+    let mut mgr = ach_mgr_state().lock().unwrap_or_else(|e| e.into_inner());
+    mgr.pending_events.push(XblAchievementsManagerEvent {
+        event_args: ptr::null(),
+        event_type: if unlocked {
+            KRAIT_XBL_ACH_MGR_EVENT_ACHIEVEMENT_UNLOCKED
+        } else {
+            KRAIT_XBL_ACH_MGR_EVENT_ACHIEVEMENT_PROGRESS_UPDATED
+        },
+        _pad: 0,
+        xbox_user_id: if xbox_user_id != 0 {
+            xbox_user_id
+        } else {
+            XBL_DEFAULT_XUID
+        },
+    });
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerResultGetAchievements(
+    result: *mut c_void,
+    out_achievements: *mut *const XblAchievementRecord,
+    out_count: *mut usize,
+) -> i32 {
+    XblAchievementsResultGetAchievements(result, out_achievements, out_count)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerResultDuplicateHandle(
+    result: *mut c_void,
+    out_dup: *mut *mut c_void,
+) -> i32 {
+    XblAchievementsResultDuplicateHandle(result, out_dup)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblAchievementsManagerResultCloseHandle(result: *mut c_void) {
+    XblAchievementsResultCloseHandle(result);
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblNotificationSubscribeToNotificationsAsync(
+    context: XblContextHandle,
+    _registration_token: *const c_char,
+    _channel_uri: *const c_char,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if context.is_null() || async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let mut mgr = ach_mgr_state().lock().unwrap_or_else(|e| e.into_inner());
+    mgr.notifications_subscribed = true;
+    let tok = mgr.notif_next_token;
+    mgr.notif_next_token += 1;
+    mgr.notif_tokens.insert(tok);
+    complete_ok(async_blk, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XblNotificationUnsubscribeFromNotificationsAsync(
+    context: XblContextHandle,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if context.is_null() || async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let mut mgr = ach_mgr_state().lock().unwrap_or_else(|e| e.into_inner());
+    mgr.notifications_subscribed = false;
+    mgr.notif_tokens.clear();
+    complete_ok(async_blk, 0)
+}

@@ -200,6 +200,7 @@ impl Default for ProfileData {
 pub(crate) struct RuntimeState {
     pub(crate) init_refcount: i32,
     pub(crate) offline_mode: bool,
+    pub(crate) full_download_bandwidth: bool,
     pub(crate) save_root: PathBuf,
     pub(crate) profile_dir: PathBuf,
     pub(crate) game_dir: Option<PathBuf>,
@@ -491,23 +492,19 @@ fn load_or_create_profile_locked(state: &mut RuntimeState) {
 }
 
 pub(crate) fn count_local_dlc(game_dir: Option<&Path>) -> u32 {
-    let Some(gdir) = game_dir else {
-        return 0;
-    };
-    let dlc_dir = gdir.join("DLC");
-    if !dlc_dir.is_dir() {
-        return 0;
+    let mut count = crate::package_system::discover_local_dlc(game_dir).len() as u32;
+    if let Some(gdir) = game_dir {
+        let dlc_dir = gdir.join("DLC");
+        if dlc_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&dlc_dir) {
+                count =
+                    count.saturating_add(
+                        entries.flatten().filter(|e| e.path().is_file()).count() as u32
+                    );
+            }
+        }
     }
-    let Ok(entries) = fs::read_dir(&dlc_dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|e| {
-            let p = e.path();
-            p.is_dir() || p.is_file()
-        })
-        .count() as u32
+    count
 }
 
 pub(crate) fn start_port(mode: u32) -> Arc<Mutex<TaskPort>> {
@@ -652,6 +649,50 @@ pub unsafe extern "win64" fn XGameRuntimeInitialize() -> i32 {
         }
     }
     state.init_refcount += 1;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XGameRuntimeOptions {
+    pub options: u32,
+    pub _pad: u32,
+    pub game_config_source: *const c_char,
+}
+
+const _: () = assert!(core::mem::size_of::<XGameRuntimeOptions>() == 16);
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameRuntimeInitializeWithOptions(
+    options: *const XGameRuntimeOptions,
+) -> i32 {
+    let hr = XGameRuntimeInitialize();
+    if hr != KRAIT_STATUS_SUCCESS {
+        return hr;
+    }
+    if !options.is_null() {
+        let src = (*options).game_config_source;
+        if !src.is_null() {
+            if let Ok(raw) = CStr::from_ptr(src).to_str() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let p = Path::new(trimmed);
+                    let resolved = if p.is_dir() {
+                        Some(p.to_path_buf())
+                    } else if p.is_file() {
+                        p.parent()
+                            .filter(|par| !par.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                    } else {
+                        None
+                    };
+                    if let Some(dir) = resolved {
+                        lock_or_recover(runtime_state()).game_dir = Some(dir);
+                    }
+                }
+            }
+        }
+    }
     KRAIT_STATUS_SUCCESS
 }
 

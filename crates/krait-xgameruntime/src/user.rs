@@ -2,8 +2,8 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    alloc_token, complete_async, copy_wstr_out, extract_json_string, lock_or_recover,
-    runtime_state, KraitAsyncBlock, KraitUserHandle, UserInner, UserObj,
+    alloc_token, complete_async, copy_cstr_out, copy_wstr_out, extract_json_string,
+    lock_or_recover, runtime_state, KraitAsyncBlock, KraitUserHandle, UserInner, UserObj,
     KRAIT_USER_STATE_SIGNED_IN, MINI_PNG,
 };
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NO_MEMORY, KRAIT_STATUS_SUCCESS};
@@ -276,6 +276,77 @@ pub unsafe extern "win64" fn XUserFindForDevice(
     }
     *out_user = make_default_user().cast();
     KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XUserFindUserByDevice(
+    device_id: *const u8,
+    out_user: *mut KraitUserHandle,
+) -> i32 {
+    XUserFindForDevice(device_id, out_user)
+}
+
+fn resolve_msa_token() -> String {
+    std::env::var("KRAIT_XBL_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "krait-local-msa-token".to_owned())
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XUserGetMsaTokenSilentlyAsync(
+    user: KraitUserHandle,
+    _scope: *const c_char,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if user.is_null() || async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let tok = resolve_msa_token();
+    complete_async(
+        async_blk,
+        KRAIT_STATUS_SUCCESS,
+        Box::into_raw(Box::new(tok)).cast(),
+    );
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XUserGetMsaTokenSilentlyResultSize(
+    async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    if async_blk.is_null() || out_size.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if !(*async_blk).result_ptr.is_null() {
+        let tok = &*(*async_blk).result_ptr.cast::<String>();
+        *out_size = tok.len() + 1;
+    } else {
+        *out_size = resolve_msa_token().len() + 1;
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XUserGetMsaTokenSilentlyResult(
+    async_blk: *mut KraitAsyncBlock,
+    buf_size: usize,
+    buf: *mut c_char,
+    out_used: *mut usize,
+) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let tok = if !(*async_blk).result_ptr.is_null() {
+        let b = Box::from_raw((*async_blk).result_ptr.cast::<String>());
+        (*async_blk).result_ptr = ptr::null_mut();
+        *b
+    } else {
+        resolve_msa_token()
+    };
+    copy_cstr_out(buf, buf_size, &tok, out_used)
 }
 
 #[no_mangle]

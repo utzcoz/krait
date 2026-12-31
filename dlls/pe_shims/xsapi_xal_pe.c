@@ -3069,3 +3069,282 @@ uint8_t XalUserUnregisterForChangeEvent(uint64_t token, uint8_t wait) {
     (void)wait;
     return token != 0u ? 1u : 0u;
 }
+
+typedef struct KraitXblAchMgrEvent {
+    const void* event_args;
+    uint32_t event_type;
+    uint32_t pad;
+    uint64_t xbox_user_id;
+} KraitXblAchMgrEvent;
+
+typedef struct KraitXblAchMgrResult {
+    uint32_t ref_count;
+    uint32_t count;
+    KraitXblAchievementRecord records[KRAIT_XS_MAX_ACH];
+} KraitXblAchMgrResult;
+
+static uint64_t g_ach_mgr_users[16];
+static uint32_t g_ach_mgr_user_cnt = 0u;
+static KraitXblAchMgrEvent g_ach_mgr_pending[64];
+static uint32_t g_ach_mgr_pending_cnt = 0u;
+static KraitXblAchMgrEvent g_ach_mgr_last[64];
+static uint32_t g_ach_mgr_last_cnt = 0u;
+static uint32_t g_notif_subscribed = 0u;
+
+static void xs_ach_mgr_push_event(uint32_t ev_type, uint64_t xuid) {
+    if (g_ach_mgr_pending_cnt < 64u) {
+        g_ach_mgr_pending[g_ach_mgr_pending_cnt].event_args = 0;
+        g_ach_mgr_pending[g_ach_mgr_pending_cnt].event_type = ev_type;
+        g_ach_mgr_pending[g_ach_mgr_pending_cnt].pad = 0u;
+        g_ach_mgr_pending[g_ach_mgr_pending_cnt].xbox_user_id = xuid;
+        ++g_ach_mgr_pending_cnt;
+    }
+}
+
+static KraitXblAchMgrResult* xs_ach_mgr_snapshot_locked(const char* filter_id, int32_t state_filter) {
+    KraitXblAchMgrResult* res = (KraitXblAchMgrResult*)HeapAlloc(GetProcessHeap(), 8u, sizeof(KraitXblAchMgrResult));
+    uint32_t i;
+    if (!res) {
+        return 0;
+    }
+    res->ref_count = 1u;
+    res->count = 0u;
+    if (!g_xbl_ach_loaded) {
+        xs_load_ach_tsv_locked();
+    }
+    for (i = 0u; i < g_xbl_ach_count; ++i) {
+        uint32_t st = g_xbl_ach[i].unlocked ? 1u : (g_xbl_ach[i].percent > 0u ? 3u : 2u);
+        if (filter_id && !xs_streq(g_xbl_ach[i].id, filter_id)) {
+            continue;
+        }
+        if (state_filter >= 0 && (int32_t)st != state_filter) {
+            continue;
+        }
+        xs_zero(&res->records[res->count], sizeof(res->records[res->count]));
+        res->records[res->count].id = g_xbl_ach[i].id;
+        res->records[res->count].service_configuration_id = g_xbl_scid;
+        res->records[res->count].name = g_xbl_ach[i].id;
+        res->records[res->count].progress_state = st;
+        res->records[res->count].unlocked_description = "";
+        res->records[res->count].locked_description = "";
+        res->records[res->count].product_id = "";
+        res->records[res->count].deep_link = "";
+        ++res->count;
+    }
+    return res;
+}
+
+int32_t XblAchievementsManagerAddLocalUser(void* user, void* queue) {
+    uint64_t xuid;
+    uint32_t i;
+    uint32_t found = 0u;
+    (void)queue;
+    if (!user) {
+        return kXsHrInvalidArg;
+    }
+    xuid = xs_resolve_xuid();
+    xs_lock();
+    if (!g_xbl_ach_loaded) {
+        xs_load_ach_tsv_locked();
+    }
+    for (i = 0u; i < g_ach_mgr_user_cnt; ++i) {
+        if (g_ach_mgr_users[i] == xuid) {
+            found = 1u;
+            break;
+        }
+    }
+    if (!found && g_ach_mgr_user_cnt < 16u) {
+        g_ach_mgr_users[g_ach_mgr_user_cnt++] = xuid;
+        xs_ach_mgr_push_event(0u, xuid);
+    }
+    xs_unlock();
+    return kXsHrOk;
+}
+
+int32_t XblAchievementsManagerRemoveLocalUser(void* user) {
+    uint64_t xuid;
+    uint32_t i;
+    if (!user) {
+        return kXsHrInvalidArg;
+    }
+    xuid = xs_resolve_xuid();
+    xs_lock();
+    for (i = 0u; i < g_ach_mgr_user_cnt; ++i) {
+        if (g_ach_mgr_users[i] == xuid) {
+            g_ach_mgr_users[i] = g_ach_mgr_users[--g_ach_mgr_user_cnt];
+            break;
+        }
+    }
+    xs_unlock();
+    return kXsHrOk;
+}
+
+uint8_t XblAchievementsManagerIsUserInitialized(uint64_t xbox_user_id) {
+    uint32_t i;
+    uint8_t found = 0u;
+    xs_lock();
+    for (i = 0u; i < g_ach_mgr_user_cnt; ++i) {
+        if (g_ach_mgr_users[i] == xbox_user_id) {
+            found = 1u;
+            break;
+        }
+    }
+    xs_unlock();
+    return found;
+}
+
+int32_t XblAchievementsManagerDoWork(const KraitXblAchMgrEvent** out_events, size_t* out_count) {
+    uint32_t i;
+    if (!out_events || !out_count) {
+        return kXsHrInvalidArg;
+    }
+    xs_lock();
+    for (i = 0u; i < g_ach_mgr_pending_cnt; ++i) {
+        g_ach_mgr_last[i] = g_ach_mgr_pending[i];
+    }
+    g_ach_mgr_last_cnt = g_ach_mgr_pending_cnt;
+    g_ach_mgr_pending_cnt = 0u;
+    *out_count = (size_t)g_ach_mgr_last_cnt;
+    *out_events = g_ach_mgr_last_cnt > 0u ? g_ach_mgr_last : 0;
+    xs_unlock();
+    return kXsHrOk;
+}
+
+int32_t XblAchievementsManagerGetAchievement(uint64_t xbox_user_id, const char* achievement_id, void** out_result) {
+    KraitXblAchMgrResult* res;
+    (void)xbox_user_id;
+    if (!achievement_id || !out_result) {
+        return kXsHrInvalidArg;
+    }
+    xs_lock();
+    res = xs_ach_mgr_snapshot_locked(achievement_id, -1);
+    xs_unlock();
+    if (!res) {
+        return (int32_t)0x8007000Eu;
+    }
+    *out_result = res;
+    return kXsHrOk;
+}
+
+int32_t XblAchievementsManagerGetAchievements(uint64_t xbox_user_id, uint32_t sort_field, uint32_t sort_order,
+                                              void** out_result) {
+    KraitXblAchMgrResult* res;
+    (void)xbox_user_id;
+    (void)sort_field;
+    (void)sort_order;
+    if (!out_result) {
+        return kXsHrInvalidArg;
+    }
+    xs_lock();
+    res = xs_ach_mgr_snapshot_locked(0, -1);
+    xs_unlock();
+    if (!res) {
+        return (int32_t)0x8007000Eu;
+    }
+    *out_result = res;
+    return kXsHrOk;
+}
+
+int32_t XblAchievementsManagerGetAchievementsByState(uint64_t xbox_user_id, uint32_t sort_field, uint32_t sort_order,
+                                                     uint32_t state, void** out_result) {
+    KraitXblAchMgrResult* res;
+    (void)xbox_user_id;
+    (void)sort_field;
+    (void)sort_order;
+    if (!out_result) {
+        return kXsHrInvalidArg;
+    }
+    xs_lock();
+    res = xs_ach_mgr_snapshot_locked(0, (int32_t)state);
+    xs_unlock();
+    if (!res) {
+        return (int32_t)0x8007000Eu;
+    }
+    *out_result = res;
+    return kXsHrOk;
+}
+
+int32_t XblAchievementsManagerUpdateAchievement(uint64_t xbox_user_id, const char* achievement_id,
+                                                uint8_t percent_complete) {
+    char msg[192];
+    size_t pos = 0u;
+    uint32_t pct = percent_complete > 100u ? 100u : (uint32_t)percent_complete;
+    uint64_t uid = xbox_user_id != 0u ? xbox_user_id : xs_resolve_xuid();
+    if (!achievement_id) {
+        return kXsHrInvalidArg;
+    }
+    xs_lock();
+    if (!g_xbl_ach_loaded) {
+        xs_load_ach_tsv_locked();
+    }
+    xs_upsert_ach_mem(achievement_id, pct);
+    xs_save_ach_tsv_locked();
+    xs_ach_mgr_push_event(pct >= 100u ? 2u : 1u, uid);
+    xs_unlock();
+    msg[0] = '\0';
+    xs_append_str(msg, sizeof(msg), &pos, "ACH_UPDATE|");
+    xs_append_str(msg, sizeof(msg), &pos, achievement_id);
+    xs_append_str(msg, sizeof(msg), &pos, "|");
+    xs_append_u32(msg, sizeof(msg), &pos, pct);
+    xs_append_str(msg, sizeof(msg), &pos, "\n");
+    xs_append_spool(msg);
+    return kXsHrOk;
+}
+
+int32_t XblAchievementsManagerResultGetAchievements(void* result, const KraitXblAchievementRecord** out_achievements,
+                                                    size_t* out_count) {
+    KraitXblAchMgrResult* res = (KraitXblAchMgrResult*)result;
+    if (!res || !out_count) {
+        return kXsHrInvalidArg;
+    }
+    *out_count = (size_t)res->count;
+    if (out_achievements) {
+        *out_achievements = res->count > 0u ? res->records : 0;
+    }
+    return kXsHrOk;
+}
+
+int32_t XblAchievementsManagerResultDuplicateHandle(void* result, void** out_dup) {
+    KraitXblAchMgrResult* res = (KraitXblAchMgrResult*)result;
+    if (!res || !out_dup) {
+        return kXsHrInvalidArg;
+    }
+    __atomic_fetch_add(&res->ref_count, 1u, __ATOMIC_ACQ_REL);
+    *out_dup = res;
+    return kXsHrOk;
+}
+
+void XblAchievementsManagerResultCloseHandle(void* result) {
+    KraitXblAchMgrResult* res = (KraitXblAchMgrResult*)result;
+    if (!res) {
+        return;
+    }
+    if (__atomic_sub_fetch(&res->ref_count, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        HeapFree(GetProcessHeap(), 0u, res);
+    }
+}
+
+int32_t XblNotificationSubscribeToNotificationsAsync(void* context, const char* registration_token,
+                                                     const char* channel_uri, KraitXblAsyncBlock* async) {
+    (void)registration_token;
+    (void)channel_uri;
+    if (!context || !async) {
+        return kXsHrInvalidArg;
+    }
+    xs_lock();
+    g_notif_subscribed = 1u;
+    xs_unlock();
+    xs_complete_async(async, kXsHrOk, 0);
+    return kXsHrOk;
+}
+
+int32_t XblNotificationUnsubscribeFromNotificationsAsync(void* context, KraitXblAsyncBlock* async) {
+    if (!context || !async) {
+        return kXsHrInvalidArg;
+    }
+    xs_lock();
+    g_notif_subscribed = 0u;
+    xs_unlock();
+    xs_complete_async(async, kXsHrOk, 0);
+    return kXsHrOk;
+}

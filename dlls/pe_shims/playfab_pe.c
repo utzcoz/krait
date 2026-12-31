@@ -2680,3 +2680,151 @@ int32_t PartyXblStartProcessingStateChanges(void* handle, uint32_t* count, const
     }
     return 0;
 }
+
+#define KRAIT_PF_JSON_API(async_fn, size_fn, res_fn)                                                                   \
+    int32_t async_fn(void* p0, const void* p1, KraitPfAsyncBlock* p2) {                                                \
+        (void)p0;                                                                                                      \
+        (void)p1;                                                                                                      \
+        pf_complete_async(p2);                                                                                         \
+        return 0;                                                                                                      \
+    }                                                                                                                  \
+    int32_t size_fn(KraitPfAsyncBlock* p0, size_t* p1) {                                                               \
+        (void)p0;                                                                                                      \
+        if (p1) {                                                                                                      \
+            *p1 = 64u;                                                                                                 \
+        }                                                                                                              \
+        return 0;                                                                                                      \
+    }                                                                                                                  \
+    int32_t res_fn(KraitPfAsyncBlock* p0, size_t p1, void* p2, void** p3, size_t* p4) {                                \
+        (void)p0;                                                                                                      \
+        return pf_zero_struct_result(p1, p2, p3, p4, 64u);                                                             \
+    }
+
+#define KRAIT_PF_VOID_API(async_fn, res_fn)                                                                            \
+    int32_t async_fn(void* p0, const void* p1, KraitPfAsyncBlock* p2) {                                                \
+        (void)p0;                                                                                                      \
+        (void)p1;                                                                                                      \
+        pf_complete_async(p2);                                                                                         \
+        return 0;                                                                                                      \
+    }                                                                                                                  \
+    int32_t res_fn(KraitPfAsyncBlock* p0) {                                                                            \
+        (void)p0;                                                                                                      \
+        return 0;                                                                                                      \
+    }
+
+KRAIT_PF_JSON_API(PFAuthenticationLoginWithXboxAsync, PFAuthenticationLoginWithXboxGetResultSize,
+                  PFAuthenticationLoginWithXboxGetResult)
+KRAIT_PF_JSON_API(PFAuthenticationLoginWithSteamAsync, PFAuthenticationLoginWithSteamGetResultSize,
+                  PFAuthenticationLoginWithSteamGetResult)
+KRAIT_PF_JSON_API(PFAuthenticationLoginWithOpenIdConnectAsync, PFAuthenticationLoginWithOpenIdConnectGetResultSize,
+                  PFAuthenticationLoginWithOpenIdConnectGetResult)
+
+int32_t PFEntityGetSecretKeySize(void* entity, size_t* out_size) {
+    if (!entity || !out_size) {
+        return (int32_t)0x80070057u;
+    }
+    *out_size = 1u;
+    return 0;
+}
+int32_t PFEntityGetSecretKey(void* entity, size_t buf_size, char* buf, size_t* used) {
+    if (!entity) {
+        return (int32_t)0x80070057u;
+    }
+    return pf_copy_out_str("", buf_size, buf, used);
+}
+int32_t PFEntityIsTitlePlayer(void* entity, uint8_t* out_val) {
+    if (!entity || !out_val) {
+        return (int32_t)0x80070057u;
+    }
+    *out_val = 1u;
+    return 0;
+}
+int32_t PFServiceConfigGetCustomData(void* h, void** out_data) {
+    if (!h || !out_data) {
+        return (int32_t)0x80070057u;
+    }
+    *out_data = (void*)0;
+    return 0;
+}
+
+KRAIT_PF_JSON_API(PFAccountManagementClientGetAccountInfoAsync, PFAccountManagementClientGetAccountInfoGetResultSize,
+                  PFAccountManagementClientGetAccountInfoGetResult)
+KRAIT_PF_JSON_API(PFAccountManagementClientUpdateUserTitleDisplayNameAsync,
+                  PFAccountManagementClientUpdateUserTitleDisplayNameGetResultSize,
+                  PFAccountManagementClientUpdateUserTitleDisplayNameGetResult)
+KRAIT_PF_VOID_API(PFAccountManagementClientAddOrUpdateContactEmailAsync,
+                  PFAccountManagementClientAddOrUpdateContactEmailGetResult)
+KRAIT_PF_VOID_API(PFAccountManagementClientLinkXboxAccountAsync, PFAccountManagementClientLinkXboxAccountGetResult)
+KRAIT_PF_VOID_API(PFAccountManagementClientUnlinkXboxAccountAsync, PFAccountManagementClientUnlinkXboxAccountGetResult)
+
+KRAIT_PF_JSON_API(PFDataInitiateFileUploadsAsync, PFDataInitiateFileUploadsGetResultSize,
+                  PFDataInitiateFileUploadsGetResult)
+KRAIT_PF_JSON_API(PFDataFinalizeFileUploadsAsync, PFDataFinalizeFileUploadsGetResultSize,
+                  PFDataFinalizeFileUploadsGetResult)
+KRAIT_PF_JSON_API(PFDataGetFilesAsync, PFDataGetFilesGetResultSize, PFDataGetFilesGetResult)
+KRAIT_PF_JSON_API(PFDataDeleteFilesAsync, PFDataDeleteFilesGetResultSize, PFDataDeleteFilesGetResult)
+
+KRAIT_PF_JSON_API(PFInventoryAddInventoryItemsAsync, PFInventoryAddInventoryItemsGetResultSize,
+                  PFInventoryAddInventoryItemsGetResult)
+KRAIT_PF_JSON_API(PFInventorySubtractInventoryItemsAsync, PFInventorySubtractInventoryItemsGetResultSize,
+                  PFInventorySubtractInventoryItemsGetResult)
+KRAIT_PF_JSON_API(PFInventoryDeleteInventoryItemsAsync, PFInventoryDeleteInventoryItemsGetResultSize,
+                  PFInventoryDeleteInventoryItemsGetResult)
+KRAIT_PF_JSON_API(PFInventoryPurchaseInventoryItemsAsync, PFInventoryPurchaseInventoryItemsGetResultSize,
+                  PFInventoryPurchaseInventoryItemsGetResult)
+KRAIT_PF_JSON_API(PFCatalogGetItemsAsync, PFCatalogGetItemsGetResultSize, PFCatalogGetItemsGetResult)
+KRAIT_PF_JSON_API(PFCatalogGetItemAsync, PFCatalogGetItemGetResultSize, PFCatalogGetItemGetResult)
+
+KRAIT_PF_JSON_API(PFFriendsClientAddFriendAsync, PFFriendsClientAddFriendGetResultSize,
+                  PFFriendsClientAddFriendGetResult)
+KRAIT_PF_VOID_API(PFFriendsClientRemoveFriendAsync, PFFriendsClientRemoveFriendGetResult)
+
+KRAIT_PF_JSON_API(PFGroupsCreateGroupAsync, PFGroupsCreateGroupGetResultSize, PFGroupsCreateGroupGetResult)
+KRAIT_PF_VOID_API(PFGroupsDeleteGroupAsync, PFGroupsDeleteGroupGetResult)
+KRAIT_PF_JSON_API(PFGroupsGetGroupAsync, PFGroupsGetGroupGetResultSize, PFGroupsGetGroupGetResult)
+KRAIT_PF_JSON_API(PFGroupsListMembershipAsync, PFGroupsListMembershipGetResultSize, PFGroupsListMembershipGetResult)
+KRAIT_PF_JSON_API(PFGroupsListGroupMembersAsync, PFGroupsListGroupMembersGetResultSize,
+                  PFGroupsListGroupMembersGetResult)
+KRAIT_PF_VOID_API(PFGroupsAddMembersAsync, PFGroupsAddMembersGetResult)
+KRAIT_PF_VOID_API(PFGroupsRemoveMembersAsync, PFGroupsRemoveMembersGetResult)
+
+KRAIT_PF_JSON_API(PFStatisticsUpdateStatisticsAsync, PFStatisticsUpdateStatisticsGetResultSize,
+                  PFStatisticsUpdateStatisticsGetResult)
+KRAIT_PF_JSON_API(PFStatisticsDeleteStatisticsAsync, PFStatisticsDeleteStatisticsGetResultSize,
+                  PFStatisticsDeleteStatisticsGetResult)
+KRAIT_PF_JSON_API(PFLeaderboardsGetLeaderboardAroundEntityAsync, PFLeaderboardsGetLeaderboardAroundEntityGetResultSize,
+                  PFLeaderboardsGetLeaderboardAroundEntityGetResult)
+KRAIT_PF_JSON_API(PFLeaderboardsGetFriendLeaderboardForEntityAsync,
+                  PFLeaderboardsGetFriendLeaderboardForEntityGetResultSize,
+                  PFLeaderboardsGetFriendLeaderboardForEntityGetResult)
+
+KRAIT_PF_JSON_API(PFTitleDataManagementClientGetTimeAsync, PFTitleDataManagementClientGetTimeGetResultSize,
+                  PFTitleDataManagementClientGetTimeGetResult)
+KRAIT_PF_JSON_API(PFPlayerDataManagementClientGetUserReadOnlyDataAsync,
+                  PFPlayerDataManagementClientGetUserReadOnlyDataGetResultSize,
+                  PFPlayerDataManagementClientGetUserReadOnlyDataGetResult)
+KRAIT_PF_JSON_API(PFPlayerDataManagementClientGetUserPublisherDataAsync,
+                  PFPlayerDataManagementClientGetUserPublisherDataGetResultSize,
+                  PFPlayerDataManagementClientGetUserPublisherDataGetResult)
+KRAIT_PF_JSON_API(PFProfilesGetProfilesAsync, PFProfilesGetProfilesGetResultSize, PFProfilesGetProfilesGetResult)
+KRAIT_PF_JSON_API(PFProfilesSetProfileLanguageAsync, PFProfilesSetProfileLanguageGetResultSize,
+                  PFProfilesSetProfileLanguageGetResult)
+
+KRAIT_PF_JSON_API(PFMultiplayerServerListQosServersForTitleAsync,
+                  PFMultiplayerServerListQosServersForTitleGetResultSize,
+                  PFMultiplayerServerListQosServersForTitleGetResult)
+KRAIT_PF_JSON_API(PFMultiplayerServerRequestMultiplayerServerAsync,
+                  PFMultiplayerServerRequestMultiplayerServerGetResultSize,
+                  PFMultiplayerServerRequestMultiplayerServerGetResult)
+KRAIT_PF_JSON_API(PFSegmentsClientGetPlayerSegmentsAsync, PFSegmentsClientGetPlayerSegmentsGetResultSize,
+                  PFSegmentsClientGetPlayerSegmentsGetResult)
+KRAIT_PF_JSON_API(PFLocalizationGetLanguageListAsync, PFLocalizationGetLanguageListGetResultSize,
+                  PFLocalizationGetLanguageListGetResult)
+KRAIT_PF_VOID_API(PFPushNotificationsClientSendPushNotificationAsync,
+                  PFPushNotificationsClientSendPushNotificationGetResult)
+KRAIT_PF_JSON_API(PFPlatformSpecificClientConsumeMicrosoftStoreEntitlementsAsync,
+                  PFPlatformSpecificClientConsumeMicrosoftStoreEntitlementsGetResultSize,
+                  PFPlatformSpecificClientConsumeMicrosoftStoreEntitlementsGetResult)
+KRAIT_PF_JSON_API(PFExperimentsClientGetTreatmentAssignmentAsync,
+                  PFExperimentsClientGetTreatmentAssignmentGetResultSize,
+                  PFExperimentsClientGetTreatmentAssignmentGetResult)

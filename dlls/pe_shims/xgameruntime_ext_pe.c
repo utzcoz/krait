@@ -2,6 +2,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+int _fltused = 0;
+
 extern void* GetProcessHeap(void);
 extern void* HeapAlloc(void* heap, uint32_t flags, size_t bytes);
 extern int32_t HeapFree(void* heap, uint32_t flags, void* ptr);
@@ -12,6 +14,9 @@ extern int32_t GetFileSizeEx(void* file, int64_t* size);
 extern int32_t ReadFile(void* file, void* buf, uint32_t len, uint32_t* read_bytes, void* overlapped);
 extern int32_t CloseHandle(void* handle);
 extern int32_t CreateDirectoryA(const char* path, void* security_attrs);
+extern void* FindFirstFileA(const char* pattern, void* find_data);
+extern int32_t FindNextFileA(void* handle, void* find_data);
+extern int32_t FindClose(void* handle);
 extern void OutputDebugStringA(const char* msg);
 extern uint64_t GetTickCount64(void);
 extern void Sleep(uint32_t ms);
@@ -95,6 +100,33 @@ extern int32_t XTaskQueueSubmitCallback(void* queue, uint32_t port, void* contex
                                         void (*callback)(void* context, uint8_t canceled));
 extern void XStoreCloseContext(void* context);
 extern int32_t XGameGetXboxTitleId(uint32_t* title_id);
+extern int32_t XGameRuntimeInitialize(void);
+extern int32_t XUserFindForDevice(const uint8_t* device_id, void** out_user);
+
+typedef struct KraitXGameRuntimeOptions {
+    uint32_t options;
+    uint32_t pad;
+    const char* game_config_source;
+} KraitXGameRuntimeOptions;
+
+typedef struct KraitXPackageDetails {
+    const char* package_identifier;
+    KraitXVersionExt version;
+    uint32_t kind;
+    uint32_t pad0;
+    const char* display_name;
+    const char* description;
+    const char* publisher;
+    const char* store_id;
+    uint8_t installing;
+    uint8_t pad1[7];
+    uint32_t index;
+    uint32_t count;
+} KraitXPackageDetails;
+
+typedef uint8_t (*KraitXPackageEnumCb)(void* context, const KraitXPackageDetails* details);
+
+_Static_assert(sizeof(KraitXGameRuntimeOptions) == 16, "KraitXGameRuntimeOptions must be 16 bytes");
 
 static const int32_t kExtHrOk = 0;
 static const int32_t kExtHrInvalidArg = (int32_t)0x80070057u;
@@ -118,6 +150,258 @@ static uint32_t g_ext_streaming_init = 0u;
 static uint32_t g_ext_capture_enabled = 1u;
 static uint32_t g_ext_thread_ts = 0u;
 static uint32_t g_ext_ts_tls = 0xFFFFFFFFu;
+static uint32_t g_ext_full_dl_bw = 0u;
+static char g_ext_game_dir_override[384];
+static char g_ext_last_mount_pkg[256];
+
+static void ext_zero(void* dst, size_t n);
+static void ext_copy(void* dst, const void* src, size_t n);
+static size_t ext_strlen(const char* s);
+static int32_t ext_copy_str(char* dst, size_t dst_size, const char* src, size_t* used);
+static void ext_get_storage_dir(const char* env_name, const char* fallback, char* out, size_t out_sz);
+
+static int32_t ext_ascii_eq_ci(const char* a, const char* b) {
+    if (!a || !b) {
+        return 0;
+    }
+    while (*a && *b) {
+        char ca = *a;
+        char cb = *b;
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = (char)(ca + ('a' - 'A'));
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = (char)(cb + ('a' - 'A'));
+        }
+        if (ca != cb) {
+            return 0;
+        }
+        ++a;
+        ++b;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+static const char* ext_strstr_c(const char* hay, const char* needle) {
+    size_t nlen;
+    size_t i;
+    if (!hay || !needle) {
+        return 0;
+    }
+    nlen = ext_strlen(needle);
+    if (nlen == 0u) {
+        return hay;
+    }
+    for (i = 0u; hay[i] != '\0'; ++i) {
+        size_t j = 0u;
+        while (j < nlen && hay[i + j] == needle[j]) {
+            ++j;
+        }
+        if (j == nlen) {
+            return hay + i;
+        }
+    }
+    return 0;
+}
+
+static void ext_dlc_parse_config(const char* dir_path, const char* dir_name, char* pkg_id, size_t pkg_sz,
+                                 char* store_id, size_t store_sz, char* disp_name, size_t disp_sz) {
+    char cfg_path[448];
+    char buf[2048];
+    void* fh;
+    uint32_t got = 0u;
+    size_t pos = 0u;
+    size_t i = 0u;
+    ext_copy_str(pkg_id, pkg_sz, dir_name, 0);
+    pos = ext_strlen(pkg_id);
+    {
+        const char* sfx = "_1.0.0.0_x64__krait";
+        for (i = 0u; sfx[i] != '\0' && pos + 1u < pkg_sz; ++i) {
+            pkg_id[pos++] = sfx[i];
+        }
+        if (pkg_sz > 0u) {
+            pkg_id[pos] = '\0';
+        }
+    }
+    ext_copy_str(store_id, store_sz, dir_name, 0);
+    ext_copy_str(disp_name, disp_sz, dir_name, 0);
+    pos = 0u;
+    for (i = 0u; dir_path[i] != '\0' && pos + 1u < sizeof(cfg_path); ++i) {
+        cfg_path[pos++] = dir_path[i];
+    }
+    {
+        const char* rel = "\\MicrosoftGame.config";
+        for (i = 0u; rel[i] != '\0' && pos + 1u < sizeof(cfg_path); ++i) {
+            cfg_path[pos++] = rel[i];
+        }
+        cfg_path[pos] = '\0';
+    }
+    fh = CreateFileA(cfg_path, 0x80000000u, 1u, 0, 3u, 0x80u, 0);
+    if (fh == (void*)(intptr_t)-1) {
+        return;
+    }
+    if (ReadFile(fh, buf, (uint32_t)(sizeof(buf) - 1u), &got, 0) && got > 0u) {
+        const char* p;
+        buf[got] = '\0';
+        p = ext_strstr_c(buf, "<Identity");
+        if (p) {
+            const char* n = ext_strstr_c(p, "Name=\"");
+            const char* end_tag = ext_strstr_c(p, ">");
+            if (n && (!end_tag || n < end_tag)) {
+                char idbuf[160];
+                size_t k = 0u;
+                n += 6;
+                while (n[k] != '\0' && n[k] != '"' && k + 1u < sizeof(idbuf)) {
+                    idbuf[k] = n[k];
+                    ++k;
+                }
+                idbuf[k] = '\0';
+                if (k > 0u) {
+                    const char* sfx = "_1.0.0.0_x64__krait";
+                    ext_copy_str(pkg_id, pkg_sz, idbuf, 0);
+                    pos = ext_strlen(pkg_id);
+                    for (i = 0u; sfx[i] != '\0' && pos + 1u < pkg_sz; ++i) {
+                        pkg_id[pos++] = sfx[i];
+                    }
+                    if (pkg_sz > 0u) {
+                        pkg_id[pos] = '\0';
+                    }
+                }
+            }
+        }
+        p = ext_strstr_c(buf, "<StoreId>");
+        if (p) {
+            size_t k = 0u;
+            p += 9;
+            while (p[k] != '\0' && p[k] != '<' && k + 1u < store_sz) {
+                store_id[k] = p[k];
+                ++k;
+            }
+            if (store_sz > 0u) {
+                store_id[k] = '\0';
+            }
+        }
+        p = ext_strstr_c(buf, "DefaultDisplayName=\"");
+        if (p) {
+            size_t k = 0u;
+            p += 20;
+            while (p[k] != '\0' && p[k] != '"' && k + 1u < disp_sz) {
+                disp_name[k] = p[k];
+                ++k;
+            }
+            if (disp_sz > 0u) {
+                disp_name[k] = '\0';
+            }
+        }
+    }
+    CloseHandle(fh);
+}
+
+static void ext_resolve_game_dir(char* out, size_t out_sz) {
+    if (g_ext_game_dir_override[0] != '\0') {
+        ext_copy_str(out, out_sz, g_ext_game_dir_override, 0);
+    } else {
+        ext_get_storage_dir("KRAIT_GAME_DIR", "C:\\krait_game", out, out_sz);
+    }
+}
+
+static void ext_join_path(char* out, size_t out_sz, const char* base, const char* leaf) {
+    size_t pos = 0u;
+    size_t i = 0u;
+    if (out_sz == 0u) {
+        return;
+    }
+    while (base[i] != '\0' && pos + 1u < out_sz) {
+        out[pos++] = base[i++];
+    }
+    if (pos > 0u && out[pos - 1u] != '\\' && pos + 1u < out_sz) {
+        out[pos++] = '\\';
+    }
+    i = 0u;
+    while (leaf[i] != '\0' && pos + 1u < out_sz) {
+        out[pos++] = leaf[i++];
+    }
+    out[pos] = '\0';
+}
+
+typedef struct ExtDlcEntry {
+    char pkg_id[224];
+    char store_id[96];
+    char disp_name[160];
+    char dir_name[160];
+    char path[384];
+} ExtDlcEntry;
+
+static uint32_t ext_scan_dlc_root(const char* root, ExtDlcEntry* out, uint32_t max_out, uint32_t cur) {
+    char pattern[416];
+    uint8_t fd[592];
+    void* fh;
+    ext_join_path(pattern, sizeof(pattern), root, "*");
+    fh = FindFirstFileA(pattern, fd);
+    if (fh == (void*)(intptr_t)-1) {
+        return cur;
+    }
+    do {
+        uint32_t attrs = *(const uint32_t*)(const void*)fd;
+        const char* name = (const char*)(fd + 44);
+        if ((attrs & 0x10u) != 0u && name[0] != '\0' &&
+            !(name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))) {
+            if (cur < max_out) {
+                ExtDlcEntry* e = &out[cur];
+                ext_copy_str(e->dir_name, sizeof(e->dir_name), name, 0);
+                ext_join_path(e->path, sizeof(e->path), root, name);
+                ext_dlc_parse_config(e->path, e->dir_name, e->pkg_id, sizeof(e->pkg_id), e->store_id,
+                                     sizeof(e->store_id), e->disp_name, sizeof(e->disp_name));
+                ++cur;
+            }
+        }
+    } while (cur < max_out && FindNextFileA(fh, fd));
+    FindClose(fh);
+    return cur;
+}
+
+static uint32_t ext_discover_dlc(ExtDlcEntry* out, uint32_t max_out) {
+    char env_dir[384];
+    char game_dir[384];
+    char dlc_sub[416];
+    uint32_t count = 0u;
+    if (GetEnvironmentVariableA("KRAIT_DLC_DIR", env_dir, (uint32_t)sizeof(env_dir)) > 0u) {
+        ext_get_storage_dir("KRAIT_DLC_DIR", "", env_dir, sizeof(env_dir));
+        if (env_dir[0] != '\0') {
+            count = ext_scan_dlc_root(env_dir, out, max_out, count);
+        }
+    }
+    ext_resolve_game_dir(game_dir, sizeof(game_dir));
+    ext_join_path(dlc_sub, sizeof(dlc_sub), game_dir, "DLC");
+    count = ext_scan_dlc_root(dlc_sub, out, max_out, count);
+    return count;
+}
+
+uint32_t krait_ext_count_local_dlc(void) {
+    ExtDlcEntry entries[16];
+    return ext_discover_dlc(entries, 16u);
+}
+
+void krait_ext_fill_addon_licenses(uint32_t count, void* licenses) {
+    ExtDlcEntry entries[16];
+    uint32_t total;
+    uint32_t n;
+    uint32_t i;
+    int64_t expiration = 0x7FFFFFFFFFFFFFFFLL;
+    if (!licenses || count == 0u) {
+        return;
+    }
+    total = ext_discover_dlc(entries, 16u);
+    n = count < total ? count : total;
+    for (i = 0u; i < n; ++i) {
+        uint8_t* p = (uint8_t*)licenses + (size_t)i * 96u;
+        ext_zero(p, 96u);
+        ext_copy_str((char*)p, 18u, entries[i].store_id, 0);
+        ext_copy_str((char*)(p + 18u), 64u, entries[i].dir_name, 0);
+        p[82] = 1u;
+        ext_copy(p + 88u, &expiration, sizeof(expiration));
+    }
+}
 static int32_t g_ext_ts_tls_state = 0; /* 0=uninit, 1=initing, 2=ready */
 static uint32_t g_ext_error_options = 0u;
 static void* g_ext_error_callback = 0;
@@ -1603,10 +1887,40 @@ int32_t XPackageEnumerateFeatures(const char* pkg_id, void* ctx, void* cb) {
 }
 
 int32_t XPackageEnumeratePackages(uint32_t kind, uint32_t scope, void* ctx, void* cb) {
-    (void)kind;
+    KraitXPackageEnumCb fn = (KraitXPackageEnumCb)cb;
+    KraitXPackageDetails d;
     (void)scope;
-    (void)ctx;
-    (void)cb;
+    if (!fn) {
+        return kExtHrOk;
+    }
+    ext_zero(&d, sizeof(d));
+    d.version.major = 1u;
+    d.publisher = "Krait";
+    d.description = "";
+    if (kind == 0u) {
+        d.package_identifier = "Krait.LocalPackage_1.0.0.0_x64__krait";
+        d.kind = 0u;
+        d.display_name = "KraitLocalGame";
+        d.store_id = "";
+        d.index = 0u;
+        d.count = 1u;
+        (void)fn(ctx, &d);
+    } else if (kind == 1u) {
+        ExtDlcEntry entries[16];
+        uint32_t total = ext_discover_dlc(entries, 16u);
+        uint32_t i;
+        for (i = 0u; i < total; ++i) {
+            d.package_identifier = entries[i].pkg_id;
+            d.kind = 1u;
+            d.display_name = entries[i].disp_name;
+            d.store_id = entries[i].store_id;
+            d.index = i;
+            d.count = total;
+            if (fn(ctx, &d) == 0u) {
+                break;
+            }
+        }
+    }
     return kExtHrOk;
 }
 
@@ -1713,9 +2027,13 @@ uint8_t XPackageIsPackagedProcess(void) {
 }
 
 int32_t XPackageMountWithUiAsync(const char* pkg_id, KraitAsyncBlock* async) {
-    (void)pkg_id;
     if (!async) {
         return kExtHrInvalidArg;
+    }
+    if (pkg_id && pkg_id[0] != '\0') {
+        ext_copy_str(g_ext_last_mount_pkg, sizeof(g_ext_last_mount_pkg), pkg_id, 0);
+    } else {
+        g_ext_last_mount_pkg[0] = '\0';
     }
     XAsyncComplete(async, kExtHrOk, sizeof(void*));
     return kExtHrOk;
@@ -1732,7 +2050,20 @@ int32_t XPackageMountWithUiResult(KraitAsyncBlock* async, void** mount_handle) {
         return kExtHrOutOfMemory;
     }
     m->magic = kExtMagicMount;
-    ext_get_storage_dir("KRAIT_GAME_DIR", "C:\\krait_game", m->path, sizeof(m->path));
+    ext_resolve_game_dir(m->path, sizeof(m->path));
+    if (g_ext_last_mount_pkg[0] != '\0') {
+        ExtDlcEntry entries[16];
+        uint32_t total = ext_discover_dlc(entries, 16u);
+        uint32_t i;
+        for (i = 0u; i < total; ++i) {
+            if (ext_ascii_eq_ci(entries[i].pkg_id, g_ext_last_mount_pkg) ||
+                ext_ascii_eq_ci(entries[i].store_id, g_ext_last_mount_pkg) ||
+                ext_ascii_eq_ci(entries[i].dir_name, g_ext_last_mount_pkg)) {
+                ext_copy_str(m->path, sizeof(m->path), entries[i].path, 0);
+                break;
+            }
+        }
+    }
     *mount_handle = m;
     return kExtHrOk;
 }
@@ -2195,7 +2526,7 @@ int32_t XStoreProductsQueryNextPageResult(KraitAsyncBlock* async, void** query_h
 int32_t XStoreQueryAddOnLicensesResultCount(KraitAsyncBlock* async, uint32_t* count) {
     (void)async;
     if (count) {
-        *count = 0u;
+        *count = krait_ext_count_local_dlc();
     }
     return kExtHrOk;
 }
@@ -2786,4 +3117,110 @@ uint8_t XUserUnregisterForDefaultAudioEndpointUtf16Changed(uint64_t token, uint8
 uint8_t XUserUnregisterForDeviceAssociationChanged(uint64_t token, uint8_t wait) {
     (void)wait;
     return token != 0u ? 1u : 0u;
+}
+
+int32_t XGameRuntimeInitializeWithOptions(const KraitXGameRuntimeOptions* options) {
+    int32_t hr = XGameRuntimeInitialize();
+    if (hr != kExtHrOk) {
+        return hr;
+    }
+    if (options && options->game_config_source && options->game_config_source[0] != '\0') {
+        ext_copy_str(g_ext_game_dir_override, sizeof(g_ext_game_dir_override), options->game_config_source, 0);
+    }
+    return kExtHrOk;
+}
+
+int32_t XStoreShowGiftingUIAsync(void* ctx, const char* store_id, const char* name, const char* extended_json,
+                                 KraitAsyncBlock* async) {
+    (void)ctx;
+    (void)store_id;
+    (void)name;
+    (void)extended_json;
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    XAsyncComplete(async, kExtHrOk, 0u);
+    return kExtHrOk;
+}
+
+int32_t XStoreShowGiftingUIResult(KraitAsyncBlock* async) {
+    return async ? kExtHrOk : kExtHrInvalidArg;
+}
+
+int32_t XSystemAllowFullDownloadBandwidth(uint8_t enable) {
+    g_ext_full_dl_bw = enable ? 1u : 0u;
+    return kExtHrOk;
+}
+
+int32_t XGameGetClientId(size_t buf_size, char* buf, size_t* used) {
+    char env_cid[128];
+    uint32_t n = GetEnvironmentVariableA("KRAIT_CLIENT_ID", env_cid, (uint32_t)sizeof(env_cid));
+    if (n > 0u && n < (uint32_t)sizeof(env_cid)) {
+        return ext_copy_str(buf, buf_size, env_cid, used);
+    }
+    return ext_copy_str(buf, buf_size, "00000000-0000-4000-8000-4B5241495431", used);
+}
+
+int32_t XDisplayGetHdrMode(uint32_t* out_mode, KraitXDisplayHdrModeInfo* out_info) {
+    char env_hdr[16];
+    uint32_t n;
+    if (!out_mode) {
+        return kExtHrInvalidArg;
+    }
+    n = GetEnvironmentVariableA("KRAIT_HDR_ENABLED", env_hdr, (uint32_t)sizeof(env_hdr));
+    if (n > 0u && env_hdr[0] == '1') {
+        *out_mode = 1u;
+        if (out_info) {
+            out_info->min_tone_map_luminance = 0.005f;
+            out_info->max_tone_map_luminance = 1000.0f;
+            out_info->max_full_frame_tone_map_luminance = 400.0f;
+        }
+    } else {
+        *out_mode = 0u;
+        if (out_info) {
+            ext_zero(out_info, sizeof(*out_info));
+        }
+    }
+    return kExtHrOk;
+}
+
+int32_t XUserFindUserByDevice(const uint8_t* device_id, void** out_user) {
+    return XUserFindForDevice(device_id, out_user);
+}
+
+static void ext_resolve_msa_token(char* out, size_t out_sz) {
+    uint32_t n = GetEnvironmentVariableA("KRAIT_XBL_TOKEN", out, (uint32_t)out_sz);
+    if (n == 0u || n >= (uint32_t)out_sz) {
+        ext_copy_str(out, out_sz, "krait-local-msa-token", 0);
+    }
+}
+
+int32_t XUserGetMsaTokenSilentlyAsync(void* user, const char* scope, KraitAsyncBlock* async) {
+    char tok[512];
+    (void)scope;
+    if (!user || !async) {
+        return kExtHrInvalidArg;
+    }
+    ext_resolve_msa_token(tok, sizeof(tok));
+    XAsyncComplete(async, kExtHrOk, ext_strlen(tok) + 1u);
+    return kExtHrOk;
+}
+
+int32_t XUserGetMsaTokenSilentlyResultSize(KraitAsyncBlock* async, size_t* size) {
+    char tok[512];
+    if (!async || !size) {
+        return kExtHrInvalidArg;
+    }
+    ext_resolve_msa_token(tok, sizeof(tok));
+    *size = ext_strlen(tok) + 1u;
+    return kExtHrOk;
+}
+
+int32_t XUserGetMsaTokenSilentlyResult(KraitAsyncBlock* async, size_t buf_size, char* buf, size_t* used) {
+    char tok[512];
+    if (!async) {
+        return kExtHrInvalidArg;
+    }
+    ext_resolve_msa_token(tok, sizeof(tok));
+    return ext_copy_str(buf, buf_size, tok, used);
 }

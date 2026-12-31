@@ -5,11 +5,161 @@ use crate::{
     alloc_token, complete_async, copy_cstr_out, lock_or_recover, runtime_state, KraitAsyncBlock,
 };
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 const DEFAULT_PKG_ID: &str = "Krait.LocalPackage_1.0.0.0_x64__krait";
 const DEFAULT_SANDBOX: &str = "RETAIL";
+const DEFAULT_CLIENT_ID: &str = "00000000-0000-4000-8000-4B5241495431";
+
+#[derive(Debug, Clone)]
+pub(crate) struct LocalDlcPackage {
+    pub(crate) dir_name: String,
+    pub(crate) package_id: String,
+    pub(crate) store_id: String,
+    pub(crate) display_name: String,
+    pub(crate) path: PathBuf,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XPackageDetails {
+    pub package_identifier: *const c_char,
+    pub version: XVersion,
+    pub kind: u32,
+    pub _pad0: u32,
+    pub display_name: *const c_char,
+    pub description: *const c_char,
+    pub publisher: *const c_char,
+    pub store_id: *const c_char,
+    pub installing: u8,
+    pub _pad1: [u8; 7],
+    pub index: u32,
+    pub count: u32,
+}
+
+pub type XPackageEnumerationCallback =
+    unsafe extern "win64" fn(context: *mut c_void, details: *const XPackageDetails) -> u8;
+
+fn extract_xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("<{tag}");
+    let mut rest = xml;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        let end = after.find('>')?;
+        let header = &after[..end];
+        let attr_needle = format!("{attr}=\"");
+        if let Some(apos) = header.find(&attr_needle) {
+            let val_start = &header[apos + attr_needle.len()..];
+            if let Some(vend) = val_start.find('"') {
+                let val = val_start[..vend].trim();
+                if !val.is_empty() {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    None
+}
+
+fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)?;
+    let val = xml[start..start + end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_owned())
+    }
+}
+
+pub(crate) fn discover_local_dlc(game_dir: Option<&Path>) -> Vec<LocalDlcPackage> {
+    let mut roots = Vec::new();
+    if let Ok(env_dir) = std::env::var("KRAIT_DLC_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            roots.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(gdir) = game_dir {
+        roots.push(gdir.join("DLC"));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        children.sort();
+        for dir in children {
+            let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let mut package_id = format!("{dir_name}_1.0.0.0_x64__krait");
+            let mut store_id = dir_name.to_owned();
+            let mut display_name = dir_name.to_owned();
+            let cfg_path = dir.join("MicrosoftGame.config");
+            if let Ok(xml) = fs::read_to_string(&cfg_path) {
+                if let Some(name) = extract_xml_attr(&xml, "Identity", "Name") {
+                    package_id = format!("{name}_1.0.0.0_x64__krait");
+                }
+                if let Some(sid) = extract_xml_tag_text(&xml, "StoreId") {
+                    store_id = sid;
+                }
+                if let Some(dn) = extract_xml_attr(&xml, "ShellVisuals", "DefaultDisplayName") {
+                    display_name = dn;
+                }
+            }
+            out.push(LocalDlcPackage {
+                dir_name: dir_name.to_owned(),
+                package_id,
+                store_id,
+                display_name,
+                path: dir,
+            });
+        }
+    }
+    out
+}
+
+fn resolve_mount_path(pkg_id: *const c_char) -> String {
+    let gdir = lock_or_recover(runtime_state()).game_dir.clone();
+    if !pkg_id.is_null() {
+        if let Ok(req) = unsafe { CStr::from_ptr(pkg_id) }.to_str() {
+            let trimmed = req.trim();
+            if !trimmed.is_empty() {
+                for dlc in discover_local_dlc(gdir.as_deref()) {
+                    if dlc.package_id.eq_ignore_ascii_case(trimmed)
+                        || dlc.store_id.eq_ignore_ascii_case(trimmed)
+                        || dlc.dir_name.eq_ignore_ascii_case(trimmed)
+                    {
+                        return dlc.path.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+    }
+    gdir.map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned())
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,14 +213,6 @@ struct MountObj {
 
 struct MonitorObj {
     completed: bool,
-}
-
-fn current_mount_path() -> String {
-    lock_or_recover(runtime_state())
-        .game_dir
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned())
 }
 
 #[no_mangle]
@@ -135,11 +277,68 @@ pub unsafe extern "win64" fn XPackageEnumerateFeatures(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XPackageEnumeratePackages(
-    _kind: u32,
+    kind: u32,
     _scope: u32,
-    _ctx: *mut c_void,
-    _cb: *mut c_void,
+    ctx: *mut c_void,
+    cb: *mut c_void,
 ) -> i32 {
+    if cb.is_null() {
+        return KRAIT_STATUS_SUCCESS;
+    }
+    let func: XPackageEnumerationCallback = std::mem::transmute(cb);
+    let version = XVersion {
+        major: 1,
+        minor: 0,
+        build: 0,
+        revision: 0,
+    };
+    let empty = CString::new("").unwrap_or_default();
+    let publisher = CString::new("Krait").unwrap_or_default();
+    if kind == 0 {
+        let pid = CString::new(DEFAULT_PKG_ID).unwrap_or_default();
+        let name = CString::new("KraitLocalGame").unwrap_or_default();
+        let details = XPackageDetails {
+            package_identifier: pid.as_ptr(),
+            version,
+            kind: 0,
+            _pad0: 0,
+            display_name: name.as_ptr(),
+            description: empty.as_ptr(),
+            publisher: publisher.as_ptr(),
+            store_id: empty.as_ptr(),
+            installing: 0,
+            _pad1: [0; 7],
+            index: 0,
+            count: 1,
+        };
+        let _ = func(ctx, &details);
+    } else if kind == 1 {
+        let gdir = lock_or_recover(runtime_state()).game_dir.clone();
+        let dlcs = discover_local_dlc(gdir.as_deref());
+        let total = dlcs.len() as u32;
+        for (idx, dlc) in dlcs.iter().enumerate() {
+            let pid = CString::new(dlc.package_id.as_str()).unwrap_or_default();
+            let name = CString::new(dlc.display_name.as_str()).unwrap_or_default();
+            let sid = CString::new(dlc.store_id.as_str()).unwrap_or_default();
+            let details = XPackageDetails {
+                package_identifier: pid.as_ptr(),
+                version,
+                kind: 1,
+                _pad0: 0,
+                display_name: name.as_ptr(),
+                description: empty.as_ptr(),
+                publisher: publisher.as_ptr(),
+                store_id: sid.as_ptr(),
+                installing: 0,
+                _pad1: [0; 7],
+                index: idx as u32,
+                count: total,
+            };
+            if func(ctx, &details) == 0 {
+                break;
+            }
+        }
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -290,14 +489,14 @@ pub unsafe extern "win64" fn XPackageIsPackagedProcess() -> u8 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn XPackageMountWithUiAsync(
-    _pkg_id: *const c_char,
+    pkg_id: *const c_char,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let m = Box::into_raw(Box::new(MountObj {
-        path: current_mount_path(),
+        path: resolve_mount_path(pkg_id),
     }));
     complete_async(async_blk, KRAIT_STATUS_SUCCESS, m.cast());
     KRAIT_STATUS_SUCCESS
@@ -313,7 +512,7 @@ pub unsafe extern "win64" fn XPackageMountWithUiResult(
     }
     *out_mount = if (*async_blk).result_ptr.is_null() {
         Box::into_raw(Box::new(MountObj {
-            path: current_mount_path(),
+            path: resolve_mount_path(ptr::null()),
         }))
         .cast()
     } else {
@@ -563,6 +762,53 @@ pub unsafe extern "win64" fn XDisplayTryEnableHdrMode(
         ptr::write_bytes(out_limits, 0, std::mem::size_of::<XDisplayHdrModeInfo>());
     }
     KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XDisplayGetHdrMode(
+    out_mode: *mut u32,
+    out_limits: *mut XDisplayHdrModeInfo,
+) -> i32 {
+    if out_mode.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let hdr_on = std::env::var("KRAIT_HDR_ENABLED").is_ok_and(|v| v.trim() == "1");
+    if hdr_on {
+        *out_mode = 1;
+        if !out_limits.is_null() {
+            *out_limits = XDisplayHdrModeInfo {
+                min_tone_map_luminance: 0.005,
+                max_tone_map_luminance: 1000.0,
+                max_full_frame_tone_map_luminance: 400.0,
+            };
+        }
+    } else {
+        *out_mode = 0;
+        if !out_limits.is_null() {
+            *out_limits = XDisplayHdrModeInfo::default();
+        }
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XSystemAllowFullDownloadBandwidth(enable: u8) -> i32 {
+    lock_or_recover(runtime_state()).full_download_bandwidth = enable != 0;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XGameGetClientId(
+    buf_size: usize,
+    buf: *mut c_char,
+    out_used: *mut usize,
+) -> i32 {
+    let cid = std::env::var("KRAIT_CLIENT_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_owned());
+    copy_cstr_out(buf, buf_size, &cid, out_used)
 }
 
 // ============================================================================

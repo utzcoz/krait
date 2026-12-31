@@ -2888,3 +2888,227 @@ fn test_networking_and_invite_unregister_wait_blocks_inflight() {
         });
     }
 }
+
+#[test]
+fn gdk_2026_exports_and_real_dlc_discovery_and_mount() {
+    let _guard = lock_global();
+    unsafe {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let game_root = std::env::temp_dir().join(format!("krait_dlc_test_{stamp}"));
+        let dlc_dir = game_root.join("DLC").join("SampleExpansion");
+        std::fs::create_dir_all(&dlc_dir).unwrap();
+        std::fs::write(
+            dlc_dir.join("MicrosoftGame.config"),
+            "<Game><Identity Name=\"Sample.DlcPack\"/><StoreId>999999999999</StoreId><ShellVisuals DefaultDisplayName=\"Sample Expansion\"/></Game>",
+        )
+        .unwrap();
+
+        let prev_game = std::env::var_os("KRAIT_GAME_DIR");
+        let prev_dlc = std::env::var_os("KRAIT_DLC_DIR");
+        let prev_hdr = std::env::var_os("KRAIT_HDR_ENABLED");
+        let prev_cid = std::env::var_os("KRAIT_CLIENT_ID");
+        std::env::set_var("KRAIT_GAME_DIR", &game_root);
+        std::env::remove_var("KRAIT_DLC_DIR");
+        std::env::set_var("KRAIT_HDR_ENABLED", "1");
+        std::env::set_var("KRAIT_CLIENT_ID", "11111111-2222-4333-8444-555555555555");
+
+        let root_c = CString::new(game_root.to_str().unwrap()).unwrap();
+        let opts = XGameRuntimeOptions {
+            options: 0,
+            _pad: 0,
+            game_config_source: root_c.as_ptr(),
+        };
+        assert_eq!(
+            XGameRuntimeInitializeWithOptions(&opts),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(XSystemAllowFullDownloadBandwidth(1), KRAIT_STATUS_SUCCESS);
+
+        let mut cid = [0i8; 64];
+        let mut used = 0usize;
+        assert_eq!(
+            XGameGetClientId(cid.len(), cid.as_mut_ptr(), &mut used),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            std::ffi::CStr::from_ptr(cid.as_ptr()).to_str().unwrap(),
+            "11111111-2222-4333-8444-555555555555"
+        );
+
+        let mut hdr_mode = 0u32;
+        let mut hdr_info = XDisplayHdrModeInfo::default();
+        assert_eq!(
+            XDisplayGetHdrMode(&mut hdr_mode, &mut hdr_info),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(hdr_mode, 1);
+        assert!(hdr_info.max_tone_map_luminance > 500.0);
+
+        let mut user: KraitUserHandle = ptr::null_mut();
+        assert_eq!(
+            XUserFindUserByDevice(ptr::null(), &mut user),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert!(!user.is_null());
+
+        let mut blk = KraitAsyncBlock::default();
+        assert_eq!(
+            XUserGetMsaTokenSilentlyAsync(user, ptr::null(), &mut blk),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut tok_sz = 0usize;
+        assert_eq!(
+            XUserGetMsaTokenSilentlyResultSize(&mut blk, &mut tok_sz),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut tok_buf = vec![0i8; tok_sz];
+        assert_eq!(
+            XUserGetMsaTokenSilentlyResult(
+                &mut blk,
+                tok_buf.len(),
+                tok_buf.as_mut_ptr(),
+                &mut used
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert!(!tok_buf.is_empty());
+
+        let mut store_ctx: KraitStoreContextHandle = ptr::null_mut();
+        assert_eq!(
+            XStoreCreateContext(user, &mut store_ctx),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut gift_blk = KraitAsyncBlock::default();
+        assert_eq!(
+            XStoreShowGiftingUIAsync(
+                store_ctx,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                &mut gift_blk
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            XStoreShowGiftingUIResult(&mut gift_blk),
+            KRAIT_STATUS_SUCCESS
+        );
+
+        // Enumerate real discovered DLC packages.
+        struct EnumCollect {
+            pkg_ids: Vec<String>,
+            store_ids: Vec<String>,
+            names: Vec<String>,
+        }
+        unsafe extern "win64" fn on_pkg(ctx: *mut c_void, d: *const XPackageDetails) -> u8 {
+            let col = &mut *ctx.cast::<EnumCollect>();
+            col.pkg_ids.push(
+                std::ffi::CStr::from_ptr((*d).package_identifier)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            col.store_ids.push(
+                std::ffi::CStr::from_ptr((*d).store_id)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            col.names.push(
+                std::ffi::CStr::from_ptr((*d).display_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            1
+        }
+        let mut col = EnumCollect {
+            pkg_ids: Vec::new(),
+            store_ids: Vec::new(),
+            names: Vec::new(),
+        };
+        assert_eq!(
+            XPackageEnumeratePackages(
+                1,
+                0,
+                (&mut col as *mut EnumCollect).cast(),
+                on_pkg as *const () as *mut c_void
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(col.pkg_ids, vec!["Sample.DlcPack_1.0.0.0_x64__krait"]);
+        assert_eq!(col.store_ids, vec!["999999999999"]);
+        assert_eq!(col.names, vec!["Sample Expansion"]);
+
+        // Mount DLC by StoreId and verify exact mounted directory.
+        let sid_c = CString::new("999999999999").unwrap();
+        let mut mblk = KraitAsyncBlock::default();
+        assert_eq!(
+            XPackageMountWithUiAsync(sid_c.as_ptr(), &mut mblk),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut mhandle: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            XPackageMountWithUiResult(&mut mblk, &mut mhandle),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut msz = 0usize;
+        assert_eq!(
+            XPackageGetMountPathSize(mhandle, &mut msz),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut mbuf = vec![0i8; msz];
+        assert_eq!(
+            XPackageGetMountPath(mhandle, mbuf.len(), mbuf.as_mut_ptr()),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            std::ffi::CStr::from_ptr(mbuf.as_ptr()).to_str().unwrap(),
+            dlc_dir.to_str().unwrap()
+        );
+        XPackageCloseMountHandle(mhandle);
+
+        // Add-on license count reflects discovered DLC.
+        let mut lblk = KraitAsyncBlock::default();
+        assert_eq!(
+            XStoreQueryAddOnLicensesAsync(store_ctx, &mut lblk),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut lcount = 0u32;
+        assert_eq!(
+            XStoreQueryAddOnLicensesResultCount(&mut lblk, &mut lcount),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(lcount, 1);
+        let mut lics = [KraitStoreLicense::default(); 1];
+        assert_eq!(
+            XStoreQueryAddOnLicensesResult(&mut lblk, 1, lics.as_mut_ptr()),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(lics[0].is_active, 1);
+
+        XStoreCloseContext(store_ctx);
+        XUserCloseHandle(user);
+        XGameRuntimeUninitialize();
+
+        if let Some(v) = prev_game {
+            std::env::set_var("KRAIT_GAME_DIR", v);
+        } else {
+            std::env::remove_var("KRAIT_GAME_DIR");
+        }
+        if let Some(v) = prev_dlc {
+            std::env::set_var("KRAIT_DLC_DIR", v);
+        }
+        if let Some(v) = prev_hdr {
+            std::env::set_var("KRAIT_HDR_ENABLED", v);
+        } else {
+            std::env::remove_var("KRAIT_HDR_ENABLED");
+        }
+        if let Some(v) = prev_cid {
+            std::env::set_var("KRAIT_CLIENT_ID", v);
+        } else {
+            std::env::remove_var("KRAIT_CLIENT_ID");
+        }
+        let _ = std::fs::remove_dir_all(&game_root);
+    }
+}

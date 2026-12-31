@@ -611,3 +611,135 @@ pub unsafe extern "win64" fn PFTraceGetTraceLevel() -> u32 {
 pub unsafe extern "win64" fn PFTraceSetTraceLevel(level: u32) {
     TRACE_LEVEL.store(level, Ordering::Relaxed);
 }
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFAuthenticationLoginWithXboxAsync(
+    cfg: *mut c_void,
+    request: *const c_void,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    PFAuthenticationLoginWithXUserAsync(cfg, request, async_blk)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFAuthenticationLoginWithXboxGetResultSize(
+    async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    if async_blk.is_null() || out_size.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_size = 64;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFAuthenticationLoginWithXboxGetResult(
+    async_blk: *mut KraitAsyncBlock,
+    out_entity: *mut *mut c_void,
+) -> i32 {
+    PFAuthenticationLoginWithXUserResult(async_blk, out_entity)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFAuthenticationLoginWithSteamAsync(
+    cfg: *mut c_void,
+    request: *const c_void,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    PFAuthenticationLoginWithXUserAsync(cfg, request, async_blk)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFAuthenticationLoginWithSteamGetResultSize(
+    async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    PFAuthenticationLoginWithXboxGetResultSize(async_blk, out_size)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFAuthenticationLoginWithSteamGetResult(
+    async_blk: *mut KraitAsyncBlock,
+    out_entity: *mut *mut c_void,
+) -> i32 {
+    PFAuthenticationLoginWithXUserResult(async_blk, out_entity)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFAuthenticationLoginWithOpenIdConnectAsync(
+    cfg: *mut c_void,
+    request: *const c_void,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    PFAuthenticationLoginWithXUserAsync(cfg, request, async_blk)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFAuthenticationLoginWithOpenIdConnectGetResultSize(
+    async_blk: *mut KraitAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    PFAuthenticationLoginWithXboxGetResultSize(async_blk, out_size)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFAuthenticationLoginWithOpenIdConnectGetResult(
+    async_blk: *mut KraitAsyncBlock,
+    out_entity: *mut *mut c_void,
+) -> i32 {
+    PFAuthenticationLoginWithXUserResult(async_blk, out_entity)
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFEntityGetSecretKeySize(
+    entity: *mut c_void,
+    out_size: *mut usize,
+) -> i32 {
+    if entity.is_null() || out_size.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_size = 1;
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFEntityGetSecretKey(
+    entity: *mut c_void,
+    size: usize,
+    buf: *mut c_char,
+    out_used: *mut usize,
+) -> i32 {
+    if entity.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if !out_used.is_null() {
+        *out_used = 1;
+    }
+    copy_cstr(buf, size, "")
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFEntityIsTitlePlayer(
+    entity: *mut c_void,
+    out_is_title_player: *mut u8,
+) -> i32 {
+    if entity.is_null() || out_is_title_player.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let key = &(&*entity.cast::<EntityObj>()).inner.entity_key;
+    *out_is_title_player = u8::from(key.starts_with("title_player_account"));
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn PFServiceConfigGetCustomData(
+    handle: *mut c_void,
+    out_data: *mut *mut c_void,
+) -> i32 {
+    if handle.is_null() || out_data.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_data = ptr::null_mut();
+    KRAIT_STATUS_SUCCESS
+}

@@ -722,6 +722,29 @@ pub unsafe extern "win64" fn XStoreShowPurchaseUIResult(_async_blk: *mut KraitAs
 }
 
 #[no_mangle]
+pub unsafe extern "win64" fn XStoreShowGiftingUIAsync(
+    context: KraitStoreContextHandle,
+    _store_id: *const c_char,
+    _name: *const c_char,
+    _extended_json: *const c_char,
+    async_blk: *mut KraitAsyncBlock,
+) -> i32 {
+    if context.is_null() || async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    complete_async(async_blk, KRAIT_STATUS_SUCCESS, ptr::null_mut());
+    KRAIT_STATUS_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn XStoreShowGiftingUIResult(async_blk: *mut KraitAsyncBlock) -> i32 {
+    if async_blk.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    (*async_blk).status
+}
+
+#[no_mangle]
 pub unsafe extern "win64" fn XStoreShowRateAndReviewUIAsync(
     _context: KraitStoreContextHandle,
     async_blk: *mut KraitAsyncBlock,

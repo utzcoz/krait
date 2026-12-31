@@ -1773,3 +1773,97 @@ fn test_xsapi_abi_alignment_6arg_and_error_guards() {
         });
     }
 }
+
+#[test]
+fn achievements_manager_lifecycle_events_and_notifications() {
+    unsafe {
+        with_xbl("ach_mgr", |ctx, user| {
+            assert_eq!(
+                XblAchievementsManagerAddLocalUser(user, ptr::null_mut()),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut xuid = 0u64;
+            assert_eq!(
+                krait_xgameruntime::XUserGetId(user, &mut xuid),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(XblAchievementsManagerIsUserInitialized(xuid), 1);
+
+            let mut evs: *const XblAchievementsManagerEvent = ptr::null();
+            let mut ev_cnt = 0usize;
+            assert_eq!(
+                XblAchievementsManagerDoWork(&mut evs, &mut ev_cnt),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(ev_cnt, 1);
+            assert_eq!(
+                (*evs).event_type,
+                KRAIT_XBL_ACH_MGR_EVENT_LOCAL_USER_INITIAL_STATE_SYNCED
+            );
+
+            let aid = CString::new("mgr_ach_1").unwrap();
+            assert_eq!(
+                XblAchievementsManagerUpdateAchievement(xuid, aid.as_ptr(), 50),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblAchievementsManagerUpdateAchievement(xuid, aid.as_ptr(), 100),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblAchievementsManagerDoWork(&mut evs, &mut ev_cnt),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(ev_cnt, 2);
+            assert_eq!(
+                (*evs.add(0)).event_type,
+                KRAIT_XBL_ACH_MGR_EVENT_ACHIEVEMENT_PROGRESS_UPDATED
+            );
+            assert_eq!(
+                (*evs.add(1)).event_type,
+                KRAIT_XBL_ACH_MGR_EVENT_ACHIEVEMENT_UNLOCKED
+            );
+
+            let mut res: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                XblAchievementsManagerGetAchievementsByState(xuid, 0, 0, 1, &mut res),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut dup: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                XblAchievementsManagerResultDuplicateHandle(res, &mut dup),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut recs: *const XblAchievementRecord = ptr::null();
+            let mut rcnt = 0usize;
+            assert_eq!(
+                XblAchievementsManagerResultGetAchievements(dup, &mut recs, &mut rcnt),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert!(rcnt >= 1);
+            XblAchievementsManagerResultCloseHandle(dup);
+            XblAchievementsManagerResultCloseHandle(res);
+
+            let mut nblk = KraitAsyncBlock::default();
+            assert_eq!(
+                XblNotificationSubscribeToNotificationsAsync(
+                    ctx,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut nblk
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblNotificationUnsubscribeFromNotificationsAsync(ctx, &mut nblk),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            assert_eq!(
+                XblAchievementsManagerRemoveLocalUser(user),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(XblAchievementsManagerIsUserInitialized(xuid), 0);
+        });
+    }
+}

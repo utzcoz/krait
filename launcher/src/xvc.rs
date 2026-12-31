@@ -684,6 +684,163 @@ pub fn inspect_xvc_file(path: &Path) -> Result<XvcInspectionReport, String> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageFormat {
+    XvdV1,
+    Msixvc2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Msixvc2Info {
+    pub magic: String,
+    pub version: u32,
+    pub flags: u32,
+    pub segment_count: u32,
+    pub file_size: u64,
+    pub encrypted: bool,
+    pub header_offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum PackageInspection {
+    XvdV1(Box<XvcInspectionReport>),
+    Msixvc2(Msixvc2Info),
+}
+
+fn detect_msixvc2_magic(buf: &[u8]) -> Option<(usize, &'static str)> {
+    for &off in &[0usize, 0x200usize] {
+        if buf.len() >= off + 8 {
+            if &buf[off..off + 7] == b"MSIXVC2" || &buf[off..off + 7] == b"msixvc2" {
+                return Some((off, "MSIXVC2"));
+            }
+            if &buf[off..off + 4] == b"XVC2" || &buf[off..off + 4] == b"xvc2" {
+                return Some((off, "XVC2"));
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_msixvc2_header(
+    buf: &[u8],
+    file_size: u64,
+    is_msixvc2_ext: bool,
+) -> Option<Msixvc2Info> {
+    if let Some((off, magic)) = detect_msixvc2_magic(buf) {
+        let base = off + 8;
+        let version = if buf.len() >= base + 4 {
+            read_u32_le(buf, base)
+        } else {
+            2
+        };
+        let flags = if buf.len() >= base + 8 {
+            read_u32_le(buf, base + 4)
+        } else {
+            0
+        };
+        let segment_count = if buf.len() >= base + 12 {
+            read_u32_le(buf, base + 8)
+        } else {
+            0
+        };
+        let encrypted = (flags & 1) != 0;
+        return Some(Msixvc2Info {
+            magic: magic.to_owned(),
+            version,
+            flags,
+            segment_count,
+            file_size,
+            encrypted,
+            header_offset: off,
+        });
+    }
+    if buf.len() >= 0x210 && &buf[0x200..0x208] == XVD_MAGIC {
+        let format_version = read_u32_le(buf, 0x20C);
+        if format_version >= 4 {
+            let flags = read_u32_le(buf, 0x208);
+            let segment_count = if buf.len() >= 0x29C {
+                read_u32_le(buf, 0x298)
+            } else {
+                0
+            };
+            let encrypted = (flags & XVD_FLAG_ENCRYPTION_DISABLED) == 0;
+            return Some(Msixvc2Info {
+                magic: "msft-xvd".to_owned(),
+                version: format_version,
+                flags,
+                segment_count,
+                file_size,
+                encrypted,
+                header_offset: 0x200,
+            });
+        }
+    }
+    if is_msixvc2_ext && buf.len() >= 16 {
+        return Some(Msixvc2Info {
+            magic: "ext:.msixvc2".to_owned(),
+            version: read_u32_le(buf, 8),
+            flags: read_u32_le(buf, 12),
+            segment_count: 0,
+            file_size,
+            encrypted: false,
+            header_offset: 0,
+        });
+    }
+    None
+}
+
+pub fn inspect_package_auto(path: &Path) -> Result<PackageInspection, String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut hdr_buf = [0u8; PAGE_SIZE];
+    let mut total = 0usize;
+    while total < hdr_buf.len() {
+        match file.read(&mut hdr_buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+        }
+    }
+    let slice = &hdr_buf[..total];
+    let is_msixvc2_ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("msixvc2"));
+    if let Some(info) = parse_msixvc2_header(slice, file_size, is_msixvc2_ext) {
+        return Ok(PackageInspection::Msixvc2(info));
+    }
+    let header = parse_xvd_full_header(slice)?;
+    let layout = header.layout();
+    let xvc = parse_xvc_metadata(&mut file, &layout)?;
+    Ok(PackageInspection::XvdV1(Box::new(XvcInspectionReport {
+        header,
+        layout,
+        xvc,
+    })))
+}
+
+pub fn format_msixvc2_report(info: &Msixvc2Info) -> String {
+    format!(
+        "Format:         MSIXVC2 (content-based segmented package)\n\
+         Magic:          {} (offset 0x{:x})\n\
+         Format Version: {}\n\
+         Flags:          0x{:08x}\n\
+         Segments:       {}\n\
+         Encrypted:      {}\n\
+         File Size:      {} bytes\n\
+         Note:           MSIXVC2 per-segment extraction requires Gaming Services / makepkg /msixvc2 tooling.\n",
+        info.magic,
+        info.header_offset,
+        info.version,
+        info.flags,
+        info.segment_count,
+        if info.encrypted { "yes" } else { "no" },
+        info.file_size
+    )
+}
+
 // =============================================================================
 // User-Supplied CIK Store & Transparent XVD Drive Reader
 // =============================================================================
@@ -2293,5 +2450,45 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("safety limit"));
         let _ = fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn detects_msixvc2_formats_and_formats_report() {
+        let mut m2 = vec![0u8; 64];
+        m2[0..7].copy_from_slice(b"MSIXVC2");
+        m2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        m2[12..16].copy_from_slice(&1u32.to_le_bytes());
+        m2[16..20].copy_from_slice(&18u32.to_le_bytes());
+        let info = parse_msixvc2_header(&m2, 4096, false).expect("msixvc2 header");
+        assert_eq!(info.magic, "MSIXVC2");
+        assert_eq!(info.version, 2);
+        assert_eq!(info.segment_count, 18);
+        assert!(info.encrypted);
+        let rep = format_msixvc2_report(&info);
+        assert!(rep.contains("MSIXVC2"));
+        assert!(rep.contains("Segments:       18"));
+
+        let mut xvd4 = vec![0u8; 0x300];
+        xvd4[0x200..0x208].copy_from_slice(XVD_MAGIC);
+        xvd4[0x208..0x20C].copy_from_slice(&XVD_FLAG_ENCRYPTION_DISABLED.to_le_bytes());
+        xvd4[0x20C..0x210].copy_from_slice(&4u32.to_le_bytes());
+        xvd4[0x298..0x29C].copy_from_slice(&7u32.to_le_bytes());
+        let info4 = parse_msixvc2_header(&xvd4, 8192, false).expect("xvd v4 msixvc2");
+        assert_eq!(info4.magic, "msft-xvd");
+        assert_eq!(info4.version, 4);
+        assert_eq!(info4.segment_count, 7);
+        assert!(!info4.encrypted);
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!("krait_msixvc2_{stamp}.msixvc2"));
+        fs::write(&p, &m2).unwrap();
+        match inspect_package_auto(&p).unwrap() {
+            PackageInspection::Msixvc2(i) => assert_eq!(i.segment_count, 18),
+            PackageInspection::XvdV1(_) => panic!("expected MSIXVC2"),
+        }
+        let _ = fs::remove_file(&p);
     }
 }

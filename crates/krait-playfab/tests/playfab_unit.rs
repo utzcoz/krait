@@ -1388,3 +1388,148 @@ fn test_playfab_handle_registry_arena_and_cleanup_regressions() {
         assert_eq!(GameChat2Cleanup(), KRAIT_STATUS_SUCCESS);
     }
 }
+
+#[test]
+fn playfab_unified_sdk_v2_namespaces_and_core_logins() {
+    unsafe {
+        let mut cfg: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            PFServiceConfigCreateHandle(ptr::null(), ptr::null(), &mut cfg),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut custom_data: *mut c_void = ptr::dangling_mut::<c_void>();
+        assert_eq!(
+            PFServiceConfigGetCustomData(cfg, &mut custom_data),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert!(custom_data.is_null());
+
+        let mut blk = KraitAsyncBlock::default();
+        assert_eq!(
+            PFAuthenticationLoginWithXboxAsync(cfg, ptr::null(), &mut blk),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut sz = 0usize;
+        assert_eq!(
+            PFAuthenticationLoginWithXboxGetResultSize(&mut blk, &mut sz),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert!(sz > 0);
+        let mut entity: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            PFAuthenticationLoginWithXboxGetResult(&mut blk, &mut entity),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut is_tp = 0u8;
+        assert_eq!(
+            PFEntityIsTitlePlayer(entity, &mut is_tp),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(is_tp, 1);
+
+        let mut sk_sz = 0usize;
+        assert_eq!(
+            PFEntityGetSecretKeySize(entity, &mut sk_sz),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(sk_sz, 1);
+
+        // Stateful AccountManagement display name update + fetch.
+        let new_name = CString::new("UnifiedTester").unwrap();
+        let mut ablk = KraitAsyncBlock::default();
+        assert_eq!(
+            PFAccountManagementClientUpdateUserTitleDisplayNameAsync(
+                entity,
+                new_name.as_ptr(),
+                &mut ablk
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut buf = [0u8; 256];
+        let mut used = 0usize;
+        assert_eq!(
+            PFAccountManagementClientGetAccountInfoAsync(entity, ptr::null(), &mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFAccountManagementClientGetAccountInfoGetResult(
+                &mut ablk,
+                buf.len(),
+                buf.as_mut_ptr(),
+                &mut used
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        let acct_json = std::str::from_utf8(&buf[..used.saturating_sub(1)]).unwrap();
+        assert!(acct_json.contains("UnifiedTester"));
+
+        // Stateful Groups create/list/delete.
+        let gname = CString::new("AlphaSquad").unwrap();
+        assert_eq!(
+            PFGroupsCreateGroupAsync(entity, gname.as_ptr(), &mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFGroupsListMembershipAsync(entity, ptr::null(), &mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFGroupsListMembershipGetResult(&mut ablk, buf.len(), buf.as_mut_ptr(), &mut used),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert!(std::str::from_utf8(&buf[..used.saturating_sub(1)])
+            .unwrap()
+            .contains("AlphaSquad"));
+        assert_eq!(
+            PFGroupsDeleteGroupAsync(entity, gname.as_ptr(), &mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFGroupsDeleteGroupGetResult(&mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+
+        // QoS / Localization / Experiments / Inventory / Statistics smoke check.
+        assert_eq!(
+            PFMultiplayerServerListQosServersForTitleAsync(entity, ptr::null(), &mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFLocalizationGetLanguageListAsync(entity, ptr::null(), &mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFLocalizationGetLanguageListGetResult(
+                &mut ablk,
+                buf.len(),
+                buf.as_mut_ptr(),
+                &mut used
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert!(std::str::from_utf8(&buf[..used.saturating_sub(1)])
+            .unwrap()
+            .contains("zh-Hans"));
+        assert_eq!(
+            PFExperimentsClientGetTreatmentAssignmentAsync(entity, ptr::null(), &mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFInventoryPurchaseInventoryItemsAsync(entity, ptr::null(), &mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+
+        let stat_name = CString::new("score").unwrap();
+        assert_eq!(
+            PFStatisticsUpdateStatisticsAsync(entity, stat_name.as_ptr(), 9001, &mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFStatisticsDeleteStatisticsAsync(entity, stat_name.as_ptr(), &mut ablk),
+            KRAIT_STATUS_SUCCESS
+        );
+
+        PFEntityCloseHandle(entity);
+        PFServiceConfigCloseHandle(cfg);
+    }
+}

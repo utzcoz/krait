@@ -41,7 +41,9 @@ use krait_run::xodus_bridge::{
     is_encrypted_xodus_exe, parse_wine_dll_file_map, EphemeralRamOverlay, BRIDGE_ACTIVE_ENV,
     BRIDGE_ARGV_ENV,
 };
-use krait_run::xvc::{format_xvc_report, inspect_xvc_file};
+use krait_run::xvc::{
+    format_msixvc2_report, format_xvc_report, inspect_package_auto, PackageInspection,
+};
 use std::env;
 use std::fs;
 use std::io;
@@ -633,17 +635,24 @@ fn run() -> Result<i32, String> {
             .get(1)
             .ok_or("inspect-pkg requires a package file path")?;
         let pkg_path = Path::new(pkg);
-        if let Ok(report) = inspect_xvc_file(pkg_path) {
-            print!("{}", format_xvc_report(&report));
-            println!("Xodus On PATH:  {}", detect_xodus_binary());
-        } else {
-            let info = inspect_package_file(pkg_path)?;
-            println!("Magic:          {}", info.magic);
-            println!("Format Version: {}", info.format_version);
-            println!("Volume Flags:   0x{:08x}", info.volume_flags);
-            println!("Content ID:     {}", info.content_id_hex);
-            println!("Volume Size:    {} bytes", info.volume_size);
-            println!("Xodus On PATH:  {}", detect_xodus_binary());
+        match inspect_package_auto(pkg_path) {
+            Ok(PackageInspection::XvdV1(report)) => {
+                print!("{}", format_xvc_report(&report));
+                println!("Xodus On PATH:  {}", detect_xodus_binary());
+            }
+            Ok(PackageInspection::Msixvc2(info)) => {
+                print!("{}", format_msixvc2_report(&info));
+                println!("Xodus On PATH:  {}", detect_xodus_binary());
+            }
+            Err(_) => {
+                let info = inspect_package_file(pkg_path)?;
+                println!("Magic:          {}", info.magic);
+                println!("Format Version: {}", info.format_version);
+                println!("Volume Flags:   0x{:08x}", info.volume_flags);
+                println!("Content ID:     {}", info.content_id_hex);
+                println!("Volume Size:    {} bytes", info.volume_size);
+                println!("Xodus On PATH:  {}", detect_xodus_binary());
+            }
         }
         return Ok(0);
     }
@@ -678,6 +687,12 @@ fn run() -> Result<i32, String> {
         }
         let dst = out_dir.ok_or("unpack-pkg requires --out <dir>")?;
         ensure_outside_repo(&dst)?;
+        if let Ok(PackageInspection::Msixvc2(info)) = inspect_package_auto(Path::new(pkg)) {
+            return Err(format!(
+                "MSIXVC2 container detected (magic={}, version={}, segments={}); direct XVD v1 unpack is unsupported",
+                info.magic, info.version, info.segment_count
+            ));
+        }
         let count = unpack_package(Path::new(pkg), &dst, cik_path.as_deref())?;
         println!("Extracted {count} file(s) to {}", dst.display());
         return Ok(0);

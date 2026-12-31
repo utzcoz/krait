@@ -368,3 +368,13 @@ EXPORTS
     XUserResolvePrivilegeWithUiResult
     XUserUnregisterForDefaultAudioEndpointUtf16Changed
     XUserUnregisterForDeviceAssociationChanged
+    XDisplayGetHdrMode
+    XGameGetClientId
+    XGameRuntimeInitializeWithOptions
+    XStoreShowGiftingUIAsync
+    XStoreShowGiftingUIResult
+    XSystemAllowFullDownloadBandwidth
+    XUserFindUserByDevice
+    XUserGetMsaTokenSilentlyAsync
+    XUserGetMsaTokenSilentlyResult
+    XUserGetMsaTokenSilentlyResultSize

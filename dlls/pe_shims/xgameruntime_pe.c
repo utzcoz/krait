@@ -3990,10 +3990,11 @@ int32_t XStoreQueryAddOnLicensesAsync(void* context, KraitAsyncBlock* async) {
     return kHrOk;
 }
 
+extern void krait_ext_fill_addon_licenses(uint32_t count, void* licenses);
+
 int32_t XStoreQueryAddOnLicensesResult(KraitAsyncBlock* async, uint32_t count, void* licenses) {
     (void)async;
-    (void)count;
-    (void)licenses;
+    krait_ext_fill_addon_licenses(count, licenses);
     return kHrOk;
 }
 
