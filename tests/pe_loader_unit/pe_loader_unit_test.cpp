@@ -175,7 +175,7 @@ int RunCrashChildMode(const char* mode) {
         if (g_guard_page == MAP_FAILED) {
             return 90;
         }
-        struct sigaction rec{};
+        struct sigaction rec = {};
         rec.sa_flags = SA_SIGINFO | SA_NODEFER;
         sigemptyset(&rec.sa_mask);
         rec.sa_sigaction = [](int, siginfo_t* info, void*) {
@@ -186,7 +186,7 @@ int RunCrashChildMode(const char* mode) {
                 g_rec_count.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            struct sigaction dfl{};
+            struct sigaction dfl = {};
             dfl.sa_handler = SIG_DFL;
             sigemptyset(&dfl.sa_mask);
             ::sigaction(SIGSEGV, &dfl, nullptr);
