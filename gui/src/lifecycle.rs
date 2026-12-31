@@ -43,11 +43,11 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
 }
 
 fn escape_desktop_exec_arg(s: &str) -> String {
-    let needs_quote = s.bytes().any(|b| {
+    let sanitized: String = s.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    let needs_quote = sanitized.bytes().any(|b| {
         matches!(
             b,
             b' ' | b'\t'
-                | b'\n'
                 | b'"'
                 | b'\''
                 | b'\\'
@@ -66,17 +66,21 @@ fn escape_desktop_exec_arg(s: &str) -> String {
                 | b'`'
         )
     });
-    let pct_escaped = s.replace('%', "%%");
+    let pct_escaped = sanitized.replace('%', "%%");
     if !needs_quote {
         return pct_escaped;
     }
-    let mut out = String::with_capacity(pct_escaped.len() + 4);
+    let mut out = String::with_capacity(pct_escaped.len() + 8);
     out.push('"');
     for ch in pct_escaped.chars() {
-        if matches!(ch, '"' | '`' | '$' | '\\') {
-            out.push('\\');
+        if ch == '\\' {
+            out.push_str("\\\\\\\\");
+        } else if matches!(ch, '"' | '`' | '$') {
+            out.push_str("\\\\");
+            out.push(ch);
+        } else {
+            out.push(ch);
         }
-        out.push(ch);
     }
     out.push('"');
     out
@@ -124,7 +128,7 @@ pub fn install_user_desktop_icon_best_effort() {
     }
     let Some(xdg_data) = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
     else {
         return;
@@ -777,14 +781,32 @@ pub fn uninstall_game(
 ) -> Result<String, String> {
     let safe_tid =
         sanitize_title_id(title_id).ok_or_else(|| format!("invalid title ID: {title_id}"))?;
-    if !install_dir.exists() {
+    let meta = fs::symlink_metadata(install_dir)
+        .map_err(|e| format!("install directory not found {}: {e}", install_dir.display()))?;
+    if meta.file_type().is_symlink() {
         return Err(format!(
-            "install directory not found: {}",
+            "refusing to uninstall symlink path: {}",
             install_dir.display()
         ));
     }
-    fs::remove_dir_all(install_dir)
-        .map_err(|e| format!("failed to remove {}: {e}", install_dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "install path is not a directory: {}",
+            install_dir.display()
+        ));
+    }
+    let canon = fs::canonicalize(install_dir)
+        .map_err(|e| format!("failed to resolve install directory: {e}"))?;
+    if canon.parent().is_none() {
+        return Err("refusing to uninstall filesystem root".to_owned());
+    }
+    if krait_inspect::manifest::find_game_config(&canon).is_none() {
+        return Err(format!(
+            "refusing to remove directory without MicrosoftGame.config: {}",
+            canon.display()
+        ));
+    }
+    fs::remove_dir_all(&canon).map_err(|e| format!("failed to remove {}: {e}", canon.display()))?;
     let pdir = data_dir.join("prefixes").join(&safe_tid);
     if pdir.exists() {
         let _ = fs::remove_dir_all(&pdir);
@@ -856,8 +878,13 @@ fn sanitize_path_token(raw: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    if clean.is_empty() {
-        "item".to_owned()
+    if clean.is_empty() || clean.len() != raw.len() {
+        let hash = &krait_cloud::sha256_hex(raw.as_bytes())[..8];
+        if clean.is_empty() {
+            format!("item_{hash}")
+        } else {
+            format!("{clean}_{hash}")
+        }
     } else {
         clean
     }
@@ -1002,20 +1029,34 @@ pub fn restore_save_backup(
     copy_dir_recursive_filtered(&canon_save, &snapshot_dir, true)
         .map_err(|e| format!("failed to snapshot current saves before restore: {e}"))?;
 
-    // Remove existing non-metadata files so stale entries cannot linger after restore.
-    if let Ok(entries) = fs::read_dir(&canon_save) {
-        for entry in entries.flatten() {
-            let fname = entry.file_name();
-            if fname.to_string_lossy().starts_with(".krait_") {
-                continue;
-            }
-            let p = entry.path();
-            if p.is_dir() {
-                fs::remove_dir_all(&p)
-                    .map_err(|e| format!("failed to clear old save dir {}: {e}", p.display()))?;
-            } else {
-                fs::remove_file(&p)
-                    .map_err(|e| format!("failed to clear old save file {}: {e}", p.display()))?;
+    let backup_name = canon_backup
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let is_partial =
+        canon_backup.starts_with(&allowed_conflicts) || backup_name.starts_with("pre_push_");
+
+    // Remove existing non-metadata files only for full snapshots so partial backups overlay safely.
+    if !is_partial {
+        if let Ok(entries) = fs::read_dir(&canon_save) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                if fname.to_string_lossy().starts_with(".krait_") {
+                    continue;
+                }
+                let p = entry.path();
+                let meta = fs::symlink_metadata(&p).map_err(|e| {
+                    format!("failed to inspect old save entry {}: {e}", p.display())
+                })?;
+                if meta.is_dir() {
+                    fs::remove_dir_all(&p).map_err(|e| {
+                        format!("failed to clear old save dir {}: {e}", p.display())
+                    })?;
+                } else {
+                    fs::remove_file(&p).map_err(|e| {
+                        format!("failed to clear old save file {}: {e}", p.display())
+                    })?;
+                }
             }
         }
     }
@@ -1629,7 +1670,13 @@ mod tests {
         assert!(third);
         let updated = fs::read_to_string(xdg.join(format!("applications/{APP_ID}.desktop")))
             .expect("updated desktop entry");
-        assert!(updated.contains("Exec=\"/opt/my apps/krait-gui\\$1\""));
+        assert!(updated.contains("Exec=\"/opt/my apps/krait-gui\\\\$1\""));
+
+        let escaped_nl = escape_desktop_exec_arg("/opt/a\\b\nExec=bad\r$X");
+        assert!(!escaped_nl.contains('\n'));
+        assert!(!escaped_nl.contains('\r'));
+        assert!(escaped_nl.contains("\\\\\\\\"));
+        assert!(escaped_nl.contains("\\\\$X"));
 
         let _ = fs::remove_dir_all(&xdg);
     }
@@ -1669,6 +1716,35 @@ mod tests {
         restore_save_backup(&backup_dir, "12345678", &data_dir).unwrap();
         assert_eq!(fs::read(save_dir.join("slot1.bin")).unwrap(), b"old");
         assert!(!save_dir.join("stale.bin").exists());
+
+        // Partial backups (pre_push_* and .krait_conflicts/*) overlay without deleting unrelated saves.
+        let pre_push = save_dir.join(".krait_backups").join("pre_push_100");
+        let conflict = save_dir.join(".krait_conflicts").join("c1");
+        fs::create_dir_all(&pre_push).unwrap();
+        fs::create_dir_all(&conflict).unwrap();
+        fs::write(pre_push.join("slot1.bin"), b"pp").unwrap();
+        fs::write(conflict.join("slot2.bin"), b"cf").unwrap();
+        fs::write(save_dir.join("keep.bin"), b"keep").unwrap();
+        restore_save_backup(&pre_push, "12345678", &data_dir).unwrap();
+        assert_eq!(fs::read(save_dir.join("slot1.bin")).unwrap(), b"pp");
+        assert_eq!(fs::read(save_dir.join("keep.bin")).unwrap(), b"keep");
+        restore_save_backup(&conflict, "12345678", &data_dir).unwrap();
+        assert_eq!(fs::read(save_dir.join("slot2.bin")).unwrap(), b"cf");
+        assert_eq!(fs::read(save_dir.join("keep.bin")).unwrap(), b"keep");
+
+        // Uninstall rejects directories without MicrosoftGame.config and symlinks.
+        let non_game = root.join("not_a_game");
+        fs::create_dir_all(&non_game).unwrap();
+        assert!(uninstall_game(&non_game, "12345678", &data_dir, true).is_err());
+        assert!(non_game.is_dir());
+        let link_path = root.join("game_link");
+        let _ = std::os::unix::fs::symlink(&non_game, &link_path);
+        assert!(uninstall_game(&link_path, "12345678", &data_dir, true).is_err());
+        assert!(non_game.is_dir());
+
+        // Sanitized path tokens avoid collisions across stripped characters.
+        assert_ne!(sanitize_path_token("a/b"), sanitize_path_token("a_b"));
+        assert_ne!(sanitize_path_token("a/b"), sanitize_path_token("ab"));
 
         let _ = fs::remove_dir_all(&root);
     }

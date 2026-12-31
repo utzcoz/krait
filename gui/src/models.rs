@@ -273,6 +273,7 @@ pub struct DownloadJob {
     pub speed_text: String,
     pub eta_text: String,
     pub pid: Option<u32>,
+    pub active_run_id: u64,
     pub logs: Vec<String>,
     pub error: Option<String>,
 }

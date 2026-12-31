@@ -3,6 +3,7 @@
 use crate::models::{GameEntry, GameSource, GameStatus};
 use krait_cloud::http::{percent_encode_segment, send, HttpRequest};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,65 @@ fn normalize_image_url(raw: &str) -> String {
         format!("https:{raw}")
     } else {
         raw.to_owned()
+    }
+}
+
+pub fn normalize_xbox_title_id(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) if v > 0 && v <= u32::MAX as u64 => format!("{v:08X}"),
+            _ => "00000000".to_owned(),
+        },
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return "00000000".to_owned();
+            }
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                return u32::from_str_radix(hex, 16)
+                    .ok()
+                    .filter(|&v| v != 0)
+                    .map(|v| format!("{v:08X}"))
+                    .unwrap_or_else(|| "00000000".to_owned());
+            }
+            if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                if trimmed.len() == 8 {
+                    return trimmed.to_ascii_uppercase();
+                }
+                return trimmed
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| v != 0)
+                    .map(|v| format!("{v:08X}"))
+                    .unwrap_or_else(|| "00000000".to_owned());
+            }
+            if trimmed.len() <= 8 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return u32::from_str_radix(trimmed, 16)
+                    .ok()
+                    .filter(|&v| v != 0)
+                    .map(|v| format!("{v:08X}"))
+                    .unwrap_or_else(|| "00000000".to_owned());
+            }
+            "00000000".to_owned()
+        }
+        _ => "00000000".to_owned(),
+    }
+}
+
+fn ensure_unique_id(base: String, used_ids: &mut HashSet<String>) -> String {
+    if used_ids.insert(base.to_ascii_lowercase()) {
+        return base;
+    }
+    let mut n = 2u32;
+    loop {
+        let cand = format!("{base}-{n}");
+        if used_ids.insert(cand.to_ascii_lowercase()) {
+            return cand;
+        }
+        n += 1;
     }
 }
 
@@ -23,15 +83,12 @@ pub fn parse_titlehub_json(raw: &str) -> Result<Vec<GameEntry>, String> {
         .ok_or("TitleHub response missing 'titles' array")?;
 
     let mut out = Vec::new();
+    let mut used_ids = HashSet::new();
     for item in titles {
         let Some(name) = item.get("name").and_then(Value::as_str) else {
             continue;
         };
-        let title_id = item
-            .get("titleId")
-            .and_then(Value::as_str)
-            .unwrap_or("00000000")
-            .to_owned();
+        let title_id = normalize_xbox_title_id(item.get("titleId"));
         let product_id = item
             .get("modernTitleId")
             .and_then(Value::as_str)
@@ -98,7 +155,14 @@ pub fn parse_titlehub_json(raw: &str) -> Result<Vec<GameEntry>, String> {
             })
             .unwrap_or_default();
 
-        let id = product_id.clone().unwrap_or_else(|| title_id.clone());
+        let base_id = product_id.clone().unwrap_or_else(|| {
+            if title_id != "00000000" {
+                title_id.clone()
+            } else {
+                format!("title-{}", &krait_cloud::sha256_hex(name.as_bytes())[..12])
+            }
+        });
+        let id = ensure_unique_id(base_id, &mut used_ids);
         out.push(GameEntry {
             id,
             title: name.to_owned(),
@@ -155,10 +219,14 @@ pub fn parse_display_catalog_json(raw: &str) -> Result<Vec<GameEntry>, String> {
     };
 
     let mut out = Vec::new();
+    let mut used_ids = HashSet::new();
     for prod in products {
         let Some(pid) = prod.get("ProductId").and_then(Value::as_str) else {
             continue;
         };
+        if !used_ids.insert(pid.to_ascii_lowercase()) {
+            continue;
+        }
         let loc = prod
             .get("LocalizedProperties")
             .and_then(Value::as_array)
@@ -194,11 +262,9 @@ pub fn parse_display_catalog_json(raw: &str) -> Result<Vec<GameEntry>, String> {
                     .and_then(|i| i.get("Uri").and_then(Value::as_str))
                     .map(normalize_image_url)
             });
-        let title_id = prod
+        let tid_val = prod
             .get("Properties")
             .and_then(|p| p.get("XboxTitleId"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
             .or_else(|| {
                 prod.get("AlternateIds")
                     .and_then(Value::as_array)
@@ -207,11 +273,10 @@ pub fn parse_display_catalog_json(raw: &str) -> Result<Vec<GameEntry>, String> {
                             .find(|a| {
                                 a.get("IdType").and_then(Value::as_str) == Some("XboxTitleId")
                             })
-                            .and_then(|a| a.get("Value").and_then(Value::as_str))
-                            .map(str::to_owned)
+                            .and_then(|a| a.get("Value"))
                     })
-            })
-            .unwrap_or_else(|| "00000000".to_owned());
+            });
+        let title_id = normalize_xbox_title_id(tid_val);
 
         out.push(GameEntry {
             id: pid.to_owned(),
@@ -310,20 +375,30 @@ pub fn fetch_display_catalog_with_languages(
 pub fn download_cover_art(url: &str, covers_dir: &Path, key: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(covers_dir)
         .map_err(|e| format!("failed to create cover cache {}: {e}", covers_dir.display()))?;
-    let mut safe_key: String = key
+    let clean_key: String = key
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    if safe_key.is_empty() {
-        safe_key = "cover".to_owned();
-    }
-    for ext in ["png", "jpg", "webp", "img"] {
+    let safe_key = if clean_key.is_empty() || clean_key.len() != key.len() {
+        let hash = &krait_cloud::sha256_hex(key.as_bytes())[..8];
+        if clean_key.is_empty() {
+            format!("cover_{hash}")
+        } else {
+            format!("{clean_key}_{hash}")
+        }
+    } else {
+        clean_key
+    };
+    for ext in ["png", "jpg", "webp"] {
         let cached = covers_dir.join(format!("{safe_key}.{ext}"));
         if cached.is_file() {
             return Ok(cached);
         }
     }
-    let req = HttpRequest::new("GET", url);
+    if !url.starts_with("https://") {
+        return Err("cover URL must use https://".to_owned());
+    }
+    let req = HttpRequest::new("GET", url).max_response_bytes(4 * 1024 * 1024);
     let resp = send(&req)?;
     if !(200..300).contains(&resp.status) || resp.body.is_empty() {
         return Err(format!("cover download failed (HTTP {})", resp.status));
@@ -335,7 +410,7 @@ pub fn download_cover_art(url: &str, covers_dir: &Path, key: &str) -> Result<Pat
     } else if resp.body.len() >= 12 && &resp.body[0..4] == b"RIFF" && &resp.body[8..12] == b"WEBP" {
         "webp"
     } else {
-        "img"
+        return Err("unsupported cover image format".to_owned());
     };
     let final_path = covers_dir.join(format!("{safe_key}.{ext}"));
     krait_cloud::atomic_write(&final_path, &resp.body)
@@ -426,6 +501,57 @@ mod tests {
         let got = download_cover_art("http://127.0.0.1:1/unreachable.png", &dir, "12345678")
             .expect("cached cover must avoid network");
         assert_eq!(got, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_title_ids_disambiguates_and_rejects_http_covers() {
+        assert_eq!(
+            normalize_xbox_title_id(Some(&serde_json::json!("2030093255"))),
+            "7900C3C7"
+        );
+        assert_eq!(
+            normalize_xbox_title_id(Some(&serde_json::json!(2030093255u64))),
+            "7900C3C7"
+        );
+        assert_eq!(
+            normalize_xbox_title_id(Some(&serde_json::json!("0x00001234"))),
+            "00001234"
+        );
+        assert_eq!(
+            normalize_xbox_title_id(Some(&serde_json::json!("0"))),
+            "00000000"
+        );
+
+        let th_json = r#"{
+            "titles": [
+                { "name": "Alpha" },
+                { "name": "Beta" },
+                { "titleId": 2030093255, "name": "Gamma" }
+            ]
+        }"#;
+        let parsed = parse_titlehub_json(th_json).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_ne!(parsed[0].id, "00000000");
+        assert_ne!(parsed[0].id, parsed[1].id);
+        assert_eq!(parsed[2].title_id, "7900C3C7");
+
+        let dc_json = r#"{
+            "Products": [
+                { "ProductId": "9SAMPLE00001", "Properties": { "XboxTitleId": 2030093255 } },
+                { "ProductId": "9SAMPLE00001", "Properties": { "XboxTitleId": 2030093255 } }
+            ]
+        }"#;
+        let dc = parse_display_catalog_json(dc_json).unwrap();
+        assert_eq!(dc.len(), 1);
+        assert_eq!(dc[0].title_id, "7900C3C7");
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("krait_gui_cover_https_{nanos}"));
+        assert!(download_cover_art("http://example.org/cover.png", &dir, "a/b").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

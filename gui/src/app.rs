@@ -65,14 +65,17 @@ enum BgEvent {
     CatalogLookup(Result<Vec<GameEntry>, String>),
     DownloadSpawned {
         job_id: String,
+        run_id: u64,
         pid: u32,
     },
     DownloadLine {
         job_id: String,
+        run_id: u64,
         line: String,
     },
     DownloadFinished {
         job_id: String,
+        run_id: u64,
         ok: bool,
         error: Option<String>,
     },
@@ -92,7 +95,7 @@ enum BgEvent {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ToolKind {
     Audit,
     Verify,
@@ -112,13 +115,16 @@ enum ToolKind {
 struct RunningGame {
     game_id: String,
     title_id: String,
-    runtime: String,
-    proton_dir: String,
-    pid: u32,
     stopping: bool,
+    stop_flag: Arc<AtomicBool>,
+    waiter: Option<thread::JoinHandle<()>>,
 }
 
-type DownloadCancelHandle = (Arc<AtomicBool>, Arc<Mutex<Option<u32>>>);
+struct DownloadWorkerHandle {
+    run_id: u64,
+    cancel: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
 
 pub struct KraitGuiApp {
     paths: GuiPaths,
@@ -159,8 +165,10 @@ pub struct KraitGuiApp {
     toast: Option<String>,
     proton_detected: Option<PathBuf>,
     running_game: Option<RunningGame>,
-    download_cancels: HashMap<String, DownloadCancelHandle>,
+    download_cancels: HashMap<String, DownloadWorkerHandle>,
     next_job_seq: u64,
+    next_run_seq: u64,
+    in_flight_tools: HashSet<(String, ToolKind)>,
     root_focus: FocusHandle,
     show_guide: bool,
     guide_tab: GuideTab,
@@ -183,21 +191,19 @@ pub struct KraitGuiApp {
 
 impl Drop for KraitGuiApp {
     fn drop(&mut self) {
-        for (cancel, pid_slot) in self.download_cancels.values() {
-            cancel.store(true, Ordering::Release);
-            let maybe_pid = *pid_slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pid) = maybe_pid {
-                crate::lifecycle::kill_process_group(pid);
+        for h in self.download_cancels.values() {
+            h.cancel.store(true, Ordering::Release);
+        }
+        for (_, mut h) in self.download_cancels.drain() {
+            if let Some(worker) = h.worker.take() {
+                let _ = worker.join();
             }
         }
-        if let Some(rg) = self.running_game.take() {
-            stop_game(
-                rg.pid,
-                &rg.title_id,
-                &self.settings.data_dir,
-                &rg.runtime,
-                &rg.proton_dir,
-            );
+        if let Some(mut rg) = self.running_game.take() {
+            rg.stop_flag.store(true, Ordering::Release);
+            if let Some(waiter) = rg.waiter.take() {
+                let _ = waiter.join();
+            }
         }
     }
 }
@@ -251,6 +257,7 @@ impl KraitGuiApp {
         cx.subscribe(&search_input, |this, _, ev: &TextInputEvent, cx| {
             let (TextInputEvent::Changed(v) | TextInputEvent::Submit(v)) = ev;
             this.search_query = v.clone();
+            this.clamp_focus_indices();
             cx.notify();
         })
         .detach();
@@ -322,6 +329,8 @@ impl KraitGuiApp {
             running_game: None,
             download_cancels: HashMap::new(),
             next_job_seq: 1,
+            next_run_seq: 1,
+            in_flight_tools: HashSet::new(),
             root_focus,
             show_guide: start_guide,
             guide_tab: GuideTab::Home,
@@ -423,6 +432,30 @@ impl KraitGuiApp {
                 }
             }
         }
+        self.clamp_focus_indices();
+    }
+
+    fn clamp_focus_indices(&mut self) {
+        let recent_len = build_home_recent_strip(&self.games, self.running_id(), 8).len();
+        self.home_focus_idx = self.home_focus_idx.min(recent_len);
+        let lib_len = filter_and_sort(
+            &self.games,
+            &self.search_query,
+            self.filter_mode,
+            self.sort_mode,
+        )
+        .len();
+        if lib_len == 0 {
+            self.library_focus_idx = 0;
+        } else {
+            self.library_focus_idx = self.library_focus_idx.min(lib_len - 1);
+        }
+    }
+
+    fn is_game_running(&self, game_id: &str) -> bool {
+        self.running_game
+            .as_ref()
+            .is_some_and(|r| r.game_id == game_id)
     }
 
     fn refresh_local_library(&mut self) {
@@ -466,6 +499,7 @@ impl KraitGuiApp {
                 speed_text: String::new(),
                 eta_text: format_bytes(size),
                 pid: None,
+                active_run_id: 0,
                 logs: vec!["Resumable .msixvc.st state file detected.".to_owned()],
                 error: None,
             });
@@ -618,61 +652,90 @@ impl KraitGuiApp {
                         self.push_log(format!("Catalog lookup failed: {e}"));
                     }
                 },
-                BgEvent::DownloadSpawned { job_id, pid } => {
+                BgEvent::DownloadSpawned {
+                    job_id,
+                    run_id,
+                    pid,
+                } => {
                     if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
-                        job.pid = Some(pid);
-                        if job.state == DownloadState::Queued {
-                            job.state = DownloadState::Resolving;
-                        }
-                    }
-                    self.rebuild_merged();
-                }
-                BgEvent::DownloadLine { job_id, line } => {
-                    if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
-                        let p = parse_axel_progress(&line);
-                        if let Some(pct) = p.percent {
-                            job.percent = pct;
-                            job.state = DownloadState::Downloading;
-                        }
-                        if let Some(sp) = p.speed_text {
-                            job.speed_text = sp;
-                        }
-                        if let Some(eta) = p.eta_text {
-                            job.eta_text = eta;
-                        }
-                        if p.extracting {
-                            job.state = DownloadState::Extracting;
-                        }
-                        if !line.trim().is_empty() && !line.trim().starts_with('[') {
-                            job.logs.push(line);
-                            if job.logs.len() > 200 {
-                                let d = job.logs.len() - 200;
-                                job.logs.drain(0..d);
+                        if job.active_run_id == run_id && job.state != DownloadState::Paused {
+                            job.pid = Some(pid);
+                            if job.state == DownloadState::Queued {
+                                job.state = DownloadState::Resolving;
                             }
                         }
                     }
                     self.rebuild_merged();
                 }
-                BgEvent::DownloadFinished { job_id, ok, error } => {
-                    self.download_cancels.remove(&job_id);
+                BgEvent::DownloadLine {
+                    job_id,
+                    run_id,
+                    line,
+                } => {
                     if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
-                        job.pid = None;
-                        if job.state == DownloadState::Paused {
-                            // Kept paused by user.
-                        } else if ok {
-                            job.state = DownloadState::Completed;
-                            job.percent = 100.0;
-                            job.speed_text.clear();
-                            job.eta_text = "Done".to_owned();
-                            self.toast = Some(format!("Installed {}", job.title));
-                        } else {
-                            job.state = DownloadState::Failed;
-                            job.error = error.clone();
-                            self.toast = Some(format!(
-                                "Download failed for {}: {}",
-                                job.product_id,
-                                error.unwrap_or_default()
-                            ));
+                        if job.active_run_id == run_id {
+                            let p = parse_axel_progress(&line);
+                            if let Some(pct) = p.percent {
+                                job.percent = pct;
+                                if job.state != DownloadState::Paused {
+                                    job.state = DownloadState::Downloading;
+                                }
+                            }
+                            if let Some(sp) = p.speed_text {
+                                if job.state != DownloadState::Paused {
+                                    job.speed_text = sp;
+                                }
+                            }
+                            if let Some(eta) = p.eta_text {
+                                job.eta_text = eta;
+                            }
+                            if p.extracting && job.state != DownloadState::Paused {
+                                job.state = DownloadState::Extracting;
+                            }
+                            if !line.trim().is_empty() && !line.trim().starts_with('[') {
+                                job.logs.push(line);
+                                if job.logs.len() > 200 {
+                                    let d = job.logs.len() - 200;
+                                    job.logs.drain(0..d);
+                                }
+                            }
+                        }
+                    }
+                    self.rebuild_merged();
+                }
+                BgEvent::DownloadFinished {
+                    job_id,
+                    run_id,
+                    ok,
+                    error,
+                } => {
+                    if self
+                        .download_cancels
+                        .get(&job_id)
+                        .is_some_and(|h| h.run_id == run_id)
+                    {
+                        self.download_cancels.remove(&job_id);
+                    }
+                    if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
+                        if job.active_run_id == run_id {
+                            job.pid = None;
+                            if job.state == DownloadState::Paused {
+                                // Kept paused by user.
+                            } else if ok {
+                                job.state = DownloadState::Completed;
+                                job.percent = 100.0;
+                                job.speed_text.clear();
+                                job.eta_text = "Done".to_owned();
+                                self.toast = Some(format!("Installed {}", job.title));
+                            } else {
+                                job.state = DownloadState::Failed;
+                                job.error = error.clone();
+                                self.toast = Some(format!(
+                                    "Download failed for {}: {}",
+                                    job.product_id,
+                                    error.unwrap_or_default()
+                                ));
+                            }
                         }
                     }
                     self.refresh_local_library();
@@ -718,106 +781,111 @@ impl KraitGuiApp {
                     game_id,
                     kind,
                     output,
-                } => match output {
-                    Ok(text) => {
-                        self.push_log(text.clone());
-                        match kind {
-                            ToolKind::Audit | ToolKind::Verify | ToolKind::Bake => {
-                                self.audit_outputs.insert(game_id, text);
-                                self.detail_tab = DetailTab::Audit;
-                            }
-                            ToolKind::CloudPull
-                            | ToolKind::CloudPush
-                            | ToolKind::CloudStatus
-                            | ToolKind::Checkpoint
-                            | ToolKind::CheckpointRestore
-                            | ToolKind::BackupRestore => {
-                                if matches!(
-                                    kind,
-                                    ToolKind::CloudPull
-                                        | ToolKind::CloudPush
-                                        | ToolKind::CloudStatus
-                                        | ToolKind::CheckpointRestore
-                                        | ToolKind::BackupRestore
-                                ) {
-                                    self.cloud_status_outputs.insert(game_id.clone(), text);
-                                    self.detail_tab = DetailTab::Saves;
+                } => {
+                    self.in_flight_tools.remove(&(game_id.clone(), kind));
+                    match output {
+                        Ok(text) => {
+                            self.push_log(text.clone());
+                            match kind {
+                                ToolKind::Audit | ToolKind::Verify | ToolKind::Bake => {
+                                    self.audit_outputs.insert(game_id, text);
+                                    self.detail_tab = DetailTab::Audit;
                                 }
+                                ToolKind::CloudPull
+                                | ToolKind::CloudPush
+                                | ToolKind::CloudStatus
+                                | ToolKind::Checkpoint
+                                | ToolKind::CheckpointRestore
+                                | ToolKind::BackupRestore => {
+                                    if matches!(
+                                        kind,
+                                        ToolKind::CloudPull
+                                            | ToolKind::CloudPush
+                                            | ToolKind::CloudStatus
+                                            | ToolKind::CheckpointRestore
+                                            | ToolKind::BackupRestore
+                                    ) {
+                                        self.cloud_status_outputs.insert(game_id.clone(), text);
+                                        self.detail_tab = DetailTab::Saves;
+                                    }
+                                    if matches!(kind, ToolKind::CloudPush) {
+                                        self.confirm_push_id = None;
+                                    }
+                                    let label = match kind {
+                                        ToolKind::CloudPull => "Cloud save pull completed.",
+                                        ToolKind::CloudPush => "Cloud save push completed.",
+                                        ToolKind::CloudStatus => "Cloud save status updated.",
+                                        ToolKind::CheckpointRestore => "Checkpoint restored.",
+                                        ToolKind::BackupRestore => "Backup restored.",
+                                        _ => "Checkpoint saved.",
+                                    };
+                                    self.toast = Some(label.to_owned());
+                                    if let Some(g) = self.games.iter().find(|g| g.id == game_id) {
+                                        let cps =
+                                            list_checkpoints(&g.title_id, &self.settings.data_dir);
+                                        let sum = summarize_local_saves(
+                                            &g.title_id,
+                                            &self.settings.data_dir,
+                                        );
+                                        let bkps =
+                                            list_save_backups(&g.title_id, &self.settings.data_dir);
+                                        self.checkpoints_cache.insert(game_id.clone(), cps);
+                                        self.save_summaries.insert(game_id.clone(), sum);
+                                        self.backups_cache.insert(game_id, bkps);
+                                    }
+                                }
+                                ToolKind::AchievementSync => {
+                                    if let Some(g) = self.games.iter().find(|g| g.id == game_id) {
+                                        let tid = g.title_id.clone();
+                                        let achs = load_local_achievements(
+                                            &tid,
+                                            &self.settings.data_dir,
+                                            Some(&self.paths.achievement_icons_dir()),
+                                        );
+                                        self.spawn_achievement_icon_fetches(
+                                            game_id.clone(),
+                                            tid,
+                                            &achs,
+                                        );
+                                        self.achievements_cache.insert(game_id, achs);
+                                    }
+                                    self.rebuild_merged();
+                                    self.detail_tab = DetailTab::Achievements;
+                                    self.toast = Some("Xbox achievements synced.".to_owned());
+                                }
+                                ToolKind::ClearPrefix => {
+                                    self.toast = Some(text);
+                                }
+                                ToolKind::Uninstall => {
+                                    self.toast = Some(text);
+                                    self.selected_game_id = None;
+                                    self.confirm_uninstall_id = None;
+                                    self.refresh_local_library();
+                                }
+                                ToolKind::Runner => {
+                                    self.toast = Some("Runner integration installed.".to_owned());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.push_log(format!("{kind:?} error: {e}"));
+                            self.toast = Some(format!("{kind:?} failed: {e}"));
+                            if matches!(kind, ToolKind::Audit | ToolKind::Verify | ToolKind::Bake) {
+                                self.audit_outputs.insert(game_id, format!("ERROR:\n{e}"));
+                            } else if matches!(
+                                kind,
+                                ToolKind::CloudPull | ToolKind::CloudPush | ToolKind::CloudStatus
+                            ) {
                                 if matches!(kind, ToolKind::CloudPush) {
                                     self.confirm_push_id = None;
                                 }
-                                let label = match kind {
-                                    ToolKind::CloudPull => "Cloud save pull completed.",
-                                    ToolKind::CloudPush => "Cloud save push completed.",
-                                    ToolKind::CloudStatus => "Cloud save status updated.",
-                                    ToolKind::CheckpointRestore => "Checkpoint restored.",
-                                    ToolKind::BackupRestore => "Backup restored.",
-                                    _ => "Checkpoint saved.",
-                                };
-                                self.toast = Some(label.to_owned());
-                                if let Some(g) = self.games.iter().find(|g| g.id == game_id) {
-                                    let cps =
-                                        list_checkpoints(&g.title_id, &self.settings.data_dir);
-                                    let sum =
-                                        summarize_local_saves(&g.title_id, &self.settings.data_dir);
-                                    let bkps =
-                                        list_save_backups(&g.title_id, &self.settings.data_dir);
-                                    self.checkpoints_cache.insert(game_id.clone(), cps);
-                                    self.save_summaries.insert(game_id.clone(), sum);
-                                    self.backups_cache.insert(game_id, bkps);
-                                }
-                            }
-                            ToolKind::AchievementSync => {
-                                if let Some(g) = self.games.iter().find(|g| g.id == game_id) {
-                                    let tid = g.title_id.clone();
-                                    let achs = load_local_achievements(
-                                        &tid,
-                                        &self.settings.data_dir,
-                                        Some(&self.paths.achievement_icons_dir()),
-                                    );
-                                    self.spawn_achievement_icon_fetches(
-                                        game_id.clone(),
-                                        tid,
-                                        &achs,
-                                    );
-                                    self.achievements_cache.insert(game_id, achs);
-                                }
-                                self.rebuild_merged();
-                                self.detail_tab = DetailTab::Achievements;
-                                self.toast = Some("Xbox achievements synced.".to_owned());
-                            }
-                            ToolKind::ClearPrefix => {
-                                self.toast = Some(text);
-                            }
-                            ToolKind::Uninstall => {
-                                self.toast = Some(text);
-                                self.selected_game_id = None;
-                                self.confirm_uninstall_id = None;
-                                self.refresh_local_library();
-                            }
-                            ToolKind::Runner => {
-                                self.toast = Some("Runner integration installed.".to_owned());
+                                self.cloud_status_outputs
+                                    .insert(game_id, format!("ERROR:\n{e}"));
+                                self.detail_tab = DetailTab::Saves;
                             }
                         }
                     }
-                    Err(e) => {
-                        self.push_log(format!("{kind:?} error: {e}"));
-                        self.toast = Some(format!("{kind:?} failed: {e}"));
-                        if matches!(kind, ToolKind::Audit | ToolKind::Verify | ToolKind::Bake) {
-                            self.audit_outputs.insert(game_id, format!("ERROR:\n{e}"));
-                        } else if matches!(
-                            kind,
-                            ToolKind::CloudPull | ToolKind::CloudPush | ToolKind::CloudStatus
-                        ) {
-                            if matches!(kind, ToolKind::CloudPush) {
-                                self.confirm_push_id = None;
-                            }
-                            self.cloud_status_outputs
-                                .insert(game_id, format!("ERROR:\n{e}"));
-                            self.detail_tab = DetailTab::Saves;
-                        }
-                    }
-                },
+                }
             }
         }
         changed
@@ -947,8 +1015,27 @@ impl KraitGuiApp {
     }
 
     fn toggle_favorite(&mut self, game_id: &str, cx: &mut Context<Self>) {
-        if self.favorites.contains(game_id) {
-            self.favorites.remove(game_id);
+        let mut keys = vec![game_id.to_owned()];
+        if let Some(entry) = self.games.iter().find(|g| g.id == game_id) {
+            if !entry.id.is_empty() && !keys.contains(&entry.id) {
+                keys.push(entry.id.clone());
+            }
+            if !entry.title_id.is_empty()
+                && entry.title_id != "00000000"
+                && !keys.contains(&entry.title_id)
+            {
+                keys.push(entry.title_id.clone());
+            }
+            if let Some(ref pid) = entry.product_id {
+                if !pid.is_empty() && !keys.contains(pid) {
+                    keys.push(pid.clone());
+                }
+            }
+        }
+        if keys.iter().any(|k| self.favorites.contains(k)) {
+            for k in &keys {
+                self.favorites.remove(k);
+            }
         } else {
             self.favorites.insert(game_id.to_owned());
         }
@@ -1020,7 +1107,22 @@ impl KraitGuiApp {
     }
 
     fn restore_checkpoint(&mut self, game_id: String, name: String, cx: &mut Context<Self>) {
+        if self.is_game_running(&game_id) {
+            self.toast = Some("Stop the running game before restoring a checkpoint.".to_owned());
+            cx.notify();
+            return;
+        }
+        if !self
+            .in_flight_tools
+            .insert((game_id.clone(), ToolKind::CheckpointRestore))
+        {
+            self.toast = Some("Action is already running for this title.".to_owned());
+            cx.notify();
+            return;
+        }
         let Some(entry) = self.games.iter().find(|g| g.id == game_id).cloned() else {
+            self.in_flight_tools
+                .remove(&(game_id, ToolKind::CheckpointRestore));
             return;
         };
         let data_dir = self.settings.data_dir.clone();
@@ -1046,7 +1148,22 @@ impl KraitGuiApp {
     }
 
     fn restore_backup(&mut self, game_id: String, backup_path: PathBuf, cx: &mut Context<Self>) {
+        if self.is_game_running(&game_id) {
+            self.toast = Some("Stop the running game before restoring a backup.".to_owned());
+            cx.notify();
+            return;
+        }
+        if !self
+            .in_flight_tools
+            .insert((game_id.clone(), ToolKind::BackupRestore))
+        {
+            self.toast = Some("Action is already running for this title.".to_owned());
+            cx.notify();
+            return;
+        }
         let Some(entry) = self.games.iter().find(|g| g.id == game_id).cloned() else {
+            self.in_flight_tools
+                .remove(&(game_id, ToolKind::BackupRestore));
             return;
         };
         let data_dir = self.settings.data_dir.clone();
@@ -1095,6 +1212,9 @@ impl KraitGuiApp {
     }
 
     fn sync_account_library(&mut self, cx: &mut Context<Self>) {
+        if self.account.syncing {
+            return;
+        }
         let data_dir = self.settings.data_dir.clone();
         let market = self.settings.default_market.clone();
         let catalog_langs = self.lang().display_catalog_languages();
@@ -1175,9 +1295,21 @@ impl KraitGuiApp {
             cx.notify();
             return;
         }
+        if self.downloads.iter().any(|d| {
+            d.product_id.eq_ignore_ascii_case(&pid) && self.download_cancels.contains_key(&d.id)
+        }) {
+            self.toast = Some(format!(
+                "Previous download worker for {pid} is still stopping; retry shortly."
+            ));
+            self.nav_tab = NavTab::Downloads;
+            cx.notify();
+            return;
+        }
         let market = self.settings.default_market.clone();
         let games_dir = self.settings.games_dir.clone();
         let threads = self.settings.download_threads;
+        let run_id = self.next_run_seq;
+        self.next_run_seq += 1;
 
         let job_id = if let Some(existing) = self
             .downloads
@@ -1186,6 +1318,8 @@ impl KraitGuiApp {
         {
             existing.state = DownloadState::Resolving;
             existing.error = None;
+            existing.pid = None;
+            existing.active_run_id = run_id;
             existing.id.clone()
         } else {
             let id = format!("job-{}", self.next_job_seq);
@@ -1202,6 +1336,7 @@ impl KraitGuiApp {
                 speed_text: String::new(),
                 eta_text: String::new(),
                 pid: None,
+                active_run_id: run_id,
                 logs: vec![format!("Starting download for {pid} ({market})...")],
                 error: None,
             });
@@ -1209,20 +1344,18 @@ impl KraitGuiApp {
         };
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let pid_slot = Arc::new(Mutex::new(None));
-        self.download_cancels.insert(
-            job_id.clone(),
-            (Arc::clone(&cancel_flag), Arc::clone(&pid_slot)),
-        );
-
+        let worker_cancel = Arc::clone(&cancel_flag);
         self.nav_tab = NavTab::Downloads;
         self.rebuild_merged();
 
         let tx = self.tx.clone();
-        thread::spawn(move || {
-            if cancel_flag.load(Ordering::Acquire) {
+        let worker_job_id = job_id.clone();
+        let worker = thread::spawn(move || {
+            let job_id = worker_job_id;
+            if worker_cancel.load(Ordering::Acquire) {
                 let _ = tx.send(BgEvent::DownloadFinished {
                     job_id,
+                    run_id,
                     ok: false,
                     error: Some("cancelled".to_owned()),
                 });
@@ -1233,6 +1366,7 @@ impl KraitGuiApp {
                 Err(e) => {
                     let _ = tx.send(BgEvent::DownloadFinished {
                         job_id,
+                        run_id,
                         ok: false,
                         error: Some(e),
                     });
@@ -1240,20 +1374,9 @@ impl KraitGuiApp {
                 }
             };
             let child_pid = child.id();
-            *pid_slot.lock().unwrap() = Some(child_pid);
-            if cancel_flag.load(Ordering::Acquire) {
-                crate::lifecycle::kill_process_group(child_pid);
-                let _ = child.wait();
-                *pid_slot.lock().unwrap() = None;
-                let _ = tx.send(BgEvent::DownloadFinished {
-                    job_id,
-                    ok: false,
-                    error: Some("cancelled".to_owned()),
-                });
-                return;
-            }
             let _ = tx.send(BgEvent::DownloadSpawned {
                 job_id: job_id.clone(),
+                run_id,
                 pid: child_pid,
             });
             if let Some(stdout) = child.stdout.take() {
@@ -1264,6 +1387,7 @@ impl KraitGuiApp {
                     for line in reader.lines().map_while(Result::ok) {
                         let _ = tx_o.send(BgEvent::DownloadLine {
                             job_id: jid.clone(),
+                            run_id,
                             line,
                         });
                     }
@@ -1277,15 +1401,31 @@ impl KraitGuiApp {
                     for line in reader.lines().map_while(Result::ok) {
                         let _ = tx_e.send(BgEvent::DownloadLine {
                             job_id: jid.clone(),
+                            run_id,
                             line,
                         });
                     }
                 });
             }
-            match child.wait() {
+            let mut killed = false;
+            let wait_res = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Ok(st),
+                    Err(e) => break Err(e),
+                    Ok(None) => {
+                        if worker_cancel.load(Ordering::Acquire) && !killed {
+                            crate::lifecycle::kill_process_group(child_pid);
+                            killed = true;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            };
+            match wait_res {
                 Ok(st) if st.success() => {
                     let _ = tx.send(BgEvent::DownloadFinished {
                         job_id,
+                        run_id,
                         ok: true,
                         error: None,
                     });
@@ -1293,6 +1433,7 @@ impl KraitGuiApp {
                 Ok(st) => {
                     let _ = tx.send(BgEvent::DownloadFinished {
                         job_id,
+                        run_id,
                         ok: false,
                         error: Some(format!("exited with {st}")),
                     });
@@ -1300,24 +1441,27 @@ impl KraitGuiApp {
                 Err(e) => {
                     let _ = tx.send(BgEvent::DownloadFinished {
                         job_id,
+                        run_id,
                         ok: false,
                         error: Some(e.to_string()),
                     });
                 }
             }
         });
+        self.download_cancels.insert(
+            job_id,
+            DownloadWorkerHandle {
+                run_id,
+                cancel: cancel_flag,
+                worker: Some(worker),
+            },
+        );
         cx.notify();
     }
 
     fn pause_download(&mut self, job_id: &str, cx: &mut Context<Self>) {
-        if let Some((cancel, pid_slot)) = self.download_cancels.get(job_id) {
-            cancel.store(true, Ordering::Release);
-            let maybe_pid = *pid_slot.lock().unwrap();
-            if let Some(pid) = maybe_pid {
-                thread::spawn(move || {
-                    crate::lifecycle::kill_process_group(pid);
-                });
-            }
+        if let Some(handle) = self.download_cancels.get(job_id) {
+            handle.cancel.store(true, Ordering::Release);
         }
         if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
             job.pid = None;
@@ -1331,22 +1475,11 @@ impl KraitGuiApp {
     }
 
     fn remove_download(&mut self, job_id: &str, cx: &mut Context<Self>) {
-        if let Some((cancel, pid_slot)) = self.download_cancels.remove(job_id) {
-            cancel.store(true, Ordering::Release);
-            let maybe_pid = *pid_slot.lock().unwrap();
-            if let Some(pid) = maybe_pid {
-                thread::spawn(move || {
-                    crate::lifecycle::kill_process_group(pid);
-                });
-            }
+        if let Some(handle) = self.download_cancels.get(job_id) {
+            handle.cancel.store(true, Ordering::Release);
         }
         if let Some(idx) = self.downloads.iter().position(|j| j.id == job_id) {
-            let job = self.downloads.remove(idx);
-            if let Some(pid) = job.pid {
-                thread::spawn(move || {
-                    crate::lifecycle::kill_process_group(pid);
-                });
-            }
+            self.downloads.remove(idx);
         }
         self.rebuild_merged();
         cx.notify();
@@ -1375,16 +1508,11 @@ impl KraitGuiApp {
                 } else {
                     globals.proton_dir.clone()
                 };
-                self.running_game = Some(RunningGame {
-                    game_id: game_id.clone(),
-                    title_id: entry.title_id.clone(),
-                    runtime: cfg.runtime.clone(),
-                    proton_dir: pdir,
-                    pid,
-                    stopping: false,
-                });
-                self.toast = Some(format!("Launched {}", entry.title));
-                self.rebuild_merged();
+                let stop_flag = Arc::new(AtomicBool::new(false));
+                let waiter_stop = Arc::clone(&stop_flag);
+                let title_id = entry.title_id.clone();
+                let data_dir = globals.data_dir.clone();
+                let runtime = cfg.runtime.clone();
 
                 if let Some(stdout) = child.stdout.take() {
                     let t = tx.clone();
@@ -1410,18 +1538,42 @@ impl KraitGuiApp {
                         }
                     });
                 }
-                thread::spawn(move || {
-                    let desc = match child.wait() {
-                        Ok(st) => st.to_string(),
-                        Err(e) => e.to_string(),
+                let waiter_gid = game_id.clone();
+                let waiter_tid = title_id.clone();
+                let waiter = thread::spawn(move || {
+                    let mut stopped = false;
+                    let desc = loop {
+                        match child.try_wait() {
+                            Ok(Some(st)) => break st.to_string(),
+                            Err(e) => break e.to_string(),
+                            Ok(None) => {
+                                if waiter_stop.load(Ordering::Acquire) && !stopped {
+                                    stop_game(pid, &waiter_tid, &data_dir, &runtime, &pdir);
+                                    stopped = true;
+                                }
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                        }
                     };
+                    if !stopped {
+                        crate::lifecycle::cleanup_stale_mem_overlays();
+                    }
                     let elapsed = unix_now().saturating_sub(started);
                     let _ = tx.send(BgEvent::GameExited {
-                        game_id,
+                        game_id: waiter_gid,
                         elapsed_secs: elapsed,
                         exit_desc: desc,
                     });
                 });
+                self.running_game = Some(RunningGame {
+                    game_id,
+                    title_id,
+                    stopping: false,
+                    stop_flag,
+                    waiter: Some(waiter),
+                });
+                self.toast = Some(format!("Launched {}", entry.title));
+                self.rebuild_merged();
             }
             Err(e) => {
                 self.toast = Some(format!("Launch failed: {e}"));
@@ -1437,22 +1589,34 @@ impl KraitGuiApp {
                 return;
             }
             rg.stopping = true;
-            let pid = rg.pid;
+            rg.stop_flag.store(true, Ordering::Release);
             let title_id = rg.title_id.clone();
-            let runtime = rg.runtime.clone();
-            let proton_dir = rg.proton_dir.clone();
-            let data_dir = self.settings.data_dir.clone();
             self.toast = Some(format!("Stopping {title_id}..."));
-            thread::spawn(move || {
-                stop_game(pid, &title_id, &data_dir, &runtime, &proton_dir);
-            });
             self.rebuild_merged();
         }
         cx.notify();
     }
 
     fn run_game_tool(&mut self, game_id: String, kind: ToolKind, cx: &mut Context<Self>) {
+        if matches!(
+            kind,
+            ToolKind::Uninstall | ToolKind::ClearPrefix | ToolKind::CloudPull | ToolKind::CloudPush
+        ) && self.is_game_running(&game_id)
+        {
+            self.toast = Some("Stop the running game before running this action.".to_owned());
+            cx.notify();
+            return;
+        }
+        if !self.in_flight_tools.insert((game_id.clone(), kind)) {
+            self.toast = Some("Action is already running for this title.".to_owned());
+            cx.notify();
+            return;
+        }
+        if kind == ToolKind::Uninstall {
+            self.confirm_uninstall_id = None;
+        }
         let Some(entry) = self.games.iter().find(|g| g.id == game_id).cloned() else {
+            self.in_flight_tools.remove(&(game_id, kind));
             return;
         };
         let cfg = self.ensure_game_config(&game_id);
@@ -1708,6 +1872,12 @@ impl KraitGuiApp {
     }
 
     fn handle_controller_action(&mut self, action: ControllerAction, cx: &mut Context<Self>) {
+        if self.show_add_modal {
+            if action == ControllerAction::Back {
+                self.handle_back_action(cx);
+            }
+            return;
+        }
         match action {
             ControllerAction::Guide => {
                 self.show_guide = !self.show_guide;
@@ -1990,9 +2160,11 @@ impl KraitGuiApp {
                     ControllerAction::View => {
                         self.filter_mode = self.filter_mode.next();
                         self.library_focus_idx = 0;
+                        self.clamp_focus_indices();
                     }
                     ControllerAction::Menu => {
                         self.sort_mode = self.sort_mode.next();
+                        self.clamp_focus_indices();
                     }
                     ControllerAction::Confirm => {
                         if let Some(entry) = filtered.get(self.library_focus_idx).cloned() {
@@ -2832,7 +3004,9 @@ impl KraitGuiApp {
                             .pb_1()
                             .overflow_x_scroll()
                             .children(recent.into_iter().enumerate().map(|(idx, entry)| {
-                                let focused = self.home_row == 0 && idx == focused_idx;
+                                let focused = self.home_row == 0
+                                    && self.home_focus_idx < recent_count_for_apps
+                                    && idx == self.home_focus_idx;
                                 let tile_w = if idx == 0 { 202.0 } else { 156.0 };
                                 let tile_h = if idx == 0 { 196.0 } else { 150.0 };
                                 let tid: SharedString = format!("home-tile-{}", entry.id).into();
@@ -4041,6 +4215,7 @@ impl KraitGuiApp {
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.sort_mode = this.sort_mode.next();
+                                        this.clamp_focus_indices();
                                         cx.notify();
                                     },
                                 )),
@@ -4088,6 +4263,7 @@ impl KraitGuiApp {
                         theme::toggle_pill(id, t.filter_mode(fm), self.filter_mode == fm).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.filter_mode = fm;
+                                this.clamp_focus_indices();
                                 cx.notify();
                             }),
                         )
@@ -4648,6 +4824,7 @@ impl KraitGuiApp {
                                                         t.confirm_uninstall,
                                                     )
                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_uninstall_id = None;
                                                         this.run_game_tool(
                                                             g_uni.clone(),
                                                             ToolKind::Uninstall,

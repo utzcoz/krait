@@ -49,9 +49,12 @@ impl TextInput {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
+        if key == "escape" {
+            return;
+        }
+        cx.stop_propagation();
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
 
         if ctrl && key == "v" {
@@ -153,6 +156,7 @@ impl Render for TextInput {
             .cursor_text()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 window.focus(&fh, cx);
+                cx.stop_propagation();
             })
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(

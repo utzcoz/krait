@@ -68,8 +68,13 @@ impl GuiPaths {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             .collect();
-        let name = if safe.is_empty() {
-            "default".to_owned()
+        let name = if safe.is_empty() || safe.len() != game_id.len() {
+            let hash = &krait_cloud::sha256_hex(game_id.as_bytes())[..8];
+            if safe.is_empty() {
+                format!("default_{hash}")
+            } else {
+                format!("{safe}_{hash}")
+            }
         } else {
             safe
         };
@@ -273,5 +278,23 @@ mod tests {
             Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
             None => std::env::remove_var("XDG_CACHE_HOME"),
         }
+    }
+
+    #[test]
+    fn game_config_file_avoids_sanitization_collisions() {
+        let paths = GuiPaths::from_root(Path::new("/tmp/krait_cfg_test"));
+        assert_eq!(
+            paths.game_config_file("12345678"),
+            PathBuf::from("/tmp/krait_cfg_test/config/games/12345678.json")
+        );
+        let a = paths.game_config_file("a/b");
+        let b = paths.game_config_file("a_b");
+        let c = paths.game_config_file("ab");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+        let u1 = paths.game_config_file("游戏一");
+        let u2 = paths.game_config_file("游戏二");
+        assert_ne!(u1, u2);
     }
 }

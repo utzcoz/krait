@@ -107,6 +107,7 @@ fn looks_like_product_id(name: &str) -> bool {
 pub fn scan_local_games(scan_dirs: &[PathBuf]) -> Vec<GameEntry> {
     let mut found = Vec::new();
     let mut seen_paths = HashSet::new();
+    let mut used_ids = HashSet::new();
 
     for root in scan_dirs {
         let Ok(entries) = fs::read_dir(root) else {
@@ -149,13 +150,25 @@ pub fn scan_local_games(scan_dirs: &[PathBuf]) -> Vec<GameEntry> {
                 .unwrap_or_else(|| folder_name.clone());
             let cover_path = find_cover_image(&path, &manifest);
             let disk_size_bytes = dir_size_bytes(&path, 5);
-            let id = product_id.clone().unwrap_or_else(|| {
+            let base_id = product_id.clone().unwrap_or_else(|| {
                 if title_id != "00000000" {
                     title_id.clone()
                 } else {
                     folder_name.clone()
                 }
             });
+            let id = if used_ids.insert(base_id.to_ascii_lowercase()) {
+                base_id
+            } else {
+                let path_hash = &krait_cloud::sha256_hex(path.to_string_lossy().as_bytes())[..8];
+                let mut cand = format!("{base_id}-{path_hash}");
+                let mut n = 2u32;
+                while !used_ids.insert(cand.to_ascii_lowercase()) {
+                    cand = format!("{base_id}-{path_hash}-{n}");
+                    n += 1;
+                }
+                cand
+            };
             let publisher = manifest
                 .identity
                 .as_ref()
@@ -215,6 +228,49 @@ fn norm_title(s: &str) -> String {
         .collect()
 }
 
+fn parse_hex_u32(s: &str) -> Option<u32> {
+    let raw = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if raw.is_empty() || raw.len() > 8 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(raw, 16).ok().filter(|&v| v != 0)
+}
+
+fn parse_dec_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&v| v != 0)
+}
+
+pub fn title_ids_match(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let ha = parse_hex_u32(ta);
+    let hb = parse_hex_u32(tb);
+    let da = parse_dec_u32(ta);
+    let db = parse_dec_u32(tb);
+    if ha.is_none() && da.is_none() {
+        return false;
+    }
+    if hb.is_none() && db.is_none() {
+        return false;
+    }
+    if ta.eq_ignore_ascii_case(tb) {
+        return true;
+    }
+    (ha.is_some() && ha == hb)
+        || (ha.is_some() && ha == db)
+        || (da.is_some() && da == hb)
+        || (da.is_some() && da == db)
+}
+
 pub fn merge_libraries(
     local: Vec<GameEntry>,
     remote: Vec<GameEntry>,
@@ -228,9 +284,7 @@ pub fn merge_libraries(
         let rem_norm = norm_title(&rem.title);
         let match_idx = merged.iter().position(|loc| {
             let same_pid = rem.product_id.is_some() && loc.product_id == rem.product_id;
-            let same_tid = !rem.title_id.is_empty()
-                && rem.title_id != "00000000"
-                && loc.title_id.eq_ignore_ascii_case(&rem.title_id);
+            let same_tid = title_ids_match(&loc.title_id, &rem.title_id);
             let same_title = !rem_norm.is_empty() && norm_title(&loc.title) == rem_norm;
             same_pid || same_tid || same_title
         });
@@ -567,5 +621,50 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         assert!(find_cover_image(&dir, &manifest).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matches_decimal_and_hex_title_ids_and_disambiguates_local_dups() {
+        assert!(title_ids_match("7900C3C7", "2030093255"));
+        assert!(title_ids_match("2030093255", "0x7900c3c7"));
+        assert!(!title_ids_match("00000000", "0"));
+        assert!(!title_ids_match("0x0", "00000000"));
+        assert!(!title_ids_match("", "12345678"));
+
+        let local = vec![GameEntry {
+            id: "local1".to_owned(),
+            title: "Alpha Local".to_owned(),
+            title_id: "7900C3C7".to_owned(),
+            status: GameStatus::Installed,
+            ..Default::default()
+        }];
+        let remote = vec![GameEntry {
+            id: "rem1".to_owned(),
+            title: "Different Name".to_owned(),
+            title_id: "2030093255".to_owned(),
+            publisher: Some("Pub".to_owned()),
+            status: GameStatus::NotInstalled,
+            ..Default::default()
+        }];
+        let merged = merge_libraries(local, remote, &HashSet::new(), &PlaytimeMap::new(), None);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].publisher.as_deref(), Some("Pub"));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_gui_dup_scan_{nanos}"));
+        let d1 = root.join("copy_a");
+        let d2 = root.join("copy_b");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        let xml = r#"<Game configVersion="1"><Identity Name="SamplePkg" Publisher="CN=Sample" Version="1.0.0.0"/><TitleId>1234ABCD</TitleId><ShellVisuals DefaultDisplayName="SampleTitle"/></Game>"#;
+        fs::write(d1.join("MicrosoftGame.config"), xml).unwrap();
+        fs::write(d2.join("MicrosoftGame.config"), xml).unwrap();
+        let scanned = scan_local_games(std::slice::from_ref(&root));
+        assert_eq!(scanned.len(), 2);
+        assert_ne!(scanned[0].id, scanned[1].id);
+        let _ = fs::remove_dir_all(&root);
     }
 }

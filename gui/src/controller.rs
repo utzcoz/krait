@@ -52,13 +52,16 @@ impl Drop for ControllerHandle {
 }
 
 // Linux input event constants.
+const EV_SYN: u16 = 0x00;
+const SYN_REPORT: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
 
 const BTN_SOUTH: u16 = 0x130;
 const BTN_EAST: u16 = 0x131;
-const BTN_NORTH: u16 = 0x133;
-const BTN_WEST: u16 = 0x134;
+// Linux <linux/input-event-codes.h> aliases BTN_X == BTN_NORTH (0x133) and BTN_Y == BTN_WEST (0x134).
+const BTN_X: u16 = 0x133;
+const BTN_Y: u16 = 0x134;
 const BTN_TL: u16 = 0x136;
 const BTN_TR: u16 = 0x137;
 const BTN_SELECT: u16 = 0x13a;
@@ -185,8 +188,8 @@ pub fn map_evdev_button(code: u16) -> Option<ControllerAction> {
     match code {
         BTN_SOUTH => Some(ControllerAction::Confirm),
         BTN_EAST => Some(ControllerAction::Back),
-        BTN_WEST => Some(ControllerAction::Secondary),
-        BTN_NORTH => Some(ControllerAction::Search),
+        BTN_X => Some(ControllerAction::Secondary),
+        BTN_Y => Some(ControllerAction::Search),
         BTN_TL => Some(ControllerAction::PrevTab),
         BTN_TR => Some(ControllerAction::NextTab),
         BTN_MODE => Some(ControllerAction::Guide),
@@ -204,8 +207,8 @@ pub fn map_jsdev_button(number: u8) -> Option<ControllerAction> {
     match number {
         0 => Some(ControllerAction::Confirm),
         1 => Some(ControllerAction::Back),
-        2 => Some(ControllerAction::Search),
-        3 => Some(ControllerAction::Secondary),
+        2 => Some(ControllerAction::Secondary),
+        3 => Some(ControllerAction::Search),
         4 => Some(ControllerAction::PrevTab),
         5 => Some(ControllerAction::NextTab),
         6 => Some(ControllerAction::View),
@@ -364,14 +367,26 @@ fn push_dir_actions(dir: (i8, i8), out: &mut Vec<ControllerAction>) {
     }
 }
 
+const KPG_DISCONNECT_MISS_THRESHOLD: u8 = 3;
+
 #[derive(Debug, Default)]
 struct KpgVirtualState {
     connected: bool,
     prev_buttons: u16,
+    miss_count: u8,
     repeater: DirectionalRepeater,
 }
 
 impl KpgVirtualState {
+    fn record_read_miss(&mut self) {
+        self.miss_count = self.miss_count.saturating_add(1);
+        if self.miss_count >= KPG_DISCONNECT_MISS_THRESHOLD {
+            self.connected = false;
+            self.prev_buttons = 0;
+            self.repeater = DirectionalRepeater::default();
+        }
+    }
+
     fn decode_packet(buf: &[u8]) -> Option<(bool, u16, u8, u8, i16, i16)> {
         if buf.len() < KPG_FILE_SIZE {
             return None;
@@ -392,11 +407,10 @@ impl KpgVirtualState {
 
     fn ingest(&mut self, buf: &[u8], now: Instant) -> Vec<ControllerAction> {
         let Some((connected, buttons, lt, rt, lx, ly)) = Self::decode_packet(buf) else {
-            self.connected = false;
-            self.prev_buttons = 0;
-            self.repeater = DirectionalRepeater::default();
+            self.record_read_miss();
             return Vec::new();
         };
+        self.miss_count = 0;
         if !connected {
             self.connected = false;
             self.prev_buttons = 0;
@@ -678,6 +692,9 @@ where
                     Ok(events) => {
                         for ev in events {
                             match ev.type_ {
+                                EV_SYN if ev.code == SYN_REPORT => {
+                                    actions.extend(dev.repeater.poll(now));
+                                }
                                 EV_KEY => {
                                     if let Some(act) = map_evdev_button(ev.code) {
                                         if matches!(
@@ -759,16 +776,22 @@ where
                                     }
                                 }
                                 JS_EVENT_AXIS => match ev.number {
-                                    0 => dev.repeater.update_stick_x(normalize_axis(
-                                        ev.value as i32,
-                                        -32767,
-                                        32767,
-                                    )),
-                                    1 => dev.repeater.update_stick_y(normalize_axis(
-                                        ev.value as i32,
-                                        -32767,
-                                        32767,
-                                    )),
+                                    0 => {
+                                        dev.repeater.update_stick_x(normalize_axis(
+                                            ev.value as i32,
+                                            -32767,
+                                            32767,
+                                        ));
+                                        actions.extend(dev.repeater.poll(now));
+                                    }
+                                    1 => {
+                                        dev.repeater.update_stick_y(normalize_axis(
+                                            ev.value as i32,
+                                            -32767,
+                                            32767,
+                                        ));
+                                        actions.extend(dev.repeater.poll(now));
+                                    }
                                     2 => {
                                         if let Some(a) = dev.repeater.update_trigger(
                                             true,
@@ -785,8 +808,14 @@ where
                                             actions.push(a);
                                         }
                                     }
-                                    6 => dev.repeater.update_hat_x(ev.value as i32),
-                                    7 => dev.repeater.update_hat_y(ev.value as i32),
+                                    6 => {
+                                        dev.repeater.update_hat_x(ev.value as i32);
+                                        actions.extend(dev.repeater.poll(now));
+                                    }
+                                    7 => {
+                                        dev.repeater.update_hat_y(ev.value as i32);
+                                        actions.extend(dev.repeater.poll(now));
+                                    }
                                     _ => {}
                                 },
                                 _ => {}
@@ -806,9 +835,7 @@ where
                 if let Ok(buf) = fs::read(kp) {
                     actions.extend(kpg.ingest(&buf, now));
                 } else {
-                    kpg.connected = false;
-                    kpg.prev_buttons = 0;
-                    kpg.repeater = Default::default();
+                    kpg.record_read_miss();
                 }
             }
 
@@ -867,11 +894,8 @@ mod tests {
     fn maps_evdev_and_jsdev_buttons() {
         assert_eq!(map_evdev_button(BTN_SOUTH), Some(ControllerAction::Confirm));
         assert_eq!(map_evdev_button(BTN_EAST), Some(ControllerAction::Back));
-        assert_eq!(
-            map_evdev_button(BTN_WEST),
-            Some(ControllerAction::Secondary)
-        );
-        assert_eq!(map_evdev_button(BTN_NORTH), Some(ControllerAction::Search));
+        assert_eq!(map_evdev_button(BTN_X), Some(ControllerAction::Secondary));
+        assert_eq!(map_evdev_button(BTN_Y), Some(ControllerAction::Search));
         assert_eq!(map_evdev_button(BTN_TL), Some(ControllerAction::PrevTab));
         assert_eq!(map_evdev_button(BTN_TR), Some(ControllerAction::NextTab));
         assert_eq!(map_evdev_button(BTN_MODE), Some(ControllerAction::Guide));
@@ -894,6 +918,8 @@ mod tests {
 
         assert_eq!(map_jsdev_button(0), Some(ControllerAction::Confirm));
         assert_eq!(map_jsdev_button(1), Some(ControllerAction::Back));
+        assert_eq!(map_jsdev_button(2), Some(ControllerAction::Secondary));
+        assert_eq!(map_jsdev_button(3), Some(ControllerAction::Search));
         assert_eq!(map_jsdev_button(8), Some(ControllerAction::Guide));
     }
 
@@ -963,5 +989,32 @@ mod tests {
             kpg.ingest(&buf, t0 + Duration::from_millis(100)),
             vec![ControllerAction::Up]
         );
+
+        // Tolerate up to 2 transient short reads without disconnecting or re-triggering held buttons.
+        buf[16..18].copy_from_slice(&XINPUT_A.to_le_bytes());
+        assert_eq!(
+            kpg.ingest(&buf, t0 + Duration::from_millis(120)),
+            vec![ControllerAction::Confirm]
+        );
+        assert!(kpg
+            .ingest(&[0u8; 4], t0 + Duration::from_millis(130))
+            .is_empty());
+        assert!(kpg.connected);
+        assert!(kpg
+            .ingest(&[0u8; 4], t0 + Duration::from_millis(140))
+            .is_empty());
+        assert!(kpg.connected);
+        assert!(kpg.ingest(&buf, t0 + Duration::from_millis(150)).is_empty());
+        // Three consecutive misses disconnect and reset button state.
+        assert!(kpg
+            .ingest(&[0u8; 4], t0 + Duration::from_millis(160))
+            .is_empty());
+        assert!(kpg
+            .ingest(&[0u8; 4], t0 + Duration::from_millis(170))
+            .is_empty());
+        assert!(kpg
+            .ingest(&[0u8; 4], t0 + Duration::from_millis(180))
+            .is_empty());
+        assert!(!kpg.connected);
     }
 }
