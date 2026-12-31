@@ -79,12 +79,24 @@ pub fn parse_xvd_header_bytes(buf: &[u8]) -> Result<XvdHeaderInfo, String> {
     })
 }
 
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
 pub fn inspect_package_file(path: &Path) -> Result<XvdHeaderInfo, String> {
     let mut file =
         File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let mut buf = vec![0u8; XVD_HEADER_OFFSET + 0x100];
-    let n = file
-        .read(&mut buf)
+    let n = read_up_to(&mut file, &mut buf)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     buf.truncate(n);
     parse_xvd_header_bytes(&buf)
@@ -106,8 +118,7 @@ pub fn unpack_package(
     let mut file =
         File::open(pkg_path).map_err(|e| format!("failed to open {}: {e}", pkg_path.display()))?;
     let mut probe = vec![0u8; XVD_PAYLOAD_OFFSET + 8];
-    let n = file
-        .read(&mut probe)
+    let n = read_up_to(&mut file, &mut probe)
         .map_err(|e| format!("failed to read {}: {e}", pkg_path.display()))?;
     if n >= XVD_PAYLOAD_OFFSET + 8
         && &probe[XVD_PAYLOAD_OFFSET..XVD_PAYLOAD_OFFSET + 8] == XVD_PAYLOAD_MAGIC
@@ -181,38 +192,25 @@ pub fn ensure_default_profile(data_dir: &Path) -> io::Result<PathBuf> {
     Ok(profile_dir)
 }
 
-fn json_field_str(text: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let idx = text.find(&pat)?;
-    let colon = text[idx + pat.len()..].find(':')? + idx + pat.len();
-    let q1 = text[colon + 1..].find('"')? + colon + 1;
-    let q2 = text[q1 + 1..].find('"')? + q1 + 1;
-    Some(text[q1 + 1..q2].to_owned())
-}
-
-fn json_field_u64(text: &str, key: &str) -> Option<u64> {
-    let pat = format!("\"{key}\"");
-    let idx = text.find(&pat)?;
-    let colon = text[idx + pat.len()..].find(':')? + idx + pat.len();
-    let num_str: String = text[colon + 1..]
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    num_str.parse().ok()
-}
-
 fn save_session_file(path: &Path, session: &XodusSession) -> io::Result<PathBuf> {
-    let exp_field = match session.not_after_epoch {
-        Some(exp) => format!(",\n  \"not_after_epoch\": {exp}"),
-        None => String::new(),
-    };
-    let json = format!(
-        "{{\n  \"gamertag\": \"{}\",\n  \"xuid\": {},\n  \"token\": \"{}\",\n  \"store_id\": \"{}\"{exp_field}\n}}\n",
-        session.gamertag, session.xuid, session.token, session.store_id
-    );
+    let mut obj = serde_json::Map::new();
+    obj.insert("gamertag".to_owned(), serde_json::json!(session.gamertag));
+    obj.insert("xuid".to_owned(), serde_json::json!(session.xuid));
+    obj.insert("token".to_owned(), serde_json::json!(session.token));
+    obj.insert("store_id".to_owned(), serde_json::json!(session.store_id));
+    if let Some(exp) = session.not_after_epoch {
+        obj.insert("not_after_epoch".to_owned(), serde_json::json!(exp));
+    }
+    let mut json =
+        serde_json::to_string_pretty(&serde_json::Value::Object(obj)).map_err(io::Error::other)?;
+    json.push('\n');
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{stamp}",
         path.file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("session"),
@@ -222,7 +220,7 @@ fn save_session_file(path: &Path, session: &XodusSession) -> io::Result<PathBuf>
         .parent()
         .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -236,11 +234,6 @@ fn save_session_file(path: &Path, session: &XodusSession) -> io::Result<PathBuf>
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
@@ -250,12 +243,21 @@ fn save_session_file(path: &Path, session: &XodusSession) -> io::Result<PathBuf>
 
 fn load_session_file(path: &Path) -> Option<XodusSession> {
     let text = fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let xuid = val
+        .get("xuid")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .unwrap_or(0);
     Some(XodusSession {
-        gamertag: json_field_str(&text, "gamertag")?,
-        xuid: json_field_u64(&text, "xuid").unwrap_or(0),
-        token: json_field_str(&text, "token")?,
-        store_id: json_field_str(&text, "store_id").unwrap_or_default(),
-        not_after_epoch: json_field_u64(&text, "not_after_epoch"),
+        gamertag: val.get("gamertag")?.as_str()?.to_owned(),
+        xuid,
+        token: val.get("token")?.as_str()?.to_owned(),
+        store_id: val
+            .get("store_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        not_after_epoch: val.get("not_after_epoch").and_then(|v| v.as_u64()),
     })
 }
 
@@ -307,15 +309,24 @@ pub fn resolve_device_bound_session(
 }
 
 pub fn parse_xodus_xsts_json(raw: &str) -> Result<XodusSession, String> {
-    let authorization = json_field_str(raw, "authorization")
+    let val: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("failed to parse xodus-cli xsts JSON output: {e}"))?;
+    let authorization = val
+        .get("authorization")
+        .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .ok_or("xodus-cli xsts output missing authorization field")?;
-    let gamertag = json_field_str(raw, "gamertag").unwrap_or_else(|| "KraitPlayer".to_owned());
-    let xuid = json_field_str(raw, "xuid")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| json_field_u64(raw, "xuid"))
+        .ok_or("xodus-cli xsts output missing authorization field")?
+        .to_owned();
+    let gamertag = val
+        .get("gamertag")
+        .and_then(|v| v.as_str())
+        .unwrap_or("KraitPlayer")
+        .to_owned();
+    let xuid = val
+        .get("xuid")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .unwrap_or(0);
-    let not_after_epoch = json_field_u64(raw, "not_after_epoch");
+    let not_after_epoch = val.get("not_after_epoch").and_then(|v| v.as_u64());
     Ok(XodusSession {
         gamertag,
         xuid,
@@ -554,7 +565,10 @@ pub fn xodus_submodule_present() -> bool {
 
 fn build_xodus_command(bin: &Path, subcommand: &str, allow_xodus_log: bool) -> Command {
     let mut cmd = Command::new(bin);
-    cmd.arg(subcommand);
+    cmd.arg(subcommand)
+        .env_remove("KRAIT_CLOUD_PASS")
+        .env_remove("KRAIT_CLOUD_TOKEN")
+        .env_remove("KRAIT_CLOUD_USER");
     if !allow_xodus_log {
         cmd.env_remove("XODUS_LOG");
     }
@@ -565,24 +579,8 @@ fn allow_xodus_log_from_env() -> bool {
     env::var("KRAIT_ALLOW_XODUS_LOG").ok().as_deref() == Some("1")
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(Component::RootDir);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 fn normalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    use std::path::Component;
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = env::current_dir() {
@@ -590,24 +588,31 @@ fn normalize_with_existing_ancestor(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     };
-    let lex = normalize_lexical(&abs);
-    let mut suffix = Vec::new();
-    let mut cursor = lex.as_path();
-    while !cursor.exists() {
-        if let Some(name) = cursor.file_name() {
-            suffix.push(name.to_os_string());
-        } else {
-            break;
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(Component::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if resolved.exists() {
+                    if let Ok(canon) = fs::canonicalize(&resolved) {
+                        resolved = canon;
+                    }
+                }
+                if !resolved.pop() {
+                    resolved.push(Component::RootDir);
+                }
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+                if resolved.exists() {
+                    if let Ok(canon) = fs::canonicalize(&resolved) {
+                        resolved = canon;
+                    }
+                }
+            }
         }
-        if let Some(parent) = cursor.parent() {
-            cursor = parent;
-        } else {
-            break;
-        }
-    }
-    let mut resolved = fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
-    for part in suffix.into_iter().rev() {
-        resolved.push(part);
     }
     resolved
 }
@@ -882,5 +887,46 @@ mod tests {
         let resolved = resolve_device_bound_session(&data_dir, "http://xboxlive.com").unwrap();
         assert_eq!(resolved, session);
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn session_json_handles_special_chars_and_rejects_null_auth() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("krait_sess_esc_{stamp}"));
+        let session = XodusSession {
+            gamertag: "Tag\"With\\Slash\nLine".into(),
+            xuid: 12345,
+            token: "XBL3.0 x=a;b\"c".into(),
+            store_id: "9N\"TEST".into(),
+            not_after_epoch: None,
+        };
+        save_xodus_session(&data_dir, &session).unwrap();
+        assert_eq!(load_xodus_session(&data_dir), Some(session));
+        assert!(parse_xodus_xsts_json(r#"{"authorization":null,"gamertag":"oops"}"#).is_err());
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn path_guard_resolves_symlinks_before_parent_traversal() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("krait_repo_symlink_{stamp}"));
+        let repo = base.join("repo");
+        let repo_sub = repo.join("sub");
+        let external = base.join("external");
+        fs::create_dir_all(&repo_sub).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&repo_sub, external.join("link_in")).unwrap();
+        assert!(is_path_inside_root(
+            &external.join("link_in/../inside_target"),
+            &repo
+        ));
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -77,9 +77,9 @@ fi
 resolve_abs() {
     local target="$1"
     if command -v realpath >/dev/null 2>&1; then
-        realpath -m "$target"
+        realpath -m -- "$target"
     else
-        readlink -f -m "$target"
+        readlink -f -m -- "$target"
     fi
 }
 
@@ -117,13 +117,17 @@ if [[ "$MODE" == "native" ]]; then
     done
     if [[ "$CLI_ONLY" -eq 1 ]]; then
         (cd "$TMP_BUILD" && cargo build --release --bin xodus-cli)
-        install -m 755 "${TMP_BUILD}/target/release/xodus-cli" "${DEST_REAL}/xodus-cli"
+        tmp_dst="${DEST_REAL}/.xodus-cli.tmp.$$"
+        install -m 755 "${TMP_BUILD}/target/release/xodus-cli" "$tmp_dst"
+        mv -f "$tmp_dst" "${DEST_REAL}/xodus-cli"
         echo "Installed ${DEST_REAL}/xodus-cli"
     else
         (cd "$TMP_BUILD" && cargo build --release --workspace)
         for bin in xodus-cli xodus-service; do
             if [[ -f "${TMP_BUILD}/target/release/${bin}" ]]; then
-                install -m 755 "${TMP_BUILD}/target/release/${bin}" "${DEST_REAL}/${bin}"
+                tmp_dst="${DEST_REAL}/.${bin}.tmp.$$"
+                install -m 755 "${TMP_BUILD}/target/release/${bin}" "$tmp_dst"
+                mv -f "$tmp_dst" "${DEST_REAL}/${bin}"
                 echo "Installed ${DEST_REAL}/${bin}"
             fi
         done
@@ -174,17 +178,19 @@ done
 rustc --version
 if [ "$CLI_ONLY" = "1" ]; then
   cargo build --release --bin xodus-cli
-  cp target/release/xodus-cli /out/xodus-cli
-  chmod 755 /out/xodus-cli
-  chown "$HOST_UID:$HOST_GID" /out/xodus-cli
+  cp target/release/xodus-cli "/out/.xodus-cli.tmp.$$"
+  chmod 755 "/out/.xodus-cli.tmp.$$"
+  chown "$HOST_UID:$HOST_GID" "/out/.xodus-cli.tmp.$$"
+  mv -f "/out/.xodus-cli.tmp.$$" /out/xodus-cli
   echo "Installed /out/xodus-cli"
 else
   cargo build --release --workspace
   for bin in xodus-cli xodus-service; do
     if [ -f "target/release/$bin" ]; then
-      cp "target/release/$bin" "/out/$bin"
-      chmod 755 "/out/$bin"
-      chown "$HOST_UID:$HOST_GID" "/out/$bin"
+      cp "target/release/$bin" "/out/.$bin.tmp.$$"
+      chmod 755 "/out/.$bin.tmp.$$"
+      chown "$HOST_UID:$HOST_GID" "/out/.$bin.tmp.$$"
+      mv -f "/out/.$bin.tmp.$$" "/out/$bin"
       echo "Installed /out/$bin"
     fi
   done

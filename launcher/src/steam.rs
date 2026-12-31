@@ -53,11 +53,12 @@ pub fn install_steam_compat_tool_with_preset(
     } else {
         ""
     };
+    let bin_str = krait_run_bin.to_string_lossy();
     let wrapper = format!(
-        "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-only\nset -euo pipefail\n{}exec {}\"{}\" --steam-compat \"$@\"\n",
+        "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-only\nset -euo pipefail\n{}exec {}{} --steam-compat \"$@\"\n",
         env_exports,
         gs_prefix,
-        krait_run_bin.display()
+        crate::runners::shell_single_quote(&bin_str)
     );
 
     fs::write(tool_dir.join("compatibilitytool.vdf"), compat_vdf)?;
@@ -93,6 +94,22 @@ mod tests {
             .permissions()
             .mode();
         assert_ne!(mode & 0o111, 0);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn steam_wrapper_single_quotes_special_paths() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dest = std::env::temp_dir().join(format!("krait_steam_quote_{stamp}"));
+        let tricky = Path::new("/opt/krait's $(id) `x`/krait-run");
+        let dir = install_steam_compat_tool(&dest, tricky).unwrap();
+        let wrapper = fs::read_to_string(dir.join("proton-krait")).unwrap();
+        assert!(
+            wrapper.contains("exec '/opt/krait'\\''s $(id) `x`/krait-run' --steam-compat \"$@\"")
+        );
         let _ = fs::remove_dir_all(&dest);
     }
 }

@@ -10,7 +10,7 @@ use krait_run::auth_broker::AuthBrokerHandle;
 use krait_run::cloud_sync::{
     auth_from_session, build_backend_with_options, handle_achievements_command,
     handle_checkpoint_command, handle_social_command, handle_sync_command,
-    resolve_connected_storage_auth, SessionMonitor, TitleSyncContext,
+    resolve_connected_storage_auth, sanitize_title_id, SessionMonitor, TitleSyncContext,
 };
 use krait_run::config::{
     default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily,
@@ -22,26 +22,110 @@ use krait_run::msixvc::{
     xodus_submodule_present,
 };
 use krait_run::overlay::{
-    cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_options, OverlayMode,
+    cleanup_fuse_mount, cleanup_temp_dir, prepare_prefix_with_layers, OverlayMode,
 };
 use krait_run::proton::{
     apply_nvapi_env, apply_shader_cache_env, collect_bundled_dll_names_recursive,
     find_gst_plugins_dir, find_pe_shims_dir, find_proton_dir, find_steam_client_dir,
     find_xodus_service_binary, invalidate_stale_gst_registry, merge_colon_path,
     merge_winedlloverrides, patch_proton_mf_bytestream_handlers, proton_uses_mediaconv,
-    remove_skipped_shims, stage_pe_shims_with_skip, wait_proton_wineserver,
+    remove_skipped_shims, stage_pe_shims_with_skip, wait_proton_wineserver, wait_wine_wineserver,
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
 use krait_run::xodus_bridge::{
-    decode_bridge_argv, exec_via_xodus_bridge, is_encrypted_xodus_exe, parse_wine_dll_file_map,
-    EphemeralRamOverlay, BRIDGE_ACTIVE_ENV, BRIDGE_ARGV_ENV,
+    close_unmatched_wine_dll_fds, decode_bridge_argv, exec_via_xodus_bridge,
+    is_encrypted_xodus_exe, parse_wine_dll_file_map, EphemeralRamOverlay, BRIDGE_ACTIVE_ENV,
+    BRIDGE_ARGV_ENV,
 };
 use krait_run::xvc::{format_xvc_report, inspect_xvc_file};
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode, ExitStatus};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static SIGNAL_RECEIVED: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn handle_termination_signal(sig: libc::c_int) {
+    SIGNAL_RECEIVED.store(sig, Ordering::Release);
+}
+
+fn install_signal_handlers() {
+    SIGNAL_RECEIVED.store(0, Ordering::Release);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_termination_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+}
+
+fn scrub_sensitive_child_env(cmd: &mut Command) {
+    cmd.env_remove("KRAIT_CLOUD_PASS")
+        .env_remove("KRAIT_CLOUD_TOKEN")
+        .env_remove("KRAIT_CLOUD_USER")
+        .env_remove("WINE_DLL_FILE_MAP")
+        .env_remove("KRAIT_LAUNCH_READY_FILE")
+        .env_remove(BRIDGE_ACTIVE_ENV)
+        .env_remove(BRIDGE_ARGV_ENV);
+}
+
+fn terminate_child_gracefully(child: &mut Child, timeout: Duration) {
+    let pid = child.id() as i32;
+    if pid > 1 {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_child_with_signals(
+    child: &mut Child,
+    mut on_signal: impl FnMut(),
+) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if SIGNAL_RECEIVED.load(Ordering::Acquire) != 0 {
+            on_signal();
+            terminate_child_gracefully(child, Duration::from_secs(3));
+            return child.wait();
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+struct ChildKillGuard(Option<Child>);
+
+impl ChildKillGuard {
+    fn terminate(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            terminate_child_gracefully(&mut child, Duration::from_secs(2));
+        }
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
 
 fn usage() -> &'static str {
     "Usage:\n  krait-run <game-dir-or-exe> [--target=scarlett|pc|xboxone] [--profile=series-x|series-s] [--runtime=native|wine|proton] [--market <M>] [--host-bin <path>] [--proton-dir <path>] [--proton-log] [--nvapi] [--pe-shims-dir <path>] [--extra-pe-shims-dir <path>] [--no-pe-shims] [--override-bundled] [--gst-plugins-dir <path>] [--no-media-codec] [--start-xodus-service] [--cloud-sync] [--allow-cloud-write] [--cloud-remote <spec>] [--sync-conflict=newest|local|remote|both] [--scid <uuid>] [--no-notifications] [--data-dir <path>] [--overlay=auto|fuse|kernel|symlink|none] [--unsafe-rw-game-dir] [--clean-temp] [--steam-compat] [--offline|--online]\n  krait-run audit <game-dir> [--market <M>] [--json]\n  krait-run sync <game-dir-or-title-id> [--pull|--push|--status] [--allow-cloud-write] [--remote <spec>] [--scid <uuid>] [--conflict=newest|local|remote|both] [--data-dir <path>] [--json]\n  krait-run achievements <game-dir-or-title-id> [--list] [--unlocked] [--sync] [--remote <spec>] [--unlock <id> [--name <n>] [--description <d>] [--gamerscore <g>]] [--progress <id> <pct>] [--reset] [--scid <uuid>] [--data-dir <path>] [--no-notifications] [--json]\n  krait-run social [--friends] [--presence] [--xuid <xuid>] [--data-dir <path>] [--json]\n  krait-run checkpoint <game-dir-or-title-id> [--save|--restore|--list] [--name <label>] [--data-dir <path>] [--json]\n  krait-run bake <game-dir> [--data-dir <path>] [--bake-bin <path>] [--backend=hlsl|spirv] [--threads <N>]\n  krait-run inspect-pkg <xvd-or-xvc-or-msixvc>\n  krait-run unpack-pkg <xvd-or-xvc-or-msixvc> --out <dir> [--cik <file-or-dir>]\n  krait-run xodus-status [--data-dir <path>]\n  krait-run xodus-auth\n  krait-run xodus-token [--relying-party <url>] [--data-dir <path>]\n  krait-run xodus-logout [--device]\n  krait-run xodus-download <product> [--market <M>] [--dry-run]\n  krait-run xodus-streaming <source> <dest-dir> [--market <M>] [--parallel <N>]\n  krait-run xodus-extract <msixvc-path> <dest-dir> [--market <M>]\n  krait-run install-steam-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-heroic-tool [--dest <dir>] [--gamescope] [--hdr] [--mangohud]\n  krait-run install-lutris-runner [--dest <dir>] [--gamescope] [--hdr] [--mangohud]"
@@ -77,18 +161,6 @@ fn find_inspect_bin() -> Option<PathBuf> {
     None
 }
 
-fn sanitize_title_id(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "00000000".to_owned()
-    } else {
-        cleaned
-    }
-}
-
 fn validate_exe_rel_path(raw: &str) -> Result<String, String> {
     let normalized = raw.replace('\\', "/");
     if normalized.is_empty() || normalized.starts_with('/') || normalized.contains('\0') {
@@ -107,19 +179,50 @@ fn validate_exe_rel_path(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-struct FuseMountGuard(krait_run::overlay::PrefixLayout);
+struct FuseMountGuard {
+    layout: krait_run::overlay::PrefixLayout,
+    proton_dir: Option<PathBuf>,
+    used_wine: bool,
+    cleaned_up: bool,
+}
+
+impl FuseMountGuard {
+    fn new(layout: krait_run::overlay::PrefixLayout) -> Self {
+        Self {
+            layout,
+            proton_dir: None,
+            used_wine: false,
+            cleaned_up: false,
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        if self.layout.used_fuse {
+            if let Some(ref pdir) = self.proton_dir {
+                wait_proton_wineserver(pdir, &self.layout.prefix_dir);
+            } else if self.used_wine {
+                wait_wine_wineserver(&self.layout.prefix_dir);
+            }
+        }
+        cleanup_fuse_mount(&self.layout);
+    }
+}
 
 impl std::ops::Deref for FuseMountGuard {
     type Target = krait_run::overlay::PrefixLayout;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.layout
     }
 }
 
 impl Drop for FuseMountGuard {
     fn drop(&mut self) {
-        cleanup_fuse_mount(&self.0);
+        self.cleanup();
     }
 }
 
@@ -161,7 +264,8 @@ fn handle_audit(args: &[String], full_args: &[String]) -> Result<i32, String> {
         let manifest = parse_microsoft_game_config(&xml);
         let tid = manifest
             .title_id
-            .clone()
+            .as_deref()
+            .map(sanitize_title_id)
             .unwrap_or_else(|| "00000000".to_owned());
         let exe = select_executable(&manifest, None).map(|e| e.name.clone());
         (tid, exe)
@@ -177,6 +281,7 @@ fn handle_audit(args: &[String], full_args: &[String]) -> Result<i32, String> {
             return exec_via_xodus_bridge(&gdir, market.as_deref(), full_args);
         };
         let mapped = parse_wine_dll_file_map(&raw_map, &gdir);
+        close_unmatched_wine_dll_fds(&raw_map, &mapped);
         if mapped.is_empty() {
             return Err(
                 "xodus-cli bridge provided no matching WINE_DLL_FILE_MAP entries".to_owned(),
@@ -194,11 +299,8 @@ fn handle_audit(args: &[String], full_args: &[String]) -> Result<i32, String> {
     let inspect_bin = find_inspect_bin()
         .ok_or("krait-inspect binary not found (build workspace or set KRAIT_INSPECT_BIN)")?;
     let mut cmd = Command::new(inspect_bin);
-    cmd.arg(effective_dir)
-        .arg("--audit")
-        .env_remove("WINE_DLL_FILE_MAP")
-        .env_remove(BRIDGE_ACTIVE_ENV)
-        .env_remove(BRIDGE_ARGV_ENV);
+    cmd.arg(effective_dir).arg("--audit");
+    scrub_sensitive_child_env(&mut cmd);
     if json {
         cmd.arg("--json");
     }
@@ -321,6 +423,7 @@ fn handle_bake(args: &[String]) -> Result<i32, String> {
     let baker = find_bake_bin(bake_bin.as_deref())
         .ok_or("krait-shader-bake binary not found (pass --bake-bin or set KRAIT_BAKE_BIN)")?;
     let mut cmd = Command::new(baker);
+    scrub_sensitive_child_env(&mut cmd);
     cmd.arg(&gdir)
         .arg("--cache")
         .arg(&cache_file)
@@ -865,6 +968,7 @@ fn run() -> Result<i32, String> {
     } else if input_path.is_file() {
         let parent = input_path
             .parent()
+            .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let name = input_path
@@ -890,41 +994,44 @@ fn run() -> Result<i32, String> {
         ));
     };
 
+    install_signal_handlers();
     let needs_bridge = is_encrypted_xodus_exe(&source_dir, &source_dir.join(&exe_name));
     let _ram_overlay = if needs_bridge {
         let Ok(raw_map) = env::var("WINE_DLL_FILE_MAP") else {
             return exec_via_xodus_bridge(&source_dir, market.as_deref(), &args);
         };
         let mapped = parse_wine_dll_file_map(&raw_map, &source_dir);
+        close_unmatched_wine_dll_fds(&raw_map, &mapped);
         if mapped.is_empty() {
             return Err(
                 "xodus-cli bridge provided no matching WINE_DLL_FILE_MAP entries".to_owned(),
             );
         }
         Some(
-            EphemeralRamOverlay::create(&source_dir, &title_id, mapped)
-                .map_err(|e| format!("failed to create ephemeral RAM overlay: {e}"))?,
+            EphemeralRamOverlay::create_with_options(
+                &source_dir,
+                &title_id,
+                mapped,
+                overlay_mode == OverlayMode::None,
+            )
+            .map_err(|e| format!("failed to create ephemeral RAM overlay: {e}"))?,
         )
     } else {
         None
     };
 
-    let overlay_source_dir = _ram_overlay
-        .as_ref()
-        .map_or(source_dir.as_path(), |o| o.path());
-    let layout = FuseMountGuard(
-        prepare_prefix_with_options(
+    let mut layout = FuseMountGuard::new(
+        prepare_prefix_with_layers(
             &data_dir,
             &title_id,
-            overlay_source_dir,
+            &source_dir,
+            _ram_overlay.as_ref().map(|o| o.path()),
             overlay_mode,
             unsafe_rw_game_dir,
         )
         .map_err(|e| format!("failed to prepare prefix: {e}"))?,
     );
-    let effective_game_dir = _ram_overlay
-        .as_ref()
-        .map_or(layout.game_drive_dir.as_path(), |o| o.path());
+    let effective_game_dir = layout.game_drive_dir.clone();
     let profile_dir = ensure_default_profile(&data_dir)
         .map_err(|e| format!("failed to initialize profile directory: {e}"))?;
     let mut saved_profile = krait_cloud::load_saved_profile(&profile_dir);
@@ -1038,7 +1145,6 @@ fn run() -> Result<i32, String> {
         } else if online_auth.is_some() {
             Some("xbox".to_owned())
         } else {
-            cleanup_fuse_mount(&layout);
             return Err(
                 "--cloud-sync requires --cloud-remote <dir-or-url> (or --online with a Xodus session)"
                     .to_owned(),
@@ -1065,10 +1171,7 @@ fn run() -> Result<i32, String> {
         } else {
             online_auth.as_ref()
         };
-        let backend =
-            build_backend_with_options(remote_spec, pull_auth, false).inspect_err(|_| {
-                cleanup_fuse_mount(&layout);
-            })?;
+        let backend = build_backend_with_options(remote_spec, pull_auth, false)?;
         match sync_saves(
             &layout.save_dir,
             &sync_ctx.title_id,
@@ -1162,7 +1265,6 @@ fn run() -> Result<i32, String> {
     let notif_env = if notify_cfg.enabled { "1" } else { "0" };
     let exe_path = effective_game_dir.join(&exe_name);
     if !exe_path.exists() {
-        cleanup_fuse_mount(&layout);
         return Err(format!(
             "selected executable not found: {}",
             exe_path.display()
@@ -1208,7 +1310,7 @@ fn run() -> Result<i32, String> {
         if _ram_overlay.is_none() && overlay_mode == OverlayMode::None {
             eprintln!("note: skipping game-dir PE shim staging because overlay=none");
         } else {
-            let shim_dst = exe_path.parent().unwrap_or(effective_game_dir);
+            let shim_dst = exe_path.parent().unwrap_or(&effective_game_dir);
             match stage_pe_shims_with_skip(
                 sdir,
                 shim_dst,
@@ -1223,7 +1325,7 @@ fn run() -> Result<i32, String> {
     }
     if let Some(ref edir) = resolved_extra_shims_dir {
         if _ram_overlay.is_some() || overlay_mode != OverlayMode::None {
-            let shim_dst = exe_path.parent().unwrap_or(effective_game_dir);
+            let shim_dst = exe_path.parent().unwrap_or(&effective_game_dir);
             match stage_pe_shims_with_skip(edir, shim_dst, true, &[], &empty_skip) {
                 Ok(stems) => {
                     staged_stems.extend(stems);
@@ -1248,14 +1350,14 @@ fn run() -> Result<i32, String> {
     let status = match runtime {
         RuntimeBackend::Native => {
             let host = find_host_bin(host_bin.as_deref()).ok_or_else(|| {
-                cleanup_fuse_mount(&layout);
                 "krait-host binary not found (pass --host-bin or set KRAIT_HOST_BIN)".to_owned()
             })?;
             let mut cmd = Command::new(host);
+            scrub_sensitive_child_env(&mut cmd);
             cmd.arg(&exe_path)
                 .env("KRAIT_PROFILE", profile.as_env())
                 .env("KRAIT_TITLE_ID", &title_id)
-                .env("KRAIT_GAME_DIR", effective_game_dir)
+                .env("KRAIT_GAME_DIR", &effective_game_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
                 .env("KRAIT_ACHIEVEMENTS_DIR", &sync_ctx.achievements_dir)
                 .env("KRAIT_EVENT_SPOOL", &sync_ctx.event_spool)
@@ -1266,8 +1368,7 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_SHADER_CACHE_DIR", &layout.shader_dir)
                 .env("KRAIT_IMPORT_REPORT", &import_report)
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
-                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
-                .env_remove("KRAIT_LAUNCH_READY_FILE");
+                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" });
             if let Some(ref gt) = gamertag_env {
                 cmd.env("KRAIT_GAMERTAG", gt);
             }
@@ -1292,7 +1393,9 @@ fn run() -> Result<i32, String> {
             if let Some(ref aid) = msa_app_id {
                 cmd.env("KRAIT_MSA_APP_ID", aid);
             }
-            if let Some(ref tok) = xodus_token {
+            if offline {
+                cmd.env_remove("KRAIT_XODUS_TOKEN");
+            } else if let Some(ref tok) = xodus_token {
                 cmd.env("KRAIT_XODUS_TOKEN", tok);
             }
             if let Some(ref ad) = auth_dir_env {
@@ -1302,16 +1405,18 @@ fn run() -> Result<i32, String> {
                 cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
             }
             signal_launch_ready();
-            cmd.status().map_err(|e| {
-                cleanup_fuse_mount(&layout);
-                format!("failed to spawn krait-host: {e}")
-            })?
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to spawn krait-host: {e}"))?;
+            wait_child_with_signals(&mut child, || {})
+                .map_err(|e| format!("failed to wait for krait-host: {e}"))?
         }
         RuntimeBackend::Wine => {
+            layout.used_wine = true;
             if let Some(ref sdir) = resolved_shims_dir {
                 let sys32 = layout.prefix_dir.join("drive_c/windows/system32");
                 if !override_bundled {
-                    remove_skipped_shims(&sys32, &bundled_skip, always_stage);
+                    remove_skipped_shims(sdir, &sys32, &bundled_skip, always_stage);
                 }
                 if let Ok(stems) =
                     stage_pe_shims_with_skip(sdir, &sys32, true, always_stage, &bundled_skip)
@@ -1338,12 +1443,13 @@ fn run() -> Result<i32, String> {
                 ))
             };
             let mut cmd = Command::new("wine");
+            scrub_sensitive_child_env(&mut cmd);
             cmd.arg(&exe_path)
-                .current_dir(effective_game_dir)
+                .current_dir(&effective_game_dir)
                 .env("WINEPREFIX", &layout.prefix_dir)
                 .env("KRAIT_PROFILE", profile.as_env())
                 .env("KRAIT_TITLE_ID", &title_id)
-                .env("KRAIT_GAME_DIR", effective_game_dir)
+                .env("KRAIT_GAME_DIR", &effective_game_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
                 .env("KRAIT_ACHIEVEMENTS_DIR", &sync_ctx.achievements_dir)
                 .env("KRAIT_EVENT_SPOOL", &sync_ctx.event_spool)
@@ -1351,11 +1457,7 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_NOTIFICATIONS", notif_env)
                 .env("KRAIT_TEMP_DIR", &layout.temp_dir)
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
-                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
-                .env_remove("WINE_DLL_FILE_MAP")
-                .env_remove("KRAIT_LAUNCH_READY_FILE")
-                .env_remove(BRIDGE_ACTIVE_ENV)
-                .env_remove(BRIDGE_ARGV_ENV);
+                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" });
             if let Some(ref gt) = gamertag_env {
                 cmd.env("KRAIT_GAMERTAG", gt);
             }
@@ -1383,7 +1485,9 @@ fn run() -> Result<i32, String> {
             if let Some(ref aid) = msa_app_id {
                 cmd.env("KRAIT_MSA_APP_ID", aid);
             }
-            if let Some(ref tok) = xodus_token {
+            if auth_dir_env.is_some() || offline {
+                cmd.env_remove("KRAIT_XODUS_TOKEN");
+            } else if let Some(ref tok) = xodus_token {
                 cmd.env("KRAIT_XODUS_TOKEN", tok);
             }
             if let Some(ref ad) = auth_dir_env {
@@ -1399,16 +1503,17 @@ fn run() -> Result<i32, String> {
                 cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
             }
             signal_launch_ready();
-            cmd.status().map_err(|e| {
-                cleanup_fuse_mount(&layout);
-                format!("failed to spawn wine: {e}")
-            })?
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to spawn wine: {e}"))?;
+            wait_child_with_signals(&mut child, || {})
+                .map_err(|e| format!("failed to wait for wine: {e}"))?
         }
         RuntimeBackend::Proton => {
             let pdir = find_proton_dir(proton_dir.as_deref()).ok_or_else(|| {
-                cleanup_fuse_mount(&layout);
                 "Proton not found (install Proton - Experimental in Steam, pass --proton-dir, or set KRAIT_PROTON_DIR)".to_owned()
             })?;
+            layout.proton_dir = Some(pdir.clone());
             let proton_bin = pdir.join("proton");
             let steam_dir = find_steam_client_dir();
             let sys32 = layout.prefix_dir.join("pfx/drive_c/windows/system32");
@@ -1424,22 +1529,20 @@ fn run() -> Result<i32, String> {
                 || resolved_gst_dir.is_some())
                 && (!sys32.is_dir() || !system_reg.is_file())
             {
-                let _ = Command::new(&proton_bin)
+                let mut init_cmd = Command::new(&proton_bin);
+                scrub_sensitive_child_env(&mut init_cmd);
+                let _ = init_cmd
                     .args(["run", "cmd.exe", "/c", "exit", "0"])
                     .env("STEAM_COMPAT_DATA_PATH", &layout.prefix_dir)
                     .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_dir)
                     .env("STEAM_COMPAT_APP_ID", "0")
-                    .env_remove("WINE_DLL_FILE_MAP")
-                    .env_remove("KRAIT_LAUNCH_READY_FILE")
-                    .env_remove(BRIDGE_ACTIVE_ENV)
-                    .env_remove(BRIDGE_ARGV_ENV)
                     .status();
                 wait_proton_wineserver(&pdir, &layout.prefix_dir);
             }
 
             if let Some(ref sdir) = resolved_shims_dir {
                 if !override_bundled {
-                    remove_skipped_shims(&sys32, &bundled_skip, always_stage);
+                    remove_skipped_shims(sdir, &sys32, &bundled_skip, always_stage);
                 }
                 match stage_pe_shims_with_skip(sdir, &sys32, true, always_stage, &bundled_skip) {
                     Ok(stems) => {
@@ -1500,9 +1603,10 @@ fn run() -> Result<i32, String> {
                 ))
             };
 
-            let mut xodus_svc = if start_xodus_service {
+            let mut xodus_svc = ChildKillGuard(if start_xodus_service {
                 if let Some(svc_bin) = find_xodus_service_binary() {
                     let mut scmd = Command::new(&svc_bin);
+                    scrub_sensitive_child_env(&mut scmd);
                     if env::var("KRAIT_ALLOW_XODUS_LOG").ok().as_deref() != Some("1") {
                         scmd.env_remove("XODUS_LOG");
                     }
@@ -1521,18 +1625,19 @@ fn run() -> Result<i32, String> {
                 }
             } else {
                 None
-            };
+            });
 
             let mut cmd = Command::new(&proton_bin);
+            scrub_sensitive_child_env(&mut cmd);
             cmd.arg("run")
                 .arg(&exe_path)
-                .current_dir(effective_game_dir)
+                .current_dir(&effective_game_dir)
                 .env("STEAM_COMPAT_DATA_PATH", &layout.prefix_dir)
                 .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_dir)
                 .env("STEAM_COMPAT_APP_ID", "0")
                 .env("KRAIT_PROFILE", profile.as_env())
                 .env("KRAIT_TITLE_ID", &title_id)
-                .env("KRAIT_GAME_DIR", effective_game_dir)
+                .env("KRAIT_GAME_DIR", &effective_game_dir)
                 .env("KRAIT_SAVE_DIR", &layout.save_dir)
                 .env("KRAIT_ACHIEVEMENTS_DIR", &sync_ctx.achievements_dir)
                 .env("KRAIT_EVENT_SPOOL", &sync_ctx.event_spool)
@@ -1540,11 +1645,7 @@ fn run() -> Result<i32, String> {
                 .env("KRAIT_NOTIFICATIONS", notif_env)
                 .env("KRAIT_TEMP_DIR", &layout.temp_dir)
                 .env("KRAIT_LOG_FILE", &layout.session_log_file)
-                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" })
-                .env_remove("WINE_DLL_FILE_MAP")
-                .env_remove("KRAIT_LAUNCH_READY_FILE")
-                .env_remove(BRIDGE_ACTIVE_ENV)
-                .env_remove(BRIDGE_ARGV_ENV);
+                .env("KRAIT_OFFLINE", if offline { "1" } else { "0" });
             if let Some(ref gt) = gamertag_env {
                 cmd.env("KRAIT_GAMERTAG", gt);
             }
@@ -1586,7 +1687,16 @@ fn run() -> Result<i32, String> {
             if let Some(ref aid) = msa_app_id {
                 cmd.env("KRAIT_MSA_APP_ID", aid);
             }
-            if let Some(ref tok) = xodus_token {
+            if auth_dir_env.is_some() || offline {
+                cmd.env_remove("KRAIT_XODUS_TOKEN");
+            } else if proton_log {
+                cmd.env_remove("KRAIT_XODUS_TOKEN");
+                if xodus_token.is_some() {
+                    eprintln!(
+                        "warning: omitting KRAIT_XODUS_TOKEN from child environment because --proton-log is enabled without auth broker"
+                    );
+                }
+            } else if let Some(ref tok) = xodus_token {
                 cmd.env("KRAIT_XODUS_TOKEN", tok);
             }
             if let Some(ref ad) = auth_dir_env {
@@ -1596,15 +1706,14 @@ fn run() -> Result<i32, String> {
                 cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
             }
             signal_launch_ready();
-            let res = cmd.status();
-            if let Some(ref mut child) = xodus_svc {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            res.map_err(|e| {
-                cleanup_fuse_mount(&layout);
-                format!("failed to spawn {}: {e}", proton_bin.display())
-            })?
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to spawn {}: {e}", proton_bin.display()))?;
+            let res = wait_child_with_signals(&mut child, || {
+                xodus_svc.terminate();
+            });
+            xodus_svc.terminate();
+            res.map_err(|e| format!("failed to wait for {}: {e}", proton_bin.display()))?
         }
     };
 
@@ -1669,7 +1778,7 @@ fn run() -> Result<i32, String> {
         }
     }
 
-    cleanup_fuse_mount(&layout);
+    layout.cleanup();
     if clean_temp && status.success() {
         cleanup_temp_dir(&layout);
     }

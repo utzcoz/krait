@@ -33,42 +33,49 @@ ALLOW_EMAIL_RE='(@[e]xample\.(org|com|net)|@[u]sers\.noreply\.github\.com)$'
 MARKER_RE='\b(TODO|FIXME|XXX|phase[[:space:]]*[0-9]|milestone[[:space:]]*[0-9]|roadmap|sprint[[:space:]]*[0-9]|will be implemented|planned for)\b'
 STAGE_WORD_RE='([s]tage[[:space:]_-]*[0-9]|two[- ][s]tage|five[- ][s]tage|multi[- ][s]tage)'
 
+scan_privacy_stream() {
+    local label="$1"
+    local content
+    content="$(cat)"
+    local matches
+    matches=$(printf '%s\n' "$content" | grep -nIE "$LOCAL_PATH_RE" || true)
+    if [[ -n "$matches" ]]; then
+        echo "error: local home path found in $label:" >&2
+        echo "$matches" >&2
+        FAIL=1
+    fi
+    matches=$(printf '%s\n' "$content" | grep -niIE "$HOME_DIR_PATH_RE" || true)
+    if [[ -n "$matches" ]]; then
+        echo "error: home-relative workspace/user directory path found in $label:" >&2
+        echo "$matches" >&2
+        FAIL=1
+    fi
+    matches=$(printf '%s\n' "$content" | grep -nIE "$PRIV_KEY_RE" || true)
+    if [[ -n "$matches" ]]; then
+        echo "error: private key header found in $label:" >&2
+        echo "$matches" >&2
+        FAIL=1
+    fi
+    matches=$(printf '%s\n' "$content" | grep -nIE "$SECRET_RE" || true)
+    if [[ -n "$matches" ]]; then
+        echo "error: potential credential/token found in $label:" >&2
+        echo "$matches" >&2
+        FAIL=1
+    fi
+    matches=$(printf '%s\n' "$content" | grep -noIE "$EMAIL_RE" | grep -vE "$ALLOW_EMAIL_RE" || true)
+    if [[ -n "$matches" ]]; then
+        echo "error: personal email address found in $label:" >&2
+        echo "$matches" >&2
+        FAIL=1
+    fi
+}
+
 scan_privacy_text_file() {
     local file="$1"
     if [[ ! -f "$file" ]]; then
         return 0
     fi
-    local matches
-    matches=$(grep -nIE "$LOCAL_PATH_RE" "$file" || true)
-    if [[ -n "$matches" ]]; then
-        echo "error: local home path found in $file:" >&2
-        echo "$matches" >&2
-        FAIL=1
-    fi
-    matches=$(grep -niIE "$HOME_DIR_PATH_RE" "$file" || true)
-    if [[ -n "$matches" ]]; then
-        echo "error: home-relative workspace/user directory path found in $file:" >&2
-        echo "$matches" >&2
-        FAIL=1
-    fi
-    matches=$(grep -nIE "$PRIV_KEY_RE" "$file" || true)
-    if [[ -n "$matches" ]]; then
-        echo "error: private key header found in $file:" >&2
-        echo "$matches" >&2
-        FAIL=1
-    fi
-    matches=$(grep -nIE "$SECRET_RE" "$file" || true)
-    if [[ -n "$matches" ]]; then
-        echo "error: potential credential/token found in $file:" >&2
-        echo "$matches" >&2
-        FAIL=1
-    fi
-    matches=$(grep -noIE "$EMAIL_RE" "$file" | grep -vE "$ALLOW_EMAIL_RE" || true)
-    if [[ -n "$matches" ]]; then
-        echo "error: personal email address found in $file:" >&2
-        echo "$matches" >&2
-        FAIL=1
-    fi
+    scan_privacy_stream "$file" < "$file"
 }
 
 if [[ "$MODE" == "commit-msg" ]]; then
@@ -155,7 +162,7 @@ check_forbidden_name() {
             ;;
     esac
     case "$base" in
-        *.xvc|*.xvd|*.msixvc|*.msixvc2|*.xblk|*.key|*.cik|*.pem|*.p12|*.pfx|id_rsa|id_ed25519|*.kdbx|.xodus-keyring.ron|xodus_session.json)
+        *.xvc|*.xvd|*.msixvc|*.msixvc2|*.xblk|*.key|*.cik|*.pem|*.p12|*.pfx|id_rsa|id_ed25519|*.kdbx|.xodus-keyring.ron|xodus_session.json|xodus_device_session.json)
             echo "error: forbidden proprietary or secret file: $name" >&2
             FAIL=1
             ;;
@@ -177,7 +184,14 @@ check_forbidden_name() {
 if [[ "$MODE" == "staged" ]]; then
     while IFS= read -r -d '' file; do
         check_forbidden_name "$file"
-        scan_privacy_text_file "$file"
+        case "$file" in
+            *.exe|*.lib|*.obj|*.o|*.spv|*.a|*.so|*.png|*.jpg|*.jpeg|*.webp|*.bin|Cargo.lock)
+                continue
+                ;;
+        esac
+        if git cat-file -e ":$file" 2>/dev/null; then
+            git show ":$file" | tr '\0' ' ' | scan_privacy_stream "$file"
+        fi
     done < <(git diff --cached --name-only --diff-filter=ACMR -z)
 fi
 
@@ -189,6 +203,7 @@ FORBIDDEN=$(find . -path ./.git -prune -o -path ./target -prune -o -path ./build
        -o -name '.env' -o \( -name '.env.*' ! -name '.env.example' \) \
        -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' \
        -o -name '*.cik' -o -name '.xodus-keyring.ron' -o -name 'xodus_session.json' \
+       -o -name 'xodus_device_session.json' \
        -o -name 'id_rsa' -o -name 'id_ed25519' -o -name '*.kdbx' \) -print)
 if [[ -n "$FORBIDDEN" ]]; then
     echo "error: forbidden proprietary or secret files found:" >&2

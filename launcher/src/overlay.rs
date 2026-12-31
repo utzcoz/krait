@@ -62,12 +62,45 @@ fn escape_fuse_opt(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch == '\\' || ch == ',' {
+        if ch == '\\' || ch == ',' || ch == ':' {
             out.push('\\');
         }
         out.push(ch);
     }
     out
+}
+
+fn build_lowerdir_opt(source_game_dir: &Path, extra_lower_dir: Option<&Path>) -> String {
+    match extra_lower_dir {
+        Some(extra) => format!(
+            "{}:{}",
+            escape_fuse_opt(extra),
+            escape_fuse_opt(source_game_dir)
+        ),
+        None => escape_fuse_opt(source_game_dir),
+    }
+}
+
+fn unmount_fuse_dir(merged_dir: &Path) {
+    let try_tool = |tool: &str| -> Option<bool> {
+        let first = Command::new(tool)
+            .args(["-u"])
+            .arg(merged_dir)
+            .status()
+            .ok()?;
+        if first.success() {
+            return Some(true);
+        }
+        let lazy = Command::new(tool)
+            .args(["-uz"])
+            .arg(merged_dir)
+            .status()
+            .ok()?;
+        Some(lazy.success())
+    };
+    if try_tool("fusermount3").is_none() {
+        let _ = try_tool("fusermount");
+    }
 }
 
 fn mirror_readonly_symlinks(src: &Path, dst: &Path, skip_root: &Path) -> io::Result<()> {
@@ -89,7 +122,11 @@ fn mirror_readonly_symlinks(src: &Path, dst: &Path, skip_root: &Path) -> io::Res
                     let _ = fs::remove_file(&dst_path);
                     mirror_readonly_symlinks(&src_path, &dst_path, skip_root)?;
                 } else {
-                    let abs = fs::canonicalize(&src_path)?;
+                    let abs = match fs::canonicalize(&src_path) {
+                        Ok(p) => p,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
                     if fs::read_link(&dst_path).ok().as_deref() != Some(abs.as_path()) {
                         let _ = fs::remove_file(&dst_path);
                         symlink(abs, dst_path)?;
@@ -105,7 +142,11 @@ fn mirror_readonly_symlinks(src: &Path, dst: &Path, skip_root: &Path) -> io::Res
         if ftype.is_dir() {
             mirror_readonly_symlinks(&src_path, &dst_path, skip_root)?;
         } else {
-            let abs = fs::canonicalize(&src_path)?;
+            let abs = match fs::canonicalize(&src_path) {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             symlink(abs, dst_path)?;
         }
     }
@@ -132,6 +173,24 @@ pub fn prepare_prefix_with_options(
     data_dir: &Path,
     title_id: &str,
     source_game_dir: &Path,
+    mode: OverlayMode,
+    unsafe_rw_game_dir: bool,
+) -> io::Result<PrefixLayout> {
+    prepare_prefix_with_layers(
+        data_dir,
+        title_id,
+        source_game_dir,
+        None,
+        mode,
+        unsafe_rw_game_dir,
+    )
+}
+
+pub fn prepare_prefix_with_layers(
+    data_dir: &Path,
+    title_id: &str,
+    source_game_dir: &Path,
+    extra_lower_dir: Option<&Path>,
     mode: OverlayMode,
     unsafe_rw_game_dir: bool,
 ) -> io::Result<PrefixLayout> {
@@ -171,10 +230,11 @@ pub fn prepare_prefix_with_options(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let session_log_file = log_dir.join(format!("session_{epoch}.log"));
+    let lowerdir_opt = build_lowerdir_opt(source_game_dir, extra_lower_dir);
 
     let mut used_fuse = false;
     let game_drive_dir = match mode {
-        OverlayMode::None => source_game_dir.to_path_buf(),
+        OverlayMode::None => extra_lower_dir.unwrap_or(source_game_dir).to_path_buf(),
         OverlayMode::Fuse => {
             if !has_fuse_overlayfs() {
                 return Err(io::Error::new(
@@ -184,7 +244,7 @@ pub fn prepare_prefix_with_options(
             }
             let opts = format!(
                 "lowerdir={},upperdir={},workdir={}",
-                escape_fuse_opt(source_game_dir),
+                lowerdir_opt,
                 escape_fuse_opt(&upper_dir),
                 escape_fuse_opt(&work_dir)
             );
@@ -206,13 +266,16 @@ pub fn prepare_prefix_with_options(
                 ));
             }
             mirror_readonly_symlinks(source_game_dir, &merged_dir, data_dir)?;
+            if let Some(extra) = extra_lower_dir {
+                mirror_readonly_symlinks(extra, &merged_dir, data_dir)?;
+            }
             merged_dir.clone()
         }
         OverlayMode::Auto => {
             if has_fuse_overlayfs() {
                 let opts = format!(
                     "lowerdir={},upperdir={},workdir={}",
-                    escape_fuse_opt(source_game_dir),
+                    lowerdir_opt,
                     escape_fuse_opt(&upper_dir),
                     escape_fuse_opt(&work_dir)
                 );
@@ -225,21 +288,36 @@ pub fn prepare_prefix_with_options(
                     used_fuse = true;
                 } else {
                     mirror_readonly_symlinks(source_game_dir, &merged_dir, data_dir)?;
+                    if let Some(extra) = extra_lower_dir {
+                        mirror_readonly_symlinks(extra, &merged_dir, data_dir)?;
+                    }
                 }
             } else {
                 mirror_readonly_symlinks(source_game_dir, &merged_dir, data_dir)?;
+                if let Some(extra) = extra_lower_dir {
+                    mirror_readonly_symlinks(extra, &merged_dir, data_dir)?;
+                }
             }
             merged_dir.clone()
         }
         OverlayMode::Symlink => {
             mirror_readonly_symlinks(source_game_dir, &merged_dir, data_dir)?;
+            if let Some(extra) = extra_lower_dir {
+                mirror_readonly_symlinks(extra, &merged_dir, data_dir)?;
+            }
             merged_dir.clone()
         }
     };
 
-    replace_symlink(&game_drive_dir, &dosdevices.join("g:"))?;
-    replace_symlink(&temp_dir, &dosdevices.join("t:"))?;
-    replace_symlink(&save_dir, &dosdevices.join("d:"))?;
+    let link_res = replace_symlink(&game_drive_dir, &dosdevices.join("g:"))
+        .and_then(|()| replace_symlink(&temp_dir, &dosdevices.join("t:")))
+        .and_then(|()| replace_symlink(&save_dir, &dosdevices.join("d:")));
+    if let Err(e) = link_res {
+        if used_fuse {
+            unmount_fuse_dir(&merged_dir);
+        }
+        return Err(e);
+    }
 
     Ok(PrefixLayout {
         prefix_dir,
@@ -258,16 +336,7 @@ pub fn prepare_prefix_with_options(
 
 pub fn cleanup_fuse_mount(layout: &PrefixLayout) {
     if layout.used_fuse {
-        let _ = Command::new("fusermount3")
-            .args(["-u"])
-            .arg(&layout.merged_dir)
-            .status()
-            .or_else(|_| {
-                Command::new("fusermount")
-                    .args(["-u"])
-                    .arg(&layout.merged_dir)
-                    .status()
-            });
+        unmount_fuse_dir(&layout.merged_dir);
     }
 }
 
@@ -367,10 +436,53 @@ mod tests {
     }
 
     #[test]
-    fn escapes_fuse_overlayfs_commas_and_backslashes() {
+    fn escapes_fuse_overlayfs_commas_colons_and_backslashes() {
         assert_eq!(
-            escape_fuse_opt(Path::new("/tmp/Game,Edition\\v1")),
-            r"/tmp/Game\,Edition\\v1"
+            escape_fuse_opt(Path::new("/tmp/Game:1,Edition\\v1")),
+            r"/tmp/Game\:1\,Edition\\v1"
         );
+    }
+
+    #[test]
+    fn symlink_overlay_layers_extra_dir_and_skips_broken_symlinks() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("krait_overlay_layer_{stamp}"));
+        let src = base.join("src");
+        let extra = base.join("extra");
+        let data = base.join("data");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        fs::write(src.join("game.exe"), b"encrypted").unwrap();
+        fs::write(src.join("data.pak"), b"pak").unwrap();
+        symlink(base.join("nonexistent.bin"), src.join("broken.bin")).unwrap();
+        fs::write(extra.join("game.exe"), b"decrypted").unwrap();
+
+        let layout = prepare_prefix_with_layers(
+            &data,
+            "12345678",
+            &src,
+            Some(&extra),
+            OverlayMode::Symlink,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(layout.merged_dir.join("game.exe")).unwrap(),
+            b"decrypted"
+        );
+        assert_eq!(
+            fs::read(layout.merged_dir.join("data.pak")).unwrap(),
+            b"pak"
+        );
+        assert!(layout
+            .merged_dir
+            .join("broken.bin")
+            .symlink_metadata()
+            .is_err());
+        assert_eq!(fs::read(src.join("game.exe")).unwrap(), b"encrypted");
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -35,6 +35,34 @@ pub struct TitleSyncContext {
     pub event_spool: PathBuf,
 }
 
+pub fn sanitize_title_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "00000000".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+pub fn validate_explicit_title_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "invalid TitleId '{trimmed}': must contain only ASCII letters, digits, '_', or '-'"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 impl TitleSyncContext {
     pub fn from_target(
         target: &str,
@@ -47,7 +75,11 @@ impl TitleSyncContext {
                 let xml = fs::read_to_string(&cfg_path)
                     .map_err(|e| format!("failed to read {}: {e}", cfg_path.display()))?;
                 let manifest = parse_microsoft_game_config(&xml);
-                let tid = manifest.title_id.unwrap_or_else(|| "00000000".to_owned());
+                let tid = manifest
+                    .title_id
+                    .as_deref()
+                    .map(sanitize_title_id)
+                    .unwrap_or_else(|| "00000000".to_owned());
                 let name = manifest.display_name.unwrap_or_else(|| tid.clone());
                 let pfn = manifest.identity.as_ref().and_then(|id| {
                     krait_cloud::derive_package_family_name(&id.name, &id.publisher)
@@ -57,16 +89,23 @@ impl TitleSyncContext {
                 let fallback = p
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("00000000")
-                    .to_owned();
+                    .map(sanitize_title_id)
+                    .unwrap_or_else(|| "00000000".to_owned());
                 (fallback.clone(), None, None, fallback)
             }
         } else if p.is_file() {
-            let parent = p.parent().unwrap_or_else(|| Path::new("."));
+            let parent = p
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             if let Some(cfg_path) = find_game_config(parent) {
                 let xml = fs::read_to_string(&cfg_path).unwrap_or_default();
                 let manifest = parse_microsoft_game_config(&xml);
-                let tid = manifest.title_id.unwrap_or_else(|| "00000000".to_owned());
+                let tid = manifest
+                    .title_id
+                    .as_deref()
+                    .map(sanitize_title_id)
+                    .unwrap_or_else(|| "00000000".to_owned());
                 let name = manifest.display_name.unwrap_or_else(|| tid.clone());
                 let pfn = manifest.identity.as_ref().and_then(|id| {
                     krait_cloud::derive_package_family_name(&id.name, &id.publisher)
@@ -76,10 +115,7 @@ impl TitleSyncContext {
                 ("00000000".to_owned(), None, None, "00000000".to_owned())
             }
         } else {
-            let tid = target.trim().to_owned();
-            if tid.is_empty() {
-                return Err("target game directory or TitleId must not be empty".to_owned());
-            }
+            let tid = validate_explicit_title_id(target)?;
             (tid.clone(), None, None, tid)
         };
 
@@ -298,9 +334,7 @@ fn process_spool_events(
             SpoolEvent::GameEvent { name, increment } => {
                 stats.game_events += 1;
                 let outcomes = store.record_game_event(&name, increment);
-                if !outcomes.is_empty() {
-                    store_dirty = true;
-                }
+                store_dirty = true;
                 for outcome in outcomes {
                     if outcome.newly_unlocked {
                         stats.unlocked_count += 1;
@@ -349,12 +383,22 @@ impl SessionMonitor {
         }
     }
 
-    pub fn stop_and_join(mut self) -> SessionMonitorStats {
+    fn stop_inner(&mut self) -> SessionMonitorStats {
         self.stop_flag.store(true, Ordering::Release);
         self.handle
             .take()
             .and_then(|h| h.join().ok())
             .unwrap_or_default()
+    }
+
+    pub fn stop_and_join(mut self) -> SessionMonitorStats {
+        self.stop_inner()
+    }
+}
+
+impl Drop for SessionMonitor {
+    fn drop(&mut self) {
+        let _ = self.stop_inner();
     }
 }
 
@@ -885,11 +929,17 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
     let mut count = 0usize;
     for entry in fs::read_dir(src).map_err(|e| format!("failed to read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("failed to read dir entry: {e}"))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("failed to stat dir entry: {e}"))?;
+        if ft.is_symlink() {
+            continue;
+        }
         let sp = entry.path();
         let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
+        if ft.is_dir() {
             count += copy_dir_recursive(&sp, &dp)?;
-        } else if sp.is_file() {
+        } else if ft.is_file() {
             fs::copy(&sp, &dp)
                 .map_err(|e| format!("failed to copy {} -> {}: {e}", sp.display(), dp.display()))?;
             count += 1;
@@ -907,7 +957,10 @@ fn copy_profile_files(src: &Path, dst: &Path) -> Result<usize, String> {
     let mut count = 0usize;
     for fname in CHECKPOINT_PROFILE_FILES {
         let sp = src.join(fname);
-        if sp.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&sp) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() && meta.is_file() {
             fs::create_dir_all(dst)
                 .map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
             let dp = dst.join(fname);
@@ -917,6 +970,46 @@ fn copy_profile_files(src: &Path, dst: &Path) -> Result<usize, String> {
         }
     }
     Ok(count)
+}
+
+fn staging_sibling_path(dest: &Path, tag: &str) -> PathBuf {
+    let base = dest.file_name().and_then(|s| s.to_str()).unwrap_or("dir");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dest.with_file_name(format!(".{base}.{tag}.{}.{nanos}", std::process::id()))
+}
+
+fn swap_dir_atomic(staging: &Path, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        let backup = staging_sibling_path(dest, "bak");
+        fs::rename(dest, &backup).map_err(|e| {
+            format!(
+                "failed to move existing {} to backup {}: {e}",
+                dest.display(),
+                backup.display()
+            )
+        })?;
+        if let Err(e) = fs::rename(staging, dest) {
+            let _ = fs::rename(&backup, dest);
+            return Err(format!(
+                "failed to install staged {} at {}: {e}",
+                staging.display(),
+                dest.display()
+            ));
+        }
+        let _ = fs::remove_dir_all(&backup);
+    } else {
+        fs::rename(staging, dest).map_err(|e| {
+            format!(
+                "failed to move staged {} to {}: {e}",
+                staging.display(),
+                dest.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 pub fn handle_checkpoint_command(args: &[String]) -> Result<i32, String> {
@@ -968,30 +1061,43 @@ pub fn handle_checkpoint_command(args: &[String]) -> Result<i32, String> {
     match mode {
         "save" => {
             validate_checkpoint_label(&name)?;
+            fs::create_dir_all(&cp_root)
+                .map_err(|e| format!("failed to create checkpoint root: {e}"))?;
             let cp_dir = cp_root.join(&name);
-            if cp_dir.exists() {
-                fs::remove_dir_all(&cp_dir).map_err(|e| {
-                    format!("failed to replace checkpoint {}: {e}", cp_dir.display())
-                })?;
+            let staging = staging_sibling_path(&cp_dir, "staging");
+            fs::create_dir_all(&staging)
+                .map_err(|e| format!("failed to create checkpoint staging dir: {e}"))?;
+            let build_res: Result<(usize, serde_json::Value), String> = (|| {
+                let mut file_count = 0usize;
+                file_count += copy_dir_recursive(&ctx.save_dir, &staging.join("saves"))?;
+                file_count +=
+                    copy_dir_recursive(&ctx.achievements_dir, &staging.join("achievements"))?;
+                file_count += copy_profile_files(&profile_dir, &staging.join("profile"))?;
+                let created_at = krait_cloud::unix_now_secs();
+                let meta = serde_json::json!({
+                    "title_id": ctx.title_id,
+                    "label": name,
+                    "created_at_epoch": created_at,
+                    "file_count": file_count,
+                });
+                fs::write(
+                    staging.join("checkpoint.json"),
+                    serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| format!("failed to write checkpoint metadata: {e}"))?;
+                Ok((file_count, meta))
+            })();
+            let (file_count, meta) = match build_res {
+                Ok(val) => val,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&staging);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = swap_dir_atomic(&staging, &cp_dir) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(e);
             }
-            fs::create_dir_all(&cp_dir)
-                .map_err(|e| format!("failed to create checkpoint dir: {e}"))?;
-            let mut file_count = 0usize;
-            file_count += copy_dir_recursive(&ctx.save_dir, &cp_dir.join("saves"))?;
-            file_count += copy_dir_recursive(&ctx.achievements_dir, &cp_dir.join("achievements"))?;
-            file_count += copy_profile_files(&profile_dir, &cp_dir.join("profile"))?;
-            let created_at = krait_cloud::unix_now_secs();
-            let meta = serde_json::json!({
-                "title_id": ctx.title_id,
-                "label": name,
-                "created_at_epoch": created_at,
-                "file_count": file_count,
-            });
-            fs::write(
-                cp_dir.join("checkpoint.json"),
-                serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| format!("failed to write checkpoint metadata: {e}"))?;
             if json_out {
                 println!(
                     "{}",
@@ -1021,11 +1127,23 @@ pub fn handle_checkpoint_command(args: &[String]) -> Result<i32, String> {
             ] {
                 let src = cp_dir.join(sub);
                 if src.is_dir() {
-                    if dest.exists() {
-                        fs::remove_dir_all(dest)
-                            .map_err(|e| format!("failed to clear {}: {e}", dest.display()))?;
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
                     }
-                    restored += copy_dir_recursive(&src, dest)?;
+                    let staging = staging_sibling_path(dest, "restore");
+                    let copied = match copy_dir_recursive(&src, &staging) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = fs::remove_dir_all(&staging);
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = swap_dir_atomic(&staging, dest) {
+                        let _ = fs::remove_dir_all(&staging);
+                        return Err(e);
+                    }
+                    restored += copied;
                 }
             }
             // Restore only non-secret profile metadata so active Xodus sessions remain intact.
@@ -1459,6 +1577,77 @@ mod tests {
 
         let _ = krait_cloud::send(&krait_cloud::HttpRequest::new("STOP", base));
         let _ = server.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_traversal_title_id_and_sanitizes_manifest_title_id() {
+        let root = temp_root("tid_sanitize");
+        let data = root.join("data");
+        assert!(TitleSyncContext::from_target("../../nonexistent_title", &data, None).is_err());
+        assert!(validate_explicit_title_id("..").is_err());
+        assert!(TitleSyncContext::from_target("a/b", &data, None).is_err());
+        // Existing parent directory ".." takes the directory branch and stays sandboxed under data_dir.
+        let dotdot = TitleSyncContext::from_target("..", &data, None).unwrap();
+        assert!(dotdot.save_dir.starts_with(data.join("saves")));
+
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(
+            game.join("MicrosoftGame.config"),
+            r#"<Game><TitleId>../evil</TitleId></Game>"#,
+        )
+        .unwrap();
+        let ctx = TitleSyncContext::from_target(&game.to_string_lossy(), &data, None).unwrap();
+        assert_eq!(ctx.title_id, "evil");
+        assert!(ctx.save_dir.starts_with(data.join("saves")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_dir_recursive_skips_symlinks() {
+        let root = temp_root("symlink_skip");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let secret = root.join("secret.txt");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(&secret, b"do-not-copy").unwrap();
+        fs::write(src.join("real.txt"), b"ok").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, src.join("link.txt")).unwrap();
+
+        let copied = copy_dir_recursive(&src, &dst).unwrap();
+        assert_eq!(copied, 1);
+        assert!(dst.join("real.txt").is_file());
+        assert!(!dst.join("link.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn game_event_without_unlock_persists_stat_counter() {
+        let root = temp_root("game_event_stat");
+        let data = root.join("data");
+        let ctx = TitleSyncContext::from_target("12345678", &data, None).unwrap();
+        let mut stats = SessionMonitorStats::default();
+        process_spool_events(
+            vec![SpoolEvent::GameEvent {
+                name: "EnemiesDefeated".to_owned(),
+                increment: 7,
+            }],
+            &ctx,
+            &NotificationConfig::disabled(),
+            None,
+            &mut stats,
+        );
+        assert_eq!(stats.game_events, 1);
+        assert_eq!(stats.unlocked_count, 0);
+        let store =
+            AchievementStore::load_or_create(&ctx.achievements_dir, "12345678", &ctx.scid, "")
+                .unwrap();
+        assert_eq!(
+            store.data.event_counters.get("EnemiesDefeated").copied(),
+            Some(7)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

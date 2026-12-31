@@ -35,6 +35,20 @@ impl RunnerPreset {
     }
 }
 
+pub(crate) fn shell_single_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 pub fn install_heroic_tool(
     dest_root: &Path,
     krait_run_bin: &Path,
@@ -48,11 +62,12 @@ pub fn install_heroic_tool(
     } else {
         format!("export {}\n", preset.env_prefix())
     };
+    let bin_str = krait_run_bin.to_string_lossy();
     let launcher = format!(
-        "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-only\nset -euo pipefail\n{}exec {}\"{}\" \"$@\"\n",
+        "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-only\nset -euo pipefail\n{}exec {}{} \"$@\"\n",
         env_line,
         preset.gamescope_prefix(),
-        krait_run_bin.display()
+        shell_single_quote(&bin_str)
     );
     let wrapper_path = tool_dir.join("krait-heroic");
     fs::write(&wrapper_path, launcher)?;
@@ -60,13 +75,16 @@ pub fn install_heroic_tool(
     perms.set_mode(0o755);
     fs::set_permissions(&wrapper_path, perms)?;
 
-    let manifest = format!(
-        "{{\n  \"name\": \"Proton-Krait\",\n  \"type\": \"wine\",\n  \"bin\": \"{}\",\n  \"gamescope\": {},\n  \"hdr\": {},\n  \"mangohud\": {}\n}}\n",
-        wrapper_path.display(),
-        preset.gamescope,
-        preset.hdr,
-        preset.mangohud
-    );
+    let manifest_val = serde_json::json!({
+        "name": "Proton-Krait",
+        "type": "wine",
+        "bin": wrapper_path.to_string_lossy(),
+        "gamescope": preset.gamescope,
+        "hdr": preset.hdr,
+        "mangohud": preset.mangohud,
+    });
+    let mut manifest = serde_json::to_string_pretty(&manifest_val).map_err(io::Error::other)?;
+    manifest.push('\n');
     fs::write(tool_dir.join("heroic_tool.json"), manifest)?;
     Ok(tool_dir)
 }
@@ -78,9 +96,10 @@ pub fn install_lutris_runner(
 ) -> io::Result<PathBuf> {
     let runner_dir = dest_root.join("krait");
     fs::create_dir_all(&runner_dir)?;
+    let exe_yaml =
+        serde_json::to_string(&krait_run_bin.to_string_lossy()).map_err(io::Error::other)?;
     let yml = format!(
-        "runner: krait\nname: Proton-Krait (Scarlett / GDK)\nexecutable: \"{}\"\nargs:\n  gamescope: {}\n  hdr: {}\n  mangohud: {}\n",
-        krait_run_bin.display(),
+        "runner: krait\nname: Proton-Krait (Scarlett / GDK)\nexecutable: {exe_yaml}\nargs:\n  gamescope: {}\n  hdr: {}\n  mangohud: {}\n",
         preset.gamescope,
         preset.hdr,
         preset.mangohud
@@ -125,6 +144,29 @@ mod tests {
         .unwrap();
         let yml = fs::read_to_string(lutris.join("krait.yml")).unwrap();
         assert!(yml.contains("runner: krait") && yml.contains("mangohud: true"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn escapes_shell_json_and_yaml_metacharacters() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_runners_esc_{stamp}"));
+        let tricky_bin = Path::new("/opt/krait's $(id) `x` \"bin\"\nline/krait-run");
+        let preset = RunnerPreset::default();
+
+        let heroic = install_heroic_tool(&root.join("heroic"), tricky_bin, &preset).unwrap();
+        let script = fs::read_to_string(heroic.join("krait-heroic")).unwrap();
+        assert!(script.contains("exec '/opt/krait'\\''s $(id) `x` \"bin\"\nline/krait-run' \"$@\""));
+        let manifest_raw = fs::read_to_string(heroic.join("heroic_tool.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest["name"], "Proton-Krait");
+
+        let lutris = install_lutris_runner(&root.join("lutris"), tricky_bin, &preset).unwrap();
+        let yml = fs::read_to_string(lutris.join("krait.yml")).unwrap();
+        assert!(yml.contains("executable: \"/opt/krait's $(id) `x` \\\"bin\\\"\\nline/krait-run\""));
         let _ = fs::remove_dir_all(&root);
     }
 }

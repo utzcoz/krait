@@ -2844,6 +2844,7 @@ version = "0.1.0"
 dependencies = [
  "krait-cloud",
  "krait-inspect",
+ "libc",
  "serde_json",
 ]
 

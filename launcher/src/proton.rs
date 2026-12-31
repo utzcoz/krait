@@ -188,11 +188,28 @@ pub fn collect_bundled_dll_names_recursive(game_root: &Path) -> std::collections
 }
 
 pub fn remove_skipped_shims(
+    shims_dir: &Path,
     dst_dir: &Path,
     skip_names: &std::collections::HashSet<String>,
     always_overwrite: &[&str],
 ) {
-    if skip_names.is_empty() || !dst_dir.is_dir() {
+    if skip_names.is_empty() || !dst_dir.is_dir() || !shims_dir.is_dir() {
+        return;
+    }
+    let mut krait_shims = std::collections::HashSet::new();
+    if let Ok(entries) = fs::read_dir(shims_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+            {
+                krait_shims.insert(entry.file_name().to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+    if krait_shims.is_empty() {
         return;
     }
     let forced: std::collections::HashSet<String> = always_overwrite
@@ -205,7 +222,7 @@ pub fn remove_skipped_shims(
     for entry in entries.flatten() {
         let fname = entry.file_name();
         let lower = fname.to_string_lossy().to_ascii_lowercase();
-        if skip_names.contains(&lower) && !forced.contains(&lower) {
+        if krait_shims.contains(&lower) && skip_names.contains(&lower) && !forced.contains(&lower) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -392,14 +409,52 @@ pub fn proton_uses_mediaconv(proton_dir: &Path) -> bool {
     proton_dir.join("files/share/media/blank.mkv").is_file()
 }
 
-pub fn wait_proton_wineserver(proton_dir: &Path, prefix_dir: &Path) {
-    let ws = proton_dir.join("files/bin/wineserver");
-    if ws.is_file() {
-        let _ = std::process::Command::new(&ws)
-            .arg("-w")
-            .env("WINEPREFIX", prefix_dir.join("pfx"))
-            .status();
+fn wait_wineserver_timeout(wineserver_bin: &Path, wineprefix: &Path, timeout: std::time::Duration) {
+    if !wineserver_bin.is_file() && wineserver_bin != Path::new("wineserver") {
+        return;
     }
+    let Ok(mut child) = std::process::Command::new(wineserver_bin)
+        .arg("-w")
+        .env("WINEPREFIX", wineprefix)
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+pub fn wait_proton_wineserver_timeout(
+    proton_dir: &Path,
+    prefix_dir: &Path,
+    timeout: std::time::Duration,
+) {
+    let ws = proton_dir.join("files/bin/wineserver");
+    wait_wineserver_timeout(&ws, &prefix_dir.join("pfx"), timeout);
+}
+
+pub fn wait_proton_wineserver(proton_dir: &Path, prefix_dir: &Path) {
+    wait_proton_wineserver_timeout(proton_dir, prefix_dir, std::time::Duration::from_secs(5));
+}
+
+pub fn wait_wine_wineserver(prefix_dir: &Path) {
+    wait_wineserver_timeout(
+        Path::new("wineserver"),
+        prefix_dir,
+        std::time::Duration::from_secs(5),
+    );
 }
 
 fn is_target_mf_bytestream_section(line: &str) -> bool {
@@ -465,7 +520,30 @@ pub fn patch_proton_mf_bytestream_handlers(system_reg: &Path) -> io::Result<bool
     if had_trailing_newline && !updated.ends_with('\n') {
         updated.push('\n');
     }
-    fs::write(system_reg, updated)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = system_reg.with_file_name(format!(
+        ".system.reg.krait.tmp.{}.{stamp}",
+        std::process::id()
+    ));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    let write_res = std::io::Write::write_all(&mut f, updated.as_bytes())
+        .and_then(|()| std::io::Write::flush(&mut f))
+        .and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, system_reg) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     Ok(true)
 }
 
@@ -688,9 +766,13 @@ mod tests {
             b"STALE_SHIM",
         )
         .unwrap();
+        // Wine builtin DLL bundled by the game must not be deleted by remove_skipped_shims.
+        fs::write(plugins.join("d3dcompiler_47.dll"), b"BUNDLED_D3DC").unwrap();
+        fs::write(sys32.join("d3dcompiler_47.dll"), b"WINE_BUILTIN_D3DC").unwrap();
 
         let skip = collect_bundled_dll_names_recursive(&game);
         assert!(skip.contains("microsoft.xbox.services.gdk.c.thunks.dll"));
+        assert!(skip.contains("d3dcompiler_47.dll"));
 
         let root_stems =
             stage_pe_shims_with_skip(&shims, &game, false, &["xgameruntime.dll"], &skip).unwrap();
@@ -703,10 +785,14 @@ mod tests {
             b"BUNDLED_XS"
         );
 
-        remove_skipped_shims(&sys32, &skip, &["xgameruntime.dll"]);
+        remove_skipped_shims(&shims, &sys32, &skip, &["xgameruntime.dll"]);
         assert!(!sys32
             .join("Microsoft.Xbox.Services.GDK.C.Thunks.dll")
             .exists());
+        assert_eq!(
+            fs::read(sys32.join("d3dcompiler_47.dll")).unwrap(),
+            b"WINE_BUILTIN_D3DC"
+        );
         let sys32_stems =
             stage_pe_shims_with_skip(&shims, &sys32, true, &["xgameruntime.dll"], &skip).unwrap();
         assert_eq!(sys32_stems, vec!["dstorage", "xgameruntime"]);

@@ -3,18 +3,20 @@
 use crate::msixvc::{fetch_xodus_xsts_session_for_title, XodusSession};
 use krait_cloud::{title_id_to_u32, NsalTable, XblRequestSigner};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TTL_SKEW_SECS: u64 = 60;
 const DEFAULT_FALLBACK_TTL_SECS: u64 = 3600;
 const AUTH_REQ_HEADER: &str = "KRAIT_AUTH_REQ_V1";
+const MAX_AUTH_REQ_BYTES: u64 = 2 * 1024 * 1024;
+static AUTH_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct BrokerToken {
@@ -214,11 +216,85 @@ fn write_response_atomic(
     Ok(())
 }
 
+fn cleanup_stale_auth_dirs(temp_dir: &Path) {
+    let Ok(entries) = fs::read_dir(temp_dir) else {
+        return;
+    };
+    let my_uid = unsafe { libc::geteuid() };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("krait-auth-") else {
+            continue;
+        };
+        let Some((pid_str, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.uid() != my_uid {
+            continue;
+        }
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn create_unique_auth_dir(temp_dir: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(temp_dir)?;
+    cleanup_stale_auth_dirs(temp_dir);
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = AUTH_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = temp_dir.join(format!("krait-auth-{pid}-{stamp}-{seq}"));
+        match DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique auth broker directory",
+    ))
+}
+
+fn read_request_capped(path: &Path) -> Result<Option<Vec<u8>>, io::Error> {
+    let f = File::open(path)?;
+    let mut raw = Vec::new();
+    f.take(MAX_AUTH_REQ_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_AUTH_REQ_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(raw))
+}
+
 fn process_mailbox_once(auth_dir: &Path, inner: &Arc<Mutex<BrokerInner>>) {
     let Ok(entries) = fs::read_dir(auth_dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
         let path = entry.path();
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -232,16 +308,21 @@ fn process_mailbox_once(auth_dir: &Path, inner: &Arc<Mutex<BrokerInner>>) {
         if id.is_empty() || id.contains('/') || id.contains('\\') {
             continue;
         }
-        let Ok(raw) = fs::read(&path) else {
-            continue;
+        let raw_opt = match read_request_capped(&path) {
+            Ok(v) => v,
+            Err(_) => continue,
         };
         let _ = fs::remove_file(&path);
+        let Some(raw) = raw_opt else {
+            let _ = write_response_atomic(auth_dir, id, 0x8007_0057_u32 as i32, "", "");
+            continue;
+        };
         let Some(req) = parse_auth_request(&raw) else {
             let _ = write_response_atomic(auth_dir, id, 0x8007_0057_u32 as i32, "", "");
             continue;
         };
         let (status, token, signature) = {
-            let mut guard = inner.lock().unwrap();
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.handle_request(&req, now_epoch_secs())
         };
         let _ = write_response_atomic(auth_dir, id, status, &token, &signature);
@@ -344,9 +425,7 @@ impl AuthBrokerHandle {
         signer: Option<XblRequestSigner>,
         nsal_fetch: Option<(Option<u32>, Option<String>)>,
     ) -> io::Result<Self> {
-        let auth_dir = temp_dir.join("krait-auth");
-        fs::create_dir_all(&auth_dir)?;
-        let _ = fs::set_permissions(&auth_dir, fs::Permissions::from_mode(0o700));
+        let auth_dir = create_unique_auth_dir(temp_dir)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let dir_bg = auth_dir.clone();
@@ -357,14 +436,38 @@ impl AuthBrokerHandle {
             signer,
             nsal: NsalTable::default(),
         }));
-        if let Some((tid_u32, xbl_tok)) = nsal_fetch {
+        let nsal_ready = if let Some((tid_u32, xbl_tok)) = nsal_fetch {
+            let ready_pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let ready_bg = Arc::clone(&ready_pair);
             let inner_nsal = Arc::clone(&inner);
             thread::spawn(move || {
                 let table = NsalTable::fetch(tid_u32, xbl_tok.as_deref());
-                inner_nsal.lock().unwrap().nsal = table;
+                inner_nsal.lock().unwrap_or_else(|e| e.into_inner()).nsal = table;
+                let (lock, cvar) = &*ready_bg;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
             });
-        }
+            Some(ready_pair)
+        } else {
+            None
+        };
         let worker = thread::spawn(move || {
+            if let Some(ref ready_pair) = nsal_ready {
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                let (lock, cvar) = &**ready_pair;
+                let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*ready && !stop_bg.load(Ordering::Acquire) {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait = Duration::from_millis(50).min(deadline - now);
+                    let (guard, _) = cvar
+                        .wait_timeout(ready, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    ready = guard;
+                }
+            }
             while !stop_bg.load(Ordering::Acquire) {
                 process_mailbox_once(&dir_bg, &inner);
                 thread::sleep(Duration::from_millis(2));
@@ -575,5 +678,39 @@ mod tests {
             extract_path_and_query("https://example.org/v1/items?k=v#section"),
             "/v1/items?k=v"
         );
+    }
+
+    #[test]
+    fn unique_auth_dirs_do_not_collide_and_oversized_requests_fail() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("krait_auth_unique_{stamp}"));
+        let make_broker = || {
+            let fetcher: TokenFetcher = Box::new(|_| Err("unused".to_owned()));
+            AuthBrokerHandle::start_with_parts(&temp_dir, HashMap::new(), None, fetcher, None)
+                .unwrap()
+        };
+        let mut b1 = make_broker();
+        let mut b2 = make_broker();
+        assert_ne!(b1.auth_dir(), b2.auth_dir());
+        assert_eq!(fs::metadata(b1.auth_dir()).unwrap().mode() & 0o777, 0o700);
+
+        let oversized = vec![b'A'; (MAX_AUTH_REQ_BYTES as usize) + 16];
+        fs::write(b1.auth_dir().join("req_big.req"), oversized).unwrap();
+        let resp_path = b1.auth_dir().join("resp_big.resp");
+        let mut resp = String::new();
+        for _ in 0..200 {
+            if let Ok(text) = fs::read_to_string(&resp_path) {
+                resp = text;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(resp.contains("status=80070057"), "resp={resp}");
+        b1.stop_and_join();
+        b2.stop_and_join();
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

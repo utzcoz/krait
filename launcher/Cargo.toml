@@ -9,4 +9,5 @@ description = "Krait launcher for Xbox Series X|S and Xbox PC GDK titles on Linu
 [dependencies]
 krait-cloud = { path = "../crates/krait-cloud" }
 krait-inspect = { path = "../tools/krait-inspect" }
+libc = "0.2"
 serde_json = "1"

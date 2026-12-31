@@ -524,14 +524,14 @@ pub fn calculate_hash_tree_pages(hashed_pages: u64, resilient: bool) -> (u32, u6
     if total_pages > 1 {
         let mut level_pages = 2u64;
         while level_pages > 1 && levels < 4 {
-            let divisor = HASH_ENTRIES_PER_PAGE.pow(levels + 1);
+            let divisor = HASH_ENTRIES_PER_PAGE.saturating_pow(levels + 1);
             level_pages = hashed_pages.div_ceil(divisor);
             levels += 1;
-            total_pages += level_pages;
+            total_pages = total_pages.saturating_add(level_pages);
         }
     }
     if resilient {
-        total_pages *= 2;
+        total_pages = total_pages.saturating_mul(2);
     }
     (levels, total_pages)
 }
@@ -548,18 +548,18 @@ pub fn hash_block_and_entry_for_page(
     let mut remaining = hash_tree_levels.saturating_sub(1);
 
     if remaining > 0 {
-        hash_page += hashed_pages.div_ceil(HASH_ENTRIES_PER_PAGE.pow(2));
+        hash_page = hash_page.saturating_add(hashed_pages.div_ceil(HASH_ENTRIES_PER_PAGE.pow(2)));
         remaining -= 1;
     }
     if remaining > 0 {
-        hash_page += hashed_pages.div_ceil(HASH_ENTRIES_PER_PAGE.pow(3));
+        hash_page = hash_page.saturating_add(hashed_pages.div_ceil(HASH_ENTRIES_PER_PAGE.pow(3)));
         remaining -= 1;
     }
     if remaining > 0 {
-        hash_page += hashed_pages.div_ceil(HASH_ENTRIES_PER_PAGE.pow(4));
+        hash_page = hash_page.saturating_add(hashed_pages.div_ceil(HASH_ENTRIES_PER_PAGE.pow(4)));
     }
     if resilient {
-        hash_page *= 2;
+        hash_page = hash_page.saturating_mul(2);
     }
     (hash_page, entry_idx)
 }
@@ -676,7 +676,7 @@ pub fn inspect_xvc_file(path: &Path) -> Result<XvcInspectionReport, String> {
         .map_err(|e| format!("failed to read header from {}: {e}", path.display()))?;
     let header = parse_xvd_full_header(&hdr_buf)?;
     let layout = header.layout();
-    let xvc = parse_xvc_metadata(&mut file, &layout).unwrap_or(None);
+    let xvc = parse_xvc_metadata(&mut file, &layout)?;
     Ok(XvcInspectionReport {
         header,
         layout,
@@ -777,7 +777,7 @@ struct XvdDriveReader<R: Read + Seek> {
 
 impl<R: Read + Seek> XvdDriveReader<R> {
     fn new(
-        inner: R,
+        mut inner: R,
         header: XvdFullHeader,
         layout: XvdLayout,
         xvc: Option<XvcMetadata>,
@@ -788,6 +788,19 @@ impl<R: Read + Seek> XvdDriveReader<R> {
                 "unsupported dynamic XVD type ({}); only fixed XVD/XVC volumes are supported",
                 header.xvd_type
             ));
+        }
+        let file_len = inner
+            .seek(SeekFrom::End(0))
+            .map_err(|e| format!("failed to determine XVD file length: {e}"))?;
+        inner
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("failed to rewind XVD reader: {e}"))?;
+        let drive_end = layout
+            .drive_data_offset
+            .checked_add(header.drive_size)
+            .ok_or("XVD drive data offset/size overflow")?;
+        if drive_end > file_len {
+            return Err("XVD drive data extends past end of file".into());
         }
         Ok(Self {
             inner,
@@ -806,7 +819,12 @@ impl<R: Read + Seek> XvdDriveReader<R> {
         if self.cached_page_idx == Some(drive_page_idx) {
             return Ok(());
         }
-        let abs_off = self.layout.drive_data_offset + drive_page_idx * PAGE_SIZE as u64;
+        let abs_off = drive_page_idx
+            .checked_mul(PAGE_SIZE as u64)
+            .and_then(|o| self.layout.drive_data_offset.checked_add(o))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "XVD page offset overflow")
+            })?;
         self.inner.seek(SeekFrom::Start(abs_off))?;
         self.inner.read_exact(&mut self.cached_page)?;
 
@@ -835,23 +853,46 @@ impl<R: Read + Seek> XvdDriveReader<R> {
                 })?;
 
                 let data_unit = if self.header.is_data_integrity_enabled() {
-                    let rel_page = (abs_off - self.layout.user_data_offset) / PAGE_SIZE as u64;
+                    let rel_page = abs_off
+                        .checked_sub(self.layout.user_data_offset)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "XVD page precedes user data offset",
+                            )
+                        })?
+                        / PAGE_SIZE as u64;
                     let (hash_page, entry_idx) = hash_block_and_entry_for_page(
                         self.header.hashed_page_count(),
                         self.layout.hash_tree_levels,
                         self.header.is_resilient(),
                         rel_page,
                     );
-                    let entry_off = self.layout.hash_tree_offset
-                        + hash_page * PAGE_SIZE as u64
-                        + (entry_idx * HASH_ENTRY_LEN) as u64
-                        + 20;
+                    let entry_off = hash_page
+                        .checked_mul(PAGE_SIZE as u64)
+                        .and_then(|o| self.layout.hash_tree_offset.checked_add(o))
+                        .and_then(|o| {
+                            o.checked_add((entry_idx as u64).checked_mul(HASH_ENTRY_LEN as u64)?)
+                        })
+                        .and_then(|o| o.checked_add(20))
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "XVD hash tree entry offset overflow",
+                            )
+                        })?;
                     self.inner.seek(SeekFrom::Start(entry_off))?;
                     let mut du = [0u8; 4];
                     self.inner.read_exact(&mut du)?;
                     u32::from_le_bytes(du)
                 } else {
-                    ((abs_off - region.offset) / PAGE_SIZE as u64) as u32
+                    let rel_off = abs_off.checked_sub(region.offset).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "XVD page precedes encrypted region offset",
+                        )
+                    })?;
+                    (rel_off / PAGE_SIZE as u64) as u32
                 };
 
                 let (tweak_cipher, data_cipher) = self.ciphers.entry(cik).or_insert_with(|| {
@@ -1018,8 +1059,8 @@ struct MftEntry {
     name: String,
     name_priority: u8,
     is_dir: bool,
-    data: Option<NtfsDataAttr>,
-    ext_runs: Vec<(u64, u64)>, // (start_vcn, record_num) from $ATTRIBUTE_LIST
+    data_attrs: Vec<(u64, NtfsDataAttr)>, // (lowest_vcn, attr)
+    ext_runs: Vec<(u64, u64)>,            // (start_vcn, record_num) from $ATTRIBUTE_LIST
 }
 
 fn parse_data_runs(bytes: &[u8]) -> Result<Vec<DataRun>, String> {
@@ -1178,7 +1219,7 @@ fn parse_mft_record_attrs(record: &[u8]) -> Result<(bool, MftEntry), String> {
                 name: String::new(),
                 name_priority: 0,
                 is_dir: false,
-                data: None,
+                data_attrs: Vec::new(),
                 ext_runs: Vec::new(),
             },
         ));
@@ -1192,7 +1233,7 @@ fn parse_mft_record_attrs(record: &[u8]) -> Result<(bool, MftEntry), String> {
                 name: String::new(),
                 name_priority: 0,
                 is_dir: false,
-                data: None,
+                data_attrs: Vec::new(),
                 ext_runs: Vec::new(),
             },
         ));
@@ -1204,7 +1245,7 @@ fn parse_mft_record_attrs(record: &[u8]) -> Result<(bool, MftEntry), String> {
         name: String::new(),
         name_priority: 0,
         is_dir,
-        data: None,
+        data_attrs: Vec::new(),
         ext_runs: Vec::new(),
     };
 
@@ -1250,16 +1291,20 @@ fn parse_mft_record_attrs(record: &[u8]) -> Result<(bool, MftEntry), String> {
                     let val_len = read_u32_le(attr, 16) as usize;
                     let val_off = read_u16_le(attr, 20) as usize;
                     if val_off + val_len <= attr.len() {
-                        entry.data = Some(NtfsDataAttr::Resident(
-                            attr[val_off..val_off + val_len].to_vec(),
+                        entry.data_attrs.push((
+                            0,
+                            NtfsDataAttr::Resident(attr[val_off..val_off + val_len].to_vec()),
                         ));
                     }
                 } else if non_resident != 0 && attr.len() >= 64 {
+                    let lowest_vcn = read_u64_le(attr, 16);
                     let runs_off = read_u16_le(attr, 32) as usize;
                     let real_size = read_u64_le(attr, 48);
                     if runs_off <= attr.len() {
                         let runs = parse_data_runs(&attr[runs_off..])?;
-                        entry.data = Some(NtfsDataAttr::NonResident { real_size, runs });
+                        entry
+                            .data_attrs
+                            .push((lowest_vcn, NtfsDataAttr::NonResident { real_size, runs }));
                     }
                 }
             }
@@ -1304,11 +1349,45 @@ fn is_safe_component(s: &str) -> bool {
         && !s.contains('\0')
 }
 
+const MAX_SPARSE_EXTRACT_CAP: u64 = 128 * 1024 * 1024 * 1024;
+
+fn merge_nonresident_extents(
+    mut extents: Vec<(u64, NtfsDataAttr)>,
+) -> (Option<Vec<u8>>, u64, Vec<DataRun>) {
+    extents.sort_by_key(|(vcn, _)| *vcn);
+    let mut all_runs = Vec::new();
+    let mut real_size = 0u64;
+    for (_, attr) in extents {
+        match attr {
+            NtfsDataAttr::Resident(bytes) => {
+                if all_runs.is_empty() {
+                    let len = bytes.len() as u64;
+                    return (Some(bytes), len, Vec::new());
+                }
+            }
+            NtfsDataAttr::NonResident {
+                real_size: rs,
+                runs,
+            } => {
+                if rs > real_size {
+                    real_size = rs;
+                }
+                all_runs.extend(runs);
+            }
+        }
+    }
+    (None, real_size, all_runs)
+}
+
 fn extract_ntfs_volume<R: Read + Seek>(
     drive: &mut R,
     part_start: u64,
+    drive_size: u64,
     out_dir: &Path,
 ) -> Result<usize, String> {
+    let max_file_bytes = drive_size
+        .saturating_mul(2)
+        .clamp(64 * 1024 * 1024, MAX_SPARSE_EXTRACT_CAP);
     drive
         .seek(SeekFrom::Start(part_start))
         .map_err(|e| format!("failed to seek NTFS boot sector: {e}"))?;
@@ -1360,14 +1439,54 @@ fn extract_ntfs_volume<R: Read + Seek>(
         .map_err(|e| format!("failed to read $MFT record 0: {e}"))?;
     apply_usa_fixup(&mut rec0)?;
     let (_, mft0) = parse_mft_record_attrs(&rec0)?;
-    let (mft_real_size, mft_runs) = match mft0.data {
-        Some(NtfsDataAttr::NonResident { real_size, runs }) => (real_size, runs),
-        _ => return Err("$MFT record 0 missing non-resident $DATA attribute".into()),
-    };
+    let mut mft_extents = mft0.data_attrs.clone();
+    if mft_extents.is_empty() {
+        return Err("$MFT record 0 missing non-resident $DATA attribute".into());
+    }
+    let (res0, mut mft_real_size, mut mft_runs) = merge_nonresident_extents(mft_extents.clone());
+    if res0.is_some() || mft_runs.is_empty() {
+        return Err("$MFT record 0 missing non-resident $DATA attribute".into());
+    }
+    if !mft0.ext_runs.is_empty() {
+        let mut seen_mft_ext = HashSet::new();
+        seen_mft_ext.insert(0u64);
+        let mut ext_buf = vec![0u8; mft_record_size];
+        for (_, rec_num) in &mft0.ext_runs {
+            if !seen_mft_ext.insert(*rec_num) {
+                continue;
+            }
+            let Some(ext_off) = rec_num.checked_mul(mft_record_size as u64) else {
+                continue;
+            };
+            if read_partition_clusters(
+                drive,
+                part_start,
+                cluster_size,
+                &mft_runs,
+                ext_off,
+                &mut ext_buf,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if &ext_buf[0..4] != b"FILE" || apply_usa_fixup(&mut ext_buf).is_err() {
+                continue;
+            }
+            if let Ok((true, ext_entry)) = parse_mft_record_attrs(&ext_buf) {
+                mft_extents.extend(ext_entry.data_attrs);
+                let (_, rs, runs) = merge_nonresident_extents(mft_extents.clone());
+                if !runs.is_empty() {
+                    mft_real_size = mft_real_size.max(rs);
+                    mft_runs = runs;
+                }
+            }
+        }
+    }
 
     let record_count = (mft_real_size / mft_record_size as u64) as usize;
     let mut entries: HashMap<u64, MftEntry> = HashMap::new();
-    let mut raw_records_data: HashMap<u64, NtfsDataAttr> = HashMap::new();
+    let mut raw_records_data: HashMap<u64, Vec<(u64, NtfsDataAttr)>> = HashMap::new();
     let mut rec_buf = vec![0u8; mft_record_size];
 
     for idx in 0..record_count {
@@ -1396,8 +1515,8 @@ fn extract_ntfs_volume<R: Read + Seek>(
         if !in_use {
             continue;
         }
-        if let Some(ref d) = entry.data {
-            raw_records_data.insert(idx as u64, d.clone());
+        if !entry.data_attrs.is_empty() {
+            raw_records_data.insert(idx as u64, entry.data_attrs.clone());
         }
         if !entry.name.is_empty() {
             entries.insert(idx as u64, entry);
@@ -1464,55 +1583,45 @@ fn extract_ntfs_volume<R: Read + Seek>(
                 .map_err(|e| format!("failed to create parent {}: {e}", parent.display()))?;
         }
 
-        // Merge extension $DATA runs if $ATTRIBUTE_LIST pointed to other records
-        let mut out_file =
-            File::create(&dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+        let mut combined_extents = Vec::new();
         if !entry.ext_runs.is_empty() {
-            let mut ext = entry.ext_runs.clone();
-            ext.sort_by_key(|(vcn, _)| *vcn);
-            let mut all_runs = Vec::new();
-            let mut real_size = 0u64;
-            for (_, rec_num) in ext {
-                if let Some(NtfsDataAttr::NonResident {
-                    real_size: rs,
-                    runs,
-                }) = raw_records_data.get(&rec_num)
-                {
-                    if *rs > real_size {
-                        real_size = *rs;
+            let mut seen_recs = HashSet::new();
+            if seen_recs.insert(id) && !entry.data_attrs.is_empty() {
+                combined_extents.extend(entry.data_attrs.clone());
+            }
+            for (_, rec_num) in &entry.ext_runs {
+                if seen_recs.insert(*rec_num) {
+                    if let Some(ext_attrs) = raw_records_data.get(rec_num) {
+                        combined_extents.extend(ext_attrs.clone());
                     }
-                    all_runs.extend_from_slice(runs);
                 }
             }
+        } else {
+            combined_extents.extend(entry.data_attrs.clone());
+        }
+        if combined_extents.is_empty() {
+            continue;
+        }
+
+        let (resident, real_size, all_runs) = merge_nonresident_extents(combined_extents);
+        let mut out_file =
+            File::create(&dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+        if let Some(bytes) = resident {
+            out_file
+                .write_all(&bytes)
+                .map_err(|e| format!("failed to write {}: {e}", dst.display()))?;
+        } else {
             stream_runs_to_file(
                 drive,
                 part_start,
                 cluster_size,
                 &all_runs,
                 real_size,
+                max_file_bytes,
                 &mut out_file,
             )?;
-            extracted += 1;
-        } else if let Some(ref data) = entry.data {
-            match data {
-                NtfsDataAttr::Resident(bytes) => {
-                    out_file
-                        .write_all(bytes)
-                        .map_err(|e| format!("failed to write {}: {e}", dst.display()))?;
-                }
-                NtfsDataAttr::NonResident { real_size, runs } => {
-                    stream_runs_to_file(
-                        drive,
-                        part_start,
-                        cluster_size,
-                        runs,
-                        *real_size,
-                        &mut out_file,
-                    )?;
-                }
-            }
-            extracted += 1;
         }
+        extracted += 1;
     }
 
     Ok(extracted)
@@ -1524,8 +1633,12 @@ fn stream_runs_to_file<R: Read + Seek>(
     cluster_size: u64,
     runs: &[DataRun],
     real_size: u64,
+    max_file_bytes: u64,
     out_file: &mut File,
 ) -> Result<(), String> {
+    if real_size > max_file_bytes {
+        return Err("NTFS file real_size exceeds safety limit".into());
+    }
     let mut remaining = real_size;
     let mut buf = vec![0u8; 64 * 1024];
     for run in runs {
@@ -1588,7 +1701,7 @@ pub fn unpack_xvc_file(
         .map_err(|e| format!("failed to read header from {}: {e}", pkg_path.display()))?;
     let header = parse_xvd_full_header(&hdr_buf)?;
     let layout = header.layout();
-    let xvc = parse_xvc_metadata(&mut file, &layout).unwrap_or(None);
+    let xvc = parse_xvc_metadata(&mut file, &layout)?;
 
     let ciks = match cik_path {
         Some(p) => CikStore::load_path(p)?,
@@ -1614,7 +1727,7 @@ pub fn unpack_xvc_file(
     let sector_size = header.logical_sector_size();
     let mut drive = XvdDriveReader::new(file, header, layout, xvc, ciks)?;
     let (part_start, _part_len) = find_partition_bounds(&mut drive, drive_size, sector_size)?;
-    extract_ntfs_volume(&mut drive, part_start, out_dir)
+    extract_ntfs_volume(&mut drive, part_start, drive_size, out_dir)
 }
 
 pub fn format_xvc_report(report: &XvcInspectionReport) -> String {
@@ -2095,5 +2208,85 @@ mod tests {
         apply_usa_fixup(&mut rec).unwrap();
         assert_eq!(read_u16_le(&rec, 510), 0x1122);
         assert_eq!(read_u16_le(&rec, 1022), 0x3344);
+    }
+
+    #[test]
+    fn xvd_reader_rejects_overflowing_drive_size_and_truncated_xvc_metadata() {
+        let mut hdr = vec![0u8; PAGE_SIZE * HEADER_PAGES as usize];
+        hdr[0x200..0x208].copy_from_slice(XVD_MAGIC);
+        write_u32(&mut hdr, 0x208, XVD_FLAG_READ_ONLY);
+        write_u32(&mut hdr, 0x20C, 1);
+        write_u64(&mut hdr, 0x218, u64::MAX);
+        write_u32(&mut hdr, 0x280, 0);
+        write_u32(&mut hdr, 0x290, PAGE_SIZE as u32);
+
+        let parsed = parse_xvd_full_header(&hdr).unwrap();
+        let layout = parsed.layout();
+        let cursor = io::Cursor::new(hdr.clone());
+        assert!(XvdDriveReader::new(cursor, parsed, layout, None, CikStore::default()).is_err());
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("krait_trunc_xvc_{stamp}.xvc"));
+        fs::write(&path, &hdr).unwrap();
+        assert!(unpack_xvc_file(&path, &std::env::temp_dir(), None).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ntfs_merges_multi_extent_data_and_caps_sparse_real_size() {
+        let extents = vec![
+            (
+                2,
+                NtfsDataAttr::NonResident {
+                    real_size: 8192,
+                    runs: vec![DataRun {
+                        lcn: Some(20),
+                        clusters: 2,
+                    }],
+                },
+            ),
+            (
+                0,
+                NtfsDataAttr::NonResident {
+                    real_size: 8192,
+                    runs: vec![DataRun {
+                        lcn: Some(10),
+                        clusters: 2,
+                    }],
+                },
+            ),
+        ];
+        let (res, rs, runs) = merge_nonresident_extents(extents);
+        assert!(res.is_none());
+        assert_eq!(rs, 8192);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].lcn, Some(10));
+        assert_eq!(runs[1].lcn, Some(20));
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let out_path = std::env::temp_dir().join(format!("krait_sparse_cap_{stamp}.bin"));
+        let mut out = File::create(&out_path).unwrap();
+        let mut empty = io::Cursor::new(Vec::<u8>::new());
+        let err = stream_runs_to_file(
+            &mut empty,
+            0,
+            4096,
+            &[DataRun {
+                lcn: None,
+                clusters: 1_000_000,
+            }],
+            4_096_000_000,
+            1024 * 1024,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err.contains("safety limit"));
+        let _ = fs::remove_file(&out_path);
     }
 }

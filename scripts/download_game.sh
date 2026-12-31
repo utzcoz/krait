@@ -171,10 +171,25 @@ declare -A SEEN_PAIRS=()
 validate_id() {
     local val="$1"
     local label="$2"
-    if [[ -z "$val" || "$val" == "." || "$val" == */* || "$val" == *\\* || "$val" == *".."* ]]; then
+    if [[ -z "$val" || "$val" == "." || "$val" == ".." || "$val" == -* || "$val" == *".."* \
+        || ! "$val" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
         echo "error: invalid ${label} '$val'" >&2
         exit 1
     fi
+}
+
+validate_market() {
+    local mkt="$1"
+    local lower="${mkt,,}"
+    if [[ ! "$lower" =~ ^[a-z]{2}(-[a-z]{2})?$ && "$lower" != "neutral" ]]; then
+        echo "error: invalid market code '$mkt'" >&2
+        exit 1
+    fi
+}
+
+posix_quote() {
+    local s="$1"
+    printf "'%s'" "${s//\'/\'\\\'\'}"
 }
 
 enqueue_product() {
@@ -184,6 +199,7 @@ enqueue_product() {
     if [[ -z "$mkt" ]]; then
         mkt="$MARKET"
     fi
+    validate_market "$mkt"
     local key="${pid}|${mkt}"
     if [[ -n "${SEEN_PAIRS[$key]+x}" ]]; then
         return 0
@@ -214,6 +230,10 @@ is_market_token() {
     local lower="${tok,,}"
     [[ "$lower" =~ ^[a-z]{2}$ || "$lower" == "neutral" ]]
 }
+
+if [[ "$MARKET_SET" -eq 1 ]]; then
+    validate_market "$MARKET"
+fi
 
 if [[ "$MARKET_SET" -eq 0 && "${#POSITIONALS[@]}" -eq 2 ]] && is_market_token "${POSITIONALS[1]}"; then
     MARKET="${POSITIONALS[1]}"
@@ -268,9 +288,9 @@ fi
 resolve_abs() {
     local target="$1"
     if command -v realpath >/dev/null 2>&1; then
-        realpath -m "$target"
+        realpath -m -- "$target"
     else
-        readlink -f -m "$target"
+        readlink -f -m -- "$target"
     fi
 }
 
@@ -415,12 +435,12 @@ download_one_product() {
         local cmd_str=""
         local arg quoted
         for arg in "${cmd_args[@]}"; do
-            printf -v quoted '%q' "$arg"
+            quoted="$(posix_quote "$arg")"
             cmd_str+="${quoted} "
         done
 
         echo "Resolving CDN download URL(s)..."
-        if ! script -q -e -c "$cmd_str" "$DRY_LOG"; then
+        if ! SHELL=/bin/sh script -q -e -c "$cmd_str" "$DRY_LOG"; then
             rm -f "$DRY_LOG"
             DRY_LOG=""
             echo "error: failed to resolve download URLs for ${product_id}" >&2
@@ -453,11 +473,12 @@ download_one_product() {
         fi
 
         local total="${#urls[@]}"
-        local idx url num pkg_path base_name
+        local idx url url_lower clean_url num pkg_path base_name
         for idx in "${!urls[@]}"; do
             url="${urls[$idx]}"
+            url_lower="${url,,}"
             num=$((idx + 1))
-            if [[ "$url" == *".msixvc"* || "$url" == *".MSIXVC"* ]]; then
+            if [[ "$url_lower" == *".msixvc"* ]]; then
                 if [[ "$total" -eq 1 ]]; then
                     pkg_path="${OUT_REAL}/${folder_name}.msixvc"
                 else
@@ -479,8 +500,9 @@ download_one_product() {
                     rm -f "$pkg_path"
                 fi
             else
-                base_name="$(basename "${url%%\?*}")"
-                if [[ -z "$base_name" || "$base_name" == "." || "$base_name" == "/" ]]; then
+                clean_url="${url%%[#?]*}"
+                base_name="$(basename -- "$clean_url")"
+                if [[ -z "$base_name" || "$base_name" == "." || "$base_name" == ".." || "$base_name" == "/" || "$base_name" == -* ]]; then
                     base_name="${folder_name}_${num}.bin"
                 fi
                 pkg_path="${dest_dir}/${base_name}"

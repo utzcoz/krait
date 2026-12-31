@@ -2,9 +2,9 @@
 
 use crate::msixvc::find_xodus_binary;
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::FromRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -227,10 +227,33 @@ fn mirror_game_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn close_unmatched_wine_dll_fds(raw: &str, kept: &[(i32, PathBuf)]) {
+    let kept_fds: std::collections::HashSet<i32> = kept.iter().map(|(fd, _)| *fd).collect();
+    let mut closed = std::collections::HashSet::new();
+    for entry in raw.split('|') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((fd_str, _)) = entry.split_once(':') else {
+            continue;
+        };
+        let Ok(fd) = fd_str.trim().parse::<i32>() else {
+            continue;
+        };
+        if fd > 2 && !kept_fds.contains(&fd) && closed.insert(fd) {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
 fn cleanup_stale_ram_overlays(base: &Path) {
     let Ok(entries) = fs::read_dir(base) else {
         return;
     };
+    let my_uid = unsafe { libc::geteuid() };
     for entry in entries.flatten() {
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else {
@@ -244,10 +267,20 @@ fn cleanup_stale_ram_overlays(base: &Path) {
             continue;
         }
         let pid_str = parts[parts.len() - 2];
-        let Ok(pid) = pid_str.parse::<u32>() else {
+        let Ok(pid) = pid_str.parse::<i32>() else {
             continue;
         };
-        if pid > 0 && !Path::new(&format!("/proc/{pid}")).exists() {
+        if pid <= 1 {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.uid() != my_uid {
+            continue;
+        }
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -262,6 +295,15 @@ impl EphemeralRamOverlay {
         source_dir: &Path,
         title_id: &str,
         mapped_fds: Vec<(i32, PathBuf)>,
+    ) -> io::Result<Self> {
+        Self::create_with_options(source_dir, title_id, mapped_fds, true)
+    }
+
+    pub fn create_with_options(
+        source_dir: &Path,
+        title_id: &str,
+        mapped_fds: Vec<(i32, PathBuf)>,
+        mirror_source: bool,
     ) -> io::Result<Self> {
         let base = find_tmpfs_base()?;
         cleanup_stale_ram_overlays(&base);
@@ -279,21 +321,26 @@ impl EphemeralRamOverlay {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let root_dir = base.join(format!("krait-mem-{tid}-{}-{stamp}", std::process::id()));
-        fs::create_dir(&root_dir)?;
-        fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700))?;
+        DirBuilder::new().mode(0o700).create(&root_dir)?;
 
         let overlay = Self { root_dir };
-        // Wrap all inherited FDs in File up front so none leak on early error or skip.
+        // Deduplicate FDs before wrapping in File and mark FD_CLOEXEC so none double-close or leak.
+        let mut seen_fds = std::collections::HashSet::new();
         let mut owned_fds: Vec<(File, PathBuf)> = mapped_fds
             .into_iter()
-            .filter(|(fd, _)| *fd > 2)
+            .filter(|(fd, _)| *fd > 2 && seen_fds.insert(*fd))
             .map(|(fd, rel)| {
-                // SAFETY: xodus-cli inherits open, non-CLOEXEC memfd descriptors listed in
-                // WINE_DLL_FILE_MAP exclusively for this process.
-                (unsafe { File::from_raw_fd(fd) }, rel)
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    // SAFETY: xodus-cli inherits open, non-CLOEXEC memfd descriptors listed in
+                    // WINE_DLL_FILE_MAP exclusively for this process; seen_fds prevents double-close.
+                    (File::from_raw_fd(fd), rel)
+                }
             })
             .collect();
-        mirror_game_symlinks(source_dir, &overlay.root_dir)?;
+        if mirror_source {
+            mirror_game_symlinks(source_dir, &overlay.root_dir)?;
+        }
 
         for (mut src_file, rel_path) in owned_fds.drain(..) {
             if !is_safe_relative(&rel_path) {
@@ -366,7 +413,10 @@ pub fn exec_via_xodus_bridge(
         cmd.arg("--market").arg(m);
     }
     cmd.env(BRIDGE_ACTIVE_ENV, "1")
-        .env(BRIDGE_ARGV_ENV, encode_bridge_argv(original_args));
+        .env(BRIDGE_ARGV_ENV, encode_bridge_argv(original_args))
+        .env_remove("KRAIT_CLOUD_PASS")
+        .env_remove("KRAIT_CLOUD_TOKEN")
+        .env_remove("KRAIT_CLOUD_USER");
     if env::var("KRAIT_ALLOW_XODUS_LOG").ok().as_deref() != Some("1") {
         cmd.env_remove("XODUS_LOG");
     }
@@ -479,11 +529,7 @@ mod tests {
             assert_eq!(fs::read(p.join("Game.exe")).unwrap(), b"MZDECRYPTED");
             assert!(p.join("data.hvp").is_symlink());
             assert!(!p.join(STREAMING_CACHE_FILE).exists());
-            let mode = fs::metadata(p.join("Game.exe"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
+            let mode = fs::metadata(p.join("Game.exe")).unwrap().mode() & 0o777;
             assert_eq!(mode, 0o600);
             p
         };
@@ -515,5 +561,47 @@ mod tests {
         assert!(live_dir.exists());
         assert!(!dead_dir.exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ephemeral_ram_overlay_layered_mode_and_duplicate_fds() {
+        let Ok(tmpfs) = find_tmpfs_base() else {
+            return;
+        };
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let src = env::temp_dir().join(format!("krait_bridge_layer_{stamp}"));
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("other.dat"), b"OTHER").unwrap();
+
+        let fd_file_path = tmpfs.join(format!("krait_bridge_dup_{stamp}.bin"));
+        let mut fd_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&fd_file_path)
+            .unwrap();
+        fd_file.write_all(b"MZOK").unwrap();
+        let _ = fs::remove_file(&fd_file_path);
+        let raw_fd = fd_file.into_raw_fd();
+
+        let ov = EphemeralRamOverlay::create_with_options(
+            &src,
+            "12345678",
+            vec![
+                (raw_fd, PathBuf::from("Game.exe")),
+                (raw_fd, PathBuf::from("Dup.exe")),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(ov.path()).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read(ov.path().join("Game.exe")).unwrap(), b"MZOK");
+        assert!(!ov.path().join("Dup.exe").exists());
+        assert!(!ov.path().join("other.dat").exists());
+        drop(ov);
+        let _ = fs::remove_dir_all(&src);
     }
 }

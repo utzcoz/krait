@@ -67,6 +67,10 @@ if [[ -z "$VERSION" ]]; then
   VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${REPO_ROOT}/launcher/Cargo.toml" | head -n 1)"
   VERSION="${VERSION:-0.1.0}"
 fi
+if [[ "$VERSION" == *".."* || ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]]; then
+  echo "error: invalid version string '${VERSION}'" >&2
+  exit 1
+fi
 
 PKG_NAME="krait-${VERSION}-linux-x86_64"
 TARBALL_NAME="${PKG_NAME}.tar.gz"
@@ -254,8 +258,24 @@ desktop_dst="${PREFIX}/share/applications/io.github.krait.Krait.desktop"
 if [[ "$PREFIX" == "/usr" || "$PREFIX" == "/usr/local" ]]; then
   install -m 0644 "${BUNDLE_ROOT}/share/applications/io.github.krait.Krait.desktop" "$desktop_dst"
 else
-  sed "s|^Exec=krait-gui$|Exec=${PREFIX}/bin/krait-gui|" \
-    "${BUNDLE_ROOT}/share/applications/io.github.krait.Krait.desktop" > "$desktop_dst"
+  exec_bin="${PREFIX}/bin/krait-gui"
+  if [[ "$exec_bin" =~ [[:space:]\"\`\$\\\'\&\|\;\<\>\(\)\*\?\[\#] ]]; then
+    escaped_exec="${exec_bin//\\/\\\\}"
+    escaped_exec="${escaped_exec//\"/\\\"}"
+    escaped_exec="${escaped_exec//\`/\\\`}"
+    escaped_exec="${escaped_exec//\$/\\\$}"
+    escaped_exec="${escaped_exec//%/%%}"
+    exec_line="Exec=\"${escaped_exec}\""
+  else
+    exec_line="Exec=${exec_bin//%/%%}"
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "Exec=krait-gui" ]]; then
+      printf '%s\n' "$exec_line"
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "${BUNDLE_ROOT}/share/applications/io.github.krait.Krait.desktop" > "$desktop_dst"
   chmod 0644 "$desktop_dst"
 fi
 
