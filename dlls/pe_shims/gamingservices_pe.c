@@ -14,7 +14,9 @@ extern void* CreateFileA(const char* path, uint32_t access, uint32_t share, void
 extern int32_t WriteFile(void* h, const void* buf, uint32_t n, uint32_t* written, void* ov);
 extern int32_t ReadFile(void* h, void* buf, uint32_t n, uint32_t* read, void* ov);
 extern int32_t DeleteFileA(const char* path);
-extern int32_t CloseHandle(void* h);
+extern int32_t CloseHandle(void* handle);
+extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
+extern int32_t CreateDirectoryA(const char* path, void* sa);
 
 typedef struct GsGuid {
     uint32_t data1;
@@ -248,7 +250,7 @@ int32_t GSProxyRegisterPackageChangeCallback(void* ctx, void* cb, uint64_t* tok)
     if (!tok) {
         return (int32_t)0x80070057u;
     }
-    *tok = g_next_id++;
+    *tok = __atomic_fetch_add(&g_next_id, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t GSProxyUnregisterPackageChangeCallback(uint64_t tok) {
@@ -313,7 +315,7 @@ int32_t GamingServicesNetCreateSocket(uint64_t* sock) {
     if (!sock) {
         return (int32_t)0x80004003u;
     }
-    *sock = g_next_id++;
+    *sock = __atomic_fetch_add(&g_next_id, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t GamingServicesNetCloseSocket(uint64_t sock) {
@@ -445,7 +447,7 @@ int32_t XStoreCreateContext(void* user, void** out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = (void*)(uintptr_t)(g_next_id++);
+    *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_id, 1u, __ATOMIC_ACQ_REL));
     return 0;
 }
 void XStoreCloseContext(void* ctx) {
@@ -463,11 +465,26 @@ int32_t XStoreQueryGameLicenseAsync(void* ctx, void* async) {
     return 0;
 }
 int32_t XStoreQueryGameLicenseResult(void* async, void* out) {
+    uint8_t* p = (uint8_t*)out;
+    char store_id[32];
+    uint32_t n;
+    int64_t expiration = 0x7FFFFFFFFFFFFFFFLL;
+    uint32_t i;
     (void)async;
-    if (!out) {
+    if (!p) {
         return (int32_t)0x80070057u;
     }
-    gs_zero(out, 104u);
+    gs_zero(p, 104u);
+    n = GetEnvironmentVariableA("KRAIT_STORE_ID", store_id, (uint32_t)sizeof(store_id));
+    if (n > 0u && n < (uint32_t)sizeof(store_id)) {
+        gs_copy_cstr(store_id, (char*)p, 18u);
+    } else {
+        gs_copy_cstr("0000000000000000", (char*)p, 18u);
+    }
+    p[18] = 1u; /* isActive */
+    for (i = 0u; i < 8u; ++i) {
+        p[96u + i] = (uint8_t)(((uint64_t)expiration >> (i * 8u)) & 0xFFu);
+    }
     return 0;
 }
 uint8_t XStoreIsLicenseValid(void* lic) {
@@ -562,36 +579,159 @@ int32_t XGamePlatformUnregisterConstrainedHandler(uint64_t tok) {
 }
 
 /* Windows.Gaming.XboxLive.Storage */
+static const uint32_t kGsMagicStorageProvider = 0x47535052u;
+static const uint32_t kGsMagicStorageContainer = 0x47534354u;
+
+typedef struct GsStorageProvider {
+    uint32_t magic;
+    char root_dir[260];
+} GsStorageProvider;
+
+typedef struct GsStorageContainer {
+    uint32_t magic;
+    char dir[384];
+} GsStorageContainer;
+
+static int gs_valid_name(const char* s) {
+    uint32_t i = 0u;
+    if (!s || s[0] == '\0') {
+        return 0;
+    }
+    if (s[0] == '.' && (s[1] == '\0' || (s[1] == '.' && s[2] == '\0'))) {
+        return 0;
+    }
+    while (s[i] != '\0') {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20u || c == '/' || c == '\\' || c == ':') {
+            return 0;
+        }
+        ++i;
+    }
+    return i < 120u;
+}
+
+static void gs_mkdir_recursive(const char* path) {
+    char tmp[384];
+    uint32_t i = 0u;
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    while (path[i] != '\0' && i + 1u < sizeof(tmp)) {
+        tmp[i] = path[i];
+        if (tmp[i] == '\\' && i > 2u) {
+            tmp[i] = '\0';
+            CreateDirectoryA(tmp, (void*)0);
+            tmp[i] = '\\';
+        }
+        ++i;
+    }
+    tmp[i] = '\0';
+    CreateDirectoryA(tmp, (void*)0);
+}
+
+static void gs_join_path(char* dst, uint32_t cap, const char* base, const char* child) {
+    uint32_t pos = 0u;
+    uint32_t i = 0u;
+    if (!dst || cap == 0u) {
+        return;
+    }
+    if (base) {
+        while (base[i] != '\0' && pos + 1u < cap) {
+            dst[pos++] = base[i++];
+        }
+    }
+    if (pos > 0u && dst[pos - 1u] != '\\' && pos + 1u < cap) {
+        dst[pos++] = '\\';
+    }
+    i = 0u;
+    if (child) {
+        while (child[i] != '\0' && pos + 1u < cap) {
+            dst[pos++] = child[i++];
+        }
+    }
+    dst[pos] = '\0';
+}
+
+static void gs_resolve_storage_root(char* out, uint32_t cap) {
+    char env[260];
+    uint32_t n = GetEnvironmentVariableA("KRAIT_SAVE_DIR", env, (uint32_t)sizeof(env));
+    char root_base[260];
+    if (n > 0u && n < (uint32_t)sizeof(env)) {
+        if (env[0] == '/') {
+            uint32_t i = 0u;
+            uint32_t p = 2u;
+            root_base[0] = 'Z';
+            root_base[1] = ':';
+            while (env[i] != '\0' && p + 1u < (uint32_t)sizeof(root_base)) {
+                root_base[p++] = (env[i] == '/') ? '\\' : env[i];
+                ++i;
+            }
+            root_base[p] = '\0';
+        } else {
+            gs_copy_cstr(env, root_base, (uint32_t)sizeof(root_base));
+        }
+    } else {
+        gs_copy_cstr("C:\\krait_saves", root_base, (uint32_t)sizeof(root_base));
+    }
+    gs_join_path(out, cap, root_base, "xblstorage");
+    gs_mkdir_recursive(out);
+}
+
 int32_t XblStorageCreateProvider(const char* scid, void** out) {
+    GsStorageProvider* p;
     (void)scid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = (void*)(uintptr_t)(g_next_id++);
+    *out = (void*)0;
+    p = (GsStorageProvider*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)sizeof(GsStorageProvider));
+    if (!p) {
+        return (int32_t)0x8007000Eu;
+    }
+    p->magic = kGsMagicStorageProvider;
+    gs_resolve_storage_root(p->root_dir, (uint32_t)sizeof(p->root_dir));
+    *out = p;
     return 0;
 }
 int32_t XblStorageCloseProvider(void* p) {
-    (void)p;
+    GsStorageProvider* sp = (GsStorageProvider*)p;
+    if (sp && sp->magic == kGsMagicStorageProvider) {
+        sp->magic = 0u;
+        HeapFree(GetProcessHeap(), 0u, sp);
+    }
     return 0;
 }
 int32_t XblStorageGetContainer(void* p, const char* name, void** out) {
-    (void)p;
-    (void)name;
+    GsStorageProvider* sp = (GsStorageProvider*)p;
+    GsStorageContainer* sc;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = (void*)(uintptr_t)(g_next_id++);
+    *out = (void*)0;
+    if (!sp || sp->magic != kGsMagicStorageProvider || !gs_valid_name(name)) {
+        return (int32_t)0x80070057u;
+    }
+    sc = (GsStorageContainer*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)sizeof(GsStorageContainer));
+    if (!sc) {
+        return (int32_t)0x8007000Eu;
+    }
+    sc->magic = kGsMagicStorageContainer;
+    gs_join_path(sc->dir, (uint32_t)sizeof(sc->dir), sp->root_dir, name);
+    gs_mkdir_recursive(sc->dir);
+    *out = sc;
     return 0;
 }
 int32_t XblStorageWriteBlob(void* c, const char* name, const uint8_t* data, uint32_t sz) {
+    GsStorageContainer* sc = (GsStorageContainer*)c;
+    char path[520];
     void* h;
     uint32_t wr = 0u;
     int32_t ok = 1;
-    (void)c;
-    if (!name || (sz > 0u && !data)) {
+    if (!sc || sc->magic != kGsMagicStorageContainer || !gs_valid_name(name) || (sz > 0u && !data)) {
         return (int32_t)0x80070057u;
     }
-    h = CreateFileA(name, 0x40000000u, 0u, (void*)0, 2u, 0x80u, (void*)0);
+    gs_join_path(path, (uint32_t)sizeof(path), sc->dir, name);
+    h = CreateFileA(path, 0x40000000u, 0u, (void*)0, 2u, 0x80u, (void*)0);
     if (h == (void*)(intptr_t)-1) {
         return (int32_t)0x80004005u;
     }
@@ -602,15 +742,17 @@ int32_t XblStorageWriteBlob(void* c, const char* name, const uint8_t* data, uint
     return (ok && wr == sz) ? 0 : (int32_t)0x80004005u;
 }
 int32_t XblStorageReadBlob(void* c, const char* name, uint8_t* buf, uint32_t sz, uint32_t* out_rd) {
+    GsStorageContainer* sc = (GsStorageContainer*)c;
+    char path[520];
     void* h;
     uint32_t rd = 0u;
     int32_t ok = 1;
-    (void)c;
-    if (!name || !out_rd || (sz > 0u && !buf)) {
+    if (!sc || sc->magic != kGsMagicStorageContainer || !gs_valid_name(name) || !out_rd || (sz > 0u && !buf)) {
         return (int32_t)0x80070057u;
     }
     *out_rd = 0u;
-    h = CreateFileA(name, 0x80000000u, 1u, (void*)0, 3u, 0x80u, (void*)0);
+    gs_join_path(path, (uint32_t)sizeof(path), sc->dir, name);
+    h = CreateFileA(path, 0x80000000u, 1u, (void*)0, 3u, 0x80u, (void*)0);
     if (h == (void*)(intptr_t)-1) {
         return (int32_t)0x80070490u;
     }
@@ -625,11 +767,13 @@ int32_t XblStorageReadBlob(void* c, const char* name, uint8_t* buf, uint32_t sz,
     return 0;
 }
 int32_t XblStorageDeleteBlob(void* c, const char* name) {
-    (void)c;
-    if (!name) {
+    GsStorageContainer* sc = (GsStorageContainer*)c;
+    char path[520];
+    if (!sc || sc->magic != kGsMagicStorageContainer || !gs_valid_name(name)) {
         return (int32_t)0x80070057u;
     }
-    return DeleteFileA(name) ? 0 : (int32_t)0x80070490u;
+    gs_join_path(path, (uint32_t)sizeof(path), sc->dir, name);
+    return DeleteFileA(path) ? 0 : (int32_t)0x80070490u;
 }
 int32_t XblStorageGetRemainingQuota(void* p, int64_t* out) {
     (void)p;
@@ -804,7 +948,7 @@ int32_t XboxGameBarCreateWidget(uint64_t* out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = g_next_id++;
+    *out = __atomic_fetch_add(&g_next_id, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t XboxGameBarDestroyWidget(uint64_t w) {

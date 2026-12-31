@@ -8,9 +8,11 @@ extern void OutputDebugStringA(const char* msg);
 extern void* CreateFileW(const uint16_t* path, uint32_t access, uint32_t share, void* sa, uint32_t disp, uint32_t flags,
                          void* tmpl);
 extern int32_t ReadFile(void* h, void* buf, uint32_t n, uint32_t* rd, void* ov);
+extern int32_t SetFilePointerEx(void* h, int64_t dist, int64_t* new_pos, uint32_t method);
 extern int32_t GetFileSizeEx(void* h, int64_t* sz);
 extern void* CreateEventA(void* sa, int32_t manual, int32_t init, const char* name);
 extern int32_t SetEvent(void* h);
+extern int32_t ResetEvent(void* h);
 extern int32_t CloseHandle(void* h);
 
 static void ds_zero(void* dst, uint64_t n) {
@@ -21,6 +23,22 @@ static void ds_zero(void* dst, uint64_t n) {
     }
 }
 
+static void ds_copy(void* dst, const void* src, uint64_t n) {
+    volatile uint8_t* d = (volatile uint8_t*)dst;
+    const volatile uint8_t* s = (const volatile uint8_t*)src;
+    uint64_t i;
+    for (i = 0u; i < n; ++i) {
+        d[i] = s[i];
+    }
+}
+
+static void ds_write_u32_le(volatile uint8_t* dst, uint32_t v) {
+    uint32_t i;
+    for (i = 0u; i < 4u; ++i) {
+        dst[i] = (uint8_t)((v >> (i * 8u)) & 0xFFu);
+    }
+}
+
 typedef struct DsObj {
     const void* const* vtbl;
     int32_t ref_count;
@@ -28,7 +46,46 @@ typedef struct DsObj {
     void* error_event;
     uint32_t codec_format;
     uint32_t num_threads;
+    uint32_t failure_count;
+    int32_t first_failure_hr;
+    uint32_t status_cap;
+    int32_t* status_hrs;
+    uint8_t* status_done;
 } DsObj;
+
+typedef struct DsRequest {
+    uint8_t compression_format;
+    uint8_t reserved1[7];
+    uint64_t flags;
+    union {
+        struct {
+            const void* buffer;
+            uint32_t size;
+            uint32_t pad;
+        } memory;
+        struct {
+            DsObj* source;
+            uint64_t offset;
+            uint32_t size;
+            uint32_t pad;
+        } file;
+    } source;
+    union {
+        struct {
+            void* buffer;
+            uint32_t size;
+            uint32_t pad;
+        } memory;
+        uint8_t raw[40];
+    } dest;
+    uint32_t uncompressed_size;
+    uint32_t pad;
+    uint64_t cancellation_tag;
+    const char* name;
+} DsRequest;
+_Static_assert(sizeof(DsRequest) == 104u, "DSTORAGE_REQUEST Win64 ABI size");
+
+typedef int32_t (*DsFenceSignalFn)(void* fence, uint64_t value);
 
 static uint32_t ds_add_ref(DsObj* self) {
     if (!self) {
@@ -49,6 +106,12 @@ static uint32_t ds_release(DsObj* self) {
         }
         if (self->error_event) {
             CloseHandle(self->error_event);
+        }
+        if (self->status_hrs) {
+            HeapFree(GetProcessHeap(), 0u, self->status_hrs);
+        }
+        if (self->status_done) {
+            HeapFree(GetProcessHeap(), 0u, self->status_done);
         }
         HeapFree(GetProcessHeap(), 0u, self);
         return 0u;
@@ -72,9 +135,6 @@ static int32_t ds_qi(DsObj* self, const void* riid, void** out) {
 
 static int32_t ds_ok(void) {
     return 0;
-}
-static uint8_t ds_true(void) {
-    return 1u;
 }
 static void ds_void(void) {}
 
@@ -132,6 +192,101 @@ static int32_t file_get_info(DsObj* self, uint8_t* info) {
     return 0;
 }
 
+static void queue_record_error(DsObj* self, int32_t hr) {
+    if (!self || hr >= 0) {
+        return;
+    }
+    if (self->failure_count == 0u) {
+        self->first_failure_hr = hr;
+    }
+    self->failure_count += 1u;
+    if (self->error_event) {
+        SetEvent(self->error_event);
+    }
+}
+
+static void queue_enqueue_request(DsObj* self, const DsRequest* req) {
+    uint64_t source_type;
+    uint64_t dest_type;
+    if (!self || !req) {
+        return;
+    }
+    source_type = req->flags & 0x1u;
+    dest_type = (req->flags >> 1) & 0x7Fu;
+    if (req->compression_format != 0u || dest_type != 0u) {
+        return;
+    }
+    if (!req->dest.memory.buffer || req->dest.memory.size == 0u) {
+        if (req->source.file.size > 0u) {
+            queue_record_error(self, (int32_t)0x80070057u);
+        }
+        return;
+    }
+    if (source_type == 1u) {
+        uint32_t n = req->source.memory.size;
+        if (!req->source.memory.buffer || n > req->dest.memory.size) {
+            queue_record_error(self, (int32_t)0x80070057u);
+            return;
+        }
+        ds_copy(req->dest.memory.buffer, req->source.memory.buffer, (uint64_t)n);
+        return;
+    }
+    if (source_type == 0u) {
+        DsObj* fobj = req->source.file.source;
+        uint32_t rem = req->source.file.size;
+        uint8_t* dst = (uint8_t*)req->dest.memory.buffer;
+        int64_t new_pos = 0;
+        if (!fobj || fobj->vtbl != g_file_vtbl || fobj->file_handle == (void*)(intptr_t)-1) {
+            queue_record_error(self, (int32_t)0x80070006u);
+            return;
+        }
+        if (rem > req->dest.memory.size) {
+            queue_record_error(self, (int32_t)0x8007007Au);
+            return;
+        }
+        if (!SetFilePointerEx(fobj->file_handle, (int64_t)req->source.file.offset, &new_pos, 0u)) {
+            queue_record_error(self, (int32_t)0x80004005u);
+            return;
+        }
+        while (rem > 0u) {
+            uint32_t got = 0u;
+            if (!ReadFile(fobj->file_handle, dst, rem, &got, (void*)0) || got == 0u) {
+                queue_record_error(self, (int32_t)0x80070026u); /* ERROR_HANDLE_EOF */
+                return;
+            }
+            dst += got;
+            rem -= got;
+        }
+    }
+}
+
+static void queue_enqueue_status(DsObj* self, DsObj* status_array, uint32_t index) {
+    if (!self || !status_array || status_array->vtbl != g_status_vtbl || index >= status_array->status_cap) {
+        return;
+    }
+    if (status_array->status_hrs) {
+        status_array->status_hrs[index] = (self->failure_count > 0u) ? self->first_failure_hr : 0;
+    }
+    if (status_array->status_done) {
+        __atomic_store_n(&status_array->status_done[index], 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static void queue_enqueue_signal(DsObj* self, void* fence, uint64_t value) {
+    void** vtbl;
+    (void)self;
+    if (!fence) {
+        return;
+    }
+    vtbl = *(void***)fence;
+    if (vtbl && vtbl[10]) {
+        int32_t hr = ((DsFenceSignalFn)(uintptr_t)vtbl[10])(fence, value);
+        if (hr < 0) {
+            queue_record_error(self, hr);
+        }
+    }
+}
+
 static void* queue_get_error_event(DsObj* self) {
     if (!self) {
         return (void*)0;
@@ -143,10 +298,39 @@ static void* queue_get_error_event(DsObj* self) {
 }
 
 static void queue_retrieve_error_record(DsObj* self, void* record) {
-    (void)self;
-    if (record) {
-        ds_zero(record, 64u); /* DSTORAGE_ERROR_RECORD zeroed with FailureCount == 0 */
+    volatile uint8_t* d = (volatile uint8_t*)record;
+    if (!record) {
+        return;
     }
+    /* DSTORAGE_ERROR_RECORD layout (112 bytes cleared for FailureCount + FirstFailure header). */
+    ds_zero(record, 112u);
+    if (!self) {
+        return;
+    }
+    if (self->failure_count > 0u) {
+        ds_write_u32_le(d + 0u, self->failure_count);
+        ds_write_u32_le(d + 8u, (uint32_t)self->first_failure_hr);
+        ds_write_u32_le(d + 12u, 1u); /* DSTORAGE_COMMAND_TYPE_REQUEST */
+    }
+    self->failure_count = 0u;
+    self->first_failure_hr = 0;
+    if (self->error_event) {
+        ResetEvent(self->error_event);
+    }
+}
+
+static uint8_t status_is_complete(DsObj* self, uint32_t index) {
+    if (!self || index >= self->status_cap || !self->status_done) {
+        return 1u;
+    }
+    return __atomic_load_n(&self->status_done[index], __ATOMIC_ACQUIRE);
+}
+
+static int32_t status_get_hr(DsObj* self, uint32_t index) {
+    if (!self || index >= self->status_cap || !self->status_hrs) {
+        return 0;
+    }
+    return self->status_hrs[index];
 }
 
 static void queue_query_info(DsObj* self, uint8_t* info) {
@@ -183,16 +367,17 @@ static const void* const g_file_vtbl[] = {
 };
 
 static const void* const g_status_vtbl[] = {
-    (const void*)ds_qi, (const void*)ds_add_ref, (const void*)ds_release, (const void*)ds_true, (const void*)ds_ok,
+    (const void*)ds_qi,         (const void*)ds_add_ref, (const void*)ds_release, (const void*)status_is_complete,
+    (const void*)status_get_hr,
 };
 
 static const void* const g_queue_vtbl[] = {
     (const void*)ds_qi,
     (const void*)ds_add_ref,
     (const void*)ds_release,
-    (const void*)ds_void,
-    (const void*)ds_void,
-    (const void*)ds_void,
+    (const void*)queue_enqueue_request,
+    (const void*)queue_enqueue_status,
+    (const void*)queue_enqueue_signal,
     (const void*)ds_void,
     (const void*)ds_void,
     (const void*)ds_void,
@@ -256,8 +441,8 @@ static int32_t codec_compress(DsObj* self, const void* src, uint64_t src_sz, uin
 }
 
 static const void* const g_codec_vtbl[] = {
-    (const void*)ds_qi,          (const void*)ds_add_ref,           (const void*)ds_release,
-    (const void*)codec_compress, (const void*)codec_compress_bound, (const void*)codec_decompress,
+    (const void*)ds_qi,          (const void*)ds_add_ref,       (const void*)ds_release,
+    (const void*)codec_compress, (const void*)codec_decompress, (const void*)codec_compress_bound,
 };
 
 static int32_t factory_create_queue(DsObj* self, const void* desc, const void* riid, void** out) {
@@ -298,15 +483,29 @@ static int32_t factory_open_file(DsObj* self, const uint16_t* path_w, const void
 }
 
 static int32_t factory_create_status(DsObj* self, uint32_t cap, const char* name, const void* riid, void** out) {
+    DsObj* sobj;
     (void)self;
-    (void)cap;
     (void)name;
     (void)riid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = ds_alloc(g_status_vtbl);
-    return *out ? 0 : (int32_t)0x8007000Eu;
+    *out = (void*)0;
+    sobj = ds_alloc(g_status_vtbl);
+    if (!sobj) {
+        return (int32_t)0x8007000Eu;
+    }
+    if (cap > 0u) {
+        sobj->status_hrs = (int32_t*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)cap * sizeof(int32_t));
+        sobj->status_done = (uint8_t*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)cap);
+        if (!sobj->status_hrs || !sobj->status_done) {
+            ds_release(sobj);
+            return (int32_t)0x8007000Eu;
+        }
+        sobj->status_cap = cap;
+    }
+    *out = sobj;
+    return 0;
 }
 
 static const void* const g_factory_vtbl[] = {

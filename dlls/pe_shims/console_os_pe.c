@@ -8,6 +8,7 @@ extern void* HeapAlloc(void* heap, uint32_t flags, uint64_t bytes);
 extern void* HeapReAlloc(void* heap, uint32_t flags, void* mem, uint64_t bytes);
 extern int32_t HeapFree(void* heap, uint32_t flags, void* mem);
 extern void OutputDebugStringA(const char* msg);
+extern void SetLastError(uint32_t err);
 
 typedef struct CosObj {
     const void* const* vtbl;
@@ -20,20 +21,20 @@ static uint32_t cos_add_ref(CosObj* self) {
     if (!self) {
         return 0u;
     }
-    self->ref_count += 1;
-    return (uint32_t)self->ref_count;
+    return (uint32_t)__atomic_add_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
 }
 
 static uint32_t cos_release(CosObj* self) {
+    int32_t rem;
     if (!self) {
         return 0u;
     }
-    self->ref_count -= 1;
-    if (self->ref_count <= 0) {
+    rem = __atomic_sub_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
+    if (rem <= 0) {
         HeapFree(GetProcessHeap(), 0u, self);
         return 0u;
     }
-    return (uint32_t)self->ref_count;
+    return (uint32_t)rem;
 }
 
 static int32_t cos_qi(CosObj* self, const void* riid, void** out) {
@@ -56,10 +57,17 @@ static uint64_t cos_u64_zero(void) {
     return 0u;
 }
 
+#define COS_OK_5 (const void*)cos_ok, (const void*)cos_ok, (const void*)cos_ok, (const void*)cos_ok, (const void*)cos_ok
+#define COS_OK_25 COS_OK_5, COS_OK_5, COS_OK_5, COS_OK_5, COS_OK_5
+
 static const void* const g_cos_vtbl[] = {
-    (const void*)cos_qi, (const void*)cos_add_ref, (const void*)cos_release, (const void*)cos_ok,
-    (const void*)cos_ok, (const void*)cos_ok,      (const void*)cos_ok,
+    (const void*)cos_qi, (const void*)cos_add_ref, (const void*)cos_release, COS_OK_25, COS_OK_25, COS_OK_25, COS_OK_25,
+    COS_OK_25,
 };
+_Static_assert(sizeof(g_cos_vtbl) / sizeof(g_cos_vtbl[0]) == 128u, "g_cos_vtbl slot count");
+
+#undef COS_OK_25
+#undef COS_OK_5
 
 static CosObj* cos_alloc(void) {
     CosObj* obj = (CosObj*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)sizeof(CosObj));
@@ -85,7 +93,7 @@ int32_t AcpHalCreate(void** out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = (void*)(uintptr_t)(g_next_id++);
+    *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_id, 1u, __ATOMIC_ACQ_REL));
     return 0;
 }
 int32_t AcpHalRelease(void* h) {
@@ -116,7 +124,7 @@ int32_t AcpHalCreateXmaContext(uint32_t r, uint32_t c, uint64_t* out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = g_next_id++;
+    *out = __atomic_fetch_add(&g_next_id, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t AcpHalDestroyXmaContext(uint64_t c) {
@@ -324,7 +332,7 @@ int32_t CoGetContextToken(uint64_t* t) {
 }
 int32_t CoIncrementMTAUsage(void** c) {
     if (c) {
-        *c = (void*)(uintptr_t)(g_next_id++);
+        *c = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_id, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -489,7 +497,7 @@ int32_t WindowsConcatString(void* a, void* b, void** out) {
     if (total == 0u) {
         return 0;
     }
-    if (total > (((uint64_t)-1) - sizeof(CosHString) - 2u) / 2u) {
+    if (total > 0xFFFFFFFFULL || total > (((uint64_t)-1) - sizeof(CosHString) - 2u) / 2u) {
         return (int32_t)0x8007000Eu;
     }
     hs = (CosHString*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)sizeof(CosHString) + (total + 1u) * 2u);
@@ -542,7 +550,8 @@ int32_t IIDFromString(const uint16_t* s, void* out) {
 void* CreateToolhelp32Snapshot(uint32_t f, uint32_t p) {
     (void)f;
     (void)p;
-    return (void*)(uintptr_t)(g_next_id++);
+    SetLastError(50u /* ERROR_NOT_SUPPORTED */);
+    return (void*)(intptr_t)-1;
 }
 int32_t Module32First(void* s, void* e) {
     (void)s;

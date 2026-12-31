@@ -10,7 +10,6 @@ extern void OutputDebugStringA(const char* msg);
 extern int32_t QueryPerformanceCounter(int64_t* out);
 extern int32_t QueryPerformanceFrequency(int64_t* out);
 extern void* CreateEventA(void* sa, int32_t manual_reset, int32_t initial_state, const char* name);
-extern int32_t SetEvent(void* h);
 extern int32_t CloseHandle(void* h);
 extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
 extern void* CreateFileA(const char* path, uint32_t access, uint32_t share, void* sa, uint32_t disposition,
@@ -112,12 +111,23 @@ _Static_assert(sizeof(GiDeviceInfo) == 272u, "GameInputDeviceInfo ABI size");
 
 typedef struct GiObj {
     const void* const* vtbl;
+    const void* const* v1_vtbl;
+    struct GiObj* self_ptr;
     int32_t ref_count;
     uint32_t kind;
     uint64_t timestamp;
     void* event_handle;
     struct GiObj* parent_device;
 } GiObj;
+
+static const void* const g_gi_v3_vtbl[];
+
+static GiObj* gi_from_v1(void* iface) {
+    if (!iface) {
+        return (GiObj*)0;
+    }
+    return *(GiObj**)((uint8_t*)iface + sizeof(void*));
+}
 
 static const GiGuid GI_IID_IUNKNOWN = {
     0x00000000u, 0x0000u, 0x0000u, {0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u}};
@@ -206,6 +216,8 @@ static GiObj* gi_alloc(const void* const* vtbl, uint32_t kind) {
         return (GiObj*)0;
     }
     obj->vtbl = vtbl;
+    obj->v1_vtbl = g_gi_v3_vtbl;
+    obj->self_ptr = obj;
     obj->ref_count = 1;
     obj->kind = kind;
     obj->timestamp = gi_now_us();
@@ -264,10 +276,14 @@ static int32_t gi_main_qi(GiObj* self, const GiGuid* riid, void** out) {
     if (!riid) {
         return (int32_t)0x80004003u;
     }
-    if (gi_guid_eq(riid, &GI_IID_IUNKNOWN) || gi_guid_eq(riid, &GI_IID_V0) || gi_guid_eq(riid, &GI_IID_V1) ||
-        gi_guid_eq(riid, &GI_IID_V2) || gi_guid_eq(riid, &GI_IID_V3)) {
+    if (gi_guid_eq(riid, &GI_IID_IUNKNOWN) || gi_guid_eq(riid, &GI_IID_V0)) {
         gi_add_ref(self);
         *out = self;
+        return 0;
+    }
+    if (gi_guid_eq(riid, &GI_IID_V1) || gi_guid_eq(riid, &GI_IID_V2) || gi_guid_eq(riid, &GI_IID_V3)) {
+        gi_add_ref(self);
+        *out = &self->v1_vtbl;
         return 0;
     }
     return (int32_t)0x80004002u;
@@ -739,6 +755,50 @@ static int32_t gi_find_device(GiObj* self, const void* id, GiObj** out) {
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 
+static int32_t gi_get_temporal_reading(GiObj* self, uint64_t timestamp, GiObj* dev, GiObj** out) {
+    (void)timestamp;
+    return gi_get_current_reading(self, 0x00040000u, dev, out);
+}
+
+static int32_t gi_v1_qi(void* self, const GiGuid* riid, void** out) {
+    return gi_main_qi(gi_from_v1(self), riid, out);
+}
+static uint32_t gi_v1_add_ref(void* self) {
+    return gi_add_ref(gi_from_v1(self));
+}
+static uint32_t gi_v1_release(void* self) {
+    return gi_release(gi_from_v1(self));
+}
+static uint64_t gi_v1_get_timestamp(void* self) {
+    return gi_get_timestamp(gi_from_v1(self));
+}
+static int32_t gi_v1_get_current_reading(void* self, uint32_t kind, GiObj* dev, GiObj** out) {
+    return gi_get_current_reading(gi_from_v1(self), kind, dev, out);
+}
+static int32_t gi_v1_get_adjacent_reading(void* self, GiObj* ref_reading, uint32_t kind, GiObj* dev, GiObj** out) {
+    return gi_get_adjacent_reading(gi_from_v1(self), ref_reading, kind, dev, out);
+}
+static int32_t gi_v1_reg_reading_cb(void* self, GiObj* dev, uint32_t kind, float thresh, void* ctx, void* cb,
+                                    uint64_t* token) {
+    return gi_reg_reading_cb(gi_from_v1(self), dev, kind, thresh, ctx, cb, token);
+}
+static int32_t gi_v1_reg_device_cb(void* self, GiObj* dev, uint32_t kind, uint32_t status_filter, uint32_t enum_kind,
+                                   void* ctx, void* cb, uint64_t* token) {
+    return gi_reg_device_cb(gi_from_v1(self), dev, kind, status_filter, enum_kind, ctx, cb, token);
+}
+static int32_t gi_v1_reg_kbd_cb(void* self, GiObj* dev, void* ctx, void* cb, uint64_t* token) {
+    return gi_reg_kbd_cb(gi_from_v1(self), dev, ctx, cb, token);
+}
+static int32_t gi_v1_create_dispatcher(void* self, GiObj** out) {
+    return gi_create_dispatcher(gi_from_v1(self), out);
+}
+static int32_t gi_v1_find_device(void* self, const void* id, GiObj** out) {
+    return gi_find_device(gi_from_v1(self), id, out);
+}
+static int32_t gi_v2_create_aggregate_device(void* self, uint32_t kind, GiObj** out) {
+    return gi_create_aggregate_device(gi_from_v1(self), kind, out);
+}
+
 static const void* const g_gi_vtbl[] = {
     (const void*)gi_main_qi,
     (const void*)gi_add_ref,
@@ -747,7 +807,7 @@ static const void* const g_gi_vtbl[] = {
     (const void*)gi_get_current_reading,
     (const void*)gi_get_adjacent_reading,
     (const void*)gi_get_adjacent_reading,
-    (const void*)gi_get_current_reading,
+    (const void*)gi_get_temporal_reading,
     (const void*)gi_reg_reading_cb,
     (const void*)gi_reg_device_cb,
     (const void*)gi_reg_sysbtn_cb,
@@ -756,12 +816,34 @@ static const void* const g_gi_vtbl[] = {
     (const void*)stub_u8_one,
     (const void*)gi_create_dispatcher,
     (const void*)gi_create_aggregate_device,
-    (const void*)stub_void,
-    (const void*)stub_void,
-    (const void*)stub_void,
     (const void*)gi_find_device,
     (const void*)gi_find_device,
     (const void*)gi_find_device,
+    (const void*)gi_find_device,
+    (const void*)stub_s_ok,
+    (const void*)stub_void,
+};
+
+static const void* const g_gi_v3_vtbl[] = {
+    (const void*)gi_v1_qi,
+    (const void*)gi_v1_add_ref,
+    (const void*)gi_v1_release,
+    (const void*)gi_v1_get_timestamp,
+    (const void*)gi_v1_get_current_reading,
+    (const void*)gi_v1_get_adjacent_reading,
+    (const void*)gi_v1_get_adjacent_reading,
+    (const void*)gi_v1_reg_reading_cb,
+    (const void*)gi_v1_reg_device_cb,
+    (const void*)gi_v1_reg_kbd_cb,
+    (const void*)stub_void,
+    (const void*)stub_u8_one,
+    (const void*)gi_v1_create_dispatcher,
+    (const void*)gi_v1_find_device,
+    (const void*)gi_v1_find_device,
+    (const void*)stub_void,
+    (const void*)gi_v2_create_aggregate_device,
+    (const void*)stub_s_ok,
+    (const void*)gi_v1_find_device,
 };
 
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
@@ -813,7 +895,7 @@ int32_t GameInputInitialize(const GiGuid* riid, void** out_ppv) {
 
 void GameInputCloseWaitHandle(void* handle) {
     if (handle) {
-        SetEvent(handle);
+        CloseHandle(handle);
     }
 }
 

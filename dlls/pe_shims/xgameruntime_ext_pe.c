@@ -14,6 +14,7 @@ extern int32_t CloseHandle(void* handle);
 extern int32_t CreateDirectoryA(const char* path, void* security_attrs);
 extern void OutputDebugStringA(const char* msg);
 extern uint64_t GetTickCount64(void);
+extern void Sleep(uint32_t ms);
 
 typedef struct KraitAsyncBlock {
     void* queue;
@@ -50,13 +51,39 @@ typedef struct KraitXNetworkingSecurityInformation {
     void* thumbprints;
 } KraitXNetworkingSecurityInformation;
 
+typedef struct KraitXAppCaptureLocalResult {
+    void* clip_handle;
+    size_t file_size_in_bytes;
+    uint16_t clip_start_timestamp[8];
+    uint64_t duration_in_ms;
+    uint32_t width;
+    uint32_t height;
+    uint32_t encoding;
+    uint32_t color_format;
+} KraitXAppCaptureLocalResult;
+
+typedef struct KraitXNetworkingStatisticsBuffer {
+    uint64_t values[5];
+} KraitXNetworkingStatisticsBuffer;
+
+typedef struct KraitXGameUiWebAuthResultData {
+    int32_t response_status;
+    uint32_t pad;
+    size_t completion_uri_size;
+    const char* completion_uri;
+} KraitXGameUiWebAuthResultData;
+
 _Static_assert(sizeof(KraitXVersionExt) == 8, "KraitXVersionExt must be 8 bytes");
 _Static_assert(sizeof(KraitXSystemRuntimeInfo) == 16, "KraitXSystemRuntimeInfo must be 16 bytes");
 _Static_assert(sizeof(KraitXPackageInstallationProgress) == 32, "KraitXPackageInstallationProgress must be 32 bytes");
 _Static_assert(sizeof(KraitXNetworkingSecurityInformation) == 24,
                "KraitXNetworkingSecurityInformation must be 24 bytes");
+_Static_assert(sizeof(KraitXAppCaptureLocalResult) == 56, "KraitXAppCaptureLocalResult must be 56 bytes");
+_Static_assert(sizeof(KraitXNetworkingStatisticsBuffer) == 40, "KraitXNetworkingStatisticsBuffer must be 40 bytes");
+_Static_assert(sizeof(KraitXGameUiWebAuthResultData) == 24, "KraitXGameUiWebAuthResultData must be 24 bytes");
 
 extern void XAsyncComplete(KraitAsyncBlock* async, int32_t result, size_t result_size);
+extern int32_t XAsyncGetStatus(KraitAsyncBlock* async, uint8_t wait);
 extern void krait_append_event_spool(const char* line);
 extern int32_t XUserAddResult(KraitAsyncBlock* async, void** new_user);
 extern int32_t XGameSaveGetRemainingQuota(void* provider, int64_t* remaining);
@@ -186,12 +213,48 @@ static uint64_t ext_alloc_token(void) {
     return __atomic_fetch_add(&g_ext_next_token, 1u, __ATOMIC_RELAXED);
 }
 
-static void ext_get_storage_dir(const char* env_name, const char* fallback, char* out, size_t out_sz) {
-    uint32_t n = GetEnvironmentVariableA(env_name, out, (uint32_t)out_sz);
-    if (n == 0u || n >= (uint32_t)out_sz) {
-        ext_copy_str(out, out_sz, fallback, 0);
+static void ext_mkdir_recursive(const char* path) {
+    char tmp[384];
+    size_t i = 0u;
+    if (!path || path[0] == '\0') {
+        return;
     }
-    CreateDirectoryA(out, 0);
+    while (path[i] != '\0' && i + 1u < sizeof(tmp)) {
+        tmp[i] = path[i];
+        if (tmp[i] == '\\' && i > 2u) {
+            tmp[i] = '\0';
+            CreateDirectoryA(tmp, 0);
+            tmp[i] = '\\';
+        }
+        ++i;
+    }
+    tmp[i] = '\0';
+    CreateDirectoryA(tmp, 0);
+}
+
+static void ext_get_storage_dir(const char* env_name, const char* fallback, char* out, size_t out_sz) {
+    char raw[384];
+    uint32_t n = GetEnvironmentVariableA(env_name, raw, (uint32_t)sizeof(raw));
+    if (n == 0u || n >= (uint32_t)sizeof(raw)) {
+        ext_copy_str(out, out_sz, fallback, 0);
+    } else if (raw[0] == '/') {
+        size_t i = 0u;
+        size_t pos = 0u;
+        if (out_sz > 2u) {
+            out[pos++] = 'Z';
+            out[pos++] = ':';
+        }
+        while (raw[i] != '\0' && pos + 1u < out_sz) {
+            out[pos++] = (raw[i] == '/') ? '\\' : raw[i];
+            ++i;
+        }
+        if (out_sz > 0u) {
+            out[pos] = '\0';
+        }
+    } else {
+        ext_copy_str(out, out_sz, raw, 0);
+    }
+    ext_mkdir_recursive(out);
 }
 
 /* ============================================================================
@@ -393,7 +456,7 @@ int32_t XAppCaptureRecordTimespan(const int64_t* start_time, uint32_t duration_m
     (void)start_time;
     (void)duration_ms;
     if (result) {
-        ext_zero(result, 128u);
+        ext_zero(result, sizeof(KraitXAppCaptureLocalResult));
     }
     return kExtHrOk;
 }
@@ -544,29 +607,68 @@ typedef struct KraitCallbackEntry {
     char uri[512];
 } KraitCallbackEntry;
 
+typedef struct KraitCallbackDispatch {
+    void* cb;
+    void* ctx;
+    char uri[512];
+} KraitCallbackDispatch;
+
 #define kExtMaxCbEntries 16u
+static volatile uint32_t g_ext_cb_lock = 0u;
 static KraitCallbackEntry g_invite_cbs[kExtMaxCbEntries];
 static KraitCallbackEntry g_invite_pending_cbs[kExtMaxCbEntries];
 static KraitCallbackEntry g_protocol_cbs[kExtMaxCbEntries];
 
+static void ext_cb_lock(void) {
+    while (__atomic_exchange_n(&g_ext_cb_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        Sleep(0u);
+    }
+}
+
+static void ext_cb_unlock(void) {
+    __atomic_store_n(&g_ext_cb_lock, 0u, __ATOMIC_RELEASE);
+}
+
 static void ext_fire_invite_trampoline(void* context, uint8_t canceled) {
-    KraitCallbackEntry* e = (KraitCallbackEntry*)context;
+    KraitCallbackDispatch* d = (KraitCallbackDispatch*)context;
     KraitInviteEventCb cb;
-    if (canceled || !e || e->token == 0u || !e->cb) {
+    void* ctx;
+    char uri[512];
+    size_t i;
+    if (!d) {
         return;
     }
-    cb = (KraitInviteEventCb)(uintptr_t)e->cb;
-    cb(e->ctx, e->uri);
+    cb = (KraitInviteEventCb)(uintptr_t)d->cb;
+    ctx = d->ctx;
+    for (i = 0u; i < sizeof(uri); ++i) {
+        uri[i] = d->uri[i];
+    }
+    uri[sizeof(uri) - 1u] = '\0';
+    ext_free(d);
+    if (!canceled && cb) {
+        cb(ctx, uri);
+    }
 }
 
 static void ext_fire_protocol_trampoline(void* context, uint8_t canceled) {
-    KraitCallbackEntry* e = (KraitCallbackEntry*)context;
+    KraitCallbackDispatch* d = (KraitCallbackDispatch*)context;
     KraitProtocolActivationCb cb;
-    if (canceled || !e || e->token == 0u || !e->cb) {
+    void* ctx;
+    char uri[512];
+    size_t i;
+    if (!d) {
         return;
     }
-    cb = (KraitProtocolActivationCb)(uintptr_t)e->cb;
-    cb(e->ctx, e->uri);
+    cb = (KraitProtocolActivationCb)(uintptr_t)d->cb;
+    ctx = d->ctx;
+    for (i = 0u; i < sizeof(uri); ++i) {
+        uri[i] = d->uri[i];
+    }
+    uri[sizeof(uri) - 1u] = '\0';
+    ext_free(d);
+    if (!canceled && cb) {
+        cb(ctx, uri);
+    }
 }
 
 static int32_t ext_register_uri_cb(KraitCallbackEntry* table, const char* env_name, void* queue, void* ctx, void* cb,
@@ -574,9 +676,15 @@ static int32_t ext_register_uri_cb(KraitCallbackEntry* table, const char* env_na
     uint32_t i;
     char uri_buf[512];
     uint32_t uri_len;
+    int32_t found = 0;
     if (!token) {
         return kExtHrInvalidArg;
     }
+    uri_len = cb ? GetEnvironmentVariableA(env_name, uri_buf, (uint32_t)sizeof(uri_buf)) : 0u;
+    if (uri_len >= (uint32_t)sizeof(uri_buf)) {
+        uri_len = 0u;
+    }
+    ext_cb_lock();
     for (i = 0u; i < kExtMaxCbEntries; ++i) {
         if (table[i].token == 0u) {
             uint64_t tok = ext_alloc_token();
@@ -585,31 +693,51 @@ static int32_t ext_register_uri_cb(KraitCallbackEntry* table, const char* env_na
             table[i].ctx = ctx;
             table[i].cb = cb;
             table[i].uri[0] = '\0';
-            *token = tok;
-            uri_len = cb ? GetEnvironmentVariableA(env_name, uri_buf, (uint32_t)sizeof(uri_buf)) : 0u;
-            if (uri_len > 0u && uri_len < (uint32_t)sizeof(uri_buf)) {
+            if (uri_len > 0u) {
                 size_t k;
                 for (k = 0u; k <= (size_t)uri_len && k + 1u < sizeof(table[i].uri); ++k) {
                     table[i].uri[k] = uri_buf[k];
                 }
                 table[i].uri[sizeof(table[i].uri) - 1u] = '\0';
-                if (queue) {
-                    (void)XTaskQueueSubmitCallback(queue, 1u /* Completion */, &table[i], trampoline);
-                } else {
-                    trampoline(&table[i], 0u);
-                }
             }
-            return kExtHrOk;
+            *token = tok;
+            found = 1;
+            break;
         }
     }
-    return kExtHrOutOfMemory;
+    ext_cb_unlock();
+    if (!found) {
+        return kExtHrOutOfMemory;
+    }
+    if (cb && uri_len > 0u) {
+        KraitCallbackDispatch* d = (KraitCallbackDispatch*)ext_alloc(sizeof(KraitCallbackDispatch));
+        if (d) {
+            size_t k;
+            d->cb = cb;
+            d->ctx = ctx;
+            for (k = 0u; k <= (size_t)uri_len && k + 1u < sizeof(d->uri); ++k) {
+                d->uri[k] = uri_buf[k];
+            }
+            d->uri[sizeof(d->uri) - 1u] = '\0';
+            if (queue) {
+                if (XTaskQueueSubmitCallback(queue, 1u /* Completion */, d, trampoline) < 0) {
+                    ext_free(d);
+                }
+            } else {
+                trampoline(d, 0u);
+            }
+        }
+    }
+    return kExtHrOk;
 }
 
 static uint8_t ext_unregister_uri_cb(KraitCallbackEntry* table, uint64_t token) {
     uint32_t i;
+    uint8_t removed = 0u;
     if (token == 0u) {
         return 0u;
     }
+    ext_cb_lock();
     for (i = 0u; i < kExtMaxCbEntries; ++i) {
         if (table[i].token == token) {
             table[i].token = 0u;
@@ -617,10 +745,12 @@ static uint8_t ext_unregister_uri_cb(KraitCallbackEntry* table, uint64_t token) 
             table[i].ctx = 0;
             table[i].cb = 0;
             table[i].uri[0] = '\0';
-            return 1u;
+            removed = 1u;
+            break;
         }
     }
-    return 0u;
+    ext_cb_unlock();
+    return removed;
 }
 
 int32_t XGameInviteRegisterForEvent(void* queue, void* ctx, void* cb, uint64_t* token) {
@@ -1111,24 +1241,47 @@ int32_t XGameUiShowWebAuthenticationWithOptionsAsync(KraitAsyncBlock* async, voi
 }
 
 int32_t XGameUiShowWebAuthenticationResultSize(KraitAsyncBlock* async, size_t* size) {
-    (void)async;
-    if (size) {
-        *size = 16u;
+    int32_t st;
+    if (!async || !size) {
+        return kExtHrInvalidArg;
     }
+    st = XAsyncGetStatus(async, 0u);
+    if (st < 0) {
+        *size = 0u;
+        return st;
+    }
+    *size = sizeof(KraitXGameUiWebAuthResultData);
     return kExtHrOk;
 }
 
 int32_t XGameUiShowWebAuthenticationResult(KraitAsyncBlock* async, size_t buf_size, void* buf, void** result,
                                            size_t* used) {
-    (void)async;
-    if (buf && buf_size >= 16u) {
-        ext_zero(buf, 16u);
+    int32_t st;
+    if (!async) {
+        return kExtHrInvalidArg;
     }
-    if (result) {
-        *result = buf;
+    st = XAsyncGetStatus(async, 0u);
+    if (st < 0) {
+        if (used) {
+            *used = 0u;
+        }
+        if (result) {
+            *result = 0;
+        }
+        return st;
     }
     if (used) {
-        *used = 16u;
+        *used = sizeof(KraitXGameUiWebAuthResultData);
+    }
+    if (!buf || buf_size < sizeof(KraitXGameUiWebAuthResultData)) {
+        if (result) {
+            *result = 0;
+        }
+        return kExtHrInsufficientBuffer;
+    }
+    ext_zero(buf, sizeof(KraitXGameUiWebAuthResultData));
+    if (result) {
+        *result = buf;
     }
     return kExtHrOk;
 }
@@ -1330,7 +1483,7 @@ int32_t XNetworkingQueryStatistics(uint32_t stat_type, void* value) {
     if (!value) {
         return kExtHrInvalidArg;
     }
-    ext_zero(value, 32u);
+    ext_zero(value, sizeof(KraitXNetworkingStatisticsBuffer));
     return kExtHrOk;
 }
 
@@ -1651,7 +1804,7 @@ int32_t XPersistentLocalStorageGetSpaceInfo(void* info) {
     fields[0] = 1024ULL * 1024ULL * 1024ULL;
     fields[1] = 1024ULL * 1024ULL * 1024ULL;
     fields[2] = 0ULL;
-    fields[3] = 0ULL;
+    fields[3] = 1024ULL * 1024ULL * 1024ULL;
     return kExtHrOk;
 }
 
@@ -2091,11 +2244,11 @@ int32_t XStoreQueryGameAndDlcPackageUpdatesResult(KraitAsyncBlock* async, uint32
     return kExtHrOk;
 }
 
-int32_t XStoreQueryLicenseTokenAsync(void* ctx, uint32_t count, const char** product_ids,
+int32_t XStoreQueryLicenseTokenAsync(void* ctx, const char** product_ids, size_t product_ids_count,
                                      const char* custom_developer_string, KraitAsyncBlock* async) {
     (void)ctx;
-    (void)count;
     (void)product_ids;
+    (void)product_ids_count;
     (void)custom_developer_string;
     return ext_store_complete_ok(async, 16u);
 }

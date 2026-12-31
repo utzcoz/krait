@@ -18,7 +18,34 @@ typedef struct DmlGuid {
 typedef struct DmlObj {
     const void* const* vtbl;
     int32_t ref_count;
+    void* parent_d3d12_dev;
 } DmlObj;
+
+typedef int32_t (*DmlComQiFn)(void* self, const DmlGuid* riid, void** out);
+typedef uint32_t (*DmlComAddRefFn)(void* self);
+typedef uint32_t (*DmlComReleaseFn)(void* self);
+
+static void dml_com_addref(void* obj) {
+    void** vtbl;
+    if (!obj) {
+        return;
+    }
+    vtbl = *(void***)obj;
+    if (vtbl && vtbl[1]) {
+        ((DmlComAddRefFn)(uintptr_t)vtbl[1])(obj);
+    }
+}
+
+static void dml_com_release(void* obj) {
+    void** vtbl;
+    if (!obj) {
+        return;
+    }
+    vtbl = *(void***)obj;
+    if (vtbl && vtbl[2]) {
+        ((DmlComReleaseFn)(uintptr_t)vtbl[2])(obj);
+    }
+}
 
 static uint64_t g_next_ml_handle = 1u;
 
@@ -42,6 +69,11 @@ static uint32_t dml_release(DmlObj* self) {
     }
     rem = __atomic_sub_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
     if (rem <= 0) {
+        if (self->parent_d3d12_dev) {
+            void* parent = self->parent_d3d12_dev;
+            self->parent_d3d12_dev = (void*)0;
+            dml_com_release(parent);
+        }
         HeapFree(GetProcessHeap(), 0u, self);
         return 0u;
     }
@@ -52,18 +84,22 @@ static const void* const g_dml_vtbl[];
 static const void* const g_dml_child_vtbl[];
 static const void* const g_dml_disp_vtbl[];
 
-static DmlObj* dml_alloc_vtbl(const void* const* vtbl) {
+static DmlObj* dml_alloc_vtbl(const void* const* vtbl, void* parent_d3d12_dev) {
     DmlObj* obj = (DmlObj*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)sizeof(DmlObj));
     if (!obj) {
         return (DmlObj*)0;
     }
     obj->vtbl = vtbl;
     obj->ref_count = 1;
+    obj->parent_d3d12_dev = parent_d3d12_dev;
+    if (parent_d3d12_dev) {
+        dml_com_addref(parent_d3d12_dev);
+    }
     return obj;
 }
 
-static DmlObj* dml_alloc(void) {
-    return dml_alloc_vtbl(g_dml_vtbl);
+static DmlObj* dml_alloc(void* parent_d3d12_dev) {
+    return dml_alloc_vtbl(g_dml_vtbl, parent_d3d12_dev);
 }
 
 static int32_t dml_qi(DmlObj* self, const DmlGuid* riid, void** out) {
@@ -106,58 +142,65 @@ static DmlBindingProperties* dml_get_binding_props(DmlObj* self, DmlBindingPrope
     return out;
 }
 static int32_t dml_create_op(DmlObj* self, const void* desc, const DmlGuid* riid, void** out) {
-    (void)self;
     (void)desc;
     (void)riid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = dml_alloc_vtbl(g_dml_child_vtbl);
+    *out = dml_alloc_vtbl(g_dml_child_vtbl, self ? self->parent_d3d12_dev : (void*)0);
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 static int32_t dml_compile_op(DmlObj* self, void* op, uint32_t flags, const DmlGuid* riid, void** out) {
-    (void)self;
     (void)op;
     (void)flags;
     (void)riid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = dml_alloc_vtbl(g_dml_disp_vtbl);
+    *out = dml_alloc_vtbl(g_dml_disp_vtbl, self ? self->parent_d3d12_dev : (void*)0);
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 static int32_t dml_create_op_init(DmlObj* self, uint32_t count, const void* ops, const DmlGuid* riid, void** out) {
-    (void)self;
     (void)count;
     (void)ops;
     (void)riid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = dml_alloc_vtbl(g_dml_disp_vtbl);
+    *out = dml_alloc_vtbl(g_dml_disp_vtbl, self ? self->parent_d3d12_dev : (void*)0);
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 static int32_t dml_create_cmd_recorder(DmlObj* self, const DmlGuid* riid, void** out) {
-    (void)self;
     (void)riid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = dml_alloc_vtbl(g_dml_child_vtbl);
+    *out = dml_alloc_vtbl(g_dml_child_vtbl, self ? self->parent_d3d12_dev : (void*)0);
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 static int32_t dml_create_binding_table(DmlObj* self, const void* desc, const DmlGuid* riid, void** out) {
-    (void)self;
     (void)desc;
     (void)riid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = dml_alloc_vtbl(g_dml_child_vtbl);
+    *out = dml_alloc_vtbl(g_dml_child_vtbl, self ? self->parent_d3d12_dev : (void*)0);
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 static int32_t dml_get_parent(DmlObj* self, const DmlGuid* riid, void** out) {
-    return dml_qi(self, riid, out);
+    void** vtbl;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = (void*)0;
+    if (!self || !self->parent_d3d12_dev) {
+        return (int32_t)0x80004002u; /* E_NOINTERFACE */
+    }
+    vtbl = *(void***)self->parent_d3d12_dev;
+    if (!vtbl || !vtbl[0]) {
+        return (int32_t)0x80004002u;
+    }
+    return ((DmlComQiFn)(uintptr_t)vtbl[0])(self->parent_d3d12_dev, riid, out);
 }
 
 static const void* const g_dml_child_vtbl[] = {
@@ -209,13 +252,12 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
 }
 
 int32_t DMLCreateDevice(void* d3d12_dev, uint32_t flags, const DmlGuid* riid, void** out) {
-    (void)d3d12_dev;
     (void)flags;
     (void)riid;
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = dml_alloc();
+    *out = dml_alloc(d3d12_dev);
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 
@@ -238,7 +280,7 @@ int32_t DMLCreateDeviceAndDirectMLOperator(void* d3d12_dev, uint32_t flags, cons
     if (hr != 0) {
         return hr;
     }
-    *out_op = dml_alloc_vtbl(g_dml_disp_vtbl);
+    *out_op = dml_alloc_vtbl(g_dml_disp_vtbl, d3d12_dev);
     if (!*out_op) {
         dml_release((DmlObj*)*out_dev);
         *out_dev = (void*)0;
@@ -255,8 +297,8 @@ int32_t MLCreateOperatorRegistry(void** out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = (void*)(uintptr_t)(g_next_ml_handle++);
-    return 0;
+    *out = dml_alloc((void*)0);
+    return *out ? 0 : (int32_t)0x8007000Eu;
 }
 
 int32_t WinMLCreateRuntime(void** out) {
@@ -267,7 +309,7 @@ int32_t WinMlGetActivationFactory(const uint16_t* id, void** out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = dml_alloc();
+    *out = dml_alloc((void*)0);
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 int32_t LearningModelCreateFromFilePath(const char* p, uint64_t* out) {
@@ -275,7 +317,7 @@ int32_t LearningModelCreateFromFilePath(const char* p, uint64_t* out) {
     if (!out) {
         return (int32_t)0x80070057u;
     }
-    *out = g_next_ml_handle++;
+    *out = __atomic_fetch_add(&g_next_ml_handle, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t LearningModelCreateFromBuffer(const uint8_t* d, uint32_t sz, uint64_t* out) {
@@ -284,7 +326,7 @@ int32_t LearningModelCreateFromBuffer(const uint8_t* d, uint32_t sz, uint64_t* o
     if (!out) {
         return (int32_t)0x80070057u;
     }
-    *out = g_next_ml_handle++;
+    *out = __atomic_fetch_add(&g_next_ml_handle, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t LearningModelClose(uint64_t h) {
@@ -296,7 +338,7 @@ int32_t LearningModelDeviceCreate(uint32_t k, uint64_t* out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = g_next_ml_handle++;
+    *out = __atomic_fetch_add(&g_next_ml_handle, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t LearningModelDeviceClose(uint64_t h) {
@@ -309,7 +351,7 @@ int32_t LearningModelSessionCreate(uint64_t m, uint64_t d, uint64_t* out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = g_next_ml_handle++;
+    *out = __atomic_fetch_add(&g_next_ml_handle, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t LearningModelSessionClose(uint64_t h) {
@@ -321,7 +363,7 @@ int32_t LearningModelBindingCreate(uint64_t s, uint64_t* out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = g_next_ml_handle++;
+    *out = __atomic_fetch_add(&g_next_ml_handle, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t LearningModelBindingBind(uint64_t b, const char* n, uint64_t t) {
@@ -344,7 +386,7 @@ int32_t LearningModelSessionEvaluate(uint64_t s, uint64_t b, uint64_t* out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
-    *out = g_next_ml_handle++;
+    *out = __atomic_fetch_add(&g_next_ml_handle, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t LearningModelEvaluationResultGetOutput(uint64_t r, const char* n, uint64_t* out) {
@@ -353,7 +395,7 @@ int32_t LearningModelEvaluationResultGetOutput(uint64_t r, const char* n, uint64
     if (!out) {
         return (int32_t)0x80070057u;
     }
-    *out = g_next_ml_handle++;
+    *out = __atomic_fetch_add(&g_next_ml_handle, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t LearningModelEvaluationResultClose(uint64_t r) {
@@ -368,7 +410,7 @@ int32_t TensorFloatCreate(const uint32_t* dims, uint32_t dc, const float* d, uin
     if (!out) {
         return (int32_t)0x80070057u;
     }
-    *out = g_next_ml_handle++;
+    *out = __atomic_fetch_add(&g_next_ml_handle, 1u, __ATOMIC_ACQ_REL);
     return 0;
 }
 int32_t TensorFloatGetData(uint64_t t, float* out, uint32_t max_n, uint32_t* out_n) {

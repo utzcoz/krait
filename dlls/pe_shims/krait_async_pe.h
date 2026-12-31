@@ -30,6 +30,7 @@ static inline void krait_pe_write_u64_le(volatile uint8_t* dst, uint64_t v) {
 
 static inline void krait_pe_async_complete(KraitPeAsyncBlock* async, int32_t hr, uint64_t result_size) {
     volatile uint8_t* p;
+    void (*cb)(KraitPeAsyncBlock* async);
     uint32_t flags;
     size_t i;
     if (!async) {
@@ -38,21 +39,19 @@ static inline void krait_pe_async_complete(KraitPeAsyncBlock* async, int32_t hr,
     if (hr < 0) {
         result_size = 0u;
     }
+    cb = async->callback;
     p = (volatile uint8_t*)async->internal;
     for (i = 0u; i < sizeof(async->internal); ++i) {
         p[i] = 0u;
     }
     krait_pe_write_u64_le(p + 8, result_size);
     krait_pe_write_u32_le(p + 16, (uint32_t)hr);
-    flags = KRAIT_ASYNC_FLAG_COMPLETED | (async->callback ? 0u : KRAIT_ASYNC_FLAG_CALLBACK_DONE);
+    flags = KRAIT_ASYNC_FLAG_COMPLETED | KRAIT_ASYNC_FLAG_CALLBACK_DONE;
     krait_pe_write_u32_le(p + 20, flags);
     krait_pe_write_u32_le(p + 24, KRAIT_ASYNC_MAGIC);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    if (async->callback) {
-        async->callback(async);
-        flags |= KRAIT_ASYNC_FLAG_CALLBACK_DONE;
-        krait_pe_write_u32_le(p + 20, flags);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (cb) {
+        cb(async);
     }
 }
 

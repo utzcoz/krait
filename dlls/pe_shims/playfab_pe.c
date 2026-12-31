@@ -8,6 +8,25 @@ extern void* GetProcessHeap(void);
 extern void* HeapAlloc(void* heap, uint32_t flags, size_t bytes);
 extern int32_t HeapFree(void* heap, uint32_t flags, void* ptr);
 extern void OutputDebugStringA(const char* msg);
+typedef struct KraitPfCriticalSection {
+    uint64_t opaque[5];
+} KraitPfCriticalSection;
+extern void InitializeCriticalSection(KraitPfCriticalSection* cs);
+extern void EnterCriticalSection(KraitPfCriticalSection* cs);
+extern void LeaveCriticalSection(KraitPfCriticalSection* cs);
+extern void DeleteCriticalSection(KraitPfCriticalSection* cs);
+static KraitPfCriticalSection g_gc_cs;
+static int32_t g_gc_cs_init = 0;
+static void gc_lock(void) {
+    if (g_gc_cs_init) {
+        EnterCriticalSection(&g_gc_cs);
+    }
+}
+static void gc_unlock(void) {
+    if (g_gc_cs_init) {
+        LeaveCriticalSection(&g_gc_cs);
+    }
+}
 int _fltused = 0;
 static uint64_t g_next_handle = 1u;
 
@@ -34,6 +53,52 @@ static void pf_copy(void* dst, const void* src, size_t n) {
         d[i] = s[i];
     }
 }
+
+static size_t pf_strlen(const char* s) {
+    size_t n = 0u;
+    if (!s) {
+        return 0u;
+    }
+    while (s[n] != '\0') {
+        ++n;
+    }
+    return n;
+}
+
+static void pf_strcpy(char* dst, size_t cap, const char* src) {
+    size_t i = 0u;
+    if (!dst || cap == 0u) {
+        return;
+    }
+    if (src) {
+        while (src[i] != '\0' && i + 1u < cap) {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+static int32_t pf_copy_out_str(const char* src, size_t buf_size, char* buf, size_t* used) {
+    size_t len = pf_strlen(src) + 1u;
+    if (used) {
+        *used = len;
+    }
+    if (!buf || buf_size < len) {
+        return (int32_t)0x8007007Au;
+    }
+    pf_copy(buf, src ? src : "", len);
+    return 0;
+}
+
+static const uint32_t kPfMagicServiceConfig = 0x50465343u;
+
+typedef struct KraitPfServiceConfig {
+    uint32_t magic;
+    int32_t ref_count;
+    char endpoint[256];
+    char title_id[64];
+} KraitPfServiceConfig;
 
 static void pf_complete_async(KraitPfAsyncBlock* async) {
     krait_pe_async_complete((KraitPeAsyncBlock*)async, 0, 0u);
@@ -64,7 +129,12 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
     (void)reserved;
     if (reason == 1u) {
+        InitializeCriticalSection(&g_gc_cs);
+        g_gc_cs_init = 1;
         OutputDebugStringA("[krait:playfab] loaded freestanding PE32+ shim\n");
+    } else if (reason == 0u && g_gc_cs_init) {
+        DeleteCriticalSection(&g_gc_cs);
+        g_gc_cs_init = 0;
     }
     return 1;
 }
@@ -99,7 +169,7 @@ int32_t GameChat2GetUsers(void) {
 int32_t GameChat2Initialize(const char* id, void** out) {
     (void)id;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_handle++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -242,12 +312,24 @@ static KgcStream g_gc_streams[KGC_MAX_STREAMS];
 static KgcStateChange g_gc_pending_sc[KGC_MAX_QUEUE];
 static uint16_t* g_gc_pending_sc_txt[KGC_MAX_QUEUE];
 static uint32_t g_gc_pending_sc_cnt = 0u;
+static KgcStateChange g_gc_proc_sc[KGC_MAX_QUEUE];
+static uint16_t* g_gc_proc_sc_txt[KGC_MAX_QUEUE];
+static uint32_t g_gc_proc_sc_cnt = 0u;
+
 static KgcDataFrame g_gc_pending_df[KGC_MAX_QUEUE];
 static uint8_t* g_gc_pending_df_buf[KGC_MAX_QUEUE];
 static void* g_gc_pending_df_ep[KGC_MAX_QUEUE];
 static uint32_t g_gc_pending_df_cnt = 0u;
+static KgcDataFrame g_gc_proc_df[KGC_MAX_QUEUE];
+static uint8_t* g_gc_proc_df_buf[KGC_MAX_QUEUE];
+static void* g_gc_proc_df_ep[KGC_MAX_QUEUE];
+static uint32_t g_gc_proc_df_cnt = 0u;
+
 static KgcStreamStateChange g_gc_pending_ss[KGC_MAX_QUEUE];
 static uint32_t g_gc_pending_ss_cnt = 0u;
+static KgcStreamStateChange g_gc_proc_ss[KGC_MAX_QUEUE];
+static uint32_t g_gc_proc_ss_cnt = 0u;
+
 static const void* g_gc_sc_ptrs[KGC_MAX_QUEUE];
 static const void* g_gc_df_ptrs[KGC_MAX_QUEUE];
 static const void* g_gc_ss_ptrs[KGC_MAX_QUEUE];
@@ -509,12 +591,15 @@ int32_t ChatManagerInitialize(uint32_t max_users, float default_vol, uint8_t dis
     (void)disable_stt_priv;
     (void)combine_capture;
     (void)use_bt_hf;
+    gc_lock();
     g_gc_init = 1u;
     g_gc_audio_mode = audio_manip_mode;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerCleanup(void) {
     uint32_t i;
+    gc_lock();
     for (i = 0u; i < KGC_MAX_STREAMS; ++i) {
         if (g_gc_streams[i].active) {
             gc_free_stream_bufs(&g_gc_streams[i]);
@@ -524,31 +609,54 @@ int32_t ChatManagerCleanup(void) {
         gc_free(g_gc_pending_sc_txt[i]);
         g_gc_pending_sc_txt[i] = 0;
     }
+    for (i = 0u; i < g_gc_proc_sc_cnt; ++i) {
+        gc_free(g_gc_proc_sc_txt[i]);
+        g_gc_proc_sc_txt[i] = 0;
+    }
     for (i = 0u; i < g_gc_pending_df_cnt; ++i) {
         gc_free(g_gc_pending_df_buf[i]);
         g_gc_pending_df_buf[i] = 0;
     }
+    for (i = 0u; i < g_gc_proc_df_cnt; ++i) {
+        gc_free(g_gc_proc_df_buf[i]);
+        g_gc_proc_df_buf[i] = 0;
+    }
     pf_zero(g_gc_users, sizeof(g_gc_users));
     pf_zero(g_gc_streams, sizeof(g_gc_streams));
     g_gc_pending_sc_cnt = 0u;
+    g_gc_proc_sc_cnt = 0u;
     g_gc_pending_df_cnt = 0u;
+    g_gc_proc_df_cnt = 0u;
     g_gc_pending_ss_cnt = 0u;
+    g_gc_proc_ss_cnt = 0u;
     g_gc_init = 0u;
     g_gc_bitrate = 24000u;
     g_gc_audio_mode = 0u;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerAddLocalUser(const uint16_t* xuid, void** out_user) {
-    return gc_add_user(xuid, 1u, 0, out_user);
+    int32_t hr;
+    gc_lock();
+    hr = gc_add_user(xuid, 1u, 0, out_user);
+    gc_unlock();
+    return hr;
 }
 int32_t ChatManagerAddRemoteUser(const uint16_t* xuid, void* endpoint, void** out_user) {
-    return gc_add_user(xuid, 0u, endpoint, out_user);
+    int32_t hr;
+    gc_lock();
+    hr = gc_add_user(xuid, 0u, endpoint, out_user);
+    gc_unlock();
+    return hr;
 }
 int32_t ChatManagerRemoveUser(void* user) {
-    KgcUser* u = gc_user_ptr(user);
+    KgcUser* u;
     uint32_t idx;
     uint32_t i;
+    gc_lock();
+    u = gc_user_ptr(user);
     if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     idx = (uint32_t)(u - g_gc_users);
@@ -560,6 +668,7 @@ int32_t ChatManagerRemoveUser(void* user) {
             gc_push_ss(ty, &g_gc_streams[i]);
         }
     }
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerGetChatUsers(uint32_t* count, void** users) {
@@ -569,6 +678,7 @@ int32_t ChatManagerGetChatUsers(uint32_t* count, void** users) {
     if (!count) {
         return kGcInvalidArg;
     }
+    gc_lock();
     cap = *count;
     for (i = 0u; i < KGC_MAX_USERS; ++i) {
         if (g_gc_users[i].active) {
@@ -579,92 +689,131 @@ int32_t ChatManagerGetChatUsers(uint32_t* count, void** users) {
         }
     }
     *count = total;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerGetAudioEncodingBitrate(uint32_t* bitrate) {
     if (!bitrate) {
         return kGcInvalidArg;
     }
+    gc_lock();
     *bitrate = g_gc_bitrate;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerSetAudioEncodingBitrate(uint32_t bitrate) {
+    gc_lock();
     g_gc_bitrate = bitrate;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerGetAudioManipulationMode(uint32_t* mode) {
     if (!mode) {
         return kGcInvalidArg;
     }
+    gc_lock();
     *mode = g_gc_audio_mode;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerGetDebugMemoryMode(uint32_t* mode) {
     if (!mode) {
         return kGcInvalidArg;
     }
+    gc_lock();
     *mode = g_gc_debug_mem;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerSetDebugMemoryMode(uint32_t mode) {
+    gc_lock();
     g_gc_debug_mem = mode;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerSetLegacyUwpEraCompatModeEnabled(uint8_t enabled) {
+    gc_lock();
     g_gc_legacy_compat = enabled ? 1u : 0u;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerSetMemFunctions(void* alloc_fn, void* free_fn) {
+    gc_lock();
     g_gc_alloc_fn = alloc_fn;
     g_gc_free_fn = free_fn;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerGetMemFunctions(void** alloc_fn, void** free_fn) {
     if (!alloc_fn || !free_fn) {
         return kGcInvalidArg;
     }
+    gc_lock();
     *alloc_fn = g_gc_alloc_fn;
     *free_fn = g_gc_free_fn;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerSetThreadProcessor(uint32_t thread_type, uint32_t processor) {
+    gc_lock();
     g_gc_thread_proc[thread_type & 7u] = processor;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerGetThreadProcessor(uint32_t thread_type, uint32_t* processor) {
     if (!processor) {
         return kGcInvalidArg;
     }
+    gc_lock();
     *processor = g_gc_thread_proc[thread_type & 7u];
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerSetThreadAffinityMask(uint32_t thread_type, uint64_t mask) {
+    gc_lock();
     g_gc_thread_aff[thread_type & 7u] = mask;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerGetThreadAffinityMask(uint32_t thread_type, uint64_t* mask) {
     if (!mask) {
         return kGcInvalidArg;
     }
+    gc_lock();
     *mask = g_gc_thread_aff[thread_type & 7u];
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerGetPreEncodeAudioStreams(uint32_t* count, void** streams) {
-    return gc_list_streams(1u, count, streams);
+    int32_t hr;
+    gc_lock();
+    hr = gc_list_streams(1u, count, streams);
+    gc_unlock();
+    return hr;
 }
 int32_t ChatManagerGetPostDecodeAudioSourceStreams(uint32_t* count, void** streams) {
-    return gc_list_streams(2u, count, streams);
+    int32_t hr;
+    gc_lock();
+    hr = gc_list_streams(2u, count, streams);
+    gc_unlock();
+    return hr;
 }
 int32_t ChatManagerGetPostDecodeAudioSinkStreams(uint32_t* count, void** streams) {
-    return gc_list_streams(3u, count, streams);
+    int32_t hr;
+    gc_lock();
+    hr = gc_list_streams(3u, count, streams);
+    gc_unlock();
+    return hr;
 }
 int32_t ChatManagerProcessIncomingPacket(void* endpoint, uint32_t byte_count, const uint8_t* buffer) {
     if (byte_count > 0u && !buffer) {
         return kGcInvalidArg;
     }
+    gc_lock();
     if (byte_count > 0u && g_gc_pending_df_cnt < KGC_MAX_QUEUE) {
         uint8_t* copy = (uint8_t*)gc_alloc(byte_count);
         if (!copy) {
+            gc_unlock();
             return kGcOutOfMem;
         }
         pf_copy(copy, buffer, byte_count);
@@ -677,135 +826,227 @@ int32_t ChatManagerProcessIncomingPacket(void* endpoint, uint32_t byte_count, co
         g_gc_pending_df[g_gc_pending_df_cnt].data = copy;
         ++g_gc_pending_df_cnt;
     }
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerStartProcessingStateChanges(uint32_t* count, const void*** changes) {
     uint32_t i;
+    gc_lock();
+    if (g_gc_proc_sc_cnt == 0u && g_gc_pending_sc_cnt > 0u) {
+        g_gc_proc_sc_cnt = g_gc_pending_sc_cnt;
+        for (i = 0u; i < g_gc_proc_sc_cnt; ++i) {
+            g_gc_proc_sc_txt[i] = g_gc_pending_sc_txt[i];
+            g_gc_pending_sc_txt[i] = 0;
+            g_gc_proc_sc[i].type = g_gc_pending_sc[i].type;
+            g_gc_proc_sc[i].sender = g_gc_pending_sc[i].sender;
+            g_gc_proc_sc[i].message = g_gc_pending_sc[i].message;
+        }
+        g_gc_pending_sc_cnt = 0u;
+    }
     if (count) {
-        *count = g_gc_pending_sc_cnt;
+        *count = g_gc_proc_sc_cnt;
     }
     if (changes) {
-        for (i = 0u; i < g_gc_pending_sc_cnt; ++i) {
-            g_gc_sc_ptrs[i] = &g_gc_pending_sc[i];
+        for (i = 0u; i < g_gc_proc_sc_cnt; ++i) {
+            g_gc_sc_ptrs[i] = &g_gc_proc_sc[i];
         }
-        *changes = g_gc_pending_sc_cnt ? g_gc_sc_ptrs : 0;
+        *changes = g_gc_proc_sc_cnt ? g_gc_sc_ptrs : 0;
     }
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerFinishProcessingStateChanges(uint32_t count, const void** changes) {
     uint32_t i;
     (void)count;
     (void)changes;
-    for (i = 0u; i < g_gc_pending_sc_cnt; ++i) {
-        gc_free(g_gc_pending_sc_txt[i]);
-        g_gc_pending_sc_txt[i] = 0;
+    gc_lock();
+    for (i = 0u; i < g_gc_proc_sc_cnt; ++i) {
+        gc_free(g_gc_proc_sc_txt[i]);
+        g_gc_proc_sc_txt[i] = 0;
     }
-    g_gc_pending_sc_cnt = 0u;
+    g_gc_proc_sc_cnt = 0u;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerStartProcessingDataFrames(uint32_t* count, const void*** frames) {
     uint32_t i;
+    gc_lock();
+    if (g_gc_proc_df_cnt == 0u && g_gc_pending_df_cnt > 0u) {
+        g_gc_proc_df_cnt = g_gc_pending_df_cnt;
+        for (i = 0u; i < g_gc_proc_df_cnt; ++i) {
+            g_gc_proc_df_buf[i] = g_gc_pending_df_buf[i];
+            g_gc_pending_df_buf[i] = 0;
+            g_gc_proc_df_ep[i] = g_gc_pending_df_ep[i];
+            g_gc_proc_df[i].target_count = g_gc_pending_df[i].target_count;
+            g_gc_proc_df[i].targets = &g_gc_proc_df_ep[i];
+            g_gc_proc_df[i].transport_req = g_gc_pending_df[i].transport_req;
+            g_gc_proc_df[i].byte_count = g_gc_pending_df[i].byte_count;
+            g_gc_proc_df[i].data = g_gc_pending_df[i].data;
+        }
+        g_gc_pending_df_cnt = 0u;
+    }
     if (count) {
-        *count = g_gc_pending_df_cnt;
+        *count = g_gc_proc_df_cnt;
     }
     if (frames) {
-        for (i = 0u; i < g_gc_pending_df_cnt; ++i) {
-            g_gc_df_ptrs[i] = &g_gc_pending_df[i];
+        for (i = 0u; i < g_gc_proc_df_cnt; ++i) {
+            g_gc_df_ptrs[i] = &g_gc_proc_df[i];
         }
-        *frames = g_gc_pending_df_cnt ? g_gc_df_ptrs : 0;
+        *frames = g_gc_proc_df_cnt ? g_gc_df_ptrs : 0;
     }
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerFinishProcessingDataFrames(uint32_t count, const void** frames) {
     uint32_t i;
     (void)count;
     (void)frames;
-    for (i = 0u; i < g_gc_pending_df_cnt; ++i) {
-        gc_free(g_gc_pending_df_buf[i]);
-        g_gc_pending_df_buf[i] = 0;
+    gc_lock();
+    for (i = 0u; i < g_gc_proc_df_cnt; ++i) {
+        gc_free(g_gc_proc_df_buf[i]);
+        g_gc_proc_df_buf[i] = 0;
     }
-    g_gc_pending_df_cnt = 0u;
+    g_gc_proc_df_cnt = 0u;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerStartProcessingStreamStateChanges(uint32_t* count, const void*** changes) {
     uint32_t i;
+    gc_lock();
+    if (g_gc_proc_ss_cnt == 0u && g_gc_pending_ss_cnt > 0u) {
+        g_gc_proc_ss_cnt = g_gc_pending_ss_cnt;
+        for (i = 0u; i < g_gc_proc_ss_cnt; ++i) {
+            g_gc_proc_ss[i].type = g_gc_pending_ss[i].type;
+            g_gc_proc_ss[i].stream = g_gc_pending_ss[i].stream;
+        }
+        g_gc_pending_ss_cnt = 0u;
+    }
     if (count) {
-        *count = g_gc_pending_ss_cnt;
+        *count = g_gc_proc_ss_cnt;
     }
     if (changes) {
-        for (i = 0u; i < g_gc_pending_ss_cnt; ++i) {
-            g_gc_ss_ptrs[i] = &g_gc_pending_ss[i];
+        for (i = 0u; i < g_gc_proc_ss_cnt; ++i) {
+            g_gc_ss_ptrs[i] = &g_gc_proc_ss[i];
         }
-        *changes = g_gc_pending_ss_cnt ? g_gc_ss_ptrs : 0;
+        *changes = g_gc_proc_ss_cnt ? g_gc_ss_ptrs : 0;
     }
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatManagerFinishProcessingStreamStateChanges(uint32_t count, const void** changes) {
     uint32_t i;
     (void)count;
     (void)changes;
-    for (i = 0u; i < KGC_MAX_STREAMS; ++i) {
-        if (g_gc_streams[i].active == 2u) {
-            gc_free_stream_bufs(&g_gc_streams[i]);
-            g_gc_streams[i].active = 0u;
+    gc_lock();
+    for (i = 0u; i < g_gc_proc_ss_cnt; ++i) {
+        uint32_t ty = g_gc_proc_ss[i].type;
+        if (ty == 2u || ty == 5u || ty == 8u) {
+            KgcStream* s = (KgcStream*)g_gc_proc_ss[i].stream;
+            if (s >= g_gc_streams && s < g_gc_streams + KGC_MAX_STREAMS && s->active == 2u) {
+                gc_free_stream_bufs(s);
+                s->active = 0u;
+            }
         }
     }
-    g_gc_pending_ss_cnt = 0u;
+    g_gc_proc_ss_cnt = 0u;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserGetXboxUserId(void* user, const uint16_t** out_xuid) {
-    KgcUser* u = gc_user_ptr(user);
-    if (!u || !out_xuid) {
+    KgcUser* u;
+    if (!out_xuid) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *out_xuid = u->xuid;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserGetIsLocal(void* user, uint8_t* is_local) {
-    KgcUser* u = gc_user_ptr(user);
-    if (!u || !is_local) {
+    KgcUser* u;
+    if (!is_local) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *is_local = u->is_local;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserGetCustomUserContext(void* user, void** ctx) {
-    KgcUser* u = gc_user_ptr(user);
-    if (!u || !ctx) {
+    KgcUser* u;
+    if (!ctx) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *ctx = u->custom_ctx;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserSetCustomUserContext(void* user, void* ctx) {
-    KgcUser* u = gc_user_ptr(user);
+    KgcUser* u;
+    gc_lock();
+    u = gc_user_ptr(user);
     if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     u->custom_ctx = ctx;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserGetChatIndicator(void* user, uint32_t* indicator) {
-    KgcUser* u = gc_user_ptr(user);
-    if (!u || !indicator) {
+    KgcUser* u;
+    if (!indicator) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *indicator = (u->is_local && u->mic_muted) ? 2u : 0u;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserGetAudioRenderVolume(void* user, void* target, float* volume) {
-    KgcUser* u = gc_user_ptr(user);
+    KgcUser* u;
     (void)target;
-    if (!u || !volume) {
+    if (!volume) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *volume = u->volume;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserSetAudioRenderVolume(void* user, void* target, float volume) {
-    KgcUser* u = gc_user_ptr(user);
+    KgcUser* u;
     (void)target;
+    gc_lock();
+    u = gc_user_ptr(user);
     if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     if (volume < 0.0f) {
@@ -814,59 +1055,94 @@ int32_t ChatUserSetAudioRenderVolume(void* user, void* target, float volume) {
         volume = 1.0f;
     }
     u->volume = volume;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserGetMicrophoneMuted(void* user, uint8_t* muted) {
-    KgcUser* u = gc_user_ptr(user);
-    if (!u || !muted) {
+    KgcUser* u;
+    if (!muted) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *muted = u->mic_muted;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserSetMicrophoneMuted(void* user, uint8_t muted) {
-    KgcUser* u = gc_user_ptr(user);
+    KgcUser* u;
+    gc_lock();
+    u = gc_user_ptr(user);
     if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     u->mic_muted = muted ? 1u : 0u;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserGetRemoteUserMuted(void* user, void* target, uint8_t* muted) {
-    KgcUser* t = gc_user_ptr(target);
+    KgcUser* t;
     (void)user;
-    if (!t || !muted) {
+    if (!muted) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    t = gc_user_ptr(target);
+    if (!t) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *muted = t->remote_muted;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserSetRemoteUserMuted(void* user, void* target, uint8_t muted) {
-    KgcUser* t = gc_user_ptr(target);
+    KgcUser* t;
     (void)user;
+    gc_lock();
+    t = gc_user_ptr(target);
     if (!t) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     t->remote_muted = muted ? 1u : 0u;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserSetCommunicationRelationship(void* user, void* target, uint32_t rel) {
-    KgcUser* u = gc_user_ptr(user);
-    KgcUser* t = gc_user_ptr(target);
+    KgcUser* u;
+    KgcUser* t;
     uint32_t tidx;
+    gc_lock();
+    u = gc_user_ptr(user);
+    t = gc_user_ptr(target);
     if (!u || !t) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     tidx = (uint32_t)(t - g_gc_users);
     u->rel_targets[tidx] = 1u;
     u->rel_values[tidx] = rel;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserGetEffectiveCommunicationRelationship(void* user, void* target, uint32_t* rel, uint32_t* adjuster) {
-    KgcUser* u = gc_user_ptr(user);
-    KgcUser* t = gc_user_ptr(target);
+    KgcUser* u;
+    KgcUser* t;
     uint32_t tidx;
-    if (!u || !t || !rel) {
+    if (!rel) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    t = gc_user_ptr(target);
+    if (!u || !t) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     tidx = (uint32_t)(t - g_gc_users);
@@ -874,52 +1150,89 @@ int32_t ChatUserGetEffectiveCommunicationRelationship(void* user, void* target, 
     if (adjuster) {
         *adjuster = 0u;
     }
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserGetSpeechToTextConversionPreferenceEnabled(void* user, uint8_t* enabled) {
-    KgcUser* u = gc_user_ptr(user);
-    if (!u || !enabled) {
+    KgcUser* u;
+    if (!enabled) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *enabled = u->stt_enabled;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserGetTextToSpeechConversionPreferenceEnabled(void* user, uint8_t* enabled) {
-    KgcUser* u = gc_user_ptr(user);
-    if (!u || !enabled) {
+    KgcUser* u;
+    if (!enabled) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *enabled = u->tts_enabled;
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserSendChatText(void* user, const uint16_t* message) {
-    KgcUser* u = gc_user_ptr(user);
-    if (!u || !message) {
+    KgcUser* u;
+    if (!message) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     if (g_gc_pending_sc_cnt < KGC_MAX_QUEUE) {
         uint16_t* dup = gc_dup_wstr(message);
+        if (!dup) {
+            gc_unlock();
+            return kGcOutOfMem;
+        }
         g_gc_pending_sc_txt[g_gc_pending_sc_cnt] = dup;
         g_gc_pending_sc[g_gc_pending_sc_cnt].type = 0u;
         g_gc_pending_sc[g_gc_pending_sc_cnt].sender = u;
         g_gc_pending_sc[g_gc_pending_sc_cnt].message = dup;
         ++g_gc_pending_sc_cnt;
     }
+    gc_unlock();
     return kGcOk;
 }
 int32_t ChatUserSynthesizeTextToSpeech(void* user, const uint16_t* message) {
-    KgcUser* u = gc_user_ptr(user);
-    if (!u || !message) {
+    KgcUser* u;
+    if (!message) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    u = gc_user_ptr(user);
+    if (!u) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     if (g_gc_pending_sc_cnt < KGC_MAX_QUEUE) {
         uint16_t* dup = gc_dup_wstr(message);
+        if (!dup) {
+            gc_unlock();
+            return kGcOutOfMem;
+        }
         g_gc_pending_sc_txt[g_gc_pending_sc_cnt] = dup;
         g_gc_pending_sc[g_gc_pending_sc_cnt].type = 1u;
         g_gc_pending_sc[g_gc_pending_sc_cnt].sender = u;
         g_gc_pending_sc[g_gc_pending_sc_cnt].message = dup;
         ++g_gc_pending_sc_cnt;
     }
+    gc_unlock();
     return kGcOk;
 }
 void GameChatFailFastWithInform(const char* message, int32_t code) {
@@ -930,172 +1243,319 @@ void GameChatFailFastWithInform(const char* message, int32_t code) {
     }
 }
 int32_t PreEncodeAudioStreamGetAvailableBufferCount(void* stream, uint32_t* count) {
-    KgcStream* s = gc_stream_ptr(stream, 1u);
-    if (!s || !count) {
+    KgcStream* s;
+    if (!count) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 1u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *count = s->q_count;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PreEncodeAudioStreamGetCustomStreamContext(void* stream, void** ctx) {
-    KgcStream* s = gc_stream_ptr(stream, 1u);
-    if (!s || !ctx) {
+    KgcStream* s;
+    if (!ctx) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 1u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *ctx = s->custom_ctx;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PreEncodeAudioStreamSetCustomStreamContext(void* stream, void* ctx) {
-    KgcStream* s = gc_stream_ptr(stream, 1u);
+    KgcStream* s;
+    gc_lock();
+    s = gc_stream_ptr(stream, 1u);
     if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     s->custom_ctx = ctx;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PreEncodeAudioStreamGetNextBuffer(void* stream, uint32_t* byte_count, const uint8_t** buffer) {
-    return gc_stream_next_buf(stream, 1u, byte_count, buffer);
+    int32_t hr;
+    gc_lock();
+    hr = gc_stream_next_buf(stream, 1u, byte_count, buffer);
+    gc_unlock();
+    return hr;
 }
 int32_t PreEncodeAudioStreamReturnBuffer(void* stream, const uint8_t* buffer) {
-    return gc_stream_ret_buf(stream, 1u, buffer);
+    int32_t hr;
+    gc_lock();
+    hr = gc_stream_ret_buf(stream, 1u, buffer);
+    gc_unlock();
+    return hr;
 }
 int32_t PreEncodeAudioStreamGetPreprocessedFormat(void* stream, KgcAudioFormat* fmt) {
-    KgcStream* s = gc_stream_ptr(stream, 1u);
-    if (!s || !fmt) {
+    KgcStream* s;
+    if (!fmt) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 1u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *fmt = s->pre_fmt;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PreEncodeAudioStreamSetProcessedFormat(void* stream, const KgcAudioFormat* fmt) {
-    KgcStream* s = gc_stream_ptr(stream, 1u);
-    if (!s || !fmt) {
+    KgcStream* s;
+    if (!fmt) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 1u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     s->proc_fmt = *fmt;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PreEncodeAudioStreamGetUsers(void* stream, uint32_t* count, void** users) {
-    return gc_stream_get_users(stream, 1u, count, users);
+    int32_t hr;
+    gc_lock();
+    hr = gc_stream_get_users(stream, 1u, count, users);
+    gc_unlock();
+    return hr;
 }
 int32_t PreEncodeAudioStreamIsOpen(void* stream, uint8_t* is_open) {
-    KgcStream* s = gc_stream_ptr(stream, 1u);
-    if (!s || !is_open) {
+    KgcStream* s;
+    if (!is_open) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 1u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *is_open = s->is_open;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PreEncodeAudioStreamSubmitBuffer(void* stream, uint32_t byte_count, const uint8_t* buffer) {
-    return gc_stream_push_buf(stream, 1u, byte_count, buffer);
+    int32_t hr;
+    gc_lock();
+    hr = gc_stream_push_buf(stream, 1u, byte_count, buffer);
+    gc_unlock();
+    return hr;
 }
 int32_t PostDecodeAudioSourceStreamGetAvailableBufferCount(void* stream, uint32_t* count) {
-    KgcStream* s = gc_stream_ptr(stream, 2u);
-    if (!s || !count) {
+    KgcStream* s;
+    if (!count) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 2u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *count = s->q_count;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSourceStreamGetCustomStreamContext(void* stream, void** ctx) {
-    KgcStream* s = gc_stream_ptr(stream, 2u);
-    if (!s || !ctx) {
+    KgcStream* s;
+    if (!ctx) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 2u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *ctx = s->custom_ctx;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSourceStreamSetCustomStreamContext(void* stream, void* ctx) {
-    KgcStream* s = gc_stream_ptr(stream, 2u);
+    KgcStream* s;
+    gc_lock();
+    s = gc_stream_ptr(stream, 2u);
     if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     s->custom_ctx = ctx;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSourceStreamGetNextBuffer(void* stream, uint32_t* byte_count, const uint8_t** buffer) {
-    return gc_stream_next_buf(stream, 2u, byte_count, buffer);
+    int32_t hr;
+    gc_lock();
+    hr = gc_stream_next_buf(stream, 2u, byte_count, buffer);
+    gc_unlock();
+    return hr;
 }
 int32_t PostDecodeAudioSourceStreamReturnBuffer(void* stream, const uint8_t* buffer) {
-    return gc_stream_ret_buf(stream, 2u, buffer);
+    int32_t hr;
+    gc_lock();
+    hr = gc_stream_ret_buf(stream, 2u, buffer);
+    gc_unlock();
+    return hr;
 }
 int32_t PostDecodeAudioSourceStreamGetPreprocessedFormat(void* stream, KgcAudioFormat* fmt) {
-    KgcStream* s = gc_stream_ptr(stream, 2u);
-    if (!s || !fmt) {
+    KgcStream* s;
+    if (!fmt) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 2u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *fmt = s->pre_fmt;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSourceStreamGetUsers(void* stream, uint32_t* count, void** users) {
-    return gc_stream_get_users(stream, 2u, count, users);
+    int32_t hr;
+    gc_lock();
+    hr = gc_stream_get_users(stream, 2u, count, users);
+    gc_unlock();
+    return hr;
 }
 int32_t PostDecodeAudioSourceStreamIsOpen(void* stream, uint8_t* is_open) {
-    KgcStream* s = gc_stream_ptr(stream, 2u);
-    if (!s || !is_open) {
+    KgcStream* s;
+    if (!is_open) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 2u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *is_open = s->is_open;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSinkStreamCanReceiveAudioFromSourceStream(void* sink, void* src, uint8_t* can_recv,
                                                                  float* volume) {
-    KgcStream* sk = gc_stream_ptr(sink, 3u);
-    KgcStream* sr = gc_stream_ptr(src, 2u);
-    if (!sk || !sr || !can_recv) {
+    KgcStream* sk;
+    KgcStream* sr;
+    if (!can_recv) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    sk = gc_stream_ptr(sink, 3u);
+    sr = gc_stream_ptr(src, 2u);
+    if (!sk || !sr) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *can_recv = 1u;
     if (volume) {
         *volume = 1.0f;
     }
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSinkStreamGetCustomStreamContext(void* stream, void** ctx) {
-    KgcStream* s = gc_stream_ptr(stream, 3u);
-    if (!s || !ctx) {
+    KgcStream* s;
+    if (!ctx) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 3u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *ctx = s->custom_ctx;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSinkStreamSetCustomStreamContext(void* stream, void* ctx) {
-    KgcStream* s = gc_stream_ptr(stream, 3u);
+    KgcStream* s;
+    gc_lock();
+    s = gc_stream_ptr(stream, 3u);
     if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     s->custom_ctx = ctx;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSinkStreamGetDeviceId(void* stream, const uint16_t** dev_id) {
-    KgcStream* s = gc_stream_ptr(stream, 3u);
-    if (!s || !dev_id) {
+    KgcStream* s;
+    if (!dev_id) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 3u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *dev_id = s->device_id;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSinkStreamGetUsers(void* stream, uint32_t* count, void** users) {
-    return gc_stream_get_users(stream, 3u, count, users);
+    int32_t hr;
+    gc_lock();
+    hr = gc_stream_get_users(stream, 3u, count, users);
+    gc_unlock();
+    return hr;
 }
 int32_t PostDecodeAudioSinkStreamIsOpen(void* stream, uint8_t* is_open) {
-    KgcStream* s = gc_stream_ptr(stream, 3u);
-    if (!s || !is_open) {
+    KgcStream* s;
+    if (!is_open) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 3u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     *is_open = s->is_open;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSinkStreamSetProcessedFormat(void* stream, const KgcAudioFormat* fmt) {
-    KgcStream* s = gc_stream_ptr(stream, 3u);
-    if (!s || !fmt) {
+    KgcStream* s;
+    if (!fmt) {
+        return kGcInvalidArg;
+    }
+    gc_lock();
+    s = gc_stream_ptr(stream, 3u);
+    if (!s) {
+        gc_unlock();
         return kGcInvalidArg;
     }
     s->proc_fmt = *fmt;
+    gc_unlock();
     return kGcOk;
 }
 int32_t PostDecodeAudioSinkStreamSubmitMixedBuffer(void* stream, uint32_t byte_count, const uint8_t* buffer) {
-    return gc_stream_push_buf(stream, 3u, byte_count, buffer);
+    int32_t hr;
+    gc_lock();
+    hr = gc_stream_push_buf(stream, 3u, byte_count, buffer);
+    gc_unlock();
+    return hr;
 }
 int32_t PFAuthenticationLoginWithCustomIDAsync(void* p0, const void* p1, KraitPfAsyncBlock* p2) {
     (void)p0;
@@ -1105,7 +1565,7 @@ int32_t PFAuthenticationLoginWithCustomIDAsync(void* p0, const void* p1, KraitPf
 }
 int32_t PFAuthenticationLoginWithCustomIDResult(KraitPfAsyncBlock* p0, void** p1) {
     if (p1) {
-        *p1 = (void*)(uintptr_t)(g_next_handle++);
+        *p1 = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
     }
     (void)p0;
     return 0;
@@ -1118,7 +1578,7 @@ int32_t PFAuthenticationLoginWithXUserAsync(void* p0, const void* p1, KraitPfAsy
 }
 int32_t PFAuthenticationLoginWithXUserResult(KraitPfAsyncBlock* p0, void** p1) {
     if (p1) {
-        *p1 = (void*)(uintptr_t)(g_next_handle++);
+        *p1 = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
     }
     (void)p0;
     return 0;
@@ -1273,7 +1733,17 @@ int32_t PFEntityUnregisterTokenRefreshedEventHandler(void) {
 void PFEventPipelineCloseHandle(void* h) {
     (void)h;
 }
-int32_t PFEventPipelineCreateTelemetryPipelineHandleWithEntity(void) {
+int32_t PFEventPipelineCreateTelemetryPipelineHandleWithEntity(void* entity, void* queue, void* uploaded_cb,
+                                                               void* failed_cb, void* ctx, void** out_handle) {
+    (void)entity;
+    (void)queue;
+    (void)uploaded_cb;
+    (void)failed_cb;
+    (void)ctx;
+    if (!out_handle) {
+        return kGcInvalidArg;
+    }
+    *out_handle = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
     return 0;
 }
 int32_t PFEventPipelineEmitEvent(void) {
@@ -1435,49 +1905,128 @@ int32_t PFLobbyArrangeJoinById(void) {
 int32_t PFLobbyForceRemoveMember(void) {
     return 0;
 }
-int32_t PFLobbyGetAccessPolicy(void) {
+int32_t PFLobbyGetAccessPolicy(void* lobby, uint32_t* out_policy) {
+    (void)lobby;
+    if (out_policy) {
+        *out_policy = 0u;
+    }
     return 0;
 }
-int32_t PFLobbyGetConnectionString(void) {
+int32_t PFLobbyGetConnectionString(void* lobby, const char** out_str) {
+    (void)lobby;
+    if (out_str) {
+        *out_str = "";
+    }
     return 0;
 }
-int32_t PFLobbyGetLobbyId(void) {
+int32_t PFLobbyGetLobbyId(void* lobby, const char** out_id) {
+    (void)lobby;
+    if (out_id) {
+        *out_id = "";
+    }
     return 0;
 }
-int32_t PFLobbyGetLobbyProperty(void) {
+int32_t PFLobbyGetLobbyProperty(void* lobby, const char* key, const char** out_val) {
+    (void)lobby;
+    (void)key;
+    if (out_val) {
+        *out_val = (const char*)0;
+    }
     return 0;
 }
-int32_t PFLobbyGetLobbyPropertyKeys(void) {
+int32_t PFLobbyGetLobbyPropertyKeys(void* lobby, uint32_t* out_count, const char* const** out_keys) {
+    (void)lobby;
+    if (out_count) {
+        *out_count = 0u;
+    }
+    if (out_keys) {
+        *out_keys = (const char* const*)0;
+    }
     return 0;
 }
-int32_t PFLobbyGetMaxMemberCount(void) {
+int32_t PFLobbyGetMaxMemberCount(void* lobby, uint32_t* out_count) {
+    (void)lobby;
+    if (out_count) {
+        *out_count = 0u;
+    }
     return 0;
 }
-int32_t PFLobbyGetMemberConnectionStatus(void) {
+int32_t PFLobbyGetMemberConnectionStatus(void* lobby, const void* member, uint32_t* out_status) {
+    (void)lobby;
+    (void)member;
+    if (out_status) {
+        *out_status = 0u;
+    }
     return 0;
 }
-int32_t PFLobbyGetMemberProperty(void) {
+int32_t PFLobbyGetMemberProperty(void* lobby, const void* member, const char* key, const char** out_val) {
+    (void)lobby;
+    (void)member;
+    (void)key;
+    if (out_val) {
+        *out_val = (const char*)0;
+    }
     return 0;
 }
-int32_t PFLobbyGetMemberPropertyKeys(void) {
+int32_t PFLobbyGetMemberPropertyKeys(void* lobby, const void* member, uint32_t* out_count,
+                                     const char* const** out_keys) {
+    (void)lobby;
+    (void)member;
+    if (out_count) {
+        *out_count = 0u;
+    }
+    if (out_keys) {
+        *out_keys = (const char* const*)0;
+    }
     return 0;
 }
-int32_t PFLobbyGetMembers(void) {
+int32_t PFLobbyGetMembers(void* lobby, uint32_t* out_count, const void** out_members) {
+    (void)lobby;
+    if (out_count) {
+        *out_count = 0u;
+    }
+    if (out_members) {
+        *out_members = (const void*)0;
+    }
     return 0;
 }
-int32_t PFLobbyGetMembershipLock(void) {
+int32_t PFLobbyGetMembershipLock(void* lobby, uint32_t* out_lock) {
+    (void)lobby;
+    if (out_lock) {
+        *out_lock = 0u;
+    }
     return 0;
 }
-int32_t PFLobbyGetOwner(void) {
+int32_t PFLobbyGetOwner(void* lobby, const char** out_owner) {
+    (void)lobby;
+    if (out_owner) {
+        *out_owner = "";
+    }
     return 0;
 }
-int32_t PFLobbyGetSearchProperty(void) {
+int32_t PFLobbyGetSearchProperty(void* lobby, const char* key, const char** out_val) {
+    (void)lobby;
+    (void)key;
+    if (out_val) {
+        *out_val = (const char*)0;
+    }
     return 0;
 }
-int32_t PFLobbyGetSearchPropertyKeys(void) {
+int32_t PFLobbyGetSearchPropertyKeys(void* lobby, uint32_t* out_count, const char* const** out_keys) {
+    (void)lobby;
+    if (out_count) {
+        *out_count = 0u;
+    }
+    if (out_keys) {
+        *out_keys = (const char* const*)0;
+    }
     return 0;
 }
-int32_t PFLobbyGetServer(void) {
+int32_t PFLobbyGetServer(void* lobby, const void** out_server) {
+    (void)lobby;
+    if (out_server) {
+        *out_server = (const void*)0;
+    }
     return 0;
 }
 int32_t PFLobbyLeave(void) {
@@ -1531,7 +2080,7 @@ int32_t PFLocalUserTryLoginAsync(void* p0, uint8_t p1, KraitPfAsyncBlock* p2) {
 }
 int32_t PFLocalUserTryLoginResult(KraitPfAsyncBlock* p0, void** p1) {
     if (p1) {
-        *p1 = (void*)(uintptr_t)(g_next_handle++);
+        *p1 = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
     }
     (void)p0;
     return 0;
@@ -1542,22 +2091,44 @@ int32_t PFMatchmakingTicketCancel(void) {
 void PFMatchmakingTicketCloseHandle(void* h) {
     (void)h;
 }
-int32_t PFMatchmakingTicketGetCustomContext(void) {
+int32_t PFMatchmakingTicketGetCustomContext(void* ticket, void** out_ctx) {
+    (void)ticket;
+    if (out_ctx) {
+        *out_ctx = (void*)0;
+    }
     return 0;
 }
-int32_t PFMatchmakingTicketGetMatch(void) {
+int32_t PFMatchmakingTicketGetMatch(void* ticket, const void** out_match) {
+    (void)ticket;
+    if (out_match) {
+        *out_match = (const void*)0;
+    }
     return 0;
 }
-int32_t PFMatchmakingTicketGetStatus(void) {
+int32_t PFMatchmakingTicketGetStatus(void* ticket, uint32_t* out_status) {
+    (void)ticket;
+    if (out_status) {
+        *out_status = 0u;
+    }
     return 0;
 }
-int32_t PFMatchmakingTicketGetTicketId(void) {
+int32_t PFMatchmakingTicketGetTicketId(void* ticket, const char** out_id) {
+    (void)ticket;
+    if (out_id) {
+        *out_id = "";
+    }
     return 0;
 }
 int32_t PFMatchmakingTicketSetCustomContext(void) {
     return 0;
 }
-int32_t PFMemGetFunctions(void) {
+int32_t PFMemGetFunctions(void** out_alloc, void** out_free) {
+    if (out_alloc) {
+        *out_alloc = (void*)0;
+    }
+    if (out_free) {
+        *out_free = (void*)0;
+    }
     return 0;
 }
 uint8_t PFMemIsUsingCustomMemoryFunctions(void) {
@@ -1594,7 +2165,7 @@ const char* PFMultiplayerGetErrorMessage(uint32_t err) {
 int32_t PFMultiplayerInitialize(const char* id, void** out) {
     (void)id;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_handle++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -1687,32 +2258,72 @@ int32_t PFProfilesGetProfileResultSize(KraitPfAsyncBlock* p0, size_t* p1) {
     return 0;
 }
 void PFServiceConfigCloseHandle(void* h) {
-    (void)h;
+    KraitPfServiceConfig* cfg = (KraitPfServiceConfig*)h;
+    if (cfg && cfg->magic == kPfMagicServiceConfig) {
+        if (__atomic_sub_fetch(&cfg->ref_count, 1, __ATOMIC_ACQ_REL) <= 0) {
+            cfg->magic = 0u;
+            HeapFree(GetProcessHeap(), 0u, cfg);
+        }
+    }
 }
 int32_t PFServiceConfigCreateHandle(const char* endpoint, const char* title_id, void** out) {
-    (void)endpoint;
-    (void)title_id;
-    if (out) {
-        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
+    KraitPfServiceConfig* cfg;
+    if (!out) {
+        return kGcInvalidArg;
     }
+    *out = (void*)0;
+    cfg = (KraitPfServiceConfig*)HeapAlloc(GetProcessHeap(), 8u, sizeof(KraitPfServiceConfig));
+    if (!cfg) {
+        return kGcOutOfMem;
+    }
+    cfg->magic = kPfMagicServiceConfig;
+    cfg->ref_count = 1;
+    pf_strcpy(cfg->endpoint, sizeof(cfg->endpoint), endpoint);
+    pf_strcpy(cfg->title_id, sizeof(cfg->title_id), title_id);
+    *out = cfg;
     return 0;
 }
 int32_t PFServiceConfigDuplicateHandle(void* h, void** out) {
-    if (out) {
-        *out = h;
+    KraitPfServiceConfig* cfg = (KraitPfServiceConfig*)h;
+    if (!out) {
+        return kGcInvalidArg;
     }
+    *out = (void*)0;
+    if (!cfg || cfg->magic != kPfMagicServiceConfig) {
+        return kGcInvalidArg;
+    }
+    __atomic_add_fetch(&cfg->ref_count, 1, __ATOMIC_ACQ_REL);
+    *out = cfg;
     return 0;
 }
-int32_t PFServiceConfigGetAPIEndpoint(void) {
+int32_t PFServiceConfigGetAPIEndpoint(void* h, size_t buf_size, char* buf, size_t* used) {
+    KraitPfServiceConfig* cfg = (KraitPfServiceConfig*)h;
+    if (!cfg || cfg->magic != kPfMagicServiceConfig) {
+        return kGcInvalidArg;
+    }
+    return pf_copy_out_str(cfg->endpoint, buf_size, buf, used);
+}
+int32_t PFServiceConfigGetAPIEndpointSize(void* h, size_t* out_size) {
+    KraitPfServiceConfig* cfg = (KraitPfServiceConfig*)h;
+    if (!cfg || cfg->magic != kPfMagicServiceConfig || !out_size) {
+        return kGcInvalidArg;
+    }
+    *out_size = pf_strlen(cfg->endpoint) + 1u;
     return 0;
 }
-int32_t PFServiceConfigGetAPIEndpointSize(void) {
-    return 0;
+int32_t PFServiceConfigGetTitleId(void* h, size_t buf_size, char* buf, size_t* used) {
+    KraitPfServiceConfig* cfg = (KraitPfServiceConfig*)h;
+    if (!cfg || cfg->magic != kPfMagicServiceConfig) {
+        return kGcInvalidArg;
+    }
+    return pf_copy_out_str(cfg->title_id, buf_size, buf, used);
 }
-int32_t PFServiceConfigGetTitleId(void) {
-    return 0;
-}
-int32_t PFServiceConfigGetTitleIdSize(void) {
+int32_t PFServiceConfigGetTitleIdSize(void* h, size_t* out_size) {
+    KraitPfServiceConfig* cfg = (KraitPfServiceConfig*)h;
+    if (!cfg || cfg->magic != kPfMagicServiceConfig || !out_size) {
+        return kGcInvalidArg;
+    }
+    *out_size = pf_strlen(cfg->title_id) + 1u;
     return 0;
 }
 int32_t PFServicesInitialize(void) {
@@ -1883,7 +2494,7 @@ int32_t PartyGetOption(void) {
 int32_t PartyInitialize(const char* id, void** out) {
     (void)id;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_handle++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }

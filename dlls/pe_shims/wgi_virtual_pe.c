@@ -1008,7 +1008,7 @@ static int32_t wgi_iter_qi(void* self, const WgiGuid* riid, void** out) {
         wgi_guid_eq(riid, &IID_IAGILE_OBJECT) ||
         (it->kind == VEC_KIND_GAMEPAD && wgi_guid_eq(riid, &IID_IITERATOR_GAMEPAD)) ||
         (it->kind == VEC_KIND_RAW && wgi_guid_eq(riid, &IID_IITERATOR_RAW))) {
-        it->ref_count++;
+        __atomic_add_fetch(&it->ref_count, 1, __ATOMIC_ACQ_REL);
         *out = it;
         return S_OK;
     }
@@ -1308,8 +1308,16 @@ static int32_t wgi_add_handler(WgiHandlerSlot* table, WgiEventHandler* handler, 
     /* Notify newly registered listener of already-connected virtual slots. */
     count = wgi_collect_connected(slots);
     if (handler->vtbl && handler->vtbl->invoke) {
+        int held_ref = 0;
+        if (handler->vtbl->add_ref) {
+            handler->vtbl->add_ref(handler);
+            held_ref = 1;
+        }
         for (i = 0u; i < count; ++i) {
             handler->vtbl->invoke(handler, (void*)0, wgi_slot_iface(ctrl_kind, slots[i]));
+        }
+        if (held_ref && handler->vtbl->release) {
+            handler->vtbl->release(handler);
         }
     }
     return S_OK;

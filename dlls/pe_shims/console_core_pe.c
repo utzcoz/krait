@@ -52,10 +52,58 @@ uint32_t XSystemGetDeviceType(void) {
 
 static const uint32_t kXMemAllocHeaderMagic = 0x584D454Du; /* 'XMEM' */
 static const uint32_t kKraitMemGraphics = 0x10000000u;
+static const uint32_t kKraitMemLargePages = 0x20000000u;
 static const uint32_t kKraitPageGpuMask = 0x0000C000u;
 
+typedef struct KraitPeSystemInfo {
+    uint32_t processor_count;
+    uint32_t physical_core_count;
+    uint32_t page_size;
+    uint32_t allocation_granularity;
+    uint64_t gpu_optimal_bytes;
+    uint64_t standard_bytes;
+} KraitPeSystemInfo;
+_Static_assert(sizeof(KraitPeSystemInfo) == 32u, "KraitSystemInfo ABI size");
+
+typedef struct KraitPeUmaQueryParams {
+    uint32_t abi_version;
+    uint32_t out_found;
+    uint64_t query_va;
+    uint64_t out_base_va;
+    uint64_t out_size;
+    uint32_t out_flags;
+    uint32_t out_page_size_bytes;
+    uint32_t out_win_protect;
+    int32_t out_status;
+} KraitPeUmaQueryParams;
+_Static_assert(sizeof(KraitPeUmaQueryParams) == 48u, "krait_uma_query_params ABI size");
+
+typedef struct KraitPeRuntimeStatsSnapshot {
+    uint64_t frames_presented;
+    double frame_time_p50_ms;
+    double frame_time_p99_ms;
+    uint64_t shader_cache_hits;
+    uint64_t shader_cache_misses;
+    double hlsl_compile_ms;
+    double spirv_compile_ms;
+    uint64_t uma_upload_bytes;
+    uint64_t uma_readback_bytes;
+    uint64_t uma_fault_count;
+    uint64_t dstorage_bytes_read;
+    uint64_t validation_error_count;
+} KraitPeRuntimeStatsSnapshot;
+_Static_assert(sizeof(KraitPeRuntimeStatsSnapshot) == 96u, "KraitRuntimeStatsSnapshot ABI size");
+
+static void cc_zero(void* dst, size_t n) {
+    volatile uint8_t* p = (volatile uint8_t*)dst;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        p[i] = 0u;
+    }
+}
+
 void* XMemVirtualAlloc(void* addr, size_t size, uint32_t type, uint32_t protect) {
-    return VirtualAlloc(addr, size, type & ~kKraitMemGraphics, protect & ~kKraitPageGpuMask);
+    return VirtualAlloc(addr, size, type & ~(kKraitMemGraphics | kKraitMemLargePages), protect & ~kKraitPageGpuMask);
 }
 
 int32_t XMemVirtualFree(void* addr, size_t size, uint32_t type) {
@@ -68,30 +116,40 @@ int32_t XMemVirtualProtect(void* addr, size_t size, uint32_t new_prot, uint32_t*
 
 int32_t XMemVirtualQuery(const void* addr, void* out_params) {
     uint8_t mbi[48];
+    KraitPeUmaQueryParams* q = (KraitPeUmaQueryParams*)out_params;
+    uint64_t base_va = 0u;
+    uint64_t region_sz = 0u;
+    uint32_t state = 0u;
+    uint32_t protect = 0u;
     size_t got;
-    if (!out_params) {
+    size_t i;
+    if (!q) {
         return (int32_t)0x80070057u;
     }
+    cc_zero(q, sizeof(*q));
+    q->abi_version = 1u;
+    q->query_va = (uint64_t)(uintptr_t)addr;
     got = VirtualQuery(addr, mbi, sizeof(mbi));
     if (got == 0u) {
+        q->out_found = 0u;
+        q->out_status = (int32_t)0x80070057u;
         return (int32_t)0x80070057u;
     }
-    {
-        volatile uint8_t* d = (volatile uint8_t*)out_params;
-        size_t i;
-        for (i = 0u; i < 32u; ++i) {
-            d[i] = 0u;
-        }
-        /* Copy BaseAddress (0..7), RegionSize (24..31), Protect (36..39), State (32..35) */
-        for (i = 0u; i < 8u; ++i) {
-            d[i] = mbi[i];
-            d[8u + i] = mbi[24u + i];
-        }
-        for (i = 0u; i < 4u; ++i) {
-            d[16u + i] = mbi[36u + i];
-            d[20u + i] = mbi[32u + i];
-        }
+    for (i = 0u; i < 8u; ++i) {
+        base_va |= ((uint64_t)mbi[i]) << (i * 8u);
+        region_sz |= ((uint64_t)mbi[24u + i]) << (i * 8u);
     }
+    for (i = 0u; i < 4u; ++i) {
+        state |= ((uint32_t)mbi[32u + i]) << (i * 8u);
+        protect |= ((uint32_t)mbi[36u + i]) << (i * 8u);
+    }
+    q->out_found = (state != 0x10000u /* MEM_FREE */) ? 1u : 0u;
+    q->out_base_va = base_va;
+    q->out_size = region_sz;
+    q->out_flags = 0u;
+    q->out_page_size_bytes = 4096u;
+    q->out_win_protect = protect;
+    q->out_status = 0;
     return 0;
 }
 
@@ -172,14 +230,17 @@ uint32_t KraitSetThreadIdealProcessor(uint32_t proc) {
 }
 
 int32_t KraitGetSystemInfo(void* info) {
-    volatile uint8_t* p = (volatile uint8_t*)info;
-    size_t i;
-    if (!info) {
+    KraitPeSystemInfo* si = (KraitPeSystemInfo*)info;
+    if (!si) {
         return (int32_t)0x80070057u;
     }
-    for (i = 0u; i < 64u; ++i) {
-        p[i] = 0u;
-    }
+    cc_zero(si, sizeof(*si));
+    si->processor_count = 14u;
+    si->physical_core_count = 7u;
+    si->page_size = 4096u;
+    si->allocation_granularity = 65536u;
+    si->gpu_optimal_bytes = 10737418240ULL;
+    si->standard_bytes = 6442450944ULL;
     return 0;
 }
 
@@ -217,7 +278,7 @@ void* KraitConvertThreadToFiber(void* param) {
 void* KraitCreateFiber(size_t stack, void* fn, void* param) {
     (void)stack;
     (void)fn;
-    return param ? param : (void*)(uintptr_t)(g_next_obj++);
+    return param ? param : (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
 }
 
 void KraitSwitchToFiber(void* fiber) {
@@ -362,7 +423,7 @@ int32_t D3D12XCreatePlacedResource(void* dev, const void* desc, uint64_t va, voi
     (void)desc;
     (void)va;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -600,11 +661,13 @@ int32_t D3D12XPresentX(void* queue, void* res, uint32_t flags) {
     return 0;
 }
 
-int32_t D3D12XGetRuntimeStats(uint64_t* out_stats) {
-    if (!out_stats) {
+int32_t D3D12XGetRuntimeStats(void* out_stats) {
+    KraitPeRuntimeStatsSnapshot* snap = (KraitPeRuntimeStatsSnapshot*)out_stats;
+    if (!snap) {
         return (int32_t)0x80070057u;
     }
-    *out_stats = g_present_count;
+    cc_zero(snap, sizeof(*snap));
+    snap->frames_presented = __atomic_load_n(&g_present_count, __ATOMIC_ACQUIRE);
     return 0;
 }
 
@@ -619,7 +682,7 @@ int32_t XGGetFormatInfo(uint32_t fmt, void* out_info) {
 int32_t XGCreateTexture1DComputer(const void* desc, void** out) {
     (void)desc;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -714,53 +777,243 @@ uint64_t XGComputeFmaskSize(const void* desc) {
 
 /* --- xaudio2_x.dll (including Spatial Audio 7.1.4 & 3D objects) --- */
 
+typedef struct KraitXa2Obj {
+    const void* const* vtbl;
+    int32_t ref_count;
+} KraitXa2Obj;
+
+typedef struct KraitXa2VoiceObj {
+    const void* const* vtbl;
+    uint32_t kind;
+    float volume;
+} KraitXa2VoiceObj;
+
+static const void* const g_xa2_voice_vtbl[32];
+
+static int32_t xa2_ok(void) {
+    return 0;
+}
+
+static void xa2_void(void) {}
+
+static void xa2_voice_destroy(KraitXa2VoiceObj* self) {
+    if (self && self->vtbl == g_xa2_voice_vtbl) {
+        self->vtbl = 0;
+        HeapFree(GetProcessHeap(), 0u, self);
+    }
+}
+
+static void xa2_voice_set_vol(KraitXa2VoiceObj* self, float vol, uint32_t op_set) {
+    (void)op_set;
+    if (self) {
+        self->volume = vol;
+        g_last_rms = vol;
+    }
+}
+
+static void xa2_voice_get_vol(KraitXa2VoiceObj* self, float* vol) {
+    if (vol) {
+        *vol = self ? self->volume : 0.0f;
+    }
+}
+
+static const void* const g_xa2_voice_vtbl[32] = {
+    (const void*)xa2_void,
+    (const void*)xa2_void,
+    (const void*)xa2_void,
+    (const void*)xa2_void,
+    (const void*)xa2_ok,
+    (const void*)xa2_void,
+    (const void*)xa2_ok,
+    (const void*)xa2_void,
+    (const void*)xa2_void,
+    (const void*)xa2_void,
+    (const void*)xa2_void,
+    (const void*)xa2_void,
+    (const void*)xa2_voice_set_vol,
+    (const void*)xa2_voice_get_vol,
+    (const void*)xa2_ok,
+    (const void*)xa2_void,
+    (const void*)xa2_voice_destroy,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+};
+
+static KraitXa2VoiceObj* xa2_alloc_voice(uint32_t kind) {
+    KraitXa2VoiceObj* v = (KraitXa2VoiceObj*)HeapAlloc(GetProcessHeap(), 8u, sizeof(KraitXa2VoiceObj));
+    if (!v) {
+        return 0;
+    }
+    v->vtbl = g_xa2_voice_vtbl;
+    v->kind = kind;
+    v->volume = 1.0f;
+    return v;
+}
+
+static uint32_t xa2_add_ref(KraitXa2Obj* self) {
+    if (!self) {
+        return 0u;
+    }
+    return (uint32_t)__atomic_add_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
+}
+
+static uint32_t xa2_release(KraitXa2Obj* self) {
+    int32_t rem;
+    if (!self) {
+        return 0u;
+    }
+    rem = __atomic_sub_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
+    if (rem <= 0) {
+        self->vtbl = 0;
+        HeapFree(GetProcessHeap(), 0u, self);
+        return 0u;
+    }
+    return (uint32_t)rem;
+}
+
+static int32_t xa2_qi(KraitXa2Obj* self, const void* riid, void** out) {
+    (void)riid;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = 0;
+    if (!self) {
+        return (int32_t)0x80004003u;
+    }
+    xa2_add_ref(self);
+    *out = self;
+    return 0;
+}
+
+static int32_t xa2_create_src_voice(KraitXa2Obj* self, void** out, const void* fmt, uint32_t flags, float max_ratio,
+                                    void* cb, const void* sends, const void* fx) {
+    (void)self;
+    (void)fmt;
+    (void)flags;
+    (void)max_ratio;
+    (void)cb;
+    (void)sends;
+    (void)fx;
+    if (!out) {
+        return (int32_t)0x80070057u;
+    }
+    *out = xa2_alloc_voice(1u);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static int32_t xa2_create_submix_voice(KraitXa2Obj* self, void** out, uint32_t ch, uint32_t sr, uint32_t flags,
+                                       uint32_t stage, const void* sends, const void* fx) {
+    (void)self;
+    (void)ch;
+    (void)sr;
+    (void)flags;
+    (void)stage;
+    (void)sends;
+    (void)fx;
+    if (!out) {
+        return (int32_t)0x80070057u;
+    }
+    *out = xa2_alloc_voice(2u);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static int32_t xa2_create_master_voice(KraitXa2Obj* self, void** out, uint32_t ch, uint32_t sr, uint32_t flags,
+                                       const void* dev_id, const void* fx, uint32_t cat) {
+    (void)self;
+    (void)ch;
+    (void)sr;
+    (void)flags;
+    (void)dev_id;
+    (void)fx;
+    (void)cat;
+    if (!out) {
+        return (int32_t)0x80070057u;
+    }
+    *out = xa2_alloc_voice(3u);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static void xa2_get_perf_data(KraitXa2Obj* self, void* perf) {
+    (void)self;
+    if (perf) {
+        cc_zero(perf, 64u);
+    }
+}
+
+static const void* const g_xa2_vtbl[16] = {
+    (const void*)xa2_qi,
+    (const void*)xa2_add_ref,
+    (const void*)xa2_release,
+    (const void*)xa2_ok,
+    (const void*)xa2_void,
+    (const void*)xa2_create_src_voice,
+    (const void*)xa2_create_submix_voice,
+    (const void*)xa2_create_master_voice,
+    (const void*)xa2_ok,
+    (const void*)xa2_void,
+    (const void*)xa2_ok,
+    (const void*)xa2_get_perf_data,
+    (const void*)xa2_void,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+    (const void*)xa2_ok,
+};
+
 int32_t XAudio2Create(void** out, uint32_t flags, uint32_t proc) {
+    KraitXa2Obj* obj;
     (void)flags;
     (void)proc;
-    if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+    if (!out) {
+        return (int32_t)0x80004003u;
     }
+    *out = 0;
+    obj = (KraitXa2Obj*)HeapAlloc(GetProcessHeap(), 8u, sizeof(KraitXa2Obj));
+    if (!obj) {
+        return (int32_t)0x8007000Eu;
+    }
+    obj->vtbl = g_xa2_vtbl;
+    obj->ref_count = 1;
+    *out = obj;
     return 0;
 }
 
 void XAudio2Release(void* eng) {
-    (void)eng;
+    KraitXa2Obj* obj = (KraitXa2Obj*)eng;
+    if (obj && obj->vtbl == g_xa2_vtbl) {
+        xa2_release(obj);
+    }
 }
 
 int32_t XAudio2CreateMasteringVoice(void* eng, uint32_t ch, uint32_t sr, void** out) {
-    (void)eng;
-    (void)ch;
-    (void)sr;
-    if (out) {
-        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
-    }
-    return 0;
+    return xa2_create_master_voice((KraitXa2Obj*)eng, out, ch, sr, 0u, 0, 0, 0u);
 }
 
 int32_t XAudio2CreateSubmixVoice(void* eng, uint32_t ch, uint32_t sr, void** out) {
-    (void)eng;
-    (void)ch;
-    (void)sr;
-    if (out) {
-        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
-    }
-    return 0;
+    return xa2_create_submix_voice((KraitXa2Obj*)eng, out, ch, sr, 0u, 0u, 0, 0);
 }
 
 int32_t XAudio2CreateSourceVoice(void* eng, const void* fmt, const uint8_t* extradata, uint32_t extradata_size,
                                  void** out) {
-    (void)eng;
-    (void)fmt;
     (void)extradata;
     (void)extradata_size;
-    if (out) {
-        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
-    }
-    return 0;
+    return xa2_create_src_voice((KraitXa2Obj*)eng, out, fmt, 0u, 2.0f, 0, 0, 0);
 }
 
 void XAudio2DestroyVoice(void* v) {
-    (void)v;
+    xa2_voice_destroy((KraitXa2VoiceObj*)v);
 }
 
 int32_t XAudio2SubmitSourceBuffer(void* v, const void* buf) {
@@ -841,7 +1094,7 @@ int32_t X3DAudioInitialize(uint32_t mask, float speed, void** out) {
     (void)mask;
     (void)speed;
     if (out) {
-        *out = (void*)(uintptr_t)(g_next_obj++);
+        *out = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     }
     return 0;
 }
@@ -863,7 +1116,7 @@ int32_t KraitSpatialAudioClientCreate(void** out_client) {
     if (!out_client) {
         return (int32_t)0x80070057u;
     }
-    *out_client = (void*)(uintptr_t)(g_next_obj++);
+    *out_client = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     return 0;
 }
 
@@ -946,7 +1199,7 @@ int32_t KraitSpatialAudioActivateObject(void* stream, uint32_t type_mask, void**
     if (!out_obj) {
         return (int32_t)0x80070057u;
     }
-    *out_obj = (void*)(uintptr_t)(g_next_obj++);
+    *out_obj = (void*)(uintptr_t)(__atomic_fetch_add(&g_next_obj, 1u, __ATOMIC_ACQ_REL));
     return 0;
 }
 
