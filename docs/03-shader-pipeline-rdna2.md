@@ -1,7 +1,7 @@
 # 03 — Dual-Path RDNA2 (GFX10.3) Shader & PSO Pipeline
 
 > **Back to:** [Design Index](./README.md)
-> **Modules:** `shaders/rdna2-spirv/`, `vkd3d-patches/` (**LGPL-2.1-or-later**), `crates/krait-console-os/`
+> **Modules:** `crates/krait-shader/`, `vkd3d-patches/` (**LGPL-2.1-or-later**), `crates/krait-console-os/`
 > **License Boundary:** Core shader modules are `GPL-3.0-only`. `vkd3d-patches/` stays `LGPL-2.1-or-later`. Zero code may be copied from GPL-2.0-only `shadPS4`.
 
 ---
@@ -11,7 +11,7 @@
 ```mermaid
 flowchart LR
     PSO["Game PSO / SODB / D3D12_SHADER_BYTECODE"]
-    Parse["Container Parser & OpenSSL SHA-256 Hasher"]
+    Parse["Container Parser & SHA-256 Hasher"]
     Cache["Disk Shader Cache (shaders/TitleId/cache_v1.bin)"]
 
     PSO --> Parse
@@ -37,7 +37,7 @@ flowchart LR
 ## 2. Container Parsing & Keying
 
 1. **Container Inspection:** Recognizes embedded-DXIL `DXBC` containers (stripping Xbox metadata chunks for `vkd3d-proton`) and precompiled `KRSH`/`SODB` RDNA2 ISA bundles. `dxcompiler_xs` (`crates/krait-console-os/`) additionally provides `IDxcContainerReflection` parsing over `DXBC` part tables.
-2. **Cache Key Computation:** Computes OpenSSL EVP **SHA-256** keys over the shader ISA/container bytes, root-signature metadata, shader stage, recompiler version, and backend flags.
+2. **Cache Key Computation:** Computes **SHA-256** keys (via the `sha2` crate) over the shader ISA/container bytes, root-signature metadata, shader stage, recompiler version, and backend flags.
 
 ---
 
@@ -54,8 +54,8 @@ Translates GFX10.3 microcode directly into validated Vulkan 1.3 **SPIR-V 1.6** w
 
 ## 4. HLSL Lifter (`KRAIT_SHADER_BACKEND=hlsl`) & AOT Baking
 
-- **HLSL Lifter (`src/hlsl_lifter.cpp`):** Lifts RDNA2 ISA into HLSL compiled via `libdxcompiler.so` or `glslangValidator` (`KRAIT_DXC_MODE=auto|spirv|dxil|glslang`).
-- **Persistent Disk Cache (`src/disk_cache.cpp`):** Append-only, CRC32-checked `cache_v1.bin` stored under `~/.local/share/krait/shaders/<TitleId>/`.
+- **HLSL Lifter (`src/hlsl_lifter.rs`):** Lifts RDNA2 ISA into HLSL compiled via `libdxcompiler.so` or `glslangValidator` (`KRAIT_DXC_MODE=auto|spirv|dxil|glslang`).
+- **Persistent Disk Cache (`src/disk_cache.rs`):** Append-only, CRC32-checked `cache_v1.bin` stored under `~/.local/share/krait/shaders/<TitleId>/`.
 - **Ahead-of-Time Baking (`krait-shader-bake` / `krait-run bake`):** Multi-threaded scanner translating all shader blobs in a title directory into `cache_v1.bin` ahead of first launch.
 
 ---

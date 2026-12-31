@@ -48,14 +48,14 @@ add_test(
         "${KRAIT_INSPECT_BIN}"
         "${TEST_EXE}"
         "${CMAKE_CURRENT_BINARY_DIR}"
-        "${CMAKE_CXX_COMPILER}"
+        "${KRAIT_HOST_CXX}"
 )
 
 add_test(
     NAME pe_subsystem_execute
     COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/verify_pe_execute.sh"
         "${KRAIT_RUN_BIN}"
-        "$<TARGET_FILE:krait-host>"
+        "${KRAIT_HOST_BIN}"
         "${TEST_EXE}"
         "${MANIFEST_DST}"
 )

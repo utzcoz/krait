@@ -1,7 +1,7 @@
 # 02 — Graphics (`d3d12_xs`), UMA Manager, Texture Tiling (`xg_xs`), DirectML & D3D11.X
 
 > **Back to:** [Design Index](./README.md)
-> **Modules:** `crates/krait-d3d12/`, `crates/krait-xg/`, `crates/krait-directml/`, `crates/krait-console-os/`, `dlls/d3d12_xs/`, `dlls/xg_xs/`
+> **Modules:** `crates/krait-d3d12/`, `crates/krait-xg/`, `crates/krait-directml/`, `crates/krait-console-os/`
 
 ---
 
@@ -41,7 +41,7 @@ flowchart TD
 
 ---
 
-## 2. Pure COM Proxy Architecture (`crates/krait-d3d12/`, `dlls/d3d12_xs/`)
+## 2. Pure COM Proxy Architecture (`crates/krait-d3d12/`)
 
 `d3d12_xs` wraps underlying D3D12/Vulkan objects behind pure COM proxy classes rather than patching upstream `vkd3d-proton` vtables:
 
@@ -92,7 +92,7 @@ stateDiagram-v2
 
 ---
 
-## 5. GFX10.3 Texture Tiling (`crates/krait-xg/`, `dlls/xg_xs/`)
+## 5. GFX10.3 Texture Tiling (`crates/krait-xg/`)
 
 Implements clean-room `LINEAR`, `4KB`/`64KB` `S`/`D`/`R`, and `_T`/`_X` pipe-XOR swizzle layout calculation for Series X and Series S across **18 formats** (`R8`–`R32G32B32A32`, `D32`/`D24S8`, `R10G10B10A2`, `R11G11B10`, and `BC1`–`BC7`):
 - 1D/2D/3D layout computers (`XGCreateTexture{1,2,3}DComputer`, `XGComputeTexture{1,2,3}DLayout`, `XGSuggestSwizzleMode`).

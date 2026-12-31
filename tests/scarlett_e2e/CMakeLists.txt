@@ -58,7 +58,7 @@ add_test(
     COMMAND "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
         --runtime=native
         --profile=series-x
-        --host-bin "$<TARGET_FILE:krait-host>"
+        --host-bin "${KRAIT_HOST_BIN}"
         --data-dir "${CMAKE_BINARY_DIR}/scarlett_e2e_data_x"
         --overlay=symlink
         --offline
@@ -69,7 +69,7 @@ add_test(
     COMMAND "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
         --runtime=native
         --profile=series-s
-        --host-bin "$<TARGET_FILE:krait-host>"
+        --host-bin "${KRAIT_HOST_BIN}"
         --data-dir "${CMAKE_BINARY_DIR}/scarlett_e2e_data_s"
         --overlay=symlink
         --offline

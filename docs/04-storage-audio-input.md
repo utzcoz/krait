@@ -1,11 +1,11 @@
 # 04 — Velocity I/O (`dstorage_xs`), Audio (`xaudio2_x` / Spatial / `acp`) & Input (`GameInput`)
 
 > **Back to:** [Design Index](./README.md)
-> **Modules:** `dlls/dstorage_xs/`, `dlls/xaudio2_x/`, `dlls/gameinput_x/`, `crates/krait-gameinput/`, `crates/krait-console-os/`
+> **Modules:** `crates/krait-dstorage/`, `crates/krait-xaudio2/`, `crates/krait-gameinput/`, `crates/krait-console-os/`
 
 ---
 
-## 1. Velocity I/O (`dlls/dstorage_xs/`, `dlls/pe_shims/dstorage_pe.c`)
+## 1. Velocity I/O (`crates/krait-dstorage/`, `dlls/pe_shims/dstorage_pe.c`)
 
 ### 1.1 Pipeline Overview
 
@@ -50,13 +50,13 @@ flowchart LR
 | Format | Execution Path | Implementation |
 | :--- | :--- | :--- |
 | **`NONE`** | Direct copy into CPU or GPU destination buffer | Builtin |
-| **`ZLIB` (RFC 1950)** | Multi-threaded inflation | System `zlib` |
-| **`GDEFLATE`** (`KRAIT_DSTORAGE_COMPRESSION_GDEFLATE = 3`) | Clean-room multi-tile container (`{0x04, 0xFB}` magic, 64 KiB tiles, raw RFC 1951 inflate/deflate via `zlib -MAX_WBITS`, parallel tile decode capped at 4 threads) wired into both CPU and GPU queue execution | `dlls/dstorage_xs/src/dstorage_xs.cpp` |
-| **`BCPACK`** | Vulkan 1.3 compute shader decoding multi-stream 12-bit rANS entropy streams into **BC1, BC3, BC4, BC5, BC6H, BC7**, chained with GFX10.3 detiling | `dlls/dstorage_xs/` |
+| **`ZLIB` (RFC 1950)** | Multi-threaded inflation | `flate2` |
+| **`GDEFLATE`** (`KRAIT_DSTORAGE_COMPRESSION_GDEFLATE = 3`) | Clean-room multi-tile container (`{0x04, 0xFB}` magic, 64 KiB tiles, raw RFC 1951 inflate/deflate via `flate2`, parallel tile decode capped at 4 threads) wired into both CPU and GPU queue execution | `crates/krait-dstorage/src/codecs.rs` |
+| **`BCPACK`** | Vulkan 1.3 compute shader decoding multi-stream 12-bit rANS entropy streams into **BC1, BC3, BC4, BC5, BC6H, BC7**, chained with GFX10.3 detiling | `crates/krait-dstorage/` |
 
 ---
 
-## 2. Audio Pipeline (`dlls/xaudio2_x/`, `crates/krait-console-os/src/acp.rs`)
+## 2. Audio Pipeline (`crates/krait-xaudio2/`, `crates/krait-console-os/src/acp.rs`)
 
 ### 2.1 `XAudio2`, `XMA2` & `Opus`
 - Mastering, submix, and source voice mixing with `X3DAudio` spatial calculation and volume metering (`XAudio2GetLastVolumeMeterRms`).
@@ -75,7 +75,7 @@ flowchart LR
 
 ---
 
-## 3. Input Pipeline (`crates/krait-gameinput/`, `dlls/gameinput_x/`)
+## 3. Input Pipeline (`crates/krait-gameinput/`)
 
 - **Full GameInput v0–v3 COM ABI:** Implements `IGameInput`, `IGameInputDevice`, `IGameInputReading`, `IGameInputDispatcher`, and `IGameInputMapper`, plus **16 legacy C exports**.
 - **PE32+ Overrides:** Cross-compiled freestanding `GameInput.dll` and `GameInputRedist.dll` shims in `dlls/pe_shims/`.

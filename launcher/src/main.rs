@@ -347,9 +347,14 @@ fn find_bake_bin(explicit: Option<&Path>) -> Option<PathBuf> {
             }
         }
     }
-    let build_candidate = PathBuf::from("build/shaders/rdna2-spirv/krait-shader-bake");
-    if build_candidate.is_file() {
-        return Some(build_candidate);
+    for rel in [
+        "target/debug/krait-shader-bake",
+        "target/release/krait-shader-bake",
+    ] {
+        let candidate = PathBuf::from(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
     None
 }
@@ -458,9 +463,11 @@ fn find_host_bin(explicit: Option<&Path>) -> Option<PathBuf> {
             }
         }
     }
-    let build_candidate = PathBuf::from("build/runtime/pe_loader/krait-host");
-    if build_candidate.is_file() {
-        return Some(build_candidate);
+    for rel in ["target/debug/krait-host", "target/release/krait-host"] {
+        let candidate = PathBuf::from(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
     None
 }

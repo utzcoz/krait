@@ -6,7 +6,7 @@ Thank you for contributing to Krait. Before submitting a patch, review the clean
 
 1. **No proprietary files:** Never commit Microsoft SDK headers, copyrighted DLLs, firmware images, encryption keys, `.xvc`/`.xvd`/`.msixvc`/`.msixvc2` packages, or extracted game assets. `scripts/check_hygiene.sh --staged` also blocks local playtest directories (`.krait-play/`, `playtest/`, `playbooks/`, `captures/`, `screenshots/`, `recordings/`) and media captures outside `assets/`.
 2. **License separation:**
-   - Core repository code (`include/`, `crates/`, `tools/`, `launcher/`, `dlls/`, `shaders/`, `runtime/`, `tests/`, `xodus-patches/`): **`GPL-3.0-only`**.
+   - Core repository code (`include/`, `crates/`, `tools/`, `launcher/`, `gui/`, `dlls/`, `runtime/`, `tests/`, `xodus-patches/`): **`GPL-3.0-only`**.
    - Upstreamable patches (`wine-patches/`, `vkd3d-patches/`): **`LGPL-2.1-or-later`**.
    - Every new source file must begin with the appropriate `SPDX-License-Identifier` header.
 3. **Incompatible projects:** Do not copy, translate, or port source code from **GPL-2.0-only `shadPS4`** or closed-source **`XWine1`**. Record any adapted code from GPL-3.0/LGPL-3.0/permissive projects in [THIRD-PARTY.md](./THIRD-PARTY.md).
@@ -14,7 +14,7 @@ Thank you for contributing to Krait. Before submitting a patch, review the clean
 ## Code Style & Comment Hygiene
 
 - **Rust:** Follow standard `rustfmt` conventions; prefer minimal external dependencies and clean error handling without unwrapping untrusted binary input.
-- **C / C++:** C11 and C++20 compiled with `-Wall -Wextra -Wpedantic`; fixed-width integers (`uint32_t`, `uint64_t`) across PE/Unix ABI boundaries.
+- **C:** ISO C11 compiled with `-Wall -Wextra -Wpedantic` (and freestanding C for `dlls/pe_shims/`); fixed-width integers (`uint32_t`, `uint64_t`) across PE/Unix ABI boundaries.
 - **Comments:** Describe only current behavior, ABI contracts, and technical invariants. Do not put phase numbers, milestones, roadmap items, `TODO`, `FIXME`, or speculative future work in source files or comments.
 - **No commercial title names:** Never mention commercial game titles, game executable names, or store product IDs in source code, comments, test fixtures, documentation, or commit messages; use generic placeholders such as `SampleTitle`, `SampleGame.exe`, and `12345678`.
 
@@ -34,7 +34,9 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
   cargo test --workspace
 cmake -B build -G Ninja \
   -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
-  -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
+  -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run" \
+  -DKRAIT_HOST_BIN="$PWD/target/debug/krait-host" \
+  -DKRAIT_BAKE_BIN="$PWD/target/debug/krait-shader-bake"
 cmake --build build
 ctest --test-dir build --output-on-failure
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \

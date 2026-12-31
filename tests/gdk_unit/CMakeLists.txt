@@ -1,15 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
-add_executable(gdk_unit_test gdk_unit_test.cpp)
-target_link_libraries(gdk_unit_test PRIVATE
-    krait_test_support
-    krait_xgameruntime
-    krait_xcurl
-    krait_gameinput
-    Threads::Threads
-)
-add_test(NAME gdk_unit_test COMMAND gdk_unit_test)
-
 set(XGR_DEF "${CMAKE_CURRENT_SOURCE_DIR}/xgameruntime_import.def")
 set(XGR_LIB "${CMAKE_CURRENT_BINARY_DIR}/xgameruntime.lib")
 set(GI_DEF "${CMAKE_CURRENT_SOURCE_DIR}/gameinput_import.def")
@@ -57,7 +47,7 @@ add_test(
     NAME gdk_pe_execute
     COMMAND "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
         --runtime=native
-        --host-bin "$<TARGET_FILE:krait-host>"
+        --host-bin "${KRAIT_HOST_BIN}"
         --data-dir "${CMAKE_BINARY_DIR}/gdk_pe_test_data"
         --overlay=symlink
 )

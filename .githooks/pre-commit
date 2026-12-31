@@ -43,7 +43,9 @@ cargo test --workspace
 if [[ ! -f "$ROOT_DIR/build/build.ninja" ]]; then
     cmake -B "$ROOT_DIR/build" -G Ninja \
         -DKRAIT_INSPECT_BIN="$ROOT_DIR/target/debug/krait-inspect" \
-        -DKRAIT_RUN_BIN="$ROOT_DIR/target/debug/krait-run"
+        -DKRAIT_RUN_BIN="$ROOT_DIR/target/debug/krait-run" \
+        -DKRAIT_HOST_BIN="$ROOT_DIR/target/debug/krait-host" \
+        -DKRAIT_BAKE_BIN="$ROOT_DIR/target/debug/krait-shader-bake"
 fi
 cmake --build "$ROOT_DIR/build"
 

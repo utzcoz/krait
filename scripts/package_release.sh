@@ -80,7 +80,9 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   cmake -B "$CMAKE_BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DKRAIT_INSPECT_BIN="${REPO_ROOT}/target/release/krait-inspect" \
-    -DKRAIT_RUN_BIN="${REPO_ROOT}/target/release/krait-run"
+    -DKRAIT_RUN_BIN="${REPO_ROOT}/target/release/krait-run" \
+    -DKRAIT_HOST_BIN="${REPO_ROOT}/target/release/krait-host" \
+    -DKRAIT_BAKE_BIN="${REPO_ROOT}/target/release/krait-shader-bake"
   cmake --build "$CMAKE_BUILD_DIR"
 fi
 
@@ -98,25 +100,13 @@ mkdir -p \
   "${PKG_DIR}/share/icons/hicolor/512x512/apps" \
   "${PKG_DIR}/share/krait/scripts"
 
-for bin in krait-run krait-gui krait-inspect krait-play; do
+for bin in krait-run krait-gui krait-inspect krait-play krait-host krait-shader-bake; do
   src="${REPO_ROOT}/target/release/${bin}"
   if [[ ! -f "$src" ]]; then
     echo "error: missing Rust release binary: $src" >&2
     exit 1
   fi
   install -m 0755 "$src" "${PKG_DIR}/bin/${bin}"
-done
-
-for src_dest in \
-  "${CMAKE_BUILD_DIR}/runtime/pe_loader/krait-host:krait-host" \
-  "${CMAKE_BUILD_DIR}/shaders/rdna2-spirv/krait-shader-bake:krait-shader-bake"; do
-  src="${src_dest%%:*}"
-  dest="${src_dest##*:}"
-  if [[ ! -f "$src" ]]; then
-    echo "error: missing CMake release binary: $src" >&2
-    exit 1
-  fi
-  install -m 0755 "$src" "${PKG_DIR}/bin/${dest}"
 done
 
 shopt -s nullglob

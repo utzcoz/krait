@@ -1,19 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
-add_executable(d3d12x_unit_test d3d12x_unit_test.cpp)
-target_link_libraries(d3d12x_unit_test PRIVATE
-    krait_test_support
-    krait_d3d12_xs
-    krait_xg_xs
-    krait_xmem
-    krait_kernelx
-    krait_telemetry
-    Vulkan::Vulkan
-    OpenSSL::Crypto
-    Threads::Threads
-)
-add_test(NAME d3d12x_unit_test COMMAND d3d12x_unit_test)
-
 set(D3D12X_DEF "${CMAKE_CURRENT_SOURCE_DIR}/d3d12_xs_import.def")
 set(D3D12X_LIB "${CMAKE_CURRENT_BINARY_DIR}/d3d12_xs.lib")
 set(XGXS_DEF "${CMAKE_CURRENT_SOURCE_DIR}/xg_xs_import.def")
@@ -61,7 +47,7 @@ add_test(
     NAME d3d12x_pe_execute
     COMMAND "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
         --runtime=native
-        --host-bin "$<TARGET_FILE:krait-host>"
+        --host-bin "${KRAIT_HOST_BIN}"
         --data-dir "${CMAKE_BINARY_DIR}/d3d12x_pe_test_data"
         --overlay=symlink
 )

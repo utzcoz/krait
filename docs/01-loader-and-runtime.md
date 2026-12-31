@@ -1,7 +1,7 @@
 # 01 — Launcher, Patched Wine Loader & Core Runtime
 
 > **Back to:** [Design Index](./README.md)
-> **Modules:** `launcher/`, `tools/krait-inspect/`, `runtime/pe_loader/`, `runtime/gst_codec/`, `wine-patches/` (**LGPL-2.1-or-later**), `xodus-patches/` (**GPL-3.0-only**), `crates/krait-*`, `dlls/kernelx/`, `dlls/xmem/`, `dlls/etwplus/`, `dlls/pixevt/`, `dlls/pe_shims/`
+> **Modules:** `launcher/`, `tools/krait-inspect/`, `crates/krait-pe-loader/`, `runtime/gst_codec/`, `wine-patches/` (**LGPL-2.1-or-later**), `xodus-patches/` (**GPL-3.0-only**), `crates/krait-*`, `dlls/pe_shims/`
 
 ---
 
@@ -90,7 +90,7 @@ Source game directories are **never mutated**. Persistent state lives under `$XD
 
 GameCore executables are x86-64 PE32+ images with optional header `Subsystem` set to **`IMAGE_SUBSYSTEM_XBOX` (`14` / `0x0E`)**.
 
-- **`runtime/pe_loader/` (`krait-host`):** Native Linux PE32+ loader with GameCore API-set redirection, ordinal resolution, structured `unimplemented_imports.json` reporting, and a chained `SIGSEGV`/`SIGBUS` crash handler emitting faulting RIP/VA, `UmaRegionRegistry` lookups, and active PIX event breadcrumbs.
+- **`crates/krait-pe-loader/` (`krait-host`):** Native Rust PE32+ loader linking all compatibility crates directly, with GameCore API-set redirection, ordinal resolution, structured `unimplemented_imports.json` reporting, and an async-signal-safe chained `SIGSEGV`/`SIGBUS` crash handler emitting faulting RIP/VA, `UmaRegionRegistry` lookups, and active PIX event breadcrumbs.
 - **`wine-patches/` (`LGPL-2.1-or-later`):** Three minimal upstreamable patches accepting `IMAGE_SUBSYSTEM_XBOX (14)`, adding GameCore API-set redirects, and wiring `__wine_unix_call` + pre-kernel-I/O UMA unprotect hooks before `NtReadFile`.
 
 ### 4.1 `__wine_unix_call` ABI Contract (`include/krait_unix_abi.h`)
@@ -101,7 +101,7 @@ PE DLLs invoke native Linux subsystems (Vulkan, `io_uring`, FFmpeg, `libopus`, D
 
 ## 5. Compatibility Crates (`crates/`) & PE32+ Shims (`dlls/pe_shims/`)
 
-### 5.1 Pure-Rust Workspace Crates (17 Compatibility Crates)
+### 5.1 Rust Workspace Crates (21 Compatibility Crates)
 
 | Crate | Coverage Summary |
 | :--- | :--- |
@@ -122,6 +122,10 @@ PE DLLs invoke native Linux subsystems (Vulkan, `io_uring`, FFmpeg, `libopus`, D
 | `krait-cloud` | Three-way cloud save sync (Xbox Connected Storage, local dir, WebDAV), `AchievementStore`, Xbox Achievements v2 client, `events.spool` reader, and desktop notifications |
 | `krait-xg` | GFX10.3 texture layout, CPU LUT detiling, and Vulkan 1.3 compute detiler |
 | `krait-d3d12` | D3D12.X COM proxies, UMA memory manager, and `PresentX` on Vulkan 1.3 |
+| `krait-xaudio2` | `XAudio2`, `X3DAudio`, and 3D Spatial Audio (37 `extern "win64"` exports) with `libopus` and a minimal C11 FFmpeg `AV_CODEC_ID_XMA2` ABI bridge (`src/xma2_ffi.c`) |
+| `krait-dstorage` | Velocity I/O (24 `extern "win64"` exports): `io_uring` backend, `flate2` Zlib/GDeflate, and Vulkan 1.3 compute BCPack |
+| `krait-shader` | Container parser, GFX10.3 ISA encoder/decoder, SSA IR, direct SPIR-V 1.6 emitter, HLSL lifter, SHA-256/CRC32 disk cache, and `krait-shader-bake` |
+| `krait-pe-loader` | Native PE32+ host loader (`krait-host`) linking all 212 `extern "win64"` exports, ordinal `#42`, 14 DLL aliases, and chained `SIGSEGV`/`SIGBUS` crash handler |
 
 ### 5.2 Freestanding PE32+ Override DLLs (`dlls/pe_shims/`)
 

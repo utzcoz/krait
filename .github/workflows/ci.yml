@@ -16,6 +16,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-format glslang-tools spirv-tools \
+            libavcodec-dev libavutil-dev libopus-dev \
             libwayland-dev libxkbcommon-dev libfontconfig-dev libfreetype-dev libxcb1-dev pkg-config
           rustup show
           rustc --version
@@ -67,10 +68,13 @@ jobs:
       - name: Configure and build CMake
         run: |
           uname -a
+          cc --version
           c++ --version
           cmake -B build -G Ninja \
             -DKRAIT_INSPECT_BIN="$PWD/target/debug/krait-inspect" \
-            -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run"
+            -DKRAIT_RUN_BIN="$PWD/target/debug/krait-run" \
+            -DKRAIT_HOST_BIN="$PWD/target/debug/krait-host" \
+            -DKRAIT_BAKE_BIN="$PWD/target/debug/krait-shader-bake"
           cmake --build build
 
       - name: Run CTest suite on headless Mesa lavapipe
