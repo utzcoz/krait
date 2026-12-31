@@ -424,7 +424,6 @@ pub unsafe extern "win64" fn XSystemGetConsoleId(
     copy_cstr_out(buf, size, "KRAIT-CONSOLE-0001", out_used)
 }
 
-#[no_mangle]
 pub unsafe extern "win64" fn XSystemGetDeviceType() -> u32 {
     1 // XSystemDeviceType::Pc
 }

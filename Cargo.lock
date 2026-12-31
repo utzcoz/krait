@@ -2833,6 +2833,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "krait-pe-loader"
+version = "0.1.0"
+dependencies = [
+ "krait-abi",
+ "krait-d3d12",
+ "krait-dstorage",
+ "krait-gameinput",
+ "krait-kernelx",
+ "krait-telemetry",
+ "krait-xaudio2",
+ "krait-xcurl",
+ "krait-xg",
+ "krait-xgameruntime",
+ "krait-xmem",
+ "libc",
+]
+
+[[package]]
 name = "krait-play"
 version = "0.1.0"
 dependencies = [

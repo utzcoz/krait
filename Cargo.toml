@@ -21,6 +21,7 @@ members = [
     "crates/krait-xaudio2",
     "crates/krait-dstorage",
     "crates/krait-shader",
+    "crates/krait-pe-loader",
     "tools/krait-inspect",
     "tools/krait-play",
     "launcher",

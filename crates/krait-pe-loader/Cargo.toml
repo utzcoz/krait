@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "krait-pe-loader"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "krait-host"
+path = "src/main.rs"
+
+[dependencies]
+krait-abi = { path = "../krait-abi" }
+krait-d3d12 = { path = "../krait-d3d12" }
+krait-dstorage = { path = "../krait-dstorage" }
+krait-gameinput = { path = "../krait-gameinput" }
+krait-kernelx = { path = "../krait-kernelx" }
+krait-telemetry = { path = "../krait-telemetry" }
+krait-xaudio2 = { path = "../krait-xaudio2" }
+krait-xcurl = { path = "../krait-xcurl" }
+krait-xg = { path = "../krait-xg" }
+krait-xgameruntime = { path = "../krait-xgameruntime" }
+krait-xmem = { path = "../krait-xmem" }
+libc = "0.2"
