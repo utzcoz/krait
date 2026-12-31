@@ -2861,6 +2861,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "krait-xaudio2"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "krait-abi",
+ "libc",
+ "pkg-config",
+]
+
+[[package]]
 name = "krait-xcurl"
 version = "0.1.0"
 dependencies = [
