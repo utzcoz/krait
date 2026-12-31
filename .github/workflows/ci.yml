@@ -49,7 +49,7 @@ jobs:
             clang llvm lld pkg-config \
             libvulkan-dev spirv-tools glslang-tools libssl-dev \
             libwayland-dev libxkbcommon-dev libfontconfig-dev libfreetype-dev libxcb1-dev \
-            zlib1g-dev libavcodec-dev libavutil-dev libopus-dev \
+            libavcodec-dev libavutil-dev libopus-dev \
             mesa-vulkan-drivers
 
       - name: Build and test Rust workspace on headless Mesa lavapipe

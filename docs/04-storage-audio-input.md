@@ -2,23 +2,24 @@
 
 > **Back to:** [Design Index](./README.md)
 > **Modules:** `crates/krait-dstorage/`, `crates/krait-xaudio2/`, `crates/krait-gameinput/`, `crates/krait-console-os/`
+> **Scope:** This document describes Krait's **experimental native Rust crates** executed under `--runtime=native` (`krait-host` / CTest). Under `--runtime=proton`, `dstorage_pe.c` handles uncompressed CPU memory/file copies and returns `E_NOTIMPL` on compressed or GPU-destined requests; `xaudio2_x.dll` is a silent stub; and `GameInput*.dll` reads `KPG1` virtual gamepad files only.
 
 ---
 
-## 1. Velocity I/O (`crates/krait-dstorage/`, `dlls/pe_shims/dstorage_pe.c`)
+## 1. Velocity I/O (`crates/krait-dstorage/`)
 
 ### 1.1 Pipeline Overview
 
 ```mermaid
 flowchart LR
-    Game["Game (IDStorageQueueX::EnqueueRequest)"]
+    Game["Synthetic Test (IDStorageQueueX::EnqueueRequest)"]
     Sched["Priority Scheduler (REALTIME / HIGH / NORMAL / LOW / SCRATCH)"]
     IoUring["Linux io_uring Worker Ring (O_DIRECT or Buffered Fallback)"]
     Router{"Compression Format"}
     Raw["NONE: Direct Staging Copy"]
-    Zlib["ZLIB (RFC 1950): zlib"]
-    GDeflate["GDEFLATE (0x04, 0xFB): Parallel 64 KiB Tiles"]
-    BCPack["BCPACK: Vulkan 1.3 Async Compute"]
+    Zlib["ZLIB (RFC 1950): flate2"]
+    GDeflate["GDEFLATE (0x04, 0xFB): Single-Stream RFC 1951 Tiles"]
+    BCPack["Synthetic BCPK rANS: Vulkan 1.3 Compute"]
     Detile["GFX10.3 Detile Compute Pass"]
     Dest["Destination VkBuffer / VkImage + Fence Signal"]
 
@@ -47,20 +48,20 @@ flowchart LR
 
 ### 1.4 Compression Router
 
-| Format | Execution Path | Implementation |
+| Format | Execution Path & Compatibility | Implementation |
 | :--- | :--- | :--- |
 | **`NONE`** | Direct copy into CPU or GPU destination buffer | Builtin |
-| **`ZLIB` (RFC 1950)** | Multi-threaded inflation | `flate2` |
-| **`GDEFLATE`** (`KRAIT_DSTORAGE_COMPRESSION_GDEFLATE = 3`) | Clean-room multi-tile container (`{0x04, 0xFB}` magic, 64 KiB tiles, raw RFC 1951 inflate/deflate via `flate2`, parallel tile decode capped at 4 threads) wired into both CPU and GPU queue execution | `crates/krait-dstorage/src/codecs.rs` |
-| **`BCPACK`** | Vulkan 1.3 compute shader decoding multi-stream 12-bit rANS entropy streams into **BC1, BC3, BC4, BC5, BC6H, BC7**, chained with GFX10.3 detiling | `crates/krait-dstorage/` |
+| **`ZLIB` (RFC 1950)** | Multi-threaded inflation | `flate2` (pure-Rust `miniz_oxide`) |
+| **`GDEFLATE`** (`KRAIT_DSTORAGE_COMPRESSION_GDEFLATE = 3`) | `{0x04, 0xFB}` header magic with 64 KiB tiles compressed as single-stream RFC 1951 raw deflate via `flate2` (parallel decode capped at 4 threads). Not yet wire-compatible with Microsoft's 32-stream bit-interleaved GDeflate format. | `crates/krait-dstorage/src/codecs.rs` |
+| **`BCPACK`** | Synthetic `"BCPK"` v1 container decoded via Vulkan 1.3 byte-level rANS compute shader into **BC1, BC3, BC4, BC5, BC6H, BC7** output buffers, chained with GFX10.3 detiling. Not wire-compatible with retail Xbox BC-block BCPack. | `crates/krait-dstorage/src/bcpack.rs` |
 
 ---
 
-## 2. Audio Pipeline (`crates/krait-xaudio2/`, `crates/krait-console-os/src/acp.rs`)
+## 2. Offline Audio Mixer (`crates/krait-xaudio2/`, `crates/krait-console-os/src/acp.rs`)
 
 ### 2.1 `XAudio2`, `XMA2` & `Opus`
-- Mastering, submix, and source voice mixing with `X3DAudio` spatial calculation and volume metering (`XAudio2GetLastVolumeMeterRms`).
-- **`XMA2` (`0x0166`):** Decoded via FFmpeg `libavcodec` (`AV_CODEC_ID_XMA2`) into float32 PCM.
+- Offline float32 PCM mastering, submix, and source voice mixing (`XAudio2RenderFrames` / `KraitSpatialAudioStreamRenderStereo`) with `X3DAudio` spatial calculation and volume metering (`XAudio2GetLastVolumeMeterRms`). There is no PipeWire or ALSA playback output sink.
+- **`XMA2` (`0x0166`):** Decoded via FFmpeg `libavcodec` (`AV_CODEC_ID_XMA2`, through the minimal C11 ABI bridge `src/xma2_ffi.c`) into float32 PCM.
 - **Xbox `Opus` (`0x704F`):** Decoded via `libopus` into float32 PCM.
 - Preserves sample-accurate **`PlayBegin`, `PlayLength`, `LoopBegin`, `LoopLength`, and `LoopCount`** windowing.
 
@@ -75,8 +76,8 @@ flowchart LR
 
 ---
 
-## 3. Input Pipeline (`crates/krait-gameinput/`)
+## 3. Input ABI (`crates/krait-gameinput/`)
 
-- **Full GameInput v0–v3 COM ABI:** Implements `IGameInput`, `IGameInputDevice`, `IGameInputReading`, `IGameInputDispatcher`, and `IGameInputMapper`, plus **16 legacy C exports**.
-- **PE32+ Overrides:** Cross-compiled freestanding `GameInput.dll` and `GameInputRedist.dll` shims in `dlls/pe_shims/`.
-- **Controller Feature Parity:** Analog sticks with deadzones, D-pad, ABXY, bumpers, View/Menu/Share, dual rumble motors, impulse triggers, keyboard/mouse snapshots, and hot-plug device callbacks compatible with Steam Input and Gamescope.
+- **GameInput v0–v3 COM ABI:** Implements `IGameInput`, `IGameInputDevice`, `IGameInputReading`, `IGameInputDispatcher`, and `IGameInputMapper`, plus **16 legacy C exports** operating on virtual/injected reading snapshots and callbacks.
+- **Backend Probing:** `GameInputProbeBackendName` checks for `libSDL3.so.0` and `GameInputEnumerateEvdevDevices` enumerates `/dev/input/event*` paths without opening an event loop or reading physical controller input.
+- **PE32+ Overrides:** Cross-compiled freestanding `GameInput.dll` and `GameInputRedist.dll` shims in `dlls/pe_shims/` read Krait's 64-byte `KPG1` virtual gamepad state file (`KRAIT_GAMEPAD_STATE_FILE`) and return zeroed state when unset.

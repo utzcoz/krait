@@ -1,14 +1,13 @@
 # Contributing to Krait
 
-Thank you for contributing to Krait. Before submitting a patch, review the clean-room, licensing, and engineering standards below.
+Thank you for contributing to Krait. Before submitting a patch, review the clean-room, licensing, and engineering standards below, as well as [SECURITY.md](./SECURITY.md) and [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md).
 
 ## Clean-Room & Legal Rules
 
 1. **No proprietary files:** Never commit Microsoft SDK headers, copyrighted DLLs, firmware images, encryption keys, `.xvc`/`.xvd`/`.msixvc`/`.msixvc2` packages, or extracted game assets. `scripts/check_hygiene.sh --staged` also blocks local playtest directories (`.krait-play/`, `playtest/`, `playbooks/`, `captures/`, `screenshots/`, `recordings/`) and media captures outside `assets/`.
 2. **License separation:**
-   - Core repository code (`include/`, `crates/`, `tools/`, `launcher/`, `gui/`, `dlls/`, `runtime/`, `tests/`, `xodus-patches/`): **`GPL-3.0-only`**.
-   - Upstreamable patches (`wine-patches/`, `vkd3d-patches/`): **`LGPL-2.1-or-later`**.
-   - Every new source file must begin with the appropriate `SPDX-License-Identifier` header.
+   - The Krait repository (`crates/`, `tools/`, `launcher/`, `gui/`, `dlls/`, `runtime/`, `tests/`, `scripts/`, `packaging/`, `xodus-patches/`): **`GPL-3.0-only`**.
+   - Every new source file must begin with the `SPDX-License-Identifier: GPL-3.0-only` header.
 3. **Incompatible projects:** Do not copy, translate, or port source code from **GPL-2.0-only `shadPS4`** or closed-source **`XWine1`**. Record any adapted code from GPL-3.0/LGPL-3.0/permissive projects in [THIRD-PARTY.md](./THIRD-PARTY.md).
 
 ## Code Style & Comment Hygiene

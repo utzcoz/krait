@@ -1,7 +1,7 @@
-# 01 — Launcher, Patched Wine Loader & Core Runtime
+# 01 — Launcher, Wine / Proton Runtime & Native PE32+ Testbed
 
 > **Back to:** [Design Index](./README.md)
-> **Modules:** `launcher/`, `tools/krait-inspect/`, `crates/krait-pe-loader/`, `runtime/gst_codec/`, `wine-patches/` (**LGPL-2.1-or-later**), `xodus-patches/` (**GPL-3.0-only**), `crates/krait-*`, `dlls/pe_shims/`
+> **Modules:** `launcher/`, `tools/krait-inspect/`, `crates/krait-pe-loader/`, `runtime/gst_codec/`, `xodus-patches/` (**GPL-3.0-only**), `crates/krait-*`, `dlls/pe_shims/`
 
 ---
 
@@ -86,16 +86,11 @@ Source game directories are **never mutated**. Persistent state lives under `$XD
 
 ---
 
-## 4. Patched Wine / Proton Loader & Host Loader
+## 4. Wine / Proton Runtime & Native PE32+ Testbed
 
-GameCore executables are x86-64 PE32+ images with optional header `Subsystem` set to **`IMAGE_SUBSYSTEM_XBOX` (`14` / `0x0E`)**.
+Real Xbox PC (GDK / MSIXVC) titles execute through Valve Proton (`--runtime=proton`) with freestanding PE32+ overrides (`dlls/pe_shims/`) and DXVK/`vkd3d-proton`. The Rust compatibility crates under `crates/` and the native `krait-host` loader execute separately under `--runtime=native` against synthetic `IMAGE_SUBSYSTEM_XBOX` (`14` / `0x0E`) PE32+ test binaries under `tests/`. There is currently no `__wine_unix_call` bridge connecting Proton PE32+ shims to the Rust compatibility crates.
 
-- **`crates/krait-pe-loader/` (`krait-host`):** Native Rust PE32+ loader linking all compatibility crates directly, with GameCore API-set redirection, ordinal resolution, structured `unimplemented_imports.json` reporting, and an async-signal-safe chained `SIGSEGV`/`SIGBUS` crash handler emitting faulting RIP/VA, `UmaRegionRegistry` lookups, and active PIX event breadcrumbs.
-- **`wine-patches/` (`LGPL-2.1-or-later`):** Three minimal upstreamable patches accepting `IMAGE_SUBSYSTEM_XBOX (14)`, adding GameCore API-set redirects, and wiring `__wine_unix_call` + pre-kernel-I/O UMA unprotect hooks before `NtReadFile`.
-
-### 4.1 `__wine_unix_call` ABI Contract (`include/krait_unix_abi.h`)
-
-PE DLLs invoke native Linux subsystems (Vulkan, `io_uring`, FFmpeg, `libopus`, DXC) through versioned, fixed-width C structs carrying `abi_version = KRAIT_UNIX_ABI_VERSION` (`1`) with zero C++ STL types crossing the boundary.
+- **`crates/krait-pe-loader/` (`krait-host`):** Native Rust PE32+ loader linking all 21 compatibility crates directly, with GameCore API-set redirection, ordinal resolution (`#42`), structured `unimplemented_imports.json` reporting, and an async-signal-safe chained `SIGSEGV`/`SIGBUS` crash handler emitting faulting RIP/VA, `UmaRegionRegistry` lookups, and active PIX event breadcrumbs. Because `krait-host` registers only Krait/console symbols (212 exports, aliasing `kernel32.dll`/`kernelbase.dll` to `kernelx.dll` without standard Win32 APIs), it executes only synthetic clean-room test harnesses rather than retail console or Windows games.
 
 ---
 
@@ -109,22 +104,22 @@ PE DLLs invoke native Linux subsystems (Vulkan, `io_uring`, FFmpeg, `libopus`, D
 | `krait-kernelx` | Zen 2 7C/14T topology mapping, QPC timers, events, fibers, TLS, `WaitOnAddress`, affinity |
 | `krait-xmem` | `XMemVirtualAlloc`/`Free`/`Protect`/`Query`, allocation hooks, page-level dirty-range registry |
 | `krait-telemetry` | `etwplus` (14 ETW exports) and `pixevt` / `WinPixEventRuntime` (20 PIX exports) |
-| `krait-xgameruntime` | 369 exports: `XTaskQueue`, `XAsync`, `XUser` (incl. 16 KiB async per-URL auth broker client), `XGameSave` (atomic staged updates via temp-file replace, chunked 16 MiB I/O, recursive quota accounting, and safe slash-delimited nested containers), `XStore`, `XPackage`, `XNetworking`, `XGameUi`, `XGameInvite`/`XGameProtocol` URI callbacks, capture/streaming, speech, plus **PLM state machine** (`Running`/`Constrained`/`Suspending`/`Suspended`/`Resuming`) with callback and deferral tracking |
-| `krait-gameinput` | GameInput v0–v3 COM ABI (`IGameInput`, `IGameInputDevice`, `IGameInputReading`, `IGameInputDispatcher`, `IGameInputMapper`) + 16 legacy C exports |
-| `krait-xcurl` | 72 `curl_*` exports |
+| `krait-xgameruntime` | 369 crate exports (367 in `xgameruntime.dll`): `XTaskQueue`, `XAsync`, `XUser` (incl. 16 KiB async per-URL auth broker client), `XGameSave` (atomic staged updates via temp-file replace, chunked 16 MiB I/O, recursive quota accounting, and safe slash-delimited nested containers), `XStore`, `XPackage`, `XNetworking`, `XGameUi`, `XGameInvite`/`XGameProtocol` URI callbacks, capture/streaming, speech, plus **PLM state machine** (`Running`/`Constrained`/`Suspending`/`Suspended`/`Resuming`) with callback and deferral tracking |
+| `krait-gameinput` | GameInput v0–v3 COM ABI (`IGameInput`, `IGameInputDevice`, `IGameInputReading`, `IGameInputDispatcher`, `IGameInputMapper`) + 16 legacy C exports over virtual/injected state and callbacks (no physical SDL3/evdev polling) |
+| `krait-xcurl` | 72 `curl_*` crate exports with live `rustls` HTTPS (61 offline stub exports in `XCurl.dll`) |
 | `krait-libhttpclient` | 112 exports: HTTP calls, mock engine, and RFC 6455 loopback WebSockets |
 | `krait-xsapi` | 397 exports matching `Microsoft.Xbox.Services.GDK.C.Thunks.dll`; integrated with `krait-cloud` for achievements, Gamerscore profiles, event rules, and `XblRealTimeActivity` callbacks, event injection, and optional WebSocket upgrade (`KRAIT_XBL_RTA_URL`) |
 | `krait-xal` | 42 XAL exports |
 | `krait-playfab` | 303 exports across PlayFab Core, Services, GameSave, Multiplayer, Party, PartyXboxLive, and the full 72-export WinGDK GameChat2 C ABI plus 22 legacy aliases, with in-process message, stream, and data-frame loopback delivery |
 | `krait-gamingservices` | `GamingServicesProxy`, `GamingServices`, `GamingServicesNet`, `GamingTcuiHelpers`, `XStore`, `XGamePlatform`, `Windows.Gaming.XboxLive.Storage`, `XboxLiveInProc`, `EraAdapter`, and `Microsoft.Gaming.XboxGameBar` |
-| `krait-directml` | DirectML `IDMLDevice`/`IDMLCommandRecorder` with Vulkan 1.3 SPIR-V compute backend (`ash`), CPU fallback, 26 operators, and WinML runtime |
-| `krait-console-os` | `acp.dll`, `combase_x.dll`, `ws2_32_x.dll`, `toolhelpx.dll`, `dbghelpx.dll`, `dxcompiler_xs.dll`/`dxc_xs.dll`, and expanded `d3d11_x.dll` |
-| `krait-cloud` | Three-way cloud save sync (Xbox Connected Storage, local dir, WebDAV), `AchievementStore`, Xbox Achievements v2 client, `events.spool` reader, and desktop notifications |
-| `krait-xg` | GFX10.3 texture layout, CPU LUT detiling, and Vulkan 1.3 compute detiler |
-| `krait-d3d12` | D3D12.X COM proxies, UMA memory manager, and `PresentX` on Vulkan 1.3 |
-| `krait-xaudio2` | `XAudio2`, `X3DAudio`, and 3D Spatial Audio (37 `extern "win64"` exports) with `libopus` and a minimal C11 FFmpeg `AV_CODEC_ID_XMA2` ABI bridge (`src/xma2_ffi.c`) |
-| `krait-dstorage` | Velocity I/O (24 `extern "win64"` exports): `io_uring` backend, `flate2` Zlib/GDeflate, and Vulkan 1.3 compute BCPack |
-| `krait-shader` | Container parser, GFX10.3 ISA encoder/decoder, SSA IR, direct SPIR-V 1.6 emitter, HLSL lifter, SHA-256/CRC32 disk cache, and `krait-shader-bake` |
+| `krait-directml` | DirectML `IDMLDevice`/`IDMLCommandRecorder` with Vulkan 1.3 SPIR-V compute backend (`ash`, 5 `FLOAT32` ops), CPU fallback (26 operators), and WinML runtime primitives |
+| `krait-console-os` | `acp.dll`, `combase_x.dll`, `ws2_32_x.dll`, `toolhelpx.dll`, `dbghelpx.dll`, `dxcompiler_xs.dll`/`dxc_xs.dll`, and CPU/state-tracking `d3d11_x.dll` |
+| `krait-cloud` | Three-way cloud save sync (Xbox Connected Storage, local dir, WebDAV), Policy v1 ECDSA P-256 request signing, `AchievementStore`, Xbox Achievements v2 client, Social/PeopleHub/Presence clients, NSAL endpoint resolution, `events.spool` reader, and desktop notifications |
+| `krait-xg` | GFX10.3 texture layout (`KRAIT_XG_FMT_*` custom IDs), CPU LUT detiling, and Vulkan 1.3 compute detiler |
+| `krait-d3d12` | Headless `ash` Vulkan 1.3 prototype with flat C exports (`D3D12X*`), UMA memory manager, and off-screen `VkImage` `PresentX` |
+| `krait-xaudio2` | Offline float32 PCM mixer (`XAudio2`, `X3DAudio`, and 3D Spatial Audio, 37 `extern "win64"` exports) with `libopus` and a minimal C11 FFmpeg `AV_CODEC_ID_XMA2` ABI bridge (`src/xma2_ffi.c`) |
+| `krait-dstorage` | Velocity I/O (24 `extern "win64"` exports): `io_uring` backend, `flate2` Zlib / single-stream tile GDeflate, and synthetic `"BCPK"` rANS Vulkan 1.3 compute |
+| `krait-shader` | Container parser (`DXBC` strip + synthetic `KRSH`/`SODB`), partial raw RDNA2 / synthetic `GFX1` decoder, SSA IR, direct SPIR-V 1.6 emitter, HLSL lifter, SHA-256/CRC32 disk cache, and `krait-shader-bake` |
 | `krait-pe-loader` | Native PE32+ host loader (`krait-host`) linking all 212 `extern "win64"` exports, ordinal `#42`, 14 DLL aliases, and chained `SIGSEGV`/`SIGBUS` crash handler |
 
 ### 5.2 Freestanding PE32+ Override DLLs (`dlls/pe_shims/`)
@@ -136,6 +131,8 @@ Cross-compiled with system LLVM (`clang`, `llvm-dlltool`, `lld-link`) into **63*
 - **Input & Store/Platform:** `GameInput`, `GameInputRedist`, `GamingServicesProxy`, `GamingServices`, `GamingServicesNet`, `GamingTcuiHelpers`, `XStore`, `XGamePlatform`, `Windows.Gaming.XboxLive.Storage`, `XboxLiveInProc`, `EraAdapter`, `Microsoft.Gaming.XboxGameBar`
 - **ML & Networking:** `DirectML`, `dml_xs`, `Windows.AI.MachineLearning`, `Microsoft.AI.MachineLearning`, `XCurl`, `libHttpClient.GDK`, `libHttpClient`
 - **Xbox Live, XAL & PlayFab:** `Microsoft.Xbox.Services.GDK.C.Thunks`, `Xal`, `Xal.GDK`, `Xal.Win32`, `PlayFabCore`, `PlayFabCore.GDK`, `PlayFabServices`, `PlayFabServices.GDK`, `PlayFabGameSave`, `PlayFabGameSaveGDK`, `PlayFabMultiplayerGDK`, `PartyWin`, `Party`, `PartyGDK`, `PartyXboxLiveWin`, `PartyXboxLiveGDK`, `GameChat2`
+
+> **Functional vs Stubbed Proton Shims:** Under `--runtime=proton`, `xgameruntime_pe.c` (`XGameSave`, `XUser` + auth broker IPC, `XTaskQueue`, `XAsync`), `xsapi_xal_pe.c` (`events.spool` and cached profile/achievement data), and the opt-in playtest shims provide active runtime behavior. The remaining PE shims (`d3d12_xs`/`d3d12_x`, `xg_xs`/`xg_x`, `xaudio2_x`, `DirectML`/`dml_xs`, `XCurl`, `libHttpClient*`, `GameInput*`, and `console_os` DLLs) are offline, `KPG1`-virtual-only, silent, or no-op stubs; `dstorage_pe.c` handles uncompressed CPU memory/file copies and returns `E_NOTIMPL` on unsupported compressed or GPU-destined requests. Game-bundled DLLs are preserved by default unless `--override-bundled` is passed (except `xgameruntime.dll` and offline `libHttpClient*.dll`).
 
 All `*Async` / `*Result` / `*ResultSize` / `*ResultCount` exports across `xsapi_xal_pe.c`, `playfab_pe.c`, and `xcurl_http_pe.c` match the exact Win64 parameter positions of the Rust crates, unify the `XAsyncBlock.internal` completion layout so `XAsyncGetStatus` observes `S_OK`, invoke `async->callback(async)`, and populate valid result handles or buffers (including refcounted offline `KraitHcCall` HTTP `200 {}` responses with write callbacks in `xcurl_http_pe.c` and 16-byte `isAllowed=1` privacy permission results). `xgameruntime_pe.c` mirrors safe slash-delimited nested `XGameSave` container paths with recursive directory creation, deletion, and enumeration.
 
@@ -155,4 +152,4 @@ For automated playtesting, separate opt-in PE32+ binaries build under `build/pe_
 ## 7. `krait-inspect` & Desktop Runner Integrations
 
 - **`krait-inspect` (`tools/krait-inspect/`):** PE32/PE32+ analyzer, `MicrosoftGame.config` parser, recursive directory export auditor (`--audit [--json]`), matrix diffing (`--diff-matrix`), and C++20 tracing stub generation (`--emit-stubs`).
-- **`krait-run` subcommands:** `audit`, `sync`, `achievements`, `checkpoint`, `bake`, `inspect-pkg`, `unpack-pkg`, `xodus-status`, `xodus-auth`, `xodus-token`, `xodus-logout`, `xodus-download`, `xodus-streaming`, `xodus-extract`, `install-steam-tool`, `install-heroic-tool`, and `install-lutris-runner` (supporting `--gamescope`, `--hdr`, and `--mangohud`).
+- **`krait-run` subcommands:** `audit`, `sync`, `achievements`, `social`, `checkpoint`, `bake`, `inspect-pkg`, `unpack-pkg`, `xodus-status`, `xodus-auth`, `xodus-token`, `xodus-logout`, `xodus-download`, `xodus-streaming`, `xodus-extract`, `install-steam-tool`, `install-heroic-tool`, and `install-lutris-runner` (supporting `--gamescope`, `--hdr`, and `--mangohud`).

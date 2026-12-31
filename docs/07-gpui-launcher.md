@@ -15,7 +15,7 @@
 - **Internationalization (`i18n`):** Built-in pure-Rust string tables (`gui/src/i18n.rs`) supporting **English (`en`)**, **Simplified Chinese (`zh-CN` / `简体中文`)**, and **Traditional Chinese (`zh-TW` / `繁體中文`)**, with `Auto` system locale detection (`LC_ALL`, `LC_MESSAGES`, `LANGUAGE`, `LANG`), optional `KRAIT_GUI_LANG` override, live switching from **Settings** or **Guide -> System** (updating window title and text input placeholders immediately), and localized Microsoft Store DisplayCatalog metadata language requests.
 - **Rendering:** Hardware-accelerated GPUI renderer (`gpui_platform` + `font-kit`) with embedded Krait project icon (`assets/krait-icon.png`), Xbox Series X|S dark obsidian and Xbox Green console palette (`gui/src/theme.rs`), crisp white focus highlights, and native focusable text inputs (`gui/src/text_input.rs`).
 - **Console Shell:** Top console status and floating pill navigation bar, dynamic **Home** hero stage with horizontal recent tile strip, slide-over **Xbox Guide** overlay (`Home`, `People`, `Achievements`, `Queue`, `System`), keyboard/controller-style navigation (`Left`/`Right`, `Enter`, `X`, `Y`, `G`/`F1`, `[`/`]`, `Esc`), and bottom button-prompt bar. Optional `KRAIT_GUI_START_VIEW` (`home`, `guide`, `library`, `store`, `downloads`, `accounts`, `settings`, `logs`) selects the initial view.
-- **Concurrency:** Network sync, cover downloads, `xodus-cli` authentication, package downloads, game launches, and lifecycle tools run on background threads communicating with the UI over an `std::sync::mpsc` channel polled every 250 ms.
+- **Concurrency:** Startup desktop-icon installation, account probing, logout, library/partial scanning, game detail loading, network sync, cover downloads, `xodus-cli` authentication, package downloads, game launches, and lifecycle tools run on background threads communicating with the UI over an `std::sync::mpsc` channel with adaptive UI polling (33 ms when active / 150 ms when idle) and throttled library cache persistence.
 
 ---
 
@@ -67,6 +67,6 @@ cargo test -p krait-gui --lib
 cargo build -p krait-gui
 ./target/debug/krait-gui
 
-# Optional X11 backend
+# Optional X11 backend (additionally requires libxkbcommon-x11-dev)
 cargo build -p krait-gui --features x11
 ```

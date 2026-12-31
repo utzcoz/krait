@@ -14,7 +14,6 @@ Krait is a GPL-3.0 Linux compatibility layer for Xbox Series X|S (Scarlett / Gam
 ## License & Clean-Room Boundaries
 
 - Core project code is licensed under **GNU General Public License v3.0 (`GPL-3.0-only`)**. Include an SPDX header (`SPDX-License-Identifier: GPL-3.0-only`) in every source file.
-- Patches targeting upstream Wine/Proton (`wine-patches/`) and `vkd3d-proton` (`vkd3d-patches/`) must remain isolated under **`LGPL-2.1-or-later`**.
 - **Strict no-copy rule:** Do not copy, translate, or adapt source code from GPL-2.0-only `shadPS4` or closed-source `XWine1`.
 - **Clean-room rule:** Never commit Microsoft SDK headers, copyrighted DLLs, firmware blobs, retail keys, `.xvc`, `.xvd`, `.msixvc`, `.msixvc2`, or game assets.
 - **Third-party submodule rule:** Never modify files inside `third_party/` submodules directly; isolate any upstream changes as patches in dedicated `*-patches/` directories.
@@ -40,7 +39,7 @@ Krait is a GPL-3.0 Linux compatibility layer for Xbox Series X|S (Scarlett / Gam
 
 ## Toolchain & Commands
 
-PE32+ cross-compilation uses the system LLVM toolchain (`/usr/bin/clang-22`, `/usr/bin/llvm-dlltool-22`, `/usr/bin/lld-link-22`). Host Rust builds use `cargo` and C builds (PE32+ shims, PE32+ test binaries, and `libgstkraitavdec.so`) use `cmake` + `ninja`.
+PE32+ cross-compilation uses the system LLVM toolchain (`clang` 18+, `llvm-dlltool`, `lld-link`). Host Rust builds use `cargo` and C builds (PE32+ shims, PE32+ test binaries, and `libgstkraitavdec.so`) use `cmake` + `ninja`.
 
 ```bash
 # Formatting & lint checks (mandatory before every commit)
@@ -73,13 +72,12 @@ bash scripts/check_hygiene.sh
 ## Architecture Quick Reference
 
 - `assets/` — Project icon assets (`krait-icon.png`, `krait-icon.svg`).
-- `include/` — Shared versioned C/C++ ABI headers (`krait_unix_abi.h`, `krait_pe_abi.h`).
 - `crates/` — Rust compatibility crates (`krait-abi`, `krait-xmem`, `krait-telemetry`, `krait-kernelx`, `krait-xgameruntime`, `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi`, `krait-xal`, `krait-playfab`, `krait-gamingservices`, `krait-directml`, `krait-console-os`, `krait-cloud`, `krait-xg`, `krait-d3d12`, `krait-xaudio2`, `krait-dstorage`, `krait-shader`, `krait-pe-loader`).
 - `tools/krait-inspect/` — Pure-Rust PE32/PE32+ analyzer, `MicrosoftGame.config` parser, recursive export auditor, import matrix diffing, and C++20 tracing stub generator.
 - `tools/krait-play/` — Zero-device-permission gameplay automation CLI/daemon, virtual gamepad/bridge controller, PNG/`P6` PPM capture and downscaling, and playbook runner.
 - `runtime/gst_codec/` — 10-codec host-FFmpeg GStreamer video decoder plugin (`libgstkraitavdec.so`).
 - `dlls/pe_shims/` — Freestanding C PE32+ override DLLs (63 shims) and opt-in playtest PE binaries.
-- `launcher/`, `gui/`, `wine-patches/`, `vkd3d-patches/`, `xodus-patches/`, `third_party/xodus/` — Compatibility runtime components (see [docs/README.md](./docs/README.md)).
+- `launcher/`, `gui/`, `xodus-patches/`, `third_party/xodus/` — Compatibility runtime components (see [docs/README.md](./docs/README.md)).
 
 ## CI Parity Policy (Mandatory)
 
