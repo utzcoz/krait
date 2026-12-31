@@ -7,7 +7,7 @@
 
 ## 1. Automated Test Suites
 
-### 1.1 Rust Workspace (`317` Tests Across 21 Workspace Crates)
+### 1.1 Rust Workspace (`339` Tests Across 21 Workspace Crates)
 Executed on both host Vulkan and headless Mesa `lavapipe` (`VK_ICD_FILENAMES` + `VK_DRIVER_FILES`):
 - Core ABI, memory & topology: `krait-abi`, `krait-xmem`, `krait-kernelx`, `krait-telemetry`
 - GDK, input, networking & live: `krait-xgameruntime` (incl. atomic `XGameSave`, recursive quota accounting, invite/protocol URI dispatch, nested slash-delimited containers, PLM state machine & deferrals, and offline connectivity hints), `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi` (incl. online Social/Presence hydration, RealTimeActivity callbacks, event injection, and loopback WebSocket handshake), `krait-xal`
