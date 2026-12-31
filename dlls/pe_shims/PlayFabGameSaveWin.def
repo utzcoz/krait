@@ -1,0 +1,23 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY PlayFabGameSaveWin.dll
+EXPORTS
+    PFGameSaveFilesAddUserWithUiAsync
+    PFGameSaveFilesAddUserWithUiResult
+    PFGameSaveFilesGetFolder
+    PFGameSaveFilesGetFolderSize
+    PFGameSaveFilesGetRemainingQuota
+    PFGameSaveFilesInitialize
+    PFGameSaveFilesIsConnectedToCloud
+    PFGameSaveFilesResetCloudAsync
+    PFGameSaveFilesResetCloudResult
+    PFGameSaveFilesSetActiveDeviceChangedCallback
+    PFGameSaveFilesSetUiActiveDeviceContentionResponse
+    PFGameSaveFilesSetUiCallbacks
+    PFGameSaveFilesSetUiConflictResponse
+    PFGameSaveFilesSetUiOutOfStorageResponse
+    PFGameSaveFilesSetUiProgressResponse
+    PFGameSaveFilesSetUiSyncFailedResponse
+    PFGameSaveFilesUninitializeAsync
+    PFGameSaveFilesUninitializeResult
+    PFGameSaveFilesUploadWithUiAsync
+    PFGameSaveFilesUploadWithUiResult

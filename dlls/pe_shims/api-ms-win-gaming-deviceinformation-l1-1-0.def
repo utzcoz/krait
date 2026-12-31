@@ -1,0 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY api-ms-win-gaming-deviceinformation-l1-1-0.dll
+EXPORTS
+    GetGamingDeviceModelInformation

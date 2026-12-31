@@ -1,0 +1,9 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY XAudio2_9Redist.dll
+EXPORTS
+    XAudio2Create
+    XAudio2CreateWithVersionInfo
+    CreateAudioVolumeMeter
+    CreateAudioReverb
+    X3DAudioInitialize
+    X3DAudioCalculate

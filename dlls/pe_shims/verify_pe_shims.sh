@@ -68,7 +68,47 @@ for spec in \
     "PlayFabGameSaveGDK.dll:PFGameSaveFilesInitialize:PFGameSaveFilesGetFolder:PFGameSaveFilesGetRemainingQuota" \
     "Party.dll:PartyInitialize:PartyCleanup:PartyCreateLocalUser:PartyCreateNewNetwork" \
     "PartyGDK.dll:PartyInitialize:PartyCleanup:PartyCreateLocalUser:PartyCreateNewNetwork" \
-    "PartyXboxLiveGDK.dll:PartyXblInitialize:PartyXblCleanup:PartyXblLoginToPlayFab"; do
+    "PartyXboxLiveGDK.dll:PartyXblInitialize:PartyXblCleanup:PartyXblLoginToPlayFab" \
+    "Microsoft.WindowsAppRuntime.Bootstrap.dll:MddBootstrapInitialize:MddBootstrapInitialize2:MddBootstrapShutdown" \
+    "gamingtcui.dll:ProcessPendingGameUI:ShowGameInviteUI:ShowProfileCardUI:CheckGamingPrivilegeWithUI:ShowVirtualKeyboardUI" \
+    "api-ms-win-gaming-tcui-l1-1-0.dll:ProcessPendingGameUI:ShowGameInviteUI:ShowProfileCardUI:CheckGamingPrivilegeWithUI" \
+    "api-ms-win-gaming-tcui-l1-1-1.dll:ProcessPendingGameUI:ShowGameInviteUI:ShowProfileCardUI:CheckGamingPrivilegeWithUI" \
+    "api-ms-win-gaming-tcui-l1-1-2.dll:ProcessPendingGameUI:ShowGameInviteUI:ShowProfileCardUI:CheckGamingPrivilegeWithUI" \
+    "api-ms-win-gaming-tcui-l1-1-3.dll:ProcessPendingGameUI:ShowGameInviteUI:ShowProfileCardUI:CheckGamingPrivilegeWithUI" \
+    "api-ms-win-gaming-tcui-l1-1-4.dll:ProcessPendingGameUI:ShowGameInviteUI:ShowProfileCardUI:CheckGamingPrivilegeWithUI" \
+    "api-ms-win-gaming-deviceinformation-l1-1-0.dll:GetGamingDeviceModelInformation" \
+    "api-ms-win-gaming-expandedresources-l1-1-0.dll:HasExpandedResources:GetExpandedResourceExclusiveCpuCount:ReleaseExclusiveCpuSets" \
+    "gamemode.dll:GameModeIsActive:GameModeSetActive" \
+    "XAudio2_9Redist.dll:XAudio2Create:XAudio2CreateWithVersionInfo:CreateAudioVolumeMeter:CreateAudioReverb:X3DAudioInitialize:X3DAudioCalculate" \
+    "Windows.Services.Store.dll:DllGetActivationFactory:DllGetClassObject:DllCanUnloadNow" \
+    "Windows.ApplicationModel.Store.dll:DllGetActivationFactory:DllGetClassObject:DllCanUnloadNow" \
+    "Windows.Gaming.UI.dll:DllGetActivationFactory:DllGetClassObject:DllCanUnloadNow" \
+    "Windows.Gaming.Preview.GamesEnumeration.dll:DllGetActivationFactory:DllGetClassObject:DllCanUnloadNow" \
+    "Microsoft.Xbox.Services.dll:XblInitialize:XblCleanupAsync:XblContextCreateHandle:XblGetErrorCondition" \
+    "Microsoft.Xbox.Services.141.GDK.C.Thunks.dll:XblInitialize:XblCleanupAsync:XblContextCreateHandle:XblGetErrorCondition" \
+    "Microsoft.Xbox.Services.142.GDK.C.Thunks.dll:XblInitialize:XblCleanupAsync:XblContextCreateHandle:XblGetErrorCondition" \
+    "Microsoft.Xbox.Services.143.GDK.C.Thunks.dll:XblInitialize:XblCleanupAsync:XblContextCreateHandle:XblGetErrorCondition" \
+    "Microsoft.Xbox.Services.C.Thunks.dll:XblInitialize:XblCleanupAsync:XblContextCreateHandle:XblGetErrorCondition" \
+    "Microsoft.Xbox.Services.API.C.dll:XblInitialize:XblCleanupAsync:XblContextCreateHandle:XblGetErrorCondition" \
+    "xsapi.dll:XblInitialize:XblCleanupAsync:XblContextCreateHandle:XblGetErrorCondition" \
+    "libHttpClient.141.GDK.C.dll:HCInitialize:HCCleanup:HCHttpCallCreate:HCHttpCallPerformAsync:HCWebSocketCreate" \
+    "libHttpClient.142.GDK.C.dll:HCInitialize:HCCleanup:HCHttpCallCreate:HCHttpCallPerformAsync:HCWebSocketCreate" \
+    "libHttpClient.143.GDK.C.dll:HCInitialize:HCCleanup:HCHttpCallCreate:HCHttpCallPerformAsync:HCWebSocketCreate" \
+    "libHttpClient.141.Win32.C.dll:HCInitialize:HCCleanup:HCHttpCallCreate:HCHttpCallPerformAsync:HCWebSocketCreate" \
+    "libHttpClient.142.Win32.C.dll:HCInitialize:HCCleanup:HCHttpCallCreate:HCHttpCallPerformAsync:HCWebSocketCreate" \
+    "libHttpClient.143.Win32.C.dll:HCInitialize:HCCleanup:HCHttpCallCreate:HCHttpCallPerformAsync:HCWebSocketCreate" \
+    "Xal.141.Win32.dll:XalInitialize:XalCleanupAsync:XalGetVersion:XalUserGetGamertag" \
+    "Xal.142.Win32.dll:XalInitialize:XalCleanupAsync:XalGetVersion:XalUserGetGamertag" \
+    "Xal.143.Win32.dll:XalInitialize:XalCleanupAsync:XalGetVersion:XalUserGetGamertag" \
+    "PlayFabCore.Win32.dll:PFInitialize:PFUninitializeAsync:PFServiceConfigCreateHandle:PFEntityCloseHandle" \
+    "libPlayFabCore.dll:PFInitialize:PFUninitializeAsync:PFServiceConfigCreateHandle:PFEntityCloseHandle" \
+    "PlayFabServices.Win32.dll:PFServicesInitialize:PFProfilesGetProfileAsync:PFLeaderboardsGetLeaderboardAsync" \
+    "PlayFabGameSaveWin.dll:PFGameSaveFilesInitialize:PFGameSaveFilesGetFolder:PFGameSaveFilesGetRemainingQuota" \
+    "PlayFabMultiplayer.dll:PFMultiplayerInitialize:PFMultiplayerCreateAndJoinLobby:PFMultiplayerGetErrorMessage" \
+    "PlayFabMultiplayerWin.dll:PFMultiplayerInitialize:PFMultiplayerCreateAndJoinLobby:PFMultiplayerGetErrorMessage" \
+    "PartyWin7.dll:PartyInitialize:PartyCleanup:PartyCreateLocalUser:PartyCreateNewNetwork" \
+    "PartyXboxLive.dll:PartyXblInitialize:PartyXblCleanup:PartyXblLoginToPlayFab" \
+    "Microsoft.Xbox.GameChat.dll:ChatManagerInitialize:ChatManagerAddLocalUser:GameChat2Initialize:GameChat2Cleanup"; do
     IFS=':' read -r dll_name syms <<< "$spec"
     dll_path="${PE_DIR}/${dll_name}"
     if [[ ! -f "$dll_path" ]]; then
@@ -122,6 +162,38 @@ min_counts = {
     "Party.dll": 43,
     "PartyGDK.dll": 43,
     "PartyXboxLiveGDK.dll": 14,
+    "Microsoft.Xbox.Services.dll": 397,
+    "Microsoft.Xbox.Services.141.GDK.C.Thunks.dll": 397,
+    "Microsoft.Xbox.Services.142.GDK.C.Thunks.dll": 397,
+    "Microsoft.Xbox.Services.143.GDK.C.Thunks.dll": 397,
+    "Microsoft.Xbox.Services.C.Thunks.dll": 397,
+    "Microsoft.Xbox.Services.API.C.dll": 397,
+    "xsapi.dll": 397,
+    "libHttpClient.141.GDK.C.dll": 112,
+    "libHttpClient.142.GDK.C.dll": 112,
+    "libHttpClient.143.GDK.C.dll": 112,
+    "libHttpClient.141.Win32.C.dll": 112,
+    "libHttpClient.142.Win32.C.dll": 112,
+    "libHttpClient.143.Win32.C.dll": 112,
+    "Xal.141.Win32.dll": 42,
+    "Xal.142.Win32.dll": 42,
+    "Xal.143.Win32.dll": 42,
+    "PlayFabCore.Win32.dll": 46,
+    "libPlayFabCore.dll": 46,
+    "PlayFabServices.Win32.dll": 37,
+    "PlayFabGameSaveWin.dll": 20,
+    "PlayFabMultiplayer.dll": 49,
+    "PlayFabMultiplayerWin.dll": 49,
+    "PartyWin7.dll": 43,
+    "PartyXboxLive.dll": 14,
+    "Microsoft.Xbox.GameChat.dll": 94,
+    "gamingtcui.dll": 30,
+    "api-ms-win-gaming-tcui-l1-1-0.dll": 30,
+    "api-ms-win-gaming-tcui-l1-1-1.dll": 30,
+    "api-ms-win-gaming-tcui-l1-1-2.dll": 30,
+    "api-ms-win-gaming-tcui-l1-1-3.dll": 30,
+    "api-ms-win-gaming-tcui-l1-1-4.dll": 30,
+    "XAudio2_9Redist.dll": 6,
 }
 if dll_name in min_counts:
     req_n = min_counts[dll_name]

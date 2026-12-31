@@ -75,8 +75,453 @@ static uint32_t gs_release(GsObj* self) {
     return (uint32_t)rem;
 }
 
-static const void* const g_gs_vtbl[];
-static const void* const g_gs_cf_vtbl[];
+static const void* const g_gs_vtbl[7];
+static const void* const g_gs_cf_vtbl[5];
+#ifdef KRAIT_XBL_STORAGE_WINRT
+static const void* const g_xbl_async_vtbl[14];
+static const void* const g_xbl_vv_vtbl[10];
+static const void* const g_xbl_blob_info_vtbl[8];
+static const void* const g_xbl_blob_query_vtbl[10];
+static const void* const g_xbl_container_vtbl[14];
+static const void* const g_xbl_provider_vtbl[12];
+static const void* const g_xbl_provider_statics_vtbl[8];
+
+typedef struct GsStorageComObj {
+    const void* const* vtbl;
+    int32_t ref_count;
+    struct GsStorageComObj* inner;
+    struct GsStorageComObj* provider;
+    void* completed_handler;
+    int64_t quota_val;
+    int32_t status_val;
+    char root_dir[260];
+    char name[128];
+    char dir[384];
+} GsStorageComObj;
+
+static void gs_resolve_storage_root(char* out, uint32_t cap);
+static void gs_mkdir_recursive(const char* path);
+static void gs_join_path(char* dst, uint32_t cap, const char* base, const char* child);
+
+static GsStorageComObj* gs_com_alloc(const void* const* vtbl) {
+    GsStorageComObj* o = (GsStorageComObj*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)sizeof(GsStorageComObj));
+    if (!o) {
+        return (GsStorageComObj*)0;
+    }
+    gs_zero(o, sizeof(GsStorageComObj));
+    o->vtbl = vtbl;
+    o->ref_count = 1;
+    return o;
+}
+
+static uint32_t gs_com_add_ref(GsStorageComObj* self) {
+    return self ? (uint32_t)__atomic_add_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL) : 0u;
+}
+
+static uint32_t gs_com_release(GsStorageComObj* self) {
+    int32_t rem;
+    if (!self) {
+        return 0u;
+    }
+    rem = __atomic_sub_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
+    if (rem <= 0) {
+        if (self->inner) {
+            gs_com_release(self->inner);
+        }
+        if (self->provider) {
+            gs_com_release(self->provider);
+        }
+        if (self->completed_handler) {
+            void** hv = *(void***)self->completed_handler;
+            if (hv && hv[2]) {
+                ((uint32_t (*)(void*))(uintptr_t)hv[2])(self->completed_handler);
+            }
+        }
+        HeapFree(GetProcessHeap(), 0u, self);
+        return 0u;
+    }
+    return (uint32_t)rem;
+}
+
+static int32_t gs_com_qi(GsStorageComObj* self, const GsGuid* riid, void** out) {
+    (void)riid;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    gs_com_add_ref(self);
+    *out = self;
+    return 0;
+}
+
+static int32_t gs_com_iids(GsStorageComObj* self, uint32_t* count, void** iids) {
+    (void)self;
+    if (count) {
+        *count = 0u;
+    }
+    if (iids) {
+        *iids = (void*)0;
+    }
+    return 0;
+}
+
+static int32_t gs_com_null_ptr(GsStorageComObj* self, void** out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = (void*)0;
+    return 0;
+}
+
+static int32_t gs_com_zero_u32(GsStorageComObj* self, uint32_t* out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = 0u;
+    return 0;
+}
+
+static int32_t gs_com_zero_u8(GsStorageComObj* self, uint8_t* out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = 0u;
+    return 0;
+}
+
+static int32_t gs_com_ok(void) {
+    return 0;
+}
+
+static int32_t gs_async_put_completed(GsStorageComObj* self, void* handler) {
+    if (!self) {
+        return (int32_t)0x80004003u;
+    }
+    if (self->completed_handler) {
+        void** oldv = *(void***)self->completed_handler;
+        if (oldv && oldv[2]) {
+            ((uint32_t (*)(void*))(uintptr_t)oldv[2])(self->completed_handler);
+        }
+    }
+    self->completed_handler = handler;
+    if (handler) {
+        void** hv = *(void***)handler;
+        if (hv && hv[1]) {
+            ((uint32_t (*)(void*))(uintptr_t)hv[1])(handler);
+        }
+        if (hv && hv[3]) {
+            ((int32_t (*)(void*, void*, uint32_t))(uintptr_t)hv[3])(handler, self, 1u);
+        }
+    }
+    return 0;
+}
+
+static int32_t gs_async_get_completed(GsStorageComObj* self, void** out) {
+    if (!self || !out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = self->completed_handler;
+    if (*out) {
+        void** hv = *(void***)(*out);
+        if (hv && hv[1]) {
+            ((uint32_t (*)(void*))(uintptr_t)hv[1])(*out);
+        }
+    }
+    return 0;
+}
+
+static int32_t gs_async_get_results(GsStorageComObj* self, void** out) {
+    if (!self || !out) {
+        return (int32_t)0x80004003u;
+    }
+    if (self->inner) {
+        gs_com_add_ref(self->inner);
+        *out = self->inner;
+    } else if (self->quota_val != 0) {
+        *((int64_t*)out) = self->quota_val;
+    } else {
+        *out = (void*)0;
+    }
+    return 0;
+}
+
+static int32_t gs_async_get_id(GsStorageComObj* self, uint32_t* out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = 1u;
+    return 0;
+}
+
+static int32_t gs_async_get_status(GsStorageComObj* self, uint32_t* out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = 1u;
+    return 0;
+}
+
+static int32_t gs_async_get_error(GsStorageComObj* self, int32_t* out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = 0;
+    return 0;
+}
+
+static GsStorageComObj* gs_make_async_obj(GsStorageComObj* inner, int64_t quota) {
+    GsStorageComObj* op = gs_com_alloc(g_xbl_async_vtbl);
+    if (!op) {
+        if (inner) {
+            gs_com_release(inner);
+        }
+        return (GsStorageComObj*)0;
+    }
+    op->inner = inner;
+    op->quota_val = quota;
+    return op;
+}
+
+static const void* const g_xbl_async_vtbl[14] = {
+    (const void*)gs_com_qi,
+    (const void*)gs_com_add_ref,
+    (const void*)gs_com_release,
+    (const void*)gs_com_iids,
+    (const void*)gs_com_null_ptr,
+    (const void*)gs_com_zero_u32,
+    (const void*)gs_async_put_completed,
+    (const void*)gs_async_get_completed,
+    (const void*)gs_async_get_results,
+    (const void*)gs_async_get_id,
+    (const void*)gs_async_get_status,
+    (const void*)gs_async_get_error,
+    (const void*)gs_com_ok,
+    (const void*)gs_com_ok,
+};
+
+static int32_t gs_vv_get_at(GsStorageComObj* self, uint32_t idx, void** out) {
+    (void)self;
+    (void)idx;
+    if (out) {
+        *out = (void*)0;
+    }
+    return (int32_t)0x8000000Bu;
+}
+
+static int32_t gs_vv_index_of(GsStorageComObj* self, void* val, uint32_t* idx, uint8_t* found) {
+    (void)self;
+    (void)val;
+    if (idx) {
+        *idx = 0u;
+    }
+    if (found) {
+        *found = 0u;
+    }
+    return 0;
+}
+
+static const void* const g_xbl_vv_vtbl[10] = {
+    (const void*)gs_com_qi,       (const void*)gs_com_add_ref,  (const void*)gs_com_release,
+    (const void*)gs_com_iids,     (const void*)gs_com_null_ptr, (const void*)gs_com_zero_u32,
+    (const void*)gs_vv_get_at,    (const void*)gs_com_zero_u32, (const void*)gs_vv_index_of,
+    (const void*)gs_com_zero_u32,
+};
+
+static const void* const g_xbl_blob_info_vtbl[8] = {
+    (const void*)gs_com_qi,       (const void*)gs_com_add_ref,  (const void*)gs_com_release,  (const void*)gs_com_iids,
+    (const void*)gs_com_null_ptr, (const void*)gs_com_zero_u32, (const void*)gs_com_null_ptr, /* get_Name */
+    (const void*)gs_com_zero_u32,                                                             /* get_Size */
+};
+
+static int32_t gs_blob_query_exec(GsStorageComObj* self, void** out) {
+    GsStorageComObj* vv;
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    vv = gs_com_alloc(g_xbl_vv_vtbl);
+    if (!vv) {
+        return (int32_t)0x8007000Eu;
+    }
+    *out = gs_make_async_obj(vv, 0);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static int32_t gs_blob_query_range(GsStorageComObj* self, uint32_t start, uint32_t max_items, void** out) {
+    (void)start;
+    (void)max_items;
+    return gs_blob_query_exec(self, out);
+}
+
+static int32_t gs_blob_query_count(GsStorageComObj* self, void** out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = gs_make_async_obj((GsStorageComObj*)0, 0);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static const void* const g_xbl_blob_query_vtbl[10] = {
+    (const void*)gs_com_qi,          (const void*)gs_com_add_ref,      (const void*)gs_com_release,
+    (const void*)gs_com_iids,        (const void*)gs_com_null_ptr,     (const void*)gs_com_zero_u32,
+    (const void*)gs_blob_query_exec, (const void*)gs_blob_query_range, (const void*)gs_blob_query_count,
+    (const void*)gs_com_zero_u32,
+};
+
+static int32_t gs_container_get_provider(GsStorageComObj* self, void** out) {
+    if (!self || !out) {
+        return (int32_t)0x80004003u;
+    }
+    if (self->provider) {
+        gs_com_add_ref(self->provider);
+    }
+    *out = self->provider;
+    return 0;
+}
+
+static int32_t gs_container_op_async(GsStorageComObj* self, void* a, void* b, void** out) {
+    (void)self;
+    (void)a;
+    (void)b;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = gs_make_async_obj(gs_com_alloc(g_xbl_blob_info_vtbl), 0);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static int32_t gs_container_read_async(GsStorageComObj* self, void* map, void** out) {
+    (void)self;
+    (void)map;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = gs_make_async_obj(gs_com_alloc(g_xbl_blob_info_vtbl), 0);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static int32_t gs_container_create_query(GsStorageComObj* self, void* prefix, void** out) {
+    (void)self;
+    (void)prefix;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = gs_com_alloc(g_xbl_blob_query_vtbl);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static const void* const g_xbl_container_vtbl[14] = {
+    (const void*)gs_com_qi,
+    (const void*)gs_com_add_ref,
+    (const void*)gs_com_release,
+    (const void*)gs_com_iids,
+    (const void*)gs_com_null_ptr,
+    (const void*)gs_com_zero_u32,
+    (const void*)gs_com_null_ptr,           /* get_Name */
+    (const void*)gs_container_get_provider, /* get_Provider */
+    (const void*)gs_container_op_async,     /* SubmitUpdatesAsync */
+    (const void*)gs_container_read_async,   /* ReadAsync */
+    (const void*)gs_container_read_async,   /* GetAsync */
+    (const void*)gs_container_op_async,     /* SubmitPropertySetUpdatesAsync */
+    (const void*)gs_container_create_query, /* CreateBlobInfoQuery */
+    (const void*)gs_com_ok,
+};
+
+static int32_t gs_provider_create_container(GsStorageComObj* self, void* name, void** out) {
+    GsStorageComObj* c;
+    (void)name;
+    if (!self || !out) {
+        return (int32_t)0x80004003u;
+    }
+    c = gs_com_alloc(g_xbl_container_vtbl);
+    if (!c) {
+        return (int32_t)0x8007000Eu;
+    }
+    c->provider = self;
+    gs_com_add_ref(self);
+    gs_join_path(c->dir, (uint32_t)sizeof(c->dir), self->root_dir, "default");
+    gs_mkdir_recursive(c->dir);
+    *out = c;
+    return 0;
+}
+
+static int32_t gs_provider_delete_container_async(GsStorageComObj* self, void* name, void** out) {
+    (void)self;
+    (void)name;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = gs_make_async_obj(gs_com_alloc(g_xbl_blob_info_vtbl), 0);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static int32_t gs_provider_create_info_query(GsStorageComObj* self, void** out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = gs_com_alloc(g_xbl_blob_query_vtbl);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static int32_t gs_provider_get_quota_async(GsStorageComObj* self, void** out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = gs_make_async_obj((GsStorageComObj*)0, 268435456LL);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static const void* const g_xbl_provider_vtbl[12] = {
+    (const void*)gs_com_qi,
+    (const void*)gs_com_add_ref,
+    (const void*)gs_com_release,
+    (const void*)gs_com_iids,
+    (const void*)gs_com_null_ptr,
+    (const void*)gs_com_zero_u32,
+    (const void*)gs_com_null_ptr,                    /* get_User */
+    (const void*)gs_provider_create_container,       /* CreateContainer */
+    (const void*)gs_provider_delete_container_async, /* DeleteContainerAsync */
+    (const void*)gs_provider_create_info_query,      /* CreateContainerInfoQuery */
+    (const void*)gs_provider_get_quota_async,        /* GetRemainingBytesInQuotaAsync */
+    (const void*)gs_com_zero_u8,                     /* get_ContainersChangedSinceLastSync */
+};
+
+static int32_t gs_provider_statics_get_for_user_async(GsStorageComObj* self, void* user, void* scid, void** out) {
+    GsStorageComObj* prov;
+    (void)self;
+    (void)user;
+    (void)scid;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    prov = gs_com_alloc(g_xbl_provider_vtbl);
+    if (!prov) {
+        return (int32_t)0x8007000Eu;
+    }
+    gs_resolve_storage_root(prov->root_dir, (uint32_t)sizeof(prov->root_dir));
+    *out = gs_make_async_obj(prov, 0);
+    return *out ? 0 : (int32_t)0x8007000Eu;
+}
+
+static const void* const g_xbl_provider_statics_vtbl[8] = {
+    (const void*)gs_com_qi,
+    (const void*)gs_com_add_ref,
+    (const void*)gs_com_release,
+    (const void*)gs_com_iids,
+    (const void*)gs_com_null_ptr,
+    (const void*)gs_com_zero_u32,
+    (const void*)gs_provider_statics_get_for_user_async, /* GetForUserAsync */
+    (const void*)gs_provider_statics_get_for_user_async, /* GetSyncOnDemandForUserAsync */
+};
+#endif
 
 static GsObj* gs_alloc_with_vtbl(const void* const* vtbl) {
     GsObj* obj = (GsObj*)HeapAlloc(GetProcessHeap(), 8u, (uint64_t)sizeof(GsObj));
@@ -158,7 +603,7 @@ static int32_t gs_cf_lock_server(GsObj* self, int32_t lock) {
     return 0;
 }
 
-static const void* const g_gs_cf_vtbl[] = {
+static const void* const g_gs_cf_vtbl[5] = {
     (const void*)gs_qi,
     (const void*)gs_add_ref,
     (const void*)gs_release,
@@ -166,12 +611,13 @@ static const void* const g_gs_cf_vtbl[] = {
     (const void*)gs_cf_lock_server,
 };
 
-static const void* const g_gs_vtbl[] = {
+static const void* const g_gs_vtbl[7] = {
     (const void*)gs_qi,       (const void*)gs_add_ref,        (const void*)gs_release,
     (const void*)gs_get_iids, (const void*)gs_get_class_name, (const void*)gs_get_trust,
     (const void*)gs_activate,
 };
 
+#ifndef KRAIT_XBL_STORAGE_HOST_TEST
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
     (void)reserved;
@@ -180,6 +626,7 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     }
     return 1;
 }
+#endif
 
 int32_t DllGetClassObject(const GsGuid* clsid, const GsGuid* riid, void** out) {
     (void)clsid;
@@ -196,7 +643,11 @@ int32_t DllGetActivationFactory(const void* class_id, void** out) {
     if (!out) {
         return (int32_t)0x80004003u;
     }
+#ifdef KRAIT_XBL_STORAGE_WINRT
+    *out = gs_com_alloc(g_xbl_provider_statics_vtbl);
+#else
     *out = gs_alloc();
+#endif
     return *out ? 0 : (int32_t)0x8007000Eu;
 }
 

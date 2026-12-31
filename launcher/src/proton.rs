@@ -678,6 +678,119 @@ pub fn asf_decodebin_routing_enabled(proton_dir: &Path) -> bool {
     !disabled && proton_has_gst_asf_demux(proton_dir)
 }
 
+const GAMING_REGISTRY_SECTIONS: &[(&str, &str)] = &[
+    (
+        "[Software\\\\Microsoft\\\\GamingServices]",
+        "[Software\\\\Microsoft\\\\GamingServices] 1700000000\n\"Installed\"=dword:00000001\n\"ServiceState\"=dword:00000004\n\"Version\"=\"25.1.0.0\"\n\"SandboxId\"=\"RETAIL\"\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\AppModel\\\\StateRepository]",
+        "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\AppModel\\\\StateRepository] 1700000000\n\"Enabled\"=dword:00000001\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Services.Store.StoreContext]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Services.Store.StoreContext] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Services.Store.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.ApplicationModel.Store.CurrentApp]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.ApplicationModel.Store.CurrentApp] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.ApplicationModel.Store.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Gaming.XboxLive.Storage.GameSaveProvider]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Gaming.XboxLive.Storage.GameSaveProvider] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Gaming.XboxLive.Storage.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Gaming.UI.GameBar]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Gaming.UI.GameBar] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Gaming.UI.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Gaming.Preview.GamesEnumeration.GameList]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Gaming.Preview.GamesEnumeration.GameList] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Gaming.Preview.GamesEnumeration.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+];
+
+pub fn proton_gaming_registry_needs_seed(system_reg: &Path) -> io::Result<bool> {
+    let content = fs::read_to_string(system_reg)?;
+    let lower = content.to_ascii_lowercase();
+    Ok(GAMING_REGISTRY_SECTIONS
+        .iter()
+        .any(|(header, _)| !lower.contains(&header.to_ascii_lowercase())))
+}
+
+pub fn seed_proton_gaming_registry(system_reg: &Path) -> io::Result<bool> {
+    let content = fs::read_to_string(system_reg)?;
+    let lower = content.to_ascii_lowercase();
+    let mut additions = String::new();
+    for (header, block) in GAMING_REGISTRY_SECTIONS {
+        if !lower.contains(&header.to_ascii_lowercase()) {
+            additions.push('\n');
+            additions.push_str(block);
+        }
+    }
+    if additions.is_empty() {
+        return Ok(false);
+    }
+    let mut updated = content;
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&additions);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = system_reg.with_file_name(format!(
+        ".system.reg.krait_gs.tmp.{}.{stamp}",
+        std::process::id()
+    ));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    let write_res = std::io::Write::write_all(&mut f, updated.as_bytes())
+        .and_then(|()| std::io::Write::flush(&mut f))
+        .and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, system_reg) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+const HOST_CA_BUNDLE_CANDIDATES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+pub fn stage_proton_ca_bundle_from(
+    candidates: &[&Path],
+    prefix_dir: &Path,
+) -> io::Result<Option<PathBuf>> {
+    let Some(src) = candidates.iter().copied().find(|p| p.is_file()) else {
+        return Ok(None);
+    };
+    let sys32 = prefix_dir.join("drive_c/windows/system32");
+    fs::create_dir_all(&sys32)?;
+    let dst = sys32.join("ca-bundle.crt");
+    if files_have_same_bytes(src, &dst) {
+        return Ok(Some(dst));
+    }
+    fs::copy(src, &dst)?;
+    Ok(Some(dst))
+}
+
+pub fn stage_proton_ca_bundle(prefix_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let paths: Vec<&Path> = HOST_CA_BUNDLE_CANDIDATES.iter().map(Path::new).collect();
+    stage_proton_ca_bundle_from(&paths, prefix_dir)
+}
+
 pub fn invalidate_stale_gst_registry(prefix_dir: &Path, plugin_so: &Path) {
     let reg_dir = prefix_dir.join("gstreamer-1.0");
     let Ok(entries) = fs::read_dir(&reg_dir) else {
@@ -1265,5 +1378,69 @@ mod tests {
         assert_eq!(find_gst_plugins_dir_from_exe(&exe), Some(gst_dir));
 
         let _ = fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn seeds_gaming_registry_keys_idempotently() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_reg_seed_{stamp}"));
+        fs::create_dir_all(&root).unwrap();
+        let reg = root.join("system.reg");
+        fs::write(
+            &reg,
+            "WINE REGISTRY Version 2\n[Existing]\n\"Key\"=\"Val\"\n",
+        )
+        .unwrap();
+
+        assert!(proton_gaming_registry_needs_seed(&reg).unwrap());
+        assert!(seed_proton_gaming_registry(&reg).unwrap());
+        assert!(!proton_gaming_registry_needs_seed(&reg).unwrap());
+        assert!(!seed_proton_gaming_registry(&reg).unwrap());
+
+        let text = fs::read_to_string(&reg).unwrap();
+        assert!(text.contains("[Existing]\n\"Key\"=\"Val\""));
+        assert!(text.contains("[Software\\\\Microsoft\\\\GamingServices]"));
+        assert!(text.contains("Windows.Services.Store.StoreContext"));
+        assert!(text.contains("Windows.Gaming.XboxLive.Storage.GameSaveProvider"));
+        assert!(text.contains("Windows.Gaming.UI.GameBar"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stages_ca_bundle_idempotently_and_handles_missing_candidates() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_ca_stage_{stamp}"));
+        let pfx = root.join("pfx");
+        let missing = root.join("missing.crt");
+        let bundle = root.join("ca.crt");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&bundle, b"-----BEGIN CERTIFICATE-----\nTEST\n").unwrap();
+
+        assert_eq!(
+            stage_proton_ca_bundle_from(&[&missing], &pfx).unwrap(),
+            None
+        );
+        let staged = stage_proton_ca_bundle_from(&[&missing, &bundle], &pfx)
+            .unwrap()
+            .expect("staged bundle");
+        assert!(staged.is_file());
+        let before = fs::metadata(&staged).unwrap();
+        let staged2 = stage_proton_ca_bundle_from(&[&bundle], &pfx)
+            .unwrap()
+            .expect("reused bundle");
+        let after = fs::metadata(&staged2).unwrap();
+        assert_eq!(staged, staged2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(before.ino(), after.ino());
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -30,8 +30,9 @@ use krait_run::proton::{
     collect_bundled_dll_names_recursive, find_gst_plugins_dir, find_pe_shims_dir, find_proton_dir,
     find_steam_client_dir, find_xodus_service_binary, invalidate_stale_gst_registry,
     merge_colon_path, merge_winedlloverrides, patch_proton_mf_bytestream_handlers_with,
-    proton_mf_bytestream_needs_patch_with, proton_uses_mediaconv, remove_skipped_shims,
-    stage_pe_shims_with_skip, wait_proton_wineserver, wait_wine_wineserver,
+    proton_gaming_registry_needs_seed, proton_mf_bytestream_needs_patch_with,
+    proton_uses_mediaconv, remove_skipped_shims, seed_proton_gaming_registry,
+    stage_pe_shims_with_skip, stage_proton_ca_bundle, wait_proton_wineserver, wait_wine_wineserver,
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
@@ -1450,6 +1451,22 @@ fn run() -> Result<i32, String> {
                     staged_stems.dedup();
                 }
             }
+            let wine_ca_staged = stage_proton_ca_bundle(&layout.prefix_dir)
+                .ok()
+                .flatten()
+                .is_some();
+            let wine_system_reg = layout.prefix_dir.join("system.reg");
+            if wine_system_reg.is_file()
+                && proton_gaming_registry_needs_seed(&wine_system_reg).unwrap_or(false)
+            {
+                wait_wine_wineserver(&layout.prefix_dir);
+                if let Err(e) = seed_proton_gaming_registry(&wine_system_reg) {
+                    eprintln!(
+                        "warning: failed to seed gaming registry keys in {}: {e}",
+                        wine_system_reg.display()
+                    );
+                }
+            }
             let wine_overrides = if staged_stems.is_empty() {
                 dll_overrides.clone()
             } else {
@@ -1514,6 +1531,9 @@ fn run() -> Result<i32, String> {
                     "warning: failed to configure shader cache under {}: {e}",
                     layout.shader_dir.display()
                 );
+            }
+            if wine_ca_staged && env::var_os("CURL_CA_BUNDLE").is_none() {
+                cmd.env("CURL_CA_BUNDLE", "C:\\windows\\system32\\ca-bundle.crt");
             }
             if let Some(ref gpf) = gamepad_state_env {
                 cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);
@@ -1587,6 +1607,19 @@ fn run() -> Result<i32, String> {
                             sys32.display()
                         );
                     }
+                }
+            }
+            let pfx_dir = layout.prefix_dir.join("pfx");
+            let proton_ca_staged = stage_proton_ca_bundle(&pfx_dir).ok().flatten().is_some();
+            if system_reg.is_file()
+                && proton_gaming_registry_needs_seed(&system_reg).unwrap_or(false)
+            {
+                wait_proton_wineserver(&pdir, &layout.prefix_dir);
+                if let Err(e) = seed_proton_gaming_registry(&system_reg) {
+                    eprintln!(
+                        "warning: failed to seed gaming registry keys in {}: {e}",
+                        system_reg.display()
+                    );
                 }
             }
             let gst_plugin_path = if let Some(ref gdir) = resolved_gst_dir {
@@ -1724,6 +1757,9 @@ fn run() -> Result<i32, String> {
             }
             if let Some(ref ad) = auth_dir_env {
                 cmd.env("KRAIT_AUTH_DIR", ad);
+            }
+            if proton_ca_staged && env::var_os("CURL_CA_BUNDLE").is_none() {
+                cmd.env("CURL_CA_BUNDLE", "C:\\windows\\system32\\ca-bundle.crt");
             }
             if let Some(ref gpf) = gamepad_state_env {
                 cmd.env("KRAIT_GAMEPAD_STATE_FILE", gpf);

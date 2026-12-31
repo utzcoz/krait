@@ -1,0 +1,33 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY api-ms-win-gaming-tcui-l1-1-2.dll
+EXPORTS
+    ProcessPendingGameUI
+    ShowGameInviteUI
+    ShowProfileCardUI
+    ShowChangeFriendRelationshipUI
+    ShowTitleAchievementsUI
+    ShowPlayerPickerUI
+    CheckGamingPrivilegeWithUI
+    CheckGamingPrivilegeSilently
+    ShowGameInviteUIForUser
+    ShowProfileCardUIForUser
+    ShowChangeFriendRelationshipUIForUser
+    ShowTitleAchievementsUIForUser
+    ShowPlayerPickerUIForUser
+    CheckGamingPrivilegeWithUIForUser
+    CheckGamingPrivilegeSilentlyForUser
+    ShowGameInviteUIWithContext
+    ShowGameInviteUIWithContextForUser
+    ShowFindFriendsUI
+    ShowFindFriendsUIForUser
+    ShowCustomizeUserProfileUI
+    ShowCustomizeUserProfileUIForUser
+    ShowGameInfoUI
+    ShowGameInfoUIForUser
+    ShowUserSettingsUI
+    ShowUserSettingsUIForUser
+    ShowStoreProductUI
+    ShowAccountPickerUI
+    ShowMessageDialogUI
+    ShowGamerCardUI
+    ShowVirtualKeyboardUI

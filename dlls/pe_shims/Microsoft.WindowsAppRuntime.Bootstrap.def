@@ -1,0 +1,6 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY Microsoft.WindowsAppRuntime.Bootstrap.dll
+EXPORTS
+    MddBootstrapInitialize
+    MddBootstrapInitialize2
+    MddBootstrapShutdown

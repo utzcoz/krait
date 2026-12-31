@@ -1402,8 +1402,44 @@ pub const DSTORAGE_EXPORTS: &[&str] = &[
     "DStorageReleaseCodec",
 ];
 
+pub const TCUI_EXPORTS: &[&str] = &[
+    "ProcessPendingGameUI",
+    "ShowGameInviteUI",
+    "ShowProfileCardUI",
+    "ShowChangeFriendRelationshipUI",
+    "ShowTitleAchievementsUI",
+    "ShowPlayerPickerUI",
+    "CheckGamingPrivilegeWithUI",
+    "CheckGamingPrivilegeSilently",
+    "ShowGameInviteUIForUser",
+    "ShowProfileCardUIForUser",
+    "ShowChangeFriendRelationshipUIForUser",
+    "ShowTitleAchievementsUIForUser",
+    "ShowPlayerPickerUIForUser",
+    "CheckGamingPrivilegeWithUIForUser",
+    "CheckGamingPrivilegeSilentlyForUser",
+    "ShowGameInviteUIWithContext",
+    "ShowGameInviteUIWithContextForUser",
+    "ShowFindFriendsUI",
+    "ShowFindFriendsUIForUser",
+    "ShowCustomizeUserProfileUI",
+    "ShowCustomizeUserProfileUIForUser",
+    "ShowGameInfoUI",
+    "ShowGameInfoUIForUser",
+    "ShowUserSettingsUI",
+    "ShowUserSettingsUIForUser",
+    "ShowStoreProductUI",
+    "ShowAccountPickerUI",
+    "ShowMessageDialogUI",
+    "ShowGamerCardUI",
+    "ShowVirtualKeyboardUI",
+];
+
 pub const XAUDIO2_EXPORTS: &[&str] = &[
     "XAudio2Create",
+    "XAudio2CreateWithVersionInfo",
+    "CreateAudioVolumeMeter",
+    "CreateAudioReverb",
     "XAudio2Release",
     "XAudio2CreateMasteringVoice",
     "XAudio2CreateSubmixVoice",
@@ -1716,6 +1752,10 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
             "microsoft.xbox.services.142.gdk.c.thunks.dll",
             XSAPI_EXPORTS,
         ),
+        (
+            "microsoft.xbox.services.143.gdk.c.thunks.dll",
+            XSAPI_EXPORTS,
+        ),
         ("microsoft.xbox.services.c.thunks.dll", XSAPI_EXPORTS),
         ("microsoft.xbox.services.api.c.dll", XSAPI_EXPORTS),
         ("xgamingruntimethunks.dll", XGAMERUNTIME_EXPORTS),
@@ -1723,12 +1763,75 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
         ("libhttpclient.dll", LIBHTTPCLIENT_EXPORTS),
         ("libhttpclient.141.gdk.c.dll", LIBHTTPCLIENT_EXPORTS),
         ("libhttpclient.142.gdk.c.dll", LIBHTTPCLIENT_EXPORTS),
+        ("libhttpclient.143.gdk.c.dll", LIBHTTPCLIENT_EXPORTS),
         ("libhttpclient.141.win32.c.dll", LIBHTTPCLIENT_EXPORTS),
+        ("libhttpclient.142.win32.c.dll", LIBHTTPCLIENT_EXPORTS),
+        ("libhttpclient.143.win32.c.dll", LIBHTTPCLIENT_EXPORTS),
         ("xal.dll", XAL_EXPORTS),
         ("xal.win32.dll", XAL_EXPORTS),
         ("xal.gdk.dll", XAL_EXPORTS),
         ("xal.141.win32.dll", XAL_EXPORTS),
         ("xal.142.win32.dll", XAL_EXPORTS),
+        ("xal.143.win32.dll", XAL_EXPORTS),
+        (
+            "microsoft.windowsappruntime.bootstrap.dll",
+            &[
+                "MddBootstrapInitialize",
+                "MddBootstrapInitialize2",
+                "MddBootstrapShutdown",
+            ],
+        ),
+        ("gamingtcui.dll", TCUI_EXPORTS),
+        ("api-ms-win-gaming-tcui-l1-1-0.dll", TCUI_EXPORTS),
+        ("api-ms-win-gaming-tcui-l1-1-1.dll", TCUI_EXPORTS),
+        ("api-ms-win-gaming-tcui-l1-1-2.dll", TCUI_EXPORTS),
+        ("api-ms-win-gaming-tcui-l1-1-3.dll", TCUI_EXPORTS),
+        ("api-ms-win-gaming-tcui-l1-1-4.dll", TCUI_EXPORTS),
+        (
+            "api-ms-win-gaming-deviceinformation-l1-1-0.dll",
+            &["GetGamingDeviceModelInformation"],
+        ),
+        (
+            "api-ms-win-gaming-expandedresources-l1-1-0.dll",
+            &[
+                "HasExpandedResources",
+                "GetExpandedResourceExclusiveCpuCount",
+                "ReleaseExclusiveCpuSets",
+            ],
+        ),
+        ("gamemode.dll", &["GameModeIsActive", "GameModeSetActive"]),
+        (
+            "windows.services.store.dll",
+            &[
+                "DllGetActivationFactory",
+                "DllGetClassObject",
+                "DllCanUnloadNow",
+            ],
+        ),
+        (
+            "windows.applicationmodel.store.dll",
+            &[
+                "DllGetActivationFactory",
+                "DllGetClassObject",
+                "DllCanUnloadNow",
+            ],
+        ),
+        (
+            "windows.gaming.ui.dll",
+            &[
+                "DllGetActivationFactory",
+                "DllGetClassObject",
+                "DllCanUnloadNow",
+            ],
+        ),
+        (
+            "windows.gaming.preview.gamesenumeration.dll",
+            &[
+                "DllGetActivationFactory",
+                "DllGetClassObject",
+                "DllCanUnloadNow",
+            ],
+        ),
         ("playfabcore.dll", PLAYFAB_CORE_EXPORTS),
         ("playfabcore.gdk.dll", PLAYFAB_CORE_EXPORTS),
         ("playfabcore.win32.dll", PLAYFAB_CORE_EXPORTS),
@@ -2169,18 +2272,37 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
         | "microsoft.xbox.services.gdk.c.thunks.dll"
         | "microsoft.xbox.services.141.gdk.c.thunks.dll"
         | "microsoft.xbox.services.142.gdk.c.thunks.dll"
+        | "microsoft.xbox.services.143.gdk.c.thunks.dll"
         | "microsoft.xbox.services.c.thunks.dll"
         | "microsoft.xbox.services.api.c.dll"
         | "xgamingruntimethunks.dll"
         | "libhttpclient.dll"
         | "libhttpclient.141.gdk.c.dll"
         | "libhttpclient.142.gdk.c.dll"
+        | "libhttpclient.143.gdk.c.dll"
         | "libhttpclient.141.win32.c.dll"
+        | "libhttpclient.142.win32.c.dll"
+        | "libhttpclient.143.win32.c.dll"
         | "xal.dll"
         | "xal.win32.dll"
         | "xal.gdk.dll"
         | "xal.141.win32.dll"
         | "xal.142.win32.dll"
+        | "xal.143.win32.dll"
+        | "microsoft.windowsappruntime.bootstrap.dll"
+        | "gamingtcui.dll"
+        | "api-ms-win-gaming-tcui-l1-1-0.dll"
+        | "api-ms-win-gaming-tcui-l1-1-1.dll"
+        | "api-ms-win-gaming-tcui-l1-1-2.dll"
+        | "api-ms-win-gaming-tcui-l1-1-3.dll"
+        | "api-ms-win-gaming-tcui-l1-1-4.dll"
+        | "api-ms-win-gaming-deviceinformation-l1-1-0.dll"
+        | "api-ms-win-gaming-expandedresources-l1-1-0.dll"
+        | "gamemode.dll"
+        | "windows.services.store.dll"
+        | "windows.applicationmodel.store.dll"
+        | "windows.gaming.ui.dll"
+        | "windows.gaming.preview.gamesenumeration.dll"
         | "gamingservices.dll"
         | "gamingservicesnet.dll"
         | "gamingtcuihelpers.dll"
@@ -2863,7 +2985,7 @@ mod tests {
         );
         assert_eq!(
             classify_dll("api-ms-win-gaming-tcui-l1-1-0.dll", &empty),
-            DllCategory::WineWin32
+            DllCategory::XboxGdk
         );
         assert_eq!(classify_dll("mscoree.dll", &empty), DllCategory::WineWin32);
         let map = krait_implemented_exports();
@@ -2888,8 +3010,8 @@ mod tests {
         assert_eq!(map["winpixeventruntime.dll"].len(), 20);
         assert_eq!(map["dstorage.dll"].len(), 24);
         assert_eq!(map["dstoragecore.dll"].len(), 24);
-        assert_eq!(map["xaudio2_x.dll"].len(), 37);
-        assert_eq!(map["xaudio2_9redist.dll"].len(), 37);
+        assert_eq!(map["xaudio2_x.dll"].len(), 40);
+        assert_eq!(map["xaudio2_9redist.dll"].len(), 40);
         assert_eq!(classify_dll("dstorage.dll", &empty), DllCategory::XboxGdk);
         assert_eq!(
             classify_dll("dstoragecore.dll", &empty),
@@ -3031,10 +3153,14 @@ mod tests {
                 continue;
             }
             let cat = classify_dll(&dll_lower, &empty);
-            assert!(
-                matches!(cat, DllCategory::XboxGdk | DllCategory::XboxConsole),
-                "unexpected category {cat:?} for {dll_lower} ({fname})"
-            );
+            if dll_lower == "xaudio2_9redist.dll" {
+                assert_eq!(cat, DllCategory::ProtonGraphicsAudioInput, "{fname}");
+            } else {
+                assert!(
+                    matches!(cat, DllCategory::XboxGdk | DllCategory::XboxConsole),
+                    "unexpected category {cat:?} for {dll_lower} ({fname})"
+                );
+            }
             let known = registry.get(dll_lower.as_str()).unwrap_or_else(|| {
                 panic!("missing audit registry entry for {dll_lower} ({fname})")
             });
@@ -3046,6 +3172,6 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 63);
+        assert_eq!(checked, 103);
     }
 }

@@ -106,9 +106,29 @@ krait_add_pe_shim(XGamePlatform
     "${CMAKE_CURRENT_SOURCE_DIR}/XGamePlatform.def"
     "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
 )
-krait_add_pe_shim(Windows.Gaming.XboxLive.Storage
-    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.Gaming.XboxLive.Storage.def"
-    "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+set(XBL_STORAGE_OBJ "${CMAKE_CURRENT_BINARY_DIR}/gamingservices_xblstorage_pe.obj")
+add_custom_command(
+    OUTPUT "${XBL_STORAGE_OBJ}"
+    COMMAND "${KRAIT_CLANG_PE}" --target=x86_64-pc-windows-msvc
+        -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe
+        -O2 -Wall -Wextra -Werror -DKRAIT_XBL_STORAGE_WINRT
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c" -o "${XBL_STORAGE_OBJ}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gamingservices_pe.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/krait_async_pe.h"
+    COMMENT "Compiling freestanding PE32+ shim object gamingservices_xblstorage_pe.obj"
+    VERBATIM
+)
+set(XBL_STORAGE_DEF "${CMAKE_CURRENT_SOURCE_DIR}/Windows.Gaming.XboxLive.Storage.def")
+set(XBL_STORAGE_DLL "${PE_OUT_DIR}/Windows.Gaming.XboxLive.Storage.dll")
+set(XBL_STORAGE_LIB "${CMAKE_CURRENT_BINARY_DIR}/Windows.Gaming.XboxLive.Storage.lib")
+add_custom_command(
+    OUTPUT "${XBL_STORAGE_DLL}" "${XBL_STORAGE_LIB}"
+    COMMAND "${KRAIT_LLD_LINK}" /dll /entry:DllMain /nodefaultlib /machine:x64
+        "/def:${XBL_STORAGE_DEF}" "/implib:${XBL_STORAGE_LIB}" "/out:${XBL_STORAGE_DLL}"
+        "${XBL_STORAGE_OBJ}" "${K32_LIB}"
+    DEPENDS "${XBL_STORAGE_OBJ}" "${XBL_STORAGE_DEF}" "${K32_LIB}"
+    COMMENT "Linking PE32+ shim Windows.Gaming.XboxLive.Storage.dll"
+    VERBATIM
 )
 krait_add_pe_shim(XboxLiveInProc
     "${CMAKE_CURRENT_SOURCE_DIR}/XboxLiveInProc.def"
@@ -313,6 +333,166 @@ krait_add_pe_shim(PartyXboxLiveGDK
     "${CMAKE_CURRENT_SOURCE_DIR}/PartyXboxLiveGDK.def"
     "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
 )
+krait_add_pe_shim(Microsoft.WindowsAppRuntime.Bootstrap
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.WindowsAppRuntime.Bootstrap.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(gamingtcui
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamingtcui.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(api-ms-win-gaming-tcui-l1-1-0
+    "${CMAKE_CURRENT_SOURCE_DIR}/api-ms-win-gaming-tcui-l1-1-0.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(api-ms-win-gaming-tcui-l1-1-1
+    "${CMAKE_CURRENT_SOURCE_DIR}/api-ms-win-gaming-tcui-l1-1-1.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(api-ms-win-gaming-tcui-l1-1-2
+    "${CMAKE_CURRENT_SOURCE_DIR}/api-ms-win-gaming-tcui-l1-1-2.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(api-ms-win-gaming-tcui-l1-1-3
+    "${CMAKE_CURRENT_SOURCE_DIR}/api-ms-win-gaming-tcui-l1-1-3.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(api-ms-win-gaming-tcui-l1-1-4
+    "${CMAKE_CURRENT_SOURCE_DIR}/api-ms-win-gaming-tcui-l1-1-4.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(api-ms-win-gaming-deviceinformation-l1-1-0
+    "${CMAKE_CURRENT_SOURCE_DIR}/api-ms-win-gaming-deviceinformation-l1-1-0.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(api-ms-win-gaming-expandedresources-l1-1-0
+    "${CMAKE_CURRENT_SOURCE_DIR}/api-ms-win-gaming-expandedresources-l1-1-0.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(gamemode
+    "${CMAKE_CURRENT_SOURCE_DIR}/gamemode.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(XAudio2_9Redist
+    "${CMAKE_CURRENT_SOURCE_DIR}/XAudio2_9Redist.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Windows.Services.Store
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.Services.Store.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Windows.ApplicationModel.Store
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.ApplicationModel.Store.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Windows.Gaming.UI
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.Gaming.UI.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Windows.Gaming.Preview.GamesEnumeration
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.Gaming.Preview.GamesEnumeration.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Microsoft.Xbox.Services
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Xbox.Services.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(Microsoft.Xbox.Services.141.GDK.C.Thunks
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Xbox.Services.141.GDK.C.Thunks.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(Microsoft.Xbox.Services.142.GDK.C.Thunks
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Xbox.Services.142.GDK.C.Thunks.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(Microsoft.Xbox.Services.143.GDK.C.Thunks
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Xbox.Services.143.GDK.C.Thunks.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(Microsoft.Xbox.Services.C.Thunks
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Xbox.Services.C.Thunks.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(Microsoft.Xbox.Services.API.C
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Xbox.Services.API.C.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(xsapi
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(libHttpClient.141.GDK.C
+    "${CMAKE_CURRENT_SOURCE_DIR}/libHttpClient.141.GDK.C.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xcurl_http_pe.c"
+)
+krait_add_pe_shim(libHttpClient.142.GDK.C
+    "${CMAKE_CURRENT_SOURCE_DIR}/libHttpClient.142.GDK.C.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xcurl_http_pe.c"
+)
+krait_add_pe_shim(libHttpClient.143.GDK.C
+    "${CMAKE_CURRENT_SOURCE_DIR}/libHttpClient.143.GDK.C.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xcurl_http_pe.c"
+)
+krait_add_pe_shim(libHttpClient.141.Win32.C
+    "${CMAKE_CURRENT_SOURCE_DIR}/libHttpClient.141.Win32.C.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xcurl_http_pe.c"
+)
+krait_add_pe_shim(libHttpClient.142.Win32.C
+    "${CMAKE_CURRENT_SOURCE_DIR}/libHttpClient.142.Win32.C.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xcurl_http_pe.c"
+)
+krait_add_pe_shim(libHttpClient.143.Win32.C
+    "${CMAKE_CURRENT_SOURCE_DIR}/libHttpClient.143.Win32.C.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xcurl_http_pe.c"
+)
+krait_add_pe_shim(Xal.141.Win32
+    "${CMAKE_CURRENT_SOURCE_DIR}/Xal.141.Win32.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(Xal.142.Win32
+    "${CMAKE_CURRENT_SOURCE_DIR}/Xal.142.Win32.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(Xal.143.Win32
+    "${CMAKE_CURRENT_SOURCE_DIR}/Xal.143.Win32.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/xsapi_xal_pe.c"
+)
+krait_add_pe_shim(PlayFabCore.Win32
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabCore.Win32.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(libPlayFabCore
+    "${CMAKE_CURRENT_SOURCE_DIR}/libPlayFabCore.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PlayFabServices.Win32
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabServices.Win32.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PlayFabGameSaveWin
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabGameSaveWin.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PlayFabMultiplayer
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabMultiplayer.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PlayFabMultiplayerWin
+    "${CMAKE_CURRENT_SOURCE_DIR}/PlayFabMultiplayerWin.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PartyWin7
+    "${CMAKE_CURRENT_SOURCE_DIR}/PartyWin7.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(PartyXboxLive
+    "${CMAKE_CURRENT_SOURCE_DIR}/PartyXboxLive.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
+krait_add_pe_shim(Microsoft.Xbox.GameChat
+    "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Xbox.GameChat.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
+)
 
 add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/xgameruntime.dll"
@@ -378,6 +558,46 @@ add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/Party.dll"
     "${PE_OUT_DIR}/PartyGDK.dll"
     "${PE_OUT_DIR}/PartyXboxLiveGDK.dll"
+    "${PE_OUT_DIR}/Microsoft.WindowsAppRuntime.Bootstrap.dll"
+    "${PE_OUT_DIR}/gamingtcui.dll"
+    "${PE_OUT_DIR}/api-ms-win-gaming-tcui-l1-1-0.dll"
+    "${PE_OUT_DIR}/api-ms-win-gaming-tcui-l1-1-1.dll"
+    "${PE_OUT_DIR}/api-ms-win-gaming-tcui-l1-1-2.dll"
+    "${PE_OUT_DIR}/api-ms-win-gaming-tcui-l1-1-3.dll"
+    "${PE_OUT_DIR}/api-ms-win-gaming-tcui-l1-1-4.dll"
+    "${PE_OUT_DIR}/api-ms-win-gaming-deviceinformation-l1-1-0.dll"
+    "${PE_OUT_DIR}/api-ms-win-gaming-expandedresources-l1-1-0.dll"
+    "${PE_OUT_DIR}/gamemode.dll"
+    "${PE_OUT_DIR}/XAudio2_9Redist.dll"
+    "${PE_OUT_DIR}/Windows.Services.Store.dll"
+    "${PE_OUT_DIR}/Windows.ApplicationModel.Store.dll"
+    "${PE_OUT_DIR}/Windows.Gaming.UI.dll"
+    "${PE_OUT_DIR}/Windows.Gaming.Preview.GamesEnumeration.dll"
+    "${PE_OUT_DIR}/Microsoft.Xbox.Services.dll"
+    "${PE_OUT_DIR}/Microsoft.Xbox.Services.141.GDK.C.Thunks.dll"
+    "${PE_OUT_DIR}/Microsoft.Xbox.Services.142.GDK.C.Thunks.dll"
+    "${PE_OUT_DIR}/Microsoft.Xbox.Services.143.GDK.C.Thunks.dll"
+    "${PE_OUT_DIR}/Microsoft.Xbox.Services.C.Thunks.dll"
+    "${PE_OUT_DIR}/Microsoft.Xbox.Services.API.C.dll"
+    "${PE_OUT_DIR}/xsapi.dll"
+    "${PE_OUT_DIR}/libHttpClient.141.GDK.C.dll"
+    "${PE_OUT_DIR}/libHttpClient.142.GDK.C.dll"
+    "${PE_OUT_DIR}/libHttpClient.143.GDK.C.dll"
+    "${PE_OUT_DIR}/libHttpClient.141.Win32.C.dll"
+    "${PE_OUT_DIR}/libHttpClient.142.Win32.C.dll"
+    "${PE_OUT_DIR}/libHttpClient.143.Win32.C.dll"
+    "${PE_OUT_DIR}/Xal.141.Win32.dll"
+    "${PE_OUT_DIR}/Xal.142.Win32.dll"
+    "${PE_OUT_DIR}/Xal.143.Win32.dll"
+    "${PE_OUT_DIR}/PlayFabCore.Win32.dll"
+    "${PE_OUT_DIR}/libPlayFabCore.dll"
+    "${PE_OUT_DIR}/PlayFabServices.Win32.dll"
+    "${PE_OUT_DIR}/PlayFabGameSaveWin.dll"
+    "${PE_OUT_DIR}/PlayFabMultiplayer.dll"
+    "${PE_OUT_DIR}/PlayFabMultiplayerWin.dll"
+    "${PE_OUT_DIR}/PartyWin7.dll"
+    "${PE_OUT_DIR}/PartyXboxLive.dll"
+    "${PE_OUT_DIR}/Microsoft.Xbox.GameChat.dll"
 )
 
 add_test(

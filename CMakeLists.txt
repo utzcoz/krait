@@ -84,6 +84,18 @@ add_executable(dstorage_gdeflate_unit_test
 target_compile_options(dstorage_gdeflate_unit_test PRIVATE -Wno-pedantic)
 add_test(NAME dstorage_gdeflate_unit_test COMMAND dstorage_gdeflate_unit_test)
 
+add_executable(appmodel_winrt_unit_test
+    tests/appmodel_winrt_unit/appmodel_winrt_unit_test.c
+)
+target_compile_options(appmodel_winrt_unit_test PRIVATE -Wno-pedantic)
+add_test(NAME appmodel_winrt_unit_test COMMAND appmodel_winrt_unit_test)
+
+add_executable(xblstorage_winrt_unit_test
+    tests/appmodel_winrt_unit/xblstorage_winrt_test.c
+)
+target_compile_options(xblstorage_winrt_unit_test PRIVATE -Wno-pedantic)
+add_test(NAME xblstorage_winrt_unit_test COMMAND xblstorage_winrt_unit_test)
+
 add_subdirectory(dlls/pe_shims)
 add_subdirectory(tests/pe_subsystem)
 add_subdirectory(tests/gdk_unit)
