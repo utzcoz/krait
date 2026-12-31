@@ -200,8 +200,9 @@ enqueue_product() {
         mkt="$MARKET"
     fi
     validate_market "$mkt"
-    local key="${pid}|${mkt}"
+    local key="${pid,,}"
     if [[ -n "${SEEN_PAIRS[$key]+x}" ]]; then
+        echo "warning: skipping duplicate product ID '${pid}' (already queued)" >&2
         return 0
     fi
     SEEN_PAIRS[$key]=1
@@ -228,7 +229,7 @@ split_and_enqueue() {
 is_market_token() {
     local tok="$1"
     local lower="${tok,,}"
-    [[ "$lower" =~ ^[a-z]{2}$ || "$lower" == "neutral" ]]
+    [[ "$lower" =~ ^[a-z]{2}(-[a-z]{2})?$ || "$lower" == "neutral" ]]
 }
 
 if [[ "$MARKET_SET" -eq 1 ]]; then
@@ -320,6 +321,8 @@ find_krait_run() {
         echo "$ROOT_DIR/target/release/krait-run"
     elif [[ -x "$ROOT_DIR/target/debug/krait-run" ]]; then
         echo "$ROOT_DIR/target/debug/krait-run"
+    elif [[ -x "$ROOT_DIR/../../bin/krait-run" ]]; then
+        echo "$ROOT_DIR/../../bin/krait-run"
     elif command -v krait-run >/dev/null 2>&1; then
         command -v krait-run
     else
@@ -358,14 +361,18 @@ xodus_supports_download_flag() {
 }
 
 find_krait_inspect() {
-    if [[ -x "$ROOT_DIR/target/release/krait-inspect" ]]; then
+    if [[ -n "${KRAIT_INSPECT_BIN:-}" && -x "$KRAIT_INSPECT_BIN" ]]; then
+        echo "$KRAIT_INSPECT_BIN"
+    elif [[ -x "$ROOT_DIR/target/release/krait-inspect" ]]; then
         echo "$ROOT_DIR/target/release/krait-inspect"
     elif [[ -x "$ROOT_DIR/target/debug/krait-inspect" ]]; then
         echo "$ROOT_DIR/target/debug/krait-inspect"
+    elif [[ -x "$ROOT_DIR/../../bin/krait-inspect" ]]; then
+        echo "$ROOT_DIR/../../bin/krait-inspect"
     elif command -v krait-inspect >/dev/null 2>&1; then
         command -v krait-inspect
     else
-        echo "./target/debug/krait-inspect"
+        return 1
     fi
 }
 
@@ -402,7 +409,7 @@ cleanup() {
         rm -f "$DRY_LOG"
     fi
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 download_one_product() {
     local product_id="$1"
@@ -440,7 +447,7 @@ download_one_product() {
         done
 
         echo "Resolving CDN download URL(s)..."
-        if ! SHELL=/bin/sh script -q -e -c "$cmd_str" "$DRY_LOG"; then
+        if ! COLUMNS=1000 SHELL=/bin/sh script -q -e -c "stty columns 1000 2>/dev/null || true; ${cmd_str}" "$DRY_LOG"; then
             rm -f "$DRY_LOG"
             DRY_LOG=""
             echo "error: failed to resolve download URLs for ${product_id}" >&2

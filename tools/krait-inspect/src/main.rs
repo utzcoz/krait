@@ -2,7 +2,7 @@
 
 use krait_inspect::audit::{audit_game_dir, format_audit_json, format_audit_text};
 use krait_inspect::manifest::{parse_microsoft_game_config, GameManifest};
-use krait_inspect::pe::{parse_pe, ImportSymbol, ImportedDll, PeReport};
+use krait_inspect::pe::{parse_pe_file, ImportSymbol, ImportedDll, PeReport};
 use krait_inspect::stubgen::write_stubs;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -132,6 +132,38 @@ fn format_json(exe_path: &Path, report: &PeReport, manifest: Option<&GameManifes
     }
     out.push_str("],\n");
 
+    out.push_str("  \"delay_imports\": [");
+    for (i, dll) in report.delay_imports.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "\n    {{\n      \"dll\": \"{}\",\n      \"symbols\": [",
+            json_escape(&dll.name)
+        ));
+        for (j, sym) in dll.symbols.iter().enumerate() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            match sym {
+                ImportSymbol::Named { hint, name } => {
+                    out.push_str(&format!(
+                        "{{\"kind\": \"named\", \"hint\": {hint}, \"name\": \"{}\"}}",
+                        json_escape(name)
+                    ));
+                }
+                ImportSymbol::Ordinal(ord) => {
+                    out.push_str(&format!("{{\"kind\": \"ordinal\", \"ordinal\": {ord}}}"));
+                }
+            }
+        }
+        out.push_str("]\n    }");
+    }
+    if !report.delay_imports.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("],\n");
+
     out.push_str("  \"exports\": [");
     for (i, exp) in report.exports.iter().enumerate() {
         if i > 0 {
@@ -141,8 +173,12 @@ fn format_json(exe_path: &Path, report: &PeReport, manifest: Option<&GameManifes
             Some(n) => format!("\"{}\"", json_escape(n)),
             None => "null".into(),
         };
+        let fwd_json = match &exp.forwarder {
+            Some(f) => format!(", \"forwarder\": \"{}\"", json_escape(f)),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "\n    {{\"ordinal\": {}, \"name\": {}, \"rva\": {}}}",
+            "\n    {{\"ordinal\": {}, \"name\": {}, \"rva\": {}{fwd_json}}}",
             exp.ordinal, name_json, exp.rva
         ));
     }
@@ -197,7 +233,7 @@ fn format_text(exe_path: &Path, report: &PeReport, manifest: Option<&GameManifes
         }
     }
     out.push_str(&format!("Imports ({} DLLs):\n", report.imports.len()));
-    for dll in &report.imports {
+    for dll in report.imports.iter().chain(report.delay_imports.iter()) {
         out.push_str(&format!("  {} ({} symbols)\n", dll.name, dll.symbols.len()));
         for sym in &dll.symbols {
             match sym {
@@ -210,11 +246,37 @@ fn format_text(exe_path: &Path, report: &PeReport, manifest: Option<&GameManifes
             }
         }
     }
+    if !report.delay_imports.is_empty() {
+        out.push_str(&format!(
+            "Delay Imports ({} DLLs):\n",
+            report.delay_imports.len()
+        ));
+        for dll in &report.delay_imports {
+            out.push_str(&format!("  {} ({} symbols)\n", dll.name, dll.symbols.len()));
+            for sym in &dll.symbols {
+                match sym {
+                    ImportSymbol::Named { hint, name } => {
+                        out.push_str(&format!("    [hint {hint}] {name}\n"));
+                    }
+                    ImportSymbol::Ordinal(ord) => {
+                        out.push_str(&format!("    #{ord}\n"));
+                    }
+                }
+            }
+        }
+    }
     if !report.exports.is_empty() {
         out.push_str(&format!("Exports ({} symbols):\n", report.exports.len()));
         for exp in &report.exports {
             let name = exp.name.as_deref().unwrap_or("<noname>");
-            out.push_str(&format!("  @{} {name} (0x{:x})\n", exp.ordinal, exp.rva));
+            if let Some(ref fwd) = exp.forwarder {
+                out.push_str(&format!(
+                    "  @{} {name} -> {fwd} (0x{:x})\n",
+                    exp.ordinal, exp.rva
+                ));
+            } else {
+                out.push_str(&format!("  @{} {name} (0x{:x})\n", exp.ordinal, exp.rva));
+            }
         }
     }
     out
@@ -241,9 +303,25 @@ fn parse_json_string(chars: &[char], idx: &mut usize) -> Option<String> {
             match esc {
                 '"' => s.push('"'),
                 '\\' => s.push('\\'),
+                '/' => s.push('/'),
+                'b' => s.push('\u{0008}'),
+                'f' => s.push('\u{000C}'),
                 'n' => s.push('\n'),
                 'r' => s.push('\r'),
                 't' => s.push('\t'),
+                'u' => {
+                    if *idx + 4 <= chars.len() {
+                        let hex: String = chars[*idx..*idx + 4].iter().collect();
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(decoded) = char::from_u32(code) {
+                                s.push(decoded);
+                                *idx += 4;
+                                continue;
+                            }
+                        }
+                    }
+                    return None;
+                }
                 other => s.push(other),
             }
         } else {
@@ -298,14 +376,21 @@ fn parse_exports_matrix(json: &str) -> Result<HashMap<String, HashSet<String>>, 
                 .ok_or_else(|| "expected symbol string in export list".to_owned())?;
             syms.insert(sym);
             skip_ws(&mut i);
-            if chars.get(i) == Some(&',') {
-                i += 1;
+            match chars.get(i) {
+                Some(',') => i += 1,
+                Some(']') => {
+                    i += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or ']' in export list".into()),
             }
         }
         map.insert(key, syms);
         skip_ws(&mut i);
-        if chars.get(i) == Some(&',') {
-            i += 1;
+        match chars.get(i) {
+            Some(',') => i += 1,
+            Some('}') => break,
+            _ => return Err("expected ',' or '}' in exports matrix JSON".into()),
         }
     }
     Ok(map)
@@ -319,7 +404,7 @@ fn print_diff_matrix(report: &PeReport, matrix_path: &Path) -> Result<(), String
     let mut implemented = 0usize;
     let mut missing = 0usize;
     println!("Import Matrix Diff ({}):", matrix_path.display());
-    for dll in &report.imports {
+    for dll in report.imports.iter().chain(report.delay_imports.iter()) {
         let key = dll.name.to_ascii_lowercase();
         let avail = matrix.get(&key);
         for sym in &dll.symbols {
@@ -504,9 +589,7 @@ fn run() -> Result<(), String> {
     }
 
     let (exe_path, manifest) = resolve_target(&target_path)?;
-    let bytes =
-        fs::read(&exe_path).map_err(|e| format!("failed to read {}: {e}", exe_path.display()))?;
-    let report = parse_pe(&bytes).map_err(|e| format!("PE parse error: {e}"))?;
+    let report = parse_pe_file(&exe_path).map_err(|e| format!("PE parse error: {e}"))?;
 
     if json_mode {
         print!("{}", format_json(&exe_path, &report, manifest.as_ref()));

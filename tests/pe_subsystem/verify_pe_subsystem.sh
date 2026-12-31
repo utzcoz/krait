@@ -60,9 +60,12 @@ grep -q "Summary: 3 implemented, 2 missing" <<< "$DIFF_OUT"
 echo "Import matrix diff verified successfully."
 
 if command -v wine >/dev/null 2>&1; then
-    if timeout 5 env WINEDEBUG=-all wine "$TEST_EXE" >/dev/null 2>&1; then
+    WINE_TMP_PFX="$(mktemp -d "${WORK_DIR}/wine_neg_pfx.XXXXXX")"
+    trap 'rm -rf "$WINE_TMP_PFX"' EXIT
+    if timeout 5 env WINEPREFIX="$WINE_TMP_PFX" WINEDEBUG=-all wine "$TEST_EXE" >/dev/null 2>&1; then
         echo "error: unpatched wine unexpectedly succeeded executing IMAGE_SUBSYSTEM_XBOX PE" >&2
         exit 1
     fi
+    rm -rf "$WINE_TMP_PFX"
     echo "Negative unpatched wine rejection verified."
 fi

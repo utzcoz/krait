@@ -2,23 +2,24 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Set the PE optional header Subsystem field and update checksum when non-zero."""
 
+import os
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 
 def compute_pe_checksum(data: bytearray, checksum_offset: int) -> int:
+    buf = bytearray(data)
+    buf[checksum_offset : checksum_offset + 4] = b"\x00\x00\x00\x00"
     total = 0
-    length = len(data)
+    length = len(buf)
     limit = length & ~1
     for off in range(0, limit, 2):
-        if off == checksum_offset or off == checksum_offset + 2:
-            continue
-        word = struct.unpack_from("<H", data, off)[0]
-        total += word
+        total += buf[off] | (buf[off + 1] << 8)
         total = (total & 0xFFFF) + (total >> 16)
     if length & 1:
-        total += data[length - 1]
+        total += buf[length - 1]
         total = (total & 0xFFFF) + (total >> 16)
     total = (total & 0xFFFF) + (total >> 16)
     return (total + length) & 0xFFFFFFFF
@@ -33,10 +34,16 @@ def patch_subsystem(path: Path, subsystem: int) -> None:
         raise ValueError(f"{path}: missing MZ DOS signature")
 
     pe_off = struct.unpack_from("<I", data, 0x3C)[0]
-    if pe_off + 24 + 70 > len(data) or data[pe_off : pe_off + 4] != b"PE\0\0":
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\0\0":
         raise ValueError(f"{path}: invalid PE signature or truncated header")
 
+    size_of_opt_header = struct.unpack_from("<H", data, pe_off + 4 + 16)[0]
     opt_off = pe_off + 24
+    if size_of_opt_header < 70 or opt_off + size_of_opt_header > len(data):
+        raise ValueError(
+            f"{path}: invalid or truncated PE optional header ({size_of_opt_header} bytes)"
+        )
+
     magic = struct.unpack_from("<H", data, opt_off)[0]
     if magic not in (0x010B, 0x020B):
         raise ValueError(f"{path}: unsupported PE optional header magic 0x{magic:04x}")
@@ -50,7 +57,17 @@ def patch_subsystem(path: Path, subsystem: int) -> None:
         new_checksum = compute_pe_checksum(data, checksum_off)
         struct.pack_into("<I", data, checksum_off, new_checksum)
 
-    path.write_bytes(data)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def main() -> int:

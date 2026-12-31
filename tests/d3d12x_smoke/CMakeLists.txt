@@ -35,7 +35,7 @@ add_custom_command(
 add_custom_command(
     OUTPUT "${D3D12X_PE_EXE}" "${D3D12X_CFG_DST}"
     COMMAND "${KRAIT_LLD_LINK}" /subsystem:windows /entry:XboxD3D12XEntry /nodefaultlib /machine:x64 "/out:${D3D12X_PE_EXE}" "${D3D12X_PE_OBJ}" "${D3D12X_LIB}" "${XGXS_LIB}"
-    COMMAND python3 "${SUBSYSTEM_PATCHER}" "${D3D12X_PE_EXE}" 14
+    COMMAND "${Python3_EXECUTABLE}" "${SUBSYSTEM_PATCHER}" "${D3D12X_PE_EXE}" 14
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${D3D12X_CFG_SRC}" "${D3D12X_CFG_DST}"
     DEPENDS "${D3D12X_PE_OBJ}" "${D3D12X_LIB}" "${XGXS_LIB}" "${D3D12X_CFG_SRC}" "${SUBSYSTEM_PATCHER}"
     VERBATIM
@@ -45,7 +45,9 @@ add_custom_target(d3d12x_pe_test ALL DEPENDS "${D3D12X_PE_EXE}" "${D3D12X_CFG_DS
 
 add_test(
     NAME d3d12x_pe_execute
-    COMMAND "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMAND bash -c "rm -rf \"$1\" && shift && exec \"$@\"" _
+        "${CMAKE_BINARY_DIR}/d3d12x_pe_test_data"
+        "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
         --runtime=native
         --host-bin "${KRAIT_HOST_BIN}"
         --data-dir "${CMAKE_BINARY_DIR}/d3d12x_pe_test_data"

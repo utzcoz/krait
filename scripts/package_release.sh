@@ -76,8 +76,8 @@ PKG_NAME="krait-${VERSION}-linux-x86_64"
 TARBALL_NAME="${PKG_NAME}.tar.gz"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  cargo build --release --workspace
-  cmake -B "$CMAKE_BUILD_DIR" -G Ninja \
+  cargo build --release --workspace --manifest-path "${REPO_ROOT}/Cargo.toml"
+  cmake -S "${REPO_ROOT}" -B "$CMAKE_BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DKRAIT_INSPECT_BIN="${REPO_ROOT}/target/release/krait-inspect" \
     -DKRAIT_RUN_BIN="${REPO_ROOT}/target/release/krait-run" \
@@ -120,11 +120,17 @@ for dll in "${pe_dlls[@]}"; do
 done
 
 pe_play_files=("${CMAKE_BUILD_DIR}/pe_play_dlls/"*.dll "${CMAKE_BUILD_DIR}/pe_play_dlls/krait-input-bridge.exe")
+pe_play_copied=0
 for f in "${pe_play_files[@]}"; do
   if [[ -f "$f" ]]; then
     install -m 0644 "$f" "${PKG_DIR}/lib/krait/pe-play-shims/$(basename "$f")"
+    pe_play_copied=$((pe_play_copied + 1))
   fi
 done
+if [[ "$pe_play_copied" -eq 0 ]]; then
+  echo "error: no playtest PE shim files found under ${CMAKE_BUILD_DIR}/pe_play_dlls/" >&2
+  exit 1
+fi
 shopt -u nullglob
 
 gst_so="${CMAKE_BUILD_DIR}/gst_plugins/libgstkraitavdec.so"
@@ -202,6 +208,8 @@ if [[ -d "${PREFIX}/.git" && -f "${PREFIX}/Cargo.toml" ]]; then
   echo "error: refusing to install into a source repository checkout: ${PREFIX}" >&2
   exit 1
 fi
+mkdir -p "$PREFIX"
+PREFIX="$(cd "$PREFIX" && pwd)"
 
 BINS=(krait-run krait-gui krait-inspect krait-play krait-host krait-shader-bake)
 
@@ -237,6 +245,8 @@ for bin in "${BINS[@]}"; do
   install -m 0755 "${BUNDLE_ROOT}/bin/${bin}" "${PREFIX}/bin/${bin}"
 done
 
+rm -rf "${PREFIX}/lib/krait/pe-shims" "${PREFIX}/lib/krait/pe-play-shims"
+mkdir -p "${PREFIX}/lib/krait/pe-shims" "${PREFIX}/lib/krait/pe-play-shims"
 cp -a "${BUNDLE_ROOT}/lib/krait/." "${PREFIX}/lib/krait/"
 cp -a "${BUNDLE_ROOT}/share/krait/." "${PREFIX}/share/krait/"
 install -m 0644 "${BUNDLE_ROOT}/share/icons/hicolor/scalable/apps/krait-icon.svg" \
@@ -250,10 +260,11 @@ if [[ "$PREFIX" == "/usr" || "$PREFIX" == "/usr/local" ]]; then
 else
   exec_bin="${PREFIX}/bin/krait-gui"
   if [[ "$exec_bin" =~ [[:space:]\"\`\$\\\'\&\|\;\<\>\(\)\*\?\[\#] ]]; then
-    escaped_exec="${exec_bin//\\/\\\\}"
-    escaped_exec="${escaped_exec//\"/\\\"}"
-    escaped_exec="${escaped_exec//\`/\\\`}"
-    escaped_exec="${escaped_exec//\$/\\\$}"
+    # Freedesktop Exec= double-escapes backslashes, quotes, backticks, and dollar signs inside quotes.
+    escaped_exec="${exec_bin//\\/\\\\\\\\}"
+    escaped_exec="${escaped_exec//\"/\\\\\\\"}"
+    escaped_exec="${escaped_exec//\`/\\\\\\\`}"
+    escaped_exec="${escaped_exec//\$/\\\\\\\$}"
     escaped_exec="${escaped_exec//%/%%}"
     exec_line="Exec=\"${escaped_exec}\""
   else

@@ -32,27 +32,68 @@ pub struct GameManifest {
 
 fn strip_xml_comments(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 4..];
-        if let Some(end) = after.find("-->") {
-            rest = &after[end + 3..];
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            out.push(b as char);
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+        } else if bytes[i..].starts_with(b"<!--") {
+            i += 4;
+            if let Some(rel) = xml[i..].find("-->") {
+                i += rel + 3;
+            } else {
+                break;
+            }
         } else {
-            return out;
+            let ch = xml[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
-    out.push_str(rest);
     out
 }
 
 fn unescape_xml(value: &str) -> String {
-    value
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let decoded = match ent {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32),
+                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_attr(tag: &str, attr: &str) -> Option<String> {
@@ -121,11 +162,29 @@ fn extract_attr(tag: &str, attr: &str) -> Option<String> {
 }
 
 fn extract_element_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(unescape_xml(xml[start..end].trim()))
+    let lower = xml.to_ascii_lowercase();
+    let tag_lower = tag.to_ascii_lowercase();
+    let open_prefix = format!("<{tag_lower}");
+    let close_needle = format!("</{tag_lower}");
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(&open_prefix) {
+        let start = pos + rel;
+        let next_idx = start + open_prefix.len();
+        let next_ch = xml.as_bytes().get(next_idx).copied().unwrap_or(0);
+        let boundary_ok = next_ch == b'>' || next_ch == b'/' || next_ch.is_ascii_whitespace();
+        let open_end = find_tag_end(xml, next_idx)?;
+        if boundary_ok {
+            let open_tag = xml[start..open_end].trim_end();
+            if !open_tag.ends_with("/>") {
+                if let Some(crel) = lower[open_end..].find(&close_needle) {
+                    let close_start = open_end + crel;
+                    return Some(unescape_xml(xml[open_end..close_start].trim()));
+                }
+            }
+        }
+        pos = open_end;
+    }
+    None
 }
 
 fn find_tag_end(xml: &str, start: usize) -> Option<usize> {
@@ -337,6 +396,23 @@ mod tests {
         let m = parse_microsoft_game_config(xml);
         assert_eq!(m.title_id.as_deref(), Some("12345678"));
         assert_eq!(m.display_name.as_deref(), Some("A > B &lt; C"));
+        assert_eq!(m.executables.len(), 1);
+        assert_eq!(m.executables[0].name, "SampleGame.exe");
+    }
+
+    #[test]
+    fn parses_attributed_elements_numeric_entities_and_quoted_comments() {
+        let xml = r#"<Game>
+  <TitleId xmlns="urn:test">12345678</TitleId>
+  <ShellVisuals Note="keep <!-- inside attr -->" DefaultDisplayName="Krait&#39;s&#x27; Demo&#8482; &amp;#39;" />
+  <Executable Name="SampleGame.exe" TargetDeviceFamily="PC" Id="Game" />
+</Game>"#;
+        let m = parse_microsoft_game_config(xml);
+        assert_eq!(m.title_id.as_deref(), Some("12345678"));
+        assert_eq!(
+            m.display_name.as_deref(),
+            Some("Krait's' Demo\u{2122} &#39;")
+        );
         assert_eq!(m.executables.len(), 1);
         assert_eq!(m.executables[0].name, "SampleGame.exe");
     }

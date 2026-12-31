@@ -33,7 +33,7 @@ set(SUBSYSTEM_PATCHER "${CMAKE_SOURCE_DIR}/scripts/set_pe_subsystem.py")
 add_custom_command(
     OUTPUT "${TEST_EXE}" "${MANIFEST_DST}"
     COMMAND "${KRAIT_LLD_LINK}" /subsystem:windows /entry:XboxEntry /nodefaultlib /machine:x64 "/out:${TEST_EXE}" "${TEST_OBJ}" "${KERNELX_LIB}"
-    COMMAND python3 "${SUBSYSTEM_PATCHER}" "${TEST_EXE}" 14
+    COMMAND "${Python3_EXECUTABLE}" "${SUBSYSTEM_PATCHER}" "${TEST_EXE}" 14
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MANIFEST_SRC}" "${MANIFEST_DST}"
     DEPENDS "${TEST_OBJ}" "${KERNELX_LIB}" "${MANIFEST_SRC}" "${SUBSYSTEM_PATCHER}"
     COMMENT "Linking IMAGE_SUBSYSTEM_XBOX test executable"

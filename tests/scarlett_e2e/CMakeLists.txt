@@ -40,7 +40,7 @@ add_custom_command(
 add_custom_command(
     OUTPUT "${SCARLETT_E2E_EXE}" "${SCARLETT_E2E_CFG_DST}"
     COMMAND "${KRAIT_LLD_LINK}" /subsystem:windows /entry:ScarlettE2EEntry /nodefaultlib /machine:x64 "/out:${SCARLETT_E2E_EXE}" "${SCARLETT_E2E_OBJ}" ${SCARLETT_E2E_LIBS}
-    COMMAND python3 "${SUBSYSTEM_PATCHER}" "${SCARLETT_E2E_EXE}" 14
+    COMMAND "${Python3_EXECUTABLE}" "${SUBSYSTEM_PATCHER}" "${SCARLETT_E2E_EXE}" 14
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${SCARLETT_E2E_CFG_SRC}" "${SCARLETT_E2E_CFG_DST}"
     DEPENDS "${SCARLETT_E2E_OBJ}" ${SCARLETT_E2E_LIBS} "${SCARLETT_E2E_CFG_SRC}" "${SUBSYSTEM_PATCHER}"
     VERBATIM
@@ -50,12 +50,16 @@ add_custom_target(scarlett_e2e_pe ALL DEPENDS "${SCARLETT_E2E_EXE}" "${SCARLETT_
 
 add_test(
     NAME scarlett_e2e_verify
-    COMMAND "${KRAIT_INSPECT_BIN}" "${SCARLETT_E2E_EXE}" --json
+    COMMAND "${Python3_EXECUTABLE}" -c
+        "import json, subprocess, sys; d = json.loads(subprocess.check_output([sys.argv[1], sys.argv[2], '--json'], text=True)); assert d['machine'] == 'AMD64' and d['pe32_plus'] is True and d['subsystem'] == 14 and len(d['imports']) > 0, d"
+        "${KRAIT_INSPECT_BIN}" "${SCARLETT_E2E_EXE}"
 )
 
 add_test(
     NAME scarlett_e2e_series_x
-    COMMAND "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMAND bash -c "rm -rf \"$1\" && shift && exec \"$@\"" _
+        "${CMAKE_BINARY_DIR}/scarlett_e2e_data_x"
+        "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
         --runtime=native
         --profile=series-x
         --host-bin "${KRAIT_HOST_BIN}"
@@ -66,7 +70,9 @@ add_test(
 
 add_test(
     NAME scarlett_e2e_series_s
-    COMMAND "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMAND bash -c "rm -rf \"$1\" && shift && exec \"$@\"" _
+        "${CMAKE_BINARY_DIR}/scarlett_e2e_data_s"
+        "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
         --runtime=native
         --profile=series-s
         --host-bin "${KRAIT_HOST_BIN}"

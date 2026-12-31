@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::manifest::{parse_microsoft_game_config, GameManifest};
-use crate::pe::{parse_pe, ImportSymbol};
+use crate::pe::{parse_pe_file, ImportSymbol};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -331,6 +331,51 @@ const PARTY_XBL_EXPORTS: &[&str] = &[
 ];
 
 const GAMECHAT2_EXPORTS: &[&str] = &[
+    "ChatManagerAddLocalUser",
+    "ChatManagerAddRemoteUser",
+    "ChatManagerCleanup",
+    "ChatManagerFinishProcessingDataFrames",
+    "ChatManagerFinishProcessingStateChanges",
+    "ChatManagerFinishProcessingStreamStateChanges",
+    "ChatManagerGetAudioEncodingBitrate",
+    "ChatManagerGetAudioManipulationMode",
+    "ChatManagerGetChatUsers",
+    "ChatManagerGetDebugMemoryMode",
+    "ChatManagerGetMemFunctions",
+    "ChatManagerGetPostDecodeAudioSinkStreams",
+    "ChatManagerGetPostDecodeAudioSourceStreams",
+    "ChatManagerGetPreEncodeAudioStreams",
+    "ChatManagerGetThreadAffinityMask",
+    "ChatManagerGetThreadProcessor",
+    "ChatManagerInitialize",
+    "ChatManagerProcessIncomingPacket",
+    "ChatManagerRemoveUser",
+    "ChatManagerSetAudioEncodingBitrate",
+    "ChatManagerSetDebugMemoryMode",
+    "ChatManagerSetLegacyUwpEraCompatModeEnabled",
+    "ChatManagerSetMemFunctions",
+    "ChatManagerSetThreadAffinityMask",
+    "ChatManagerSetThreadProcessor",
+    "ChatManagerStartProcessingDataFrames",
+    "ChatManagerStartProcessingStateChanges",
+    "ChatManagerStartProcessingStreamStateChanges",
+    "ChatUserGetAudioRenderVolume",
+    "ChatUserGetChatIndicator",
+    "ChatUserGetCustomUserContext",
+    "ChatUserGetEffectiveCommunicationRelationship",
+    "ChatUserGetIsLocal",
+    "ChatUserGetMicrophoneMuted",
+    "ChatUserGetRemoteUserMuted",
+    "ChatUserGetSpeechToTextConversionPreferenceEnabled",
+    "ChatUserGetTextToSpeechConversionPreferenceEnabled",
+    "ChatUserGetXboxUserId",
+    "ChatUserSendChatText",
+    "ChatUserSetAudioRenderVolume",
+    "ChatUserSetCommunicationRelationship",
+    "ChatUserSetCustomUserContext",
+    "ChatUserSetMicrophoneMuted",
+    "ChatUserSetRemoteUserMuted",
+    "ChatUserSynthesizeTextToSpeech",
     "GameChat2AddLocalUser",
     "GameChat2AddRemoteUser",
     "GameChat2Cleanup",
@@ -353,6 +398,33 @@ const GAMECHAT2_EXPORTS: &[&str] = &[
     "GameChat2SetThreadProcessor",
     "GameChat2StartProcessingDataFrames",
     "GameChat2StartProcessingStateChanges",
+    "GameChatFailFastWithInform",
+    "PostDecodeAudioSinkStreamCanReceiveAudioFromSourceStream",
+    "PostDecodeAudioSinkStreamGetCustomStreamContext",
+    "PostDecodeAudioSinkStreamGetDeviceId",
+    "PostDecodeAudioSinkStreamGetUsers",
+    "PostDecodeAudioSinkStreamIsOpen",
+    "PostDecodeAudioSinkStreamSetCustomStreamContext",
+    "PostDecodeAudioSinkStreamSetProcessedFormat",
+    "PostDecodeAudioSinkStreamSubmitMixedBuffer",
+    "PostDecodeAudioSourceStreamGetAvailableBufferCount",
+    "PostDecodeAudioSourceStreamGetCustomStreamContext",
+    "PostDecodeAudioSourceStreamGetNextBuffer",
+    "PostDecodeAudioSourceStreamGetPreprocessedFormat",
+    "PostDecodeAudioSourceStreamGetUsers",
+    "PostDecodeAudioSourceStreamIsOpen",
+    "PostDecodeAudioSourceStreamReturnBuffer",
+    "PostDecodeAudioSourceStreamSetCustomStreamContext",
+    "PreEncodeAudioStreamGetAvailableBufferCount",
+    "PreEncodeAudioStreamGetCustomStreamContext",
+    "PreEncodeAudioStreamGetNextBuffer",
+    "PreEncodeAudioStreamGetPreprocessedFormat",
+    "PreEncodeAudioStreamGetUsers",
+    "PreEncodeAudioStreamIsOpen",
+    "PreEncodeAudioStreamReturnBuffer",
+    "PreEncodeAudioStreamSetCustomStreamContext",
+    "PreEncodeAudioStreamSetProcessedFormat",
+    "PreEncodeAudioStreamSubmitBuffer",
 ];
 
 const LIBHTTPCLIENT_EXPORTS: &[&str] = &[
@@ -525,6 +597,8 @@ const XGAMERUNTIME_EXPORTS: &[&str] = &[
     "XGameGetXboxTitleId",
     "XGameInviteRegisterForEvent",
     "XGameInviteUnregisterForEvent",
+    "XGameInviteRegisterForPendingEvent",
+    "XGameInviteUnregisterForPendingEvent",
     "XGameProtocolRegisterForActivation",
     "XGameProtocolUnregisterForActivation",
     "XGameRuntimeInitialize",
@@ -1159,6 +1233,7 @@ const XSAPI_EXPORTS: &[&str] = &[
     "XblRealTimeActivityAddResyncHandler",
     "XblRealTimeActivityAddSubscriptionErrorHandler",
     "XblRealTimeActivityDeactivate",
+    "XblRealTimeActivityInjectEvent",
     "XblRealTimeActivityRemoveConnectionStateChangeHandler",
     "XblRealTimeActivityRemoveResyncHandler",
     "XblRealTimeActivityRemoveSubscriptionErrorHandler",
@@ -1321,6 +1396,10 @@ pub const DSTORAGE_EXPORTS: &[&str] = &[
     "DStorageCancelRequestsWithTag",
     "DStorageSubmit",
     "DStorageRetrieveErrorRecord",
+    "DStorageCodecCompressBuffer",
+    "DStorageCodecCompressBufferBound",
+    "DStorageCodecDecompressBuffer",
+    "DStorageReleaseCodec",
 ];
 
 pub const XAUDIO2_EXPORTS: &[&str] = &[
@@ -1386,6 +1465,51 @@ pub const WINML_EXPORTS: &[&str] = &[
     "TensorFloatClose",
 ];
 
+const PIXEVT_EXPORTS: &[&str] = &[
+    "PIXBeginEvent",
+    "PIXEndEvent",
+    "PIXSetMarker",
+    "PIXBeginEventOnCommandList",
+    "PIXEndEventOnCommandList",
+    "PIXSetMarkerOnCommandList",
+    "PIXBeginEventOnCommandQueue",
+    "PIXEndEventOnCommandQueue",
+    "PIXSetMarkerOnCommandQueue",
+    "PIXReportCounter",
+    "PIXNotifyWakeFromFenceSignal",
+    "PIXGetThreadInfo",
+    "PIXEventsReplaceBlock",
+    "PIXGetCaptureState",
+    "PIXBeginCapture",
+    "PIXEndCapture",
+    "PIXLoadLatestWinPixGpuCapturerLibrary",
+    "PIXLoadLatestWinPixTimingCapturerLibrary",
+    "PIXSetTargetWindow",
+    "PIXGpuCaptureNextFrames",
+];
+
+const GAMEINPUT_EXPORTS: &[&str] = &[
+    "GameInputCreate",
+    "GameInputInitialize",
+    "GameInputRelease",
+    "GameInputCloseWaitHandle",
+    "GameInputDeviceCreateMapper",
+    "GameInputGetDeviceInfo",
+    "GameInputGetCurrentGamepadReading",
+    "GameInputGetCurrentKeyboardReading",
+    "GameInputGetCurrentMouseReading",
+    "GameInputSetRumbleState",
+    "GameInputRegisterDeviceCallback",
+    "GameInputUnregisterDeviceCallback",
+    "GameInputRegisterReadingCallback",
+    "GameInputUnregisterReadingCallback",
+    "GameInputCreateDispatcher",
+    "GameInputDispatchEvents",
+    "GameInputReleaseDispatcher",
+    "GameInputProbeBackendName",
+    "GameInputEnumerateEvdevDevices",
+];
+
 pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str>> {
     let entries: &[(&'static str, &[&'static str])] = &[
         (
@@ -1432,6 +1556,7 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "KraitGetCurrentProcessId",
                 "KraitTestReport",
                 "#42",
+                "KraitOrdinal42",
             ],
         ),
         (
@@ -1470,823 +1595,11 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "EtwTraceMessage",
             ],
         ),
-        (
-            "pixevt.dll",
-            &[
-                "PIXBeginEvent",
-                "PIXEndEvent",
-                "PIXSetMarker",
-                "PIXBeginEventOnCommandList",
-                "PIXEndEventOnCommandList",
-                "PIXSetMarkerOnCommandList",
-                "PIXBeginEventOnCommandQueue",
-                "PIXEndEventOnCommandQueue",
-                "PIXSetMarkerOnCommandQueue",
-                "PIXReportCounter",
-                "PIXNotifyWakeFromFenceSignal",
-                "PIXGetThreadInfo",
-                "PIXEventsReplaceBlock",
-                "PIXGetCaptureState",
-                "PIXBeginCapture",
-                "PIXEndCapture",
-                "PIXLoadLatestWinPixGpuCapturerLibrary",
-                "PIXLoadLatestWinPixTimingCapturerLibrary",
-                "PIXSetTargetWindow",
-                "PIXGpuCaptureNextFrames",
-            ],
-        ),
-        (
-            "pix_x.dll",
-            &[
-                "PIXBeginEvent",
-                "PIXEndEvent",
-                "PIXSetMarker",
-                "PIXBeginEventOnCommandList",
-                "PIXEndEventOnCommandList",
-                "PIXSetMarkerOnCommandList",
-                "PIXBeginEventOnCommandQueue",
-                "PIXEndEventOnCommandQueue",
-                "PIXSetMarkerOnCommandQueue",
-                "PIXReportCounter",
-                "PIXNotifyWakeFromFenceSignal",
-                "PIXGetThreadInfo",
-                "PIXEventsReplaceBlock",
-                "PIXGetCaptureState",
-                "PIXBeginCapture",
-                "PIXEndCapture",
-                "PIXLoadLatestWinPixGpuCapturerLibrary",
-                "PIXLoadLatestWinPixTimingCapturerLibrary",
-                "PIXSetTargetWindow",
-                "PIXGpuCaptureNextFrames",
-            ],
-        ),
-        (
-            "winpixeventruntime.dll",
-            &[
-                "PIXBeginEvent",
-                "PIXEndEvent",
-                "PIXSetMarker",
-                "PIXBeginEventOnCommandList",
-                "PIXEndEventOnCommandList",
-                "PIXSetMarkerOnCommandList",
-                "PIXBeginEventOnCommandQueue",
-                "PIXEndEventOnCommandQueue",
-                "PIXSetMarkerOnCommandQueue",
-                "PIXReportCounter",
-                "PIXNotifyWakeFromFenceSignal",
-                "PIXGetThreadInfo",
-                "PIXEventsReplaceBlock",
-                "PIXGetCaptureState",
-                "PIXBeginCapture",
-                "PIXEndCapture",
-                "PIXLoadLatestWinPixGpuCapturerLibrary",
-                "PIXLoadLatestWinPixTimingCapturerLibrary",
-                "PIXSetTargetWindow",
-                "PIXGpuCaptureNextFrames",
-            ],
-        ),
-        (
-            "xgameruntime.dll",
-            &[
-                "InitializeApiImpl",
-                "InitializeApiImplEx",
-                "InitializeApiImplEx2",
-                "QueryApiImpl",
-                "UninitializeApiImpl",
-                "XAppBroadcastGetStatus",
-                "XAppBroadcastIsAppBroadcasting",
-                "XAppBroadcastRegisterIsAppBroadcastingChanged",
-                "XAppBroadcastShowUI",
-                "XAppBroadcastUnregisterIsAppBroadcastingChanged",
-                "XAppCaptureCloseLocalStream",
-                "XAppCaptureCloseScreenshotStream",
-                "XAppCaptureDisableRecord",
-                "XAppCaptureEnableRecord",
-                "XAppCaptureGetVideoCaptureSettings",
-                "XAppCaptureMetadataAddDoubleEvent",
-                "XAppCaptureMetadataAddInt32Event",
-                "XAppCaptureMetadataAddStringEvent",
-                "XAppCaptureMetadataRemainingStorageBytesAvailable",
-                "XAppCaptureMetadataStartDoubleState",
-                "XAppCaptureMetadataStartInt32State",
-                "XAppCaptureMetadataStartStringState",
-                "XAppCaptureMetadataStopAllStates",
-                "XAppCaptureMetadataStopState",
-                "XAppCaptureOpenScreenshotStream",
-                "XAppCaptureReadLocalStream",
-                "XAppCaptureReadScreenshotStream",
-                "XAppCaptureRecordDiagnosticClip",
-                "XAppCaptureRecordTimespan",
-                "XAppCaptureRegisterMetadataPurged",
-                "XAppCaptureTakeDiagnosticScreenshot",
-                "XAppCaptureTakeScreenshot",
-                "XAppCaptureUnRegisterMetadataPurged",
-                "XAsyncBegin",
-                "XAsyncBeginAlloc",
-                "XAsyncCancel",
-                "XAsyncComplete",
-                "XAsyncGetResult",
-                "XAsyncGetResultSize",
-                "XAsyncGetStatus",
-                "XAsyncRun",
-                "XAsyncSchedule",
-                "XClosedCaptionGetProperties",
-                "XClosedCaptionSetEnabled",
-                "XDisplayAcquireTimeoutDeferral",
-                "XDisplayCloseTimeoutDeferralHandle",
-                "XDisplayTryEnableHdrMode",
-                "XErrorReport",
-                "XErrorSetCallback",
-                "XErrorSetOptions",
-                "XGameEventWrite",
-                "XGameGetXboxTitleId",
-                "XGameInviteRegisterForEvent",
-                "XGameInviteUnregisterForEvent",
-                "XGameProtocolRegisterForActivation",
-                "XGameProtocolUnregisterForActivation",
-                "XGameRuntimeInitialize",
-                "XGameRuntimeIsFeatureAvailable",
-                "XGameRuntimeUninitialize",
-                "XGameSaveCloseContainer",
-                "XGameSaveCloseProvider",
-                "XGameSaveCloseUpdate",
-                "XGameSaveCreateContainer",
-                "XGameSaveCreateUpdate",
-                "XGameSaveDeleteContainer",
-                "XGameSaveDeleteContainerAsync",
-                "XGameSaveDeleteContainerResult",
-                "XGameSaveEnumerateBlobInfo",
-                "XGameSaveEnumerateBlobInfoByName",
-                "XGameSaveEnumerateContainerInfo",
-                "XGameSaveEnumerateContainerInfoByName",
-                "XGameSaveFilesGetFolderWithUiAsync",
-                "XGameSaveFilesGetFolderWithUiResult",
-                "XGameSaveFilesGetRemainingQuota",
-                "XGameSaveGetContainerInfo",
-                "XGameSaveGetRemainingQuota",
-                "XGameSaveGetRemainingQuotaAsync",
-                "XGameSaveGetRemainingQuotaResult",
-                "XGameSaveInitializeProvider",
-                "XGameSaveInitializeProviderAsync",
-                "XGameSaveInitializeProviderResult",
-                "XGameSaveReadBlobData",
-                "XGameSaveReadBlobDataAsync",
-                "XGameSaveReadBlobDataResult",
-                "XGameSaveSubmitBlobDelete",
-                "XGameSaveSubmitBlobWrite",
-                "XGameSaveSubmitUpdate",
-                "XGameSaveSubmitUpdateAsync",
-                "XGameSaveSubmitUpdateResult",
-                "XGameStreamingGetClientCount",
-                "XGameStreamingGetClientIPAddress",
-                "XGameStreamingGetClients",
-                "XGameStreamingGetConnectionState",
-                "XGameStreamingGetDisplayDetails",
-                "XGameStreamingGetLastFrameDisplayed",
-                "XGameStreamingGetServerLocationName",
-                "XGameStreamingGetServerLocationNameSize",
-                "XGameStreamingGetSessionId",
-                "XGameStreamingGetStreamAddedLatency",
-                "XGameStreamingGetStreamPhysicalDimensions",
-                "XGameStreamingGetTouchBundleVersion",
-                "XGameStreamingGetTouchBundleVersionNameSize",
-                "XGameStreamingHideTouchControls",
-                "XGameStreamingHideTouchControlsOnClient",
-                "XGameStreamingInitialize",
-                "XGameStreamingIsStreaming",
-                "XGameStreamingIsTouchInputEnabled",
-                "XGameStreamingRegisterClientPropertiesChanged",
-                "XGameStreamingRegisterConnectionStateChanged",
-                "XGameStreamingSetResolution",
-                "XGameStreamingShowTouchControlLayout",
-                "XGameStreamingShowTouchControlLayoutOnClient",
-                "XGameStreamingShowTouchControlsWithStateUpdate",
-                "XGameStreamingShowTouchControlsWithStateUpdateOnClient",
-                "XGameStreamingUninitialize",
-                "XGameStreamingUnregisterClientPropertiesChanged",
-                "XGameStreamingUnregisterConnectionStateChanged",
-                "XGameStreamingUpdateTouchControlsState",
-                "XGameStreamingUpdateTouchControlsStateOnClient",
-                "XGameUiSetNotificationPositionHint",
-                "XGameUiShowAchievementsAsync",
-                "XGameUiShowAchievementsResult",
-                "XGameUiShowErrorDialogAsync",
-                "XGameUiShowErrorDialogResult",
-                "XGameUiShowMessageDialogAsync",
-                "XGameUiShowMessageDialogResult",
-                "XGameUiShowMultiplayerActivityGameInviteAsync",
-                "XGameUiShowMultiplayerActivityGameInviteResult",
-                "XGameUiShowPlayerPickerAsync",
-                "XGameUiShowPlayerPickerResult",
-                "XGameUiShowPlayerPickerResultCount",
-                "XGameUiShowPlayerProfileCardAsync",
-                "XGameUiShowPlayerProfileCardResult",
-                "XGameUiShowSendGameInviteAsync",
-                "XGameUiShowSendGameInviteResult",
-                "XGameUiShowTextEntryAsync",
-                "XGameUiShowTextEntryResult",
-                "XGameUiShowTextEntryResultSize",
-                "XGameUiShowWebAuthenticationAsync",
-                "XGameUiShowWebAuthenticationResult",
-                "XGameUiShowWebAuthenticationResultSize",
-                "XGameUiShowWebAuthenticationWithOptionsAsync",
-                "XGameUiTextEntryClose",
-                "XGameUiTextEntryGetExtents",
-                "XGameUiTextEntryGetState",
-                "XGameUiTextEntryOpen",
-                "XGameUiTextEntryUpdatePositionHint",
-                "XGameUiTextEntryUpdateVisibility",
-                "XHighContrastGetMode",
-                "XLaunchGetLaunchUri",
-                "XLaunchNewGame",
-                "XLaunchRestartOnCrash",
-                "XLaunchUri",
-                "XNetworkingGetConnectivityHint",
-                "XNetworkingQueryConfigurationSetting",
-                "XNetworkingQueryPreferredLocalUdpMultiplayerPort",
-                "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync",
-                "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsyncResult",
-                "XNetworkingQuerySecurityInformationForUrlAsync",
-                "XNetworkingQuerySecurityInformationForUrlAsyncResult",
-                "XNetworkingQuerySecurityInformationForUrlAsyncResultSize",
-                "XNetworkingQuerySecurityInformationForUrlUtf16Async",
-                "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult",
-                "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize",
-                "XNetworkingQueryStatistics",
-                "XNetworkingRegisterConnectivityHintChanged",
-                "XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged",
-                "XNetworkingUnregisterConnectivityHintChanged",
-                "XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged",
-                "XNetworkingVerifyServerCertificate",
-                "XPackageChangeChunkInstallOrder",
-                "XPackageCloseInstallationMonitorHandle",
-                "XPackageCloseMountHandle",
-                "XPackageCreateInstallationMonitor",
-                "XPackageEnumerateChunkAvailability",
-                "XPackageEnumerateFeatures",
-                "XPackageEnumeratePackages",
-                "XPackageEstimateDownloadSize",
-                "XPackageFindChunkAvailability",
-                "XPackageGetCurrentProcessPackageIdentifier",
-                "XPackageGetInstallationProgress",
-                "XPackageGetMountPath",
-                "XPackageGetMountPathSize",
-                "XPackageGetUserLocale",
-                "XPackageGetWriteStats",
-                "XPackageInstallChunks",
-                "XPackageInstallChunksAsync",
-                "XPackageInstallChunksResult",
-                "XPackageIsPackagedProcess",
-                "XPackageMountWithUiAsync",
-                "XPackageMountWithUiResult",
-                "XPackageRegisterInstallationProgressChanged",
-                "XPackageRegisterPackageInstalled",
-                "XPackageUninstallChunks",
-                "XPackageUninstallPackage",
-                "XPackageUninstallUWPInstance",
-                "XPackageUnregisterInstallationProgressChanged",
-                "XPackageUnregisterPackageInstalled",
-                "XPackageUpdateInstallationMonitor",
-                "XPersistentLocalStorageGetPath",
-                "XPersistentLocalStorageGetPathSize",
-                "XPersistentLocalStorageGetSpaceInfo",
-                "XPersistentLocalStoragePromptUserForSpaceAsync",
-                "XPersistentLocalStoragePromptUserForSpaceResult",
-                "XSpeechSynthesizerCloseHandle",
-                "XSpeechSynthesizerCloseStreamHandle",
-                "XSpeechSynthesizerCreate",
-                "XSpeechSynthesizerCreateStreamFromSsml",
-                "XSpeechSynthesizerCreateStreamFromText",
-                "XSpeechSynthesizerEnumerateInstalledVoices",
-                "XSpeechSynthesizerGetStreamData",
-                "XSpeechSynthesizerGetStreamDataSize",
-                "XSpeechSynthesizerSetCustomVoice",
-                "XSpeechSynthesizerSetDefaultVoice",
-                "XSpeechToTextBeginHypothesisString",
-                "XSpeechToTextCancelHypothesisString",
-                "XSpeechToTextFinalizeHypothesisString",
-                "XSpeechToTextSendString",
-                "XSpeechToTextSetPositionHint",
-                "XSpeechToTextUpdateHypothesisString",
-                "XStoreAcquireLicenseForDurablesAsync",
-                "XStoreAcquireLicenseForDurablesResult",
-                "XStoreAcquireLicenseForPackageAsync",
-                "XStoreAcquireLicenseForPackageResult",
-                "XStoreCanAcquireLicenseForPackageAsync",
-                "XStoreCanAcquireLicenseForPackageResult",
-                "XStoreCanAcquireLicenseForStoreIdAsync",
-                "XStoreCanAcquireLicenseForStoreIdResult",
-                "XStoreCloseContext",
-                "XStoreCloseContextHandle",
-                "XStoreCloseLicenseHandle",
-                "XStoreCloseProductsQueryHandle",
-                "XStoreCreateContext",
-                "XStoreDownloadAndInstallPackageUpdatesAsync",
-                "XStoreDownloadAndInstallPackageUpdatesResult",
-                "XStoreDownloadAndInstallPackagesAsync",
-                "XStoreDownloadAndInstallPackagesResult",
-                "XStoreDownloadAndInstallPackagesResultCount",
-                "XStoreDownloadPackageUpdatesAsync",
-                "XStoreDownloadPackageUpdatesResult",
-                "XStoreEnumerateProductsAsync",
-                "XStoreEnumerateProductsQuery",
-                "XStoreEnumerateProductsResult",
-                "XStoreGetUserCollectionsIdAsync",
-                "XStoreGetUserCollectionsIdResult",
-                "XStoreGetUserCollectionsIdResultSize",
-                "XStoreGetUserPurchaseIdAsync",
-                "XStoreGetUserPurchaseIdResult",
-                "XStoreGetUserPurchaseIdResultSize",
-                "XStoreIsAvailabilityPurchasable",
-                "XStoreIsLicenseValid",
-                "XStoreProductsQueryHasMorePages",
-                "XStoreProductsQueryNextPageAsync",
-                "XStoreProductsQueryNextPageResult",
-                "XStoreQueryAddOnLicensesAsync",
-                "XStoreQueryAddOnLicensesResult",
-                "XStoreQueryAddOnLicensesResultCount",
-                "XStoreQueryAssociatedProductsAsync",
-                "XStoreQueryAssociatedProductsResult",
-                "XStoreQueryConsumableBalanceRemainingAsync",
-                "XStoreQueryConsumableBalanceRemainingResult",
-                "XStoreQueryEntitledProductsAsync",
-                "XStoreQueryEntitledProductsResult",
-                "XStoreQueryGameAndDlcPackageUpdatesAsync",
-                "XStoreQueryGameAndDlcPackageUpdatesResult",
-                "XStoreQueryGameAndDlcPackageUpdatesResultCount",
-                "XStoreQueryGameLicenseAsync",
-                "XStoreQueryGameLicenseResult",
-                "XStoreQueryLicenseTokenAsync",
-                "XStoreQueryLicenseTokenResult",
-                "XStoreQueryLicenseTokenResultSize",
-                "XStoreQueryPackageIdentifier",
-                "XStoreQueryProductForCurrentGameAsync",
-                "XStoreQueryProductForCurrentGameResult",
-                "XStoreQueryProductForPackageAsync",
-                "XStoreQueryProductForPackageResult",
-                "XStoreQueryProductsAsync",
-                "XStoreQueryProductsResult",
-                "XStoreRegisterGameLicenseChanged",
-                "XStoreRegisterPackageLicenseLost",
-                "XStoreReportConsumableFulfillmentAsync",
-                "XStoreReportConsumableFulfillmentResult",
-                "XStoreShowAssociatedProductsUIAsync",
-                "XStoreShowAssociatedProductsUIResult",
-                "XStoreShowProductPageUIAsync",
-                "XStoreShowProductPageUIResult",
-                "XStoreShowPurchaseUIAsync",
-                "XStoreShowPurchaseUIResult",
-                "XStoreShowRateAndReviewUIAsync",
-                "XStoreShowRateAndReviewUIResult",
-                "XStoreShowRedeemTokenUIAsync",
-                "XStoreShowRedeemTokenUIResult",
-                "XStoreUnregisterGameLicenseChanged",
-                "XStoreUnregisterPackageLicenseLost",
-                "XSystemGetAnalyticsInfo",
-                "XSystemGetAppSpecificDeviceId",
-                "XSystemGetConsoleId",
-                "XSystemGetDeviceType",
-                "XSystemGetRuntimeInfo",
-                "XSystemGetXboxLiveSandboxId",
-                "XSystemHandleTrack",
-                "XSystemIsHandleValid",
-                "XSystemIsRemoteConnectEnabled",
-                "XTaskQueueCloseHandle",
-                "XTaskQueueCreate",
-                "XTaskQueueCreateComposite",
-                "XTaskQueueDispatch",
-                "XTaskQueueDuplicateHandle",
-                "XTaskQueueGetCurrentProcessTaskQueue",
-                "XTaskQueueGetPort",
-                "XTaskQueueRegisterMonitor",
-                "XTaskQueueRegisterWaiter",
-                "XTaskQueueSetCurrentProcessTaskQueue",
-                "XTaskQueueSubmitCallback",
-                "XTaskQueueSubmitDelayedCallback",
-                "XTaskQueueTerminate",
-                "XTaskQueueUnregisterMonitor",
-                "XTaskQueueUnregisterWaiter",
-                "XThreadAssertNotTimeSensitive",
-                "XThreadIsTimeSensitive",
-                "XThreadSetTimeSensitive",
-                "XUserAddAsync",
-                "XUserAddByIdWithUiAsync",
-                "XUserAddByIdWithUiResult",
-                "XUserAddResult",
-                "XUserCheckPrivilege",
-                "XUserCloseHandle",
-                "XUserCloseSignOutDeferralHandle",
-                "XUserCompare",
-                "XUserDuplicateHandle",
-                "XUserFindControllerForUserWithUiAsync",
-                "XUserFindControllerForUserWithUiResult",
-                "XUserFindForDevice",
-                "XUserFindUserById",
-                "XUserFindUserByLocalId",
-                "XUserGetAgeGroup",
-                "XUserGetDefaultAudioEndpointUtf16",
-                "XUserGetGamerPictureAsync",
-                "XUserGetGamerPictureResult",
-                "XUserGetGamerPictureResultSize",
-                "XUserGetGamertag",
-                "XUserGetId",
-                "XUserGetIsGuest",
-                "XUserGetLocalId",
-                "XUserGetLocale",
-                "XUserGetMaxUsers",
-                "XUserGetSignOutDeferral",
-                "XUserGetState",
-                "XUserGetTokenAndSignatureAsync",
-                "XUserGetTokenAndSignatureResult",
-                "XUserGetTokenAndSignatureResultSize",
-                "XUserGetTokenAndSignatureUtf16Async",
-                "XUserGetTokenAndSignatureUtf16Result",
-                "XUserGetTokenAndSignatureUtf16ResultSize",
-                "XUserIsStoreUser",
-                "XUserRegisterForChangeEvent",
-                "XUserRegisterForDefaultAudioEndpointUtf16Changed",
-                "XUserRegisterForDeviceAssociationChanged",
-                "XUserResolveIssueWithUiAsync",
-                "XUserResolveIssueWithUiResult",
-                "XUserResolveIssueWithUiUtf16Async",
-                "XUserResolveIssueWithUiUtf16Result",
-                "XUserResolvePrivilegeWithUiAsync",
-                "XUserResolvePrivilegeWithUiResult",
-                "XUserUnregisterForChangeEvent",
-                "XUserUnregisterForDefaultAudioEndpointUtf16Changed",
-                "XUserUnregisterForDeviceAssociationChanged",
-            ],
-        ),
-        (
-            "xgameruntime.thunks.dll",
-            &[
-                "InitializeApiImpl",
-                "InitializeApiImplEx",
-                "InitializeApiImplEx2",
-                "QueryApiImpl",
-                "UninitializeApiImpl",
-                "XAppBroadcastGetStatus",
-                "XAppBroadcastIsAppBroadcasting",
-                "XAppBroadcastRegisterIsAppBroadcastingChanged",
-                "XAppBroadcastShowUI",
-                "XAppBroadcastUnregisterIsAppBroadcastingChanged",
-                "XAppCaptureCloseLocalStream",
-                "XAppCaptureCloseScreenshotStream",
-                "XAppCaptureDisableRecord",
-                "XAppCaptureEnableRecord",
-                "XAppCaptureGetVideoCaptureSettings",
-                "XAppCaptureMetadataAddDoubleEvent",
-                "XAppCaptureMetadataAddInt32Event",
-                "XAppCaptureMetadataAddStringEvent",
-                "XAppCaptureMetadataRemainingStorageBytesAvailable",
-                "XAppCaptureMetadataStartDoubleState",
-                "XAppCaptureMetadataStartInt32State",
-                "XAppCaptureMetadataStartStringState",
-                "XAppCaptureMetadataStopAllStates",
-                "XAppCaptureMetadataStopState",
-                "XAppCaptureOpenScreenshotStream",
-                "XAppCaptureReadLocalStream",
-                "XAppCaptureReadScreenshotStream",
-                "XAppCaptureRecordDiagnosticClip",
-                "XAppCaptureRecordTimespan",
-                "XAppCaptureRegisterMetadataPurged",
-                "XAppCaptureTakeDiagnosticScreenshot",
-                "XAppCaptureTakeScreenshot",
-                "XAppCaptureUnRegisterMetadataPurged",
-                "XAsyncBegin",
-                "XAsyncBeginAlloc",
-                "XAsyncCancel",
-                "XAsyncComplete",
-                "XAsyncGetResult",
-                "XAsyncGetResultSize",
-                "XAsyncGetStatus",
-                "XAsyncRun",
-                "XAsyncSchedule",
-                "XClosedCaptionGetProperties",
-                "XClosedCaptionSetEnabled",
-                "XDisplayAcquireTimeoutDeferral",
-                "XDisplayCloseTimeoutDeferralHandle",
-                "XDisplayTryEnableHdrMode",
-                "XErrorReport",
-                "XErrorSetCallback",
-                "XErrorSetOptions",
-                "XGameEventWrite",
-                "XGameGetXboxTitleId",
-                "XGameInviteRegisterForEvent",
-                "XGameInviteUnregisterForEvent",
-                "XGameProtocolRegisterForActivation",
-                "XGameProtocolUnregisterForActivation",
-                "XGameRuntimeInitialize",
-                "XGameRuntimeIsFeatureAvailable",
-                "XGameRuntimeUninitialize",
-                "XGameSaveCloseContainer",
-                "XGameSaveCloseProvider",
-                "XGameSaveCloseUpdate",
-                "XGameSaveCreateContainer",
-                "XGameSaveCreateUpdate",
-                "XGameSaveDeleteContainer",
-                "XGameSaveDeleteContainerAsync",
-                "XGameSaveDeleteContainerResult",
-                "XGameSaveEnumerateBlobInfo",
-                "XGameSaveEnumerateBlobInfoByName",
-                "XGameSaveEnumerateContainerInfo",
-                "XGameSaveEnumerateContainerInfoByName",
-                "XGameSaveFilesGetFolderWithUiAsync",
-                "XGameSaveFilesGetFolderWithUiResult",
-                "XGameSaveFilesGetRemainingQuota",
-                "XGameSaveGetContainerInfo",
-                "XGameSaveGetRemainingQuota",
-                "XGameSaveGetRemainingQuotaAsync",
-                "XGameSaveGetRemainingQuotaResult",
-                "XGameSaveInitializeProvider",
-                "XGameSaveInitializeProviderAsync",
-                "XGameSaveInitializeProviderResult",
-                "XGameSaveReadBlobData",
-                "XGameSaveReadBlobDataAsync",
-                "XGameSaveReadBlobDataResult",
-                "XGameSaveSubmitBlobDelete",
-                "XGameSaveSubmitBlobWrite",
-                "XGameSaveSubmitUpdate",
-                "XGameSaveSubmitUpdateAsync",
-                "XGameSaveSubmitUpdateResult",
-                "XGameStreamingGetClientCount",
-                "XGameStreamingGetClientIPAddress",
-                "XGameStreamingGetClients",
-                "XGameStreamingGetConnectionState",
-                "XGameStreamingGetDisplayDetails",
-                "XGameStreamingGetLastFrameDisplayed",
-                "XGameStreamingGetServerLocationName",
-                "XGameStreamingGetServerLocationNameSize",
-                "XGameStreamingGetSessionId",
-                "XGameStreamingGetStreamAddedLatency",
-                "XGameStreamingGetStreamPhysicalDimensions",
-                "XGameStreamingGetTouchBundleVersion",
-                "XGameStreamingGetTouchBundleVersionNameSize",
-                "XGameStreamingHideTouchControls",
-                "XGameStreamingHideTouchControlsOnClient",
-                "XGameStreamingInitialize",
-                "XGameStreamingIsStreaming",
-                "XGameStreamingIsTouchInputEnabled",
-                "XGameStreamingRegisterClientPropertiesChanged",
-                "XGameStreamingRegisterConnectionStateChanged",
-                "XGameStreamingSetResolution",
-                "XGameStreamingShowTouchControlLayout",
-                "XGameStreamingShowTouchControlLayoutOnClient",
-                "XGameStreamingShowTouchControlsWithStateUpdate",
-                "XGameStreamingShowTouchControlsWithStateUpdateOnClient",
-                "XGameStreamingUninitialize",
-                "XGameStreamingUnregisterClientPropertiesChanged",
-                "XGameStreamingUnregisterConnectionStateChanged",
-                "XGameStreamingUpdateTouchControlsState",
-                "XGameStreamingUpdateTouchControlsStateOnClient",
-                "XGameUiSetNotificationPositionHint",
-                "XGameUiShowAchievementsAsync",
-                "XGameUiShowAchievementsResult",
-                "XGameUiShowErrorDialogAsync",
-                "XGameUiShowErrorDialogResult",
-                "XGameUiShowMessageDialogAsync",
-                "XGameUiShowMessageDialogResult",
-                "XGameUiShowMultiplayerActivityGameInviteAsync",
-                "XGameUiShowMultiplayerActivityGameInviteResult",
-                "XGameUiShowPlayerPickerAsync",
-                "XGameUiShowPlayerPickerResult",
-                "XGameUiShowPlayerPickerResultCount",
-                "XGameUiShowPlayerProfileCardAsync",
-                "XGameUiShowPlayerProfileCardResult",
-                "XGameUiShowSendGameInviteAsync",
-                "XGameUiShowSendGameInviteResult",
-                "XGameUiShowTextEntryAsync",
-                "XGameUiShowTextEntryResult",
-                "XGameUiShowTextEntryResultSize",
-                "XGameUiShowWebAuthenticationAsync",
-                "XGameUiShowWebAuthenticationResult",
-                "XGameUiShowWebAuthenticationResultSize",
-                "XGameUiShowWebAuthenticationWithOptionsAsync",
-                "XGameUiTextEntryClose",
-                "XGameUiTextEntryGetExtents",
-                "XGameUiTextEntryGetState",
-                "XGameUiTextEntryOpen",
-                "XGameUiTextEntryUpdatePositionHint",
-                "XGameUiTextEntryUpdateVisibility",
-                "XHighContrastGetMode",
-                "XLaunchGetLaunchUri",
-                "XLaunchNewGame",
-                "XLaunchRestartOnCrash",
-                "XLaunchUri",
-                "XNetworkingGetConnectivityHint",
-                "XNetworkingQueryConfigurationSetting",
-                "XNetworkingQueryPreferredLocalUdpMultiplayerPort",
-                "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync",
-                "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsyncResult",
-                "XNetworkingQuerySecurityInformationForUrlAsync",
-                "XNetworkingQuerySecurityInformationForUrlAsyncResult",
-                "XNetworkingQuerySecurityInformationForUrlAsyncResultSize",
-                "XNetworkingQuerySecurityInformationForUrlUtf16Async",
-                "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult",
-                "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize",
-                "XNetworkingQueryStatistics",
-                "XNetworkingRegisterConnectivityHintChanged",
-                "XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged",
-                "XNetworkingUnregisterConnectivityHintChanged",
-                "XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged",
-                "XNetworkingVerifyServerCertificate",
-                "XPackageChangeChunkInstallOrder",
-                "XPackageCloseInstallationMonitorHandle",
-                "XPackageCloseMountHandle",
-                "XPackageCreateInstallationMonitor",
-                "XPackageEnumerateChunkAvailability",
-                "XPackageEnumerateFeatures",
-                "XPackageEnumeratePackages",
-                "XPackageEstimateDownloadSize",
-                "XPackageFindChunkAvailability",
-                "XPackageGetCurrentProcessPackageIdentifier",
-                "XPackageGetInstallationProgress",
-                "XPackageGetMountPath",
-                "XPackageGetMountPathSize",
-                "XPackageGetUserLocale",
-                "XPackageGetWriteStats",
-                "XPackageInstallChunks",
-                "XPackageInstallChunksAsync",
-                "XPackageInstallChunksResult",
-                "XPackageIsPackagedProcess",
-                "XPackageMountWithUiAsync",
-                "XPackageMountWithUiResult",
-                "XPackageRegisterInstallationProgressChanged",
-                "XPackageRegisterPackageInstalled",
-                "XPackageUninstallChunks",
-                "XPackageUninstallPackage",
-                "XPackageUninstallUWPInstance",
-                "XPackageUnregisterInstallationProgressChanged",
-                "XPackageUnregisterPackageInstalled",
-                "XPackageUpdateInstallationMonitor",
-                "XPersistentLocalStorageGetPath",
-                "XPersistentLocalStorageGetPathSize",
-                "XPersistentLocalStorageGetSpaceInfo",
-                "XPersistentLocalStoragePromptUserForSpaceAsync",
-                "XPersistentLocalStoragePromptUserForSpaceResult",
-                "XSpeechSynthesizerCloseHandle",
-                "XSpeechSynthesizerCloseStreamHandle",
-                "XSpeechSynthesizerCreate",
-                "XSpeechSynthesizerCreateStreamFromSsml",
-                "XSpeechSynthesizerCreateStreamFromText",
-                "XSpeechSynthesizerEnumerateInstalledVoices",
-                "XSpeechSynthesizerGetStreamData",
-                "XSpeechSynthesizerGetStreamDataSize",
-                "XSpeechSynthesizerSetCustomVoice",
-                "XSpeechSynthesizerSetDefaultVoice",
-                "XSpeechToTextBeginHypothesisString",
-                "XSpeechToTextCancelHypothesisString",
-                "XSpeechToTextFinalizeHypothesisString",
-                "XSpeechToTextSendString",
-                "XSpeechToTextSetPositionHint",
-                "XSpeechToTextUpdateHypothesisString",
-                "XStoreAcquireLicenseForDurablesAsync",
-                "XStoreAcquireLicenseForDurablesResult",
-                "XStoreAcquireLicenseForPackageAsync",
-                "XStoreAcquireLicenseForPackageResult",
-                "XStoreCanAcquireLicenseForPackageAsync",
-                "XStoreCanAcquireLicenseForPackageResult",
-                "XStoreCanAcquireLicenseForStoreIdAsync",
-                "XStoreCanAcquireLicenseForStoreIdResult",
-                "XStoreCloseContext",
-                "XStoreCloseContextHandle",
-                "XStoreCloseLicenseHandle",
-                "XStoreCloseProductsQueryHandle",
-                "XStoreCreateContext",
-                "XStoreDownloadAndInstallPackageUpdatesAsync",
-                "XStoreDownloadAndInstallPackageUpdatesResult",
-                "XStoreDownloadAndInstallPackagesAsync",
-                "XStoreDownloadAndInstallPackagesResult",
-                "XStoreDownloadAndInstallPackagesResultCount",
-                "XStoreDownloadPackageUpdatesAsync",
-                "XStoreDownloadPackageUpdatesResult",
-                "XStoreEnumerateProductsQuery",
-                "XStoreGetUserCollectionsIdAsync",
-                "XStoreGetUserCollectionsIdResult",
-                "XStoreGetUserCollectionsIdResultSize",
-                "XStoreGetUserPurchaseIdAsync",
-                "XStoreGetUserPurchaseIdResult",
-                "XStoreGetUserPurchaseIdResultSize",
-                "XStoreIsAvailabilityPurchasable",
-                "XStoreIsLicenseValid",
-                "XStoreProductsQueryHasMorePages",
-                "XStoreProductsQueryNextPageAsync",
-                "XStoreProductsQueryNextPageResult",
-                "XStoreQueryAddOnLicensesAsync",
-                "XStoreQueryAddOnLicensesResult",
-                "XStoreQueryAddOnLicensesResultCount",
-                "XStoreQueryAssociatedProductsAsync",
-                "XStoreQueryAssociatedProductsResult",
-                "XStoreQueryConsumableBalanceRemainingAsync",
-                "XStoreQueryConsumableBalanceRemainingResult",
-                "XStoreQueryEntitledProductsAsync",
-                "XStoreQueryEntitledProductsResult",
-                "XStoreQueryGameAndDlcPackageUpdatesAsync",
-                "XStoreQueryGameAndDlcPackageUpdatesResult",
-                "XStoreQueryGameAndDlcPackageUpdatesResultCount",
-                "XStoreQueryGameLicenseAsync",
-                "XStoreQueryGameLicenseResult",
-                "XStoreQueryLicenseTokenAsync",
-                "XStoreQueryLicenseTokenResult",
-                "XStoreQueryLicenseTokenResultSize",
-                "XStoreQueryPackageIdentifier",
-                "XStoreQueryProductForCurrentGameAsync",
-                "XStoreQueryProductForCurrentGameResult",
-                "XStoreQueryProductForPackageAsync",
-                "XStoreQueryProductForPackageResult",
-                "XStoreQueryProductsAsync",
-                "XStoreQueryProductsResult",
-                "XStoreRegisterGameLicenseChanged",
-                "XStoreRegisterPackageLicenseLost",
-                "XStoreReportConsumableFulfillmentAsync",
-                "XStoreReportConsumableFulfillmentResult",
-                "XStoreShowAssociatedProductsUIAsync",
-                "XStoreShowAssociatedProductsUIResult",
-                "XStoreShowProductPageUIAsync",
-                "XStoreShowProductPageUIResult",
-                "XStoreShowPurchaseUIAsync",
-                "XStoreShowPurchaseUIResult",
-                "XStoreShowRateAndReviewUIAsync",
-                "XStoreShowRateAndReviewUIResult",
-                "XStoreShowRedeemTokenUIAsync",
-                "XStoreShowRedeemTokenUIResult",
-                "XStoreUnregisterGameLicenseChanged",
-                "XStoreUnregisterPackageLicenseLost",
-                "XSystemGetAnalyticsInfo",
-                "XSystemGetAppSpecificDeviceId",
-                "XSystemGetConsoleId",
-                "XSystemGetDeviceType",
-                "XSystemGetRuntimeInfo",
-                "XSystemGetXboxLiveSandboxId",
-                "XSystemHandleTrack",
-                "XSystemIsHandleValid",
-                "XSystemIsRemoteConnectEnabled",
-                "XTaskQueueCloseHandle",
-                "XTaskQueueCreate",
-                "XTaskQueueCreateComposite",
-                "XTaskQueueDispatch",
-                "XTaskQueueDuplicateHandle",
-                "XTaskQueueGetCurrentProcessTaskQueue",
-                "XTaskQueueGetPort",
-                "XTaskQueueRegisterMonitor",
-                "XTaskQueueRegisterWaiter",
-                "XTaskQueueSetCurrentProcessTaskQueue",
-                "XTaskQueueSubmitCallback",
-                "XTaskQueueSubmitDelayedCallback",
-                "XTaskQueueTerminate",
-                "XTaskQueueUnregisterMonitor",
-                "XTaskQueueUnregisterWaiter",
-                "XThreadAssertNotTimeSensitive",
-                "XThreadIsTimeSensitive",
-                "XThreadSetTimeSensitive",
-                "XUserAddAsync",
-                "XUserAddByIdWithUiAsync",
-                "XUserAddByIdWithUiResult",
-                "XUserAddResult",
-                "XUserCheckPrivilege",
-                "XUserCloseHandle",
-                "XUserCloseSignOutDeferralHandle",
-                "XUserCompare",
-                "XUserDuplicateHandle",
-                "XUserFindControllerForUserWithUiAsync",
-                "XUserFindControllerForUserWithUiResult",
-                "XUserFindForDevice",
-                "XUserFindUserById",
-                "XUserFindUserByLocalId",
-                "XUserGetAgeGroup",
-                "XUserGetDefaultAudioEndpointUtf16",
-                "XUserGetGamerPictureAsync",
-                "XUserGetGamerPictureResult",
-                "XUserGetGamerPictureResultSize",
-                "XUserGetGamertag",
-                "XUserGetId",
-                "XUserGetIsGuest",
-                "XUserGetLocalId",
-                "XUserGetLocale",
-                "XUserGetMaxUsers",
-                "XUserGetSignOutDeferral",
-                "XUserGetState",
-                "XUserGetTokenAndSignatureAsync",
-                "XUserGetTokenAndSignatureResult",
-                "XUserGetTokenAndSignatureResultSize",
-                "XUserGetTokenAndSignatureUtf16Async",
-                "XUserGetTokenAndSignatureUtf16Result",
-                "XUserGetTokenAndSignatureUtf16ResultSize",
-                "XUserIsStoreUser",
-                "XUserRegisterForChangeEvent",
-                "XUserRegisterForDefaultAudioEndpointUtf16Changed",
-                "XUserRegisterForDeviceAssociationChanged",
-                "XUserResolveIssueWithUiAsync",
-                "XUserResolveIssueWithUiResult",
-                "XUserResolveIssueWithUiUtf16Async",
-                "XUserResolveIssueWithUiUtf16Result",
-                "XUserResolvePrivilegeWithUiAsync",
-                "XUserResolvePrivilegeWithUiResult",
-                "XUserUnregisterForChangeEvent",
-                "XUserUnregisterForDefaultAudioEndpointUtf16Changed",
-                "XUserUnregisterForDeviceAssociationChanged",
-            ],
-        ),
+        ("pixevt.dll", PIXEVT_EXPORTS),
+        ("pix_x.dll", PIXEVT_EXPORTS),
+        ("winpixeventruntime.dll", PIXEVT_EXPORTS),
+        ("xgameruntime.dll", XGAMERUNTIME_EXPORTS),
+        ("xgameruntime.thunks.dll", XGAMERUNTIME_EXPORTS),
         (
             "xcurl.dll",
             &[
@@ -2364,171 +1677,9 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "xcurl_global_suspend",
             ],
         ),
-        (
-            "libhttpclient.gdk.dll",
-            &[
-                "HCAddCallRoutedHandler",
-                "HCAddWebSocketRoutedHandler",
-                "HCCleanup",
-                "HCCleanupAsync",
-                "HCGetHttpCallPerformFunction",
-                "HCGetLibVersion",
-                "HCGetWebSocketConnectResult",
-                "HCGetWebSocketFunctions",
-                "HCGetWebSocketSendMessageResult",
-                "HCHttpCallCloseHandle",
-                "HCHttpCallCreate",
-                "HCHttpCallDuplicateHandle",
-                "HCHttpCallGetContext",
-                "HCHttpCallGetId",
-                "HCHttpCallGetRequestUrl",
-                "HCHttpCallPerformAsync",
-                "HCHttpCallRequestEnableGzipCompression",
-                "HCHttpCallRequestGetHeader",
-                "HCHttpCallRequestGetHeaderAtIndex",
-                "HCHttpCallRequestGetNumHeaders",
-                "HCHttpCallRequestGetRequestBodyBytes",
-                "HCHttpCallRequestGetRequestBodyReadFunction",
-                "HCHttpCallRequestGetRequestBodyString",
-                "HCHttpCallRequestGetRetryAllowed",
-                "HCHttpCallRequestGetRetryCacheId",
-                "HCHttpCallRequestGetRetryDelay",
-                "HCHttpCallRequestGetTimeout",
-                "HCHttpCallRequestGetTimeoutWindow",
-                "HCHttpCallRequestGetUrl",
-                "HCHttpCallRequestSetHeader",
-                "HCHttpCallRequestSetRequestBodyBytes",
-                "HCHttpCallRequestSetRequestBodyReadFunction",
-                "HCHttpCallRequestSetRequestBodyString",
-                "HCHttpCallRequestSetRetryAllowed",
-                "HCHttpCallRequestSetRetryCacheId",
-                "HCHttpCallRequestSetRetryDelay",
-                "HCHttpCallRequestSetSSLValidation",
-                "HCHttpCallRequestSetTimeout",
-                "HCHttpCallRequestSetTimeoutWindow",
-                "HCHttpCallRequestSetUrl",
-                "HCHttpCallResponseAppendResponseBodyBytes",
-                "HCHttpCallResponseGetHeader",
-                "HCHttpCallResponseGetHeaderAtIndex",
-                "HCHttpCallResponseGetNetworkErrorCode",
-                "HCHttpCallResponseGetNumHeaders",
-                "HCHttpCallResponseGetPlatformNetworkErrorMessage",
-                "HCHttpCallResponseGetResponseBodyBytes",
-                "HCHttpCallResponseGetResponseBodyBytesSize",
-                "HCHttpCallResponseGetResponseBodyWriteFunction",
-                "HCHttpCallResponseGetResponseString",
-                "HCHttpCallResponseGetStatusCode",
-                "HCHttpCallResponseSetGzipCompressed",
-                "HCHttpCallResponseSetHeader",
-                "HCHttpCallResponseSetHeaderWithLength",
-                "HCHttpCallResponseSetNetworkErrorCode",
-                "HCHttpCallResponseSetPlatformNetworkErrorMessage",
-                "HCHttpCallResponseSetResponseBodyBytes",
-                "HCHttpCallResponseSetResponseBodyWriteFunction",
-                "HCHttpCallResponseSetStatusCode",
-                "HCHttpCallSetContext",
-                "HCHttpCallSetTracing",
-                "HCHttpDisableAssertsForSSLValidationInDevSandboxes",
-                "HCInitialize",
-                "HCIsInitialized",
-                "HCMemGetFunctions",
-                "HCMemSetFunctions",
-                "HCMockAddMock",
-                "HCMockCallCloseHandle",
-                "HCMockCallCreate",
-                "HCMockCallDuplicateHandle",
-                "HCMockClearMocks",
-                "HCMockRemoveMock",
-                "HCMockResponseSetHeader",
-                "HCMockResponseSetNetworkErrorCode",
-                "HCMockResponseSetResponseBodyBytes",
-                "HCMockResponseSetStatusCode",
-                "HCMockSetMockMatchedCallback",
-                "HCRemoveCallRoutedHandler",
-                "HCRemoveWebSocketRoutedHandler",
-                "HCSetGlobalProxy",
-                "HCSetHttpCallPerformFunction",
-                "HCSetWebSocketFunctions",
-                "HCSettingsGetTraceLevel",
-                "HCSettingsSetTraceLevel",
-                "HCTraceCleanup",
-                "HCTraceImplMessage",
-                "HCTraceImplMessage_v",
-                "HCTraceImplScopeId",
-                "HCTraceInit",
-                "HCTraceSetClientCallback",
-                "HCTraceSetEtwEnabled",
-                "HCTraceSetPlatformCallbacks",
-                "HCTraceSetTraceToDebugger",
-                "HCWebSocketCloseHandle",
-                "HCWebSocketConnectAsync",
-                "HCWebSocketCreate",
-                "HCWebSocketDisconnect",
-                "HCWebSocketDuplicateHandle",
-                "HCWebSocketGetBinaryMessageFragmentEventFunction",
-                "HCWebSocketGetEventFunctions",
-                "HCWebSocketGetHeader",
-                "HCWebSocketGetHeaderAtIndex",
-                "HCWebSocketGetNumHeaders",
-                "HCWebSocketGetProxyUri",
-                "HCWebSocketSendBinaryMessageAsync",
-                "HCWebSocketSendMessageAsync",
-                "HCWebSocketSetBinaryMessageFragmentEventFunction",
-                "HCWebSocketSetHeader",
-                "HCWebSocketSetMaxReceiveBufferSize",
-                "HCWebSocketSetProxyUri",
-                "HCWinHttpResume",
-                "HCWinHttpSuspend",
-            ],
-        ),
-        (
-            "gameinput.dll",
-            &[
-                "GameInputCreate",
-                "GameInputInitialize",
-                "GameInputRelease",
-                "GameInputCloseWaitHandle",
-                "GameInputDeviceCreateMapper",
-                "GameInputGetDeviceInfo",
-                "GameInputGetCurrentGamepadReading",
-                "GameInputGetCurrentKeyboardReading",
-                "GameInputGetCurrentMouseReading",
-                "GameInputSetRumbleState",
-                "GameInputRegisterDeviceCallback",
-                "GameInputUnregisterDeviceCallback",
-                "GameInputRegisterReadingCallback",
-                "GameInputUnregisterReadingCallback",
-                "GameInputCreateDispatcher",
-                "GameInputDispatchEvents",
-                "GameInputReleaseDispatcher",
-                "GameInputProbeBackendName",
-                "GameInputEnumerateEvdevDevices",
-            ],
-        ),
-        (
-            "gameinputredist.dll",
-            &[
-                "GameInputCreate",
-                "GameInputInitialize",
-                "GameInputRelease",
-                "GameInputCloseWaitHandle",
-                "GameInputDeviceCreateMapper",
-                "GameInputGetDeviceInfo",
-                "GameInputGetCurrentGamepadReading",
-                "GameInputGetCurrentKeyboardReading",
-                "GameInputGetCurrentMouseReading",
-                "GameInputSetRumbleState",
-                "GameInputRegisterDeviceCallback",
-                "GameInputUnregisterDeviceCallback",
-                "GameInputRegisterReadingCallback",
-                "GameInputUnregisterReadingCallback",
-                "GameInputCreateDispatcher",
-                "GameInputDispatchEvents",
-                "GameInputReleaseDispatcher",
-                "GameInputProbeBackendName",
-                "GameInputEnumerateEvdevDevices",
-            ],
-        ),
+        ("libhttpclient.gdk.dll", LIBHTTPCLIENT_EXPORTS),
+        ("gameinput.dll", GAMEINPUT_EXPORTS),
+        ("gameinputredist.dll", GAMEINPUT_EXPORTS),
         ("xg_xs.dll", XG_EXPORTS),
         ("xg_x.dll", XG_EXPORTS),
         ("d3d12_xs.dll", D3D12X_EXPORTS),
@@ -2904,6 +2055,7 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "Heap32First",
                 "Heap32Next",
                 "Toolhelp32ReadProcessMemory",
+                "CloseToolhelp32Snapshot",
             ],
         ),
         (
@@ -2962,6 +2114,7 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "D3D11XCreateGraphicsContextX",
                 "D3D11XCreatePerformanceContextX",
                 "D3D11XGetDeviceRemovedReason",
+                "D3D11XGetDeviceStats",
                 "D3D11XQueryInterface",
                 "D3D11XAddRef",
                 "D3D11XRelease",
@@ -2986,7 +2139,7 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
         | "xg_xs.dll" | "xg_x.dll" | "dstorage_xs.dll" | "dstorage_x.dll" | "etwplus.dll"
         | "pixevt.dll" | "pix_x.dll" | "acp.dll" | "combase_x.dll" | "ws2_32_x.dll"
         | "toolhelpx.dll" | "dbghelpx.dll" | "xruntime.dll" | "dxcompiler_xs.dll"
-        | "dxc_xs.dll" | "dml_xs.dll" => {
+        | "dxc_xs.dll" | "dml_xs.dll" | "xaudio2_x.dll" => {
             return DllCategory::XboxConsole;
         }
         "xgameruntime.dll"
@@ -3175,8 +2328,6 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
             | "avrt.dll"
             | "mmdevapi.dll"
             | "windows.gaming.input.dll"
-            | "dstorage.dll"
-            | "dstoragecore.dll"
             | "openal32.dll"
             | "xaudio2_9redist.dll"
             | "xinputuap.dll"
@@ -3190,8 +2341,6 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
 
     DllCategory::ExternalUnknown
 }
-
-const MAX_AUDIT_PE_BYTES: u64 = 512 * 1024 * 1024;
 
 fn collect_pe_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -3252,28 +2401,7 @@ pub fn audit_game_dir(root: &Path) -> Result<GameAuditReport, String> {
             .unwrap_or(path)
             .display()
             .to_string();
-        let meta = match fs::metadata(path) {
-            Ok(m) => m,
-            Err(e) => {
-                parse_warnings.push(format!("{rel}: stat error: {e}"));
-                continue;
-            }
-        };
-        if meta.len() > MAX_AUDIT_PE_BYTES {
-            parse_warnings.push(format!(
-                "{rel}: skipped ({} bytes exceeds audit limit)",
-                meta.len()
-            ));
-            continue;
-        }
-        let bytes = match fs::read(path) {
-            Ok(b) => b,
-            Err(e) => {
-                parse_warnings.push(format!("{rel}: read error: {e}"));
-                continue;
-            }
-        };
-        let report = match parse_pe(&bytes) {
+        let report = match parse_pe_file(path) {
             Ok(r) => r,
             Err(e) => {
                 parse_warnings.push(format!("{rel}: PE parse skipped: {e}"));
@@ -3285,11 +2413,11 @@ pub fn audit_game_dir(root: &Path) -> Result<GameAuditReport, String> {
             subsystem: report.subsystem,
             subsystem_name: report.subsystem_name,
             is_pe32_plus: report.is_pe32_plus,
-            import_dll_count: report.imports.len(),
+            import_dll_count: report.imports.len() + report.delay_imports.len(),
             export_count: report.exports.len(),
         });
 
-        for dll in &report.imports {
+        for dll in report.imports.iter().chain(report.delay_imports.iter()) {
             let key = dll.name.to_ascii_lowercase();
             let entry = dll_syms
                 .entry(key)
@@ -3418,15 +2546,19 @@ pub fn format_audit_text(report: &GameAuditReport) -> String {
                 d.implemented_symbols.len(),
                 d.missing_symbols.len()
             ));
+            if !d.missing_symbols.is_empty() && !d.imported_by.is_empty() {
+                out.push_str(&format!("    (via {})\n", d.imported_by.join(", ")));
+            }
             for m in &d.missing_symbols {
                 out.push_str(&format!("    MISSING {m}\n"));
             }
         } else if d.category == DllCategory::ExternalUnknown {
             out.push_str(&format!(
-                "  [{}] {} ({} symbols)\n",
+                "  [{}] {} ({} symbols, via {})\n",
                 d.category.as_str(),
                 d.name,
-                d.total_symbols
+                d.total_symbols,
+                d.imported_by.join(", ")
             ));
         }
     }
@@ -3441,6 +2573,32 @@ pub fn format_audit_json(report: &GameAuditReport) -> String {
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str(&format!("  \"root\": \"{}\",\n", json_escape(&report.root)));
+    if let Some(m) = &report.manifest {
+        let tid = m
+            .title_id
+            .as_deref()
+            .map_or("null".to_owned(), |v| format!("\"{}\"", json_escape(v)));
+        let dn = m
+            .display_name
+            .as_deref()
+            .map_or("null".to_owned(), |v| format!("\"{}\"", json_escape(v)));
+        let exes: Vec<String> = m
+            .executables
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"name\": \"{}\", \"target_device_family\": \"{}\", \"id\": \"{}\"}}",
+                    json_escape(&e.name),
+                    json_escape(&e.target_device_family),
+                    json_escape(&e.id)
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "  \"manifest\": {{\"title_id\": {tid}, \"display_name\": {dn}, \"executables\": [{}]}},\n",
+            exes.join(", ")
+        ));
+    }
     out.push_str(&format!("  \"binary_count\": {},\n", report.binaries.len()));
     out.push_str("  \"binaries\": [");
     for (i, b) in report.binaries.iter().enumerate() {
@@ -3475,13 +2633,19 @@ pub fn format_audit_json(report: &GameAuditReport) -> String {
             .iter()
             .map(|s| format!("\"{}\"", json_escape(s)))
             .collect();
+        let by_json: Vec<String> = d
+            .imported_by
+            .iter()
+            .map(|s| format!("\"{}\"", json_escape(s)))
+            .collect();
         out.push_str(&format!(
-            "\n    {{\"name\": \"{}\", \"category\": \"{}\", \"total_symbols\": {}, \"implemented\": [{}], \"missing\": [{}]}}",
+            "\n    {{\"name\": \"{}\", \"category\": \"{}\", \"total_symbols\": {}, \"implemented\": [{}], \"missing\": [{}], \"imported_by\": [{}]}}",
             json_escape(&d.name),
             d.category.as_str(),
             d.total_symbols,
             impl_json.join(", "),
-            miss_json.join(", ")
+            miss_json.join(", "),
+            by_json.join(", ")
         ));
     }
     if !report.dlls.is_empty() {
@@ -3636,6 +2800,8 @@ mod tests {
         assert!(txt.contains("MISSING XFutureMissingApi"));
         let json = format_audit_json(&report);
         assert!(json.contains("\"category\": \"xbox_gdk\""));
+        assert!(json.contains("\"imported_by\": [\"Game.exe\"]"));
+        assert!(json.contains("\"manifest\": {"));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3696,9 +2862,9 @@ mod tests {
         assert!(map["playfabmultiplayergdk.dll"].len() >= 40);
         assert!(map["partywin.dll"].len() >= 30);
         assert!(map["partyxboxlivewin.dll"].len() >= 12);
-        assert!(map["gamechat2.dll"].len() >= 20);
+        assert_eq!(map["gamechat2.dll"].len(), 94);
         assert!(map["libhttpclient.dll"].len() >= 112);
-        assert_eq!(map["kernelx.dll"].len(), 41);
+        assert_eq!(map["kernelx.dll"].len(), 42);
         assert_eq!(map["xmem.dll"].len(), 12);
         assert_eq!(map["xg_xs.dll"].len(), 16);
         assert_eq!(map["xg_x.dll"].len(), 16);
@@ -3706,8 +2872,8 @@ mod tests {
         assert_eq!(map["etwplus.dll"].len(), 14);
         assert_eq!(map["pixevt.dll"].len(), 20);
         assert_eq!(map["winpixeventruntime.dll"].len(), 20);
-        assert_eq!(map["dstorage.dll"].len(), 20);
-        assert_eq!(map["dstoragecore.dll"].len(), 20);
+        assert_eq!(map["dstorage.dll"].len(), 24);
+        assert_eq!(map["dstoragecore.dll"].len(), 24);
         assert_eq!(map["xaudio2_x.dll"].len(), 37);
         assert_eq!(map["xaudio2_9redist.dll"].len(), 37);
         assert_eq!(classify_dll("dstorage.dll", &empty), DllCategory::XboxGdk);
@@ -3767,5 +2933,105 @@ mod tests {
                 "missing krait_implemented_exports entry for {dll}"
             );
         }
+    }
+
+    #[test]
+    fn pe_shims_def_files_match_audit_registry_and_classification() {
+        let def_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dlls/pe_shims");
+        let registry = krait_implemented_exports();
+        let empty = HashSet::new();
+        let play_shims: HashSet<&str> = [
+            "xinput1_3.dll",
+            "xinput1_4.dll",
+            "xinput9_1_0.dll",
+            "windows.gaming.input.dll",
+        ]
+        .into_iter()
+        .collect();
+
+        let mut checked = 0usize;
+        for entry in fs::read_dir(&def_dir).expect("read dlls/pe_shims") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("def") {
+                continue;
+            }
+            let fname = path.file_name().unwrap().to_string_lossy();
+            if fname.ends_with("_import.def") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap();
+            let mut dll_name = path.file_stem().unwrap().to_string_lossy().into_owned() + ".dll";
+            let mut in_exports = false;
+            let mut exports = Vec::new();
+            for raw in text.lines() {
+                let line = raw.split(";").next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("LIBRARY") {
+                    if rest.starts_with(char::is_whitespace) {
+                        dll_name = rest.trim().to_owned();
+                        continue;
+                    }
+                }
+                if line.eq_ignore_ascii_case("EXPORTS") {
+                    in_exports = true;
+                    continue;
+                }
+                if in_exports {
+                    let upper = line.to_ascii_uppercase();
+                    if upper.starts_with("SECTIONS")
+                        || upper.starts_with("SEGMENTS")
+                        || upper.starts_with("IMPORTS")
+                        || upper.starts_with("DATA")
+                        || upper.starts_with("HEAPSIZE")
+                        || upper.starts_with("STACKSIZE")
+                    {
+                        break;
+                    }
+                    let mut parts = line.split_whitespace();
+                    let name = parts.next().unwrap();
+                    let mut ord_tok = None;
+                    let mut noname = false;
+                    for tok in parts {
+                        if tok.eq_ignore_ascii_case("NONAME") {
+                            noname = true;
+                        } else if let Some(num) = tok.strip_prefix("@") {
+                            ord_tok = Some(format!("#{num}"));
+                        }
+                    }
+                    let sym = match (noname, ord_tok) {
+                        (true, Some(o)) => o,
+                        _ => name.to_owned(),
+                    };
+                    exports.push(sym);
+                }
+            }
+            let dll_lower = dll_name.to_ascii_lowercase();
+            if play_shims.contains(dll_lower.as_str()) {
+                assert_eq!(
+                    classify_dll(&dll_lower, &empty),
+                    DllCategory::ProtonGraphicsAudioInput,
+                    "{fname}"
+                );
+                continue;
+            }
+            let cat = classify_dll(&dll_lower, &empty);
+            assert!(
+                matches!(cat, DllCategory::XboxGdk | DllCategory::XboxConsole),
+                "unexpected category {cat:?} for {dll_lower} ({fname})"
+            );
+            let known = registry.get(dll_lower.as_str()).unwrap_or_else(|| {
+                panic!("missing audit registry entry for {dll_lower} ({fname})")
+            });
+            for sym in exports {
+                assert!(
+                    known.contains(sym.as_str()),
+                    "{dll_lower} ({fname}) exports {sym} missing from audit registry"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 63);
     }
 }

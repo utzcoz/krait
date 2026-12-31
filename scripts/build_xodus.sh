@@ -70,7 +70,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ ! -f "${SUBMODULE_DIR}/Cargo.toml" ]]; then
-    echo "error: third_party/xodus is not initialized; run: git submodule update --init third_party/xodus" >&2
+    echo "error: third_party/xodus is not available at ${SUBMODULE_DIR}." >&2
+    echo "       scripts/build_xodus.sh requires a full Krait git checkout:" >&2
+    echo "       git submodule update --init third_party/xodus" >&2
     exit 1
 fi
 
@@ -107,9 +109,9 @@ mkdir -p "$DEST_REAL"
 
 if [[ "$MODE" == "native" ]]; then
     TMP_BUILD="$(mktemp -d)"
-    trap 'rm -rf "$TMP_BUILD"' EXIT
-    cp -a "${SUBMODULE_DIR}/." "${TMP_BUILD}/"
-    rm -rf "${TMP_BUILD}/.git"
+    trap 'rm -rf "$TMP_BUILD"' EXIT INT TERM
+    tar --exclude=.git --exclude=target -cf - -C "${SUBMODULE_DIR}" . | tar -xf - -C "${TMP_BUILD}"
+    git -C "$TMP_BUILD" init -q
     for p in "${PATCH_DIR}"/*.patch; do
         [[ -f "$p" ]] || continue
         echo "Applying $(basename "$p")..."
@@ -167,9 +169,9 @@ DOCKERFILE
         -v krait-xodus-cargo-git:/root/.cargo/git \
         "$BUILDER_IMAGE" bash -euo pipefail -c '
 mkdir -p /tmp/xodus
-cp -a /src/. /tmp/xodus/
-rm -rf /tmp/xodus/.git
+tar --exclude=.git --exclude=target -cf - -C /src . | tar -xf - -C /tmp/xodus
 cd /tmp/xodus
+git init -q
 for p in /patches/*.patch; do
   [ -f "$p" ] || continue
   echo "Applying $(basename "$p")..."

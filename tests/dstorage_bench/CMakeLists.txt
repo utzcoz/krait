@@ -26,7 +26,7 @@ add_custom_command(
 add_custom_command(
     OUTPUT "${DS_PE_EXE}" "${DS_CFG_DST}"
     COMMAND "${KRAIT_LLD_LINK}" /subsystem:windows /entry:XboxDStorageEntry /nodefaultlib /machine:x64 "/out:${DS_PE_EXE}" "${DS_PE_OBJ}" "${DS_LIB}"
-    COMMAND python3 "${SUBSYSTEM_PATCHER}" "${DS_PE_EXE}" 14
+    COMMAND "${Python3_EXECUTABLE}" "${SUBSYSTEM_PATCHER}" "${DS_PE_EXE}" 14
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DS_CFG_SRC}" "${DS_CFG_DST}"
     DEPENDS "${DS_PE_OBJ}" "${DS_LIB}" "${DS_CFG_SRC}" "${SUBSYSTEM_PATCHER}"
     VERBATIM
@@ -36,7 +36,9 @@ add_custom_target(dstorage_pe_test ALL DEPENDS "${DS_PE_EXE}" "${DS_CFG_DST}")
 
 add_test(
     NAME dstorage_pe_execute
-    COMMAND "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMAND bash -c "rm -rf \"$1\" && shift && exec \"$@\"" _
+        "${CMAKE_BINARY_DIR}/dstorage_pe_test_data"
+        "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
         --runtime=native
         --host-bin "${KRAIT_HOST_BIN}"
         --data-dir "${CMAKE_BINARY_DIR}/dstorage_pe_test_data"

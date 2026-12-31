@@ -10,6 +10,7 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
 pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec)
 pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil)
 enable_testing()
@@ -30,6 +31,9 @@ if(NOT KRAIT_LLD_LINK)
 endif()
 
 find_program(KRAIT_HOST_CXX NAMES c++ g++ clang++)
+if(NOT KRAIT_HOST_CXX)
+    message(FATAL_ERROR "C++ compiler (KRAIT_HOST_CXX) not found; install g++ or clang++")
+endif()
 
 set(KRAIT_INSPECT_BIN "${CMAKE_SOURCE_DIR}/target/debug/krait-inspect" CACHE FILEPATH "Path to krait-inspect binary")
 set(KRAIT_RUN_BIN "${CMAKE_SOURCE_DIR}/target/debug/krait-run" CACHE FILEPATH "Path to krait-run binary")

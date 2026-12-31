@@ -121,16 +121,19 @@ static int32_t TestGameSaveAtomic(void* user) {
 }
 
 struct TaskCounter {
-    int32_t ran;
-    int32_t canceled;
+    volatile int32_t ran;
+    volatile int32_t canceled;
 };
+
+static struct TaskCounter g_pool_cnt = {0, 0};
+static struct TaskCounter g_ser_cnt = {0, 0};
 
 static void OnTask(void* ctx, uint32_t canceled) {
     struct TaskCounter* c = (struct TaskCounter*)ctx;
     if (canceled) {
-        c->canceled += 1;
+        c->canceled = c->canceled + 1;
     } else {
-        c->ran += 1;
+        c->ran = c->ran + 1;
     }
 }
 
@@ -155,20 +158,28 @@ int32_t XboxGdkEntry(void) {
     /* Verify GDK XTaskQueueDispatchMode ABI values: Manual=0, ThreadPool=1, SerializedThreadPool=2, Immediate=3. */
     void* q = 0;
     struct TaskCounter manual_cnt = {0, 0};
-    struct TaskCounter pool_cnt = {0, 0};
+    g_pool_cnt.ran = 0;
+    g_pool_cnt.canceled = 0;
     if (XTaskQueueCreate(0u, 1u, &q) != 0 || q == 0) {
         XUserCloseHandle(user);
         XGameRuntimeUninitialize();
         return 5;
     }
     if (XTaskQueueSubmitCallback(q, 0u, &manual_cnt, OnTask) != 0 ||
-        XTaskQueueSubmitCallback(q, 1u, &pool_cnt, OnTask) != 0) {
+        XTaskQueueSubmitCallback(q, 1u, &g_pool_cnt, OnTask) != 0) {
         XTaskQueueCloseHandle(q);
         XUserCloseHandle(user);
         XGameRuntimeUninitialize();
         return 6;
     }
-    for (volatile int32_t spin = 0; spin < 200000; ++spin) {
+    for (int32_t spin = 0; spin < 5000000 && g_pool_cnt.ran == 0; ++spin) {
+        __asm__ volatile("" ::: "memory");
+    }
+    if (g_pool_cnt.ran != 1) {
+        XTaskQueueCloseHandle(q);
+        XUserCloseHandle(user);
+        XGameRuntimeUninitialize();
+        return 11;
     }
     if (manual_cnt.ran != 0 || manual_cnt.canceled != 0) {
         XTaskQueueCloseHandle(q);
@@ -185,19 +196,29 @@ int32_t XboxGdkEntry(void) {
     XTaskQueueCloseHandle(q);
 
     void* q2 = 0;
-    struct TaskCounter ser_cnt = {0, 0};
+    g_ser_cnt.ran = 0;
+    g_ser_cnt.canceled = 0;
     struct TaskCounter imm_cnt = {0, 0};
     if (XTaskQueueCreate(2u, 3u, &q2) != 0 || q2 == 0) {
         XUserCloseHandle(user);
         XGameRuntimeUninitialize();
         return 9;
     }
-    if (XTaskQueueSubmitCallback(q2, 0u, &ser_cnt, OnTask) != 0 ||
+    if (XTaskQueueSubmitCallback(q2, 0u, &g_ser_cnt, OnTask) != 0 ||
         XTaskQueueSubmitCallback(q2, 1u, &imm_cnt, OnTask) != 0 || imm_cnt.ran != 1) {
         XTaskQueueCloseHandle(q2);
         XUserCloseHandle(user);
         XGameRuntimeUninitialize();
         return 10;
+    }
+    for (int32_t spin = 0; spin < 5000000 && g_ser_cnt.ran == 0; ++spin) {
+        __asm__ volatile("" ::: "memory");
+    }
+    if (g_ser_cnt.ran != 1) {
+        XTaskQueueCloseHandle(q2);
+        XUserCloseHandle(user);
+        XGameRuntimeUninitialize();
+        return 12;
     }
     XTaskQueueCloseHandle(q2);
 

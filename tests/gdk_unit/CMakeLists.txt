@@ -35,7 +35,7 @@ add_custom_command(
 add_custom_command(
     OUTPUT "${GDK_EXE}" "${GDK_CFG_DST}"
     COMMAND "${KRAIT_LLD_LINK}" /subsystem:windows /entry:XboxGdkEntry /nodefaultlib /machine:x64 "/out:${GDK_EXE}" "${GDK_OBJ}" "${XGR_LIB}" "${GI_LIB}"
-    COMMAND python3 "${SUBSYSTEM_PATCHER}" "${GDK_EXE}" 14
+    COMMAND "${Python3_EXECUTABLE}" "${SUBSYSTEM_PATCHER}" "${GDK_EXE}" 14
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${GDK_CFG_SRC}" "${GDK_CFG_DST}"
     DEPENDS "${GDK_OBJ}" "${XGR_LIB}" "${GI_LIB}" "${GDK_CFG_SRC}" "${SUBSYSTEM_PATCHER}"
     VERBATIM
@@ -45,7 +45,9 @@ add_custom_target(gdk_pe_test ALL DEPENDS "${GDK_EXE}" "${GDK_CFG_DST}")
 
 add_test(
     NAME gdk_pe_execute
-    COMMAND "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMAND bash -c "rm -rf \"$1\" && shift && exec \"$@\"" _
+        "${CMAKE_BINARY_DIR}/gdk_pe_test_data"
+        "${KRAIT_RUN_BIN}" "${CMAKE_CURRENT_BINARY_DIR}"
         --runtime=native
         --host-bin "${KRAIT_HOST_BIN}"
         --data-dir "${CMAKE_BINARY_DIR}/gdk_pe_test_data"
