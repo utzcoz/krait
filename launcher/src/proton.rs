@@ -707,6 +707,54 @@ const GAMING_REGISTRY_SECTIONS: &[(&str, &str)] = &[
         "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Gaming.Preview.GamesEnumeration.GameList]",
         "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Gaming.Preview.GamesEnumeration.GameList] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Gaming.Preview.GamesEnumeration.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
     ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.ApplicationModel.Package]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.ApplicationModel.Package] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.ApplicationModel.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.ApplicationModel.DesignMode]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.ApplicationModel.DesignMode] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.ApplicationModel.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.ApplicationModel.Core.CoreApplication]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.ApplicationModel.Core.CoreApplication] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.ApplicationModel.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Storage.ApplicationData]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Storage.ApplicationData] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Storage.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Storage.StorageFolder]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Storage.StorageFolder] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Storage.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Storage.KnownFolders]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Storage.KnownFolders] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Storage.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Storage.FileIO]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Storage.FileIO] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Storage.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.System.UserProfile.GlobalizationPreferences]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.System.UserProfile.GlobalizationPreferences] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.System.UserProfile.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Security.Authentication.Web.Core.WebAuthenticationCoreManager]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Security.Authentication.Web.Core.WebAuthenticationCoreManager] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Security.Authentication.Web.Core.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.UI.ViewManagement.ApplicationView]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.UI.ViewManagement.ApplicationView] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.UI.ViewManagement.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.UI.ViewManagement.UISettings]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.UI.ViewManagement.UISettings] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.UI.ViewManagement.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
+    (
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Networking.Connectivity.NetworkInformation]",
+        "[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\Windows.Networking.Connectivity.NetworkInformation] 1700000000\n\"ActivationType\"=dword:00000000\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\Windows.Networking.Connectivity.dll\"\n\"Threading\"=dword:00000000\n\"TrustLevel\"=dword:00000000\n",
+    ),
 ];
 
 pub fn proton_gaming_registry_needs_seed(system_reg: &Path) -> io::Result<bool> {
@@ -1406,6 +1454,14 @@ mod tests {
         assert!(text.contains("Windows.Services.Store.StoreContext"));
         assert!(text.contains("Windows.Gaming.XboxLive.Storage.GameSaveProvider"));
         assert!(text.contains("Windows.Gaming.UI.GameBar"));
+        assert!(text.contains("Windows.ApplicationModel.Package"));
+        assert!(text.contains("Windows.Storage.ApplicationData"));
+        assert!(text.contains("Windows.System.UserProfile.GlobalizationPreferences"));
+        assert!(
+            text.contains("Windows.Security.Authentication.Web.Core.WebAuthenticationCoreManager")
+        );
+        assert!(text.contains("Windows.UI.ViewManagement.ApplicationView"));
+        assert!(text.contains("Windows.Networking.Connectivity.NetworkInformation"));
         let _ = fs::remove_dir_all(&root);
     }
 

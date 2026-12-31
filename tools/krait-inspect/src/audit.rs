@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::manifest::{parse_microsoft_game_config, GameManifest};
+use crate::manifest::{find_game_manifest, parse_game_manifest, GameManifest};
 use crate::pe::{parse_pe_file, ImportSymbol};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -1949,6 +1949,140 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
         ),
         ("gamemode.dll", &["GameModeIsActive", "GameModeSetActive"]),
         (
+            "api-ms-win-appmodel-runtime-l1-1-0.dll",
+            &[
+                "ClosePackageInfo",
+                "FindPackagesByPackageFamily",
+                "GetApplicationUserModelId",
+                "GetCurrentApplicationUserModelId",
+                "GetCurrentPackageFamilyName",
+                "GetCurrentPackageFullName",
+                "GetCurrentPackageId",
+                "GetCurrentPackageInfo",
+                "GetCurrentPackagePath",
+                "GetPackageFamilyName",
+                "GetPackageFullName",
+                "GetPackageId",
+                "GetPackageInfo",
+                "GetPackagePathByFullName",
+                "OpenPackageInfoByFullName",
+                "PackageFamilyNameFromFullName",
+                "PackageFamilyNameFromId",
+                "PackageFullNameFromId",
+                "PackageIdFromFullName",
+            ],
+        ),
+        (
+            "api-ms-win-appmodel-runtime-l1-1-1.dll",
+            &[
+                "ClosePackageInfo",
+                "FindPackagesByPackageFamily",
+                "GetApplicationUserModelId",
+                "GetCurrentApplicationUserModelId",
+                "GetCurrentPackageFamilyName",
+                "GetCurrentPackageFullName",
+                "GetCurrentPackageId",
+                "GetCurrentPackageInfo",
+                "GetCurrentPackagePath",
+                "GetPackageFamilyName",
+                "GetPackageFullName",
+                "GetPackageId",
+                "GetPackageInfo",
+                "GetPackagePathByFullName",
+                "OpenPackageInfoByFullName",
+                "PackageFamilyNameFromFullName",
+                "PackageFamilyNameFromId",
+                "PackageFullNameFromId",
+                "PackageIdFromFullName",
+                "AppPolicyGetProcessTerminationMethod",
+                "AppPolicyGetThreadInitializationType",
+                "AppPolicyGetWindowingModel",
+                "AppPolicyGetShowDeveloperDiagnostic",
+                "AppPolicyGetCreateFileAccess",
+            ],
+        ),
+        (
+            "api-ms-win-appmodel-runtime-l1-1-2.dll",
+            &[
+                "ClosePackageInfo",
+                "FindPackagesByPackageFamily",
+                "GetApplicationUserModelId",
+                "GetCurrentApplicationUserModelId",
+                "GetCurrentPackageFamilyName",
+                "GetCurrentPackageFullName",
+                "GetCurrentPackageId",
+                "GetCurrentPackageInfo",
+                "GetCurrentPackageInfo2",
+                "GetCurrentPackagePath",
+                "GetCurrentPackagePath2",
+                "GetPackageFamilyName",
+                "GetPackageFullName",
+                "GetPackageId",
+                "GetPackageInfo",
+                "GetPackageInfo2",
+                "GetPackagePathByFullName",
+                "GetPackagePathByFullName2",
+                "OpenPackageInfoByFullName",
+                "PackageFamilyNameFromFullName",
+                "PackageFamilyNameFromId",
+                "PackageFullNameFromId",
+                "PackageIdFromFullName",
+                "AppPolicyGetProcessTerminationMethod",
+                "AppPolicyGetThreadInitializationType",
+                "AppPolicyGetWindowingModel",
+                "AppPolicyGetShowDeveloperDiagnostic",
+                "AppPolicyGetCreateFileAccess",
+            ],
+        ),
+        (
+            "windows.applicationmodel.dll",
+            &[
+                "DllGetActivationFactory",
+                "DllGetClassObject",
+                "DllCanUnloadNow",
+            ],
+        ),
+        (
+            "windows.storage.dll",
+            &[
+                "DllGetActivationFactory",
+                "DllGetClassObject",
+                "DllCanUnloadNow",
+            ],
+        ),
+        (
+            "windows.system.userprofile.dll",
+            &[
+                "DllGetActivationFactory",
+                "DllGetClassObject",
+                "DllCanUnloadNow",
+            ],
+        ),
+        (
+            "windows.security.authentication.web.core.dll",
+            &[
+                "DllGetActivationFactory",
+                "DllGetClassObject",
+                "DllCanUnloadNow",
+            ],
+        ),
+        (
+            "windows.ui.viewmanagement.dll",
+            &[
+                "DllGetActivationFactory",
+                "DllGetClassObject",
+                "DllCanUnloadNow",
+            ],
+        ),
+        (
+            "windows.networking.connectivity.dll",
+            &[
+                "DllGetActivationFactory",
+                "DllGetClassObject",
+                "DllCanUnloadNow",
+            ],
+        ),
+        (
             "windows.services.store.dll",
             &[
                 "DllGetActivationFactory",
@@ -2686,6 +2820,15 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
         | "api-ms-win-gaming-deviceinformation-l1-1-0.dll"
         | "api-ms-win-gaming-expandedresources-l1-1-0.dll"
         | "gamemode.dll"
+        | "api-ms-win-appmodel-runtime-l1-1-0.dll"
+        | "api-ms-win-appmodel-runtime-l1-1-1.dll"
+        | "api-ms-win-appmodel-runtime-l1-1-2.dll"
+        | "windows.applicationmodel.dll"
+        | "windows.storage.dll"
+        | "windows.system.userprofile.dll"
+        | "windows.security.authentication.web.core.dll"
+        | "windows.ui.viewmanagement.dll"
+        | "windows.networking.connectivity.dll"
         | "windows.services.store.dll"
         | "windows.applicationmodel.store.dll"
         | "windows.gaming.ui.dll"
@@ -2894,9 +3037,11 @@ pub fn audit_game_dir(root: &Path) -> Result<GameAuditReport, String> {
         return Err(format!("game directory does not exist: {}", root.display()));
     }
 
-    let manifest = crate::manifest::find_game_config(root)
-        .and_then(|p| fs::read_to_string(p).ok())
-        .map(|xml| parse_microsoft_game_config(&xml));
+    let manifest = find_game_manifest(root).and_then(|(p, kind)| {
+        fs::read_to_string(p)
+            .ok()
+            .map(|xml| parse_game_manifest(kind, &xml))
+    });
 
     let mut pe_paths = Vec::new();
     collect_pe_files(root, &mut pe_paths);
@@ -3569,6 +3714,6 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 122);
+        assert_eq!(checked, 131);
     }
 }

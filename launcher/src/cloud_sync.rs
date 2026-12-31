@@ -15,7 +15,7 @@ use krait_cloud::sync::{
     SyncDirection, WebDavBackend, XboxConnectedStorageBackend,
 };
 use krait_cloud::{derive_scid, XboxAuthContext};
-use krait_inspect::manifest::{find_game_config, parse_microsoft_game_config};
+use krait_inspect::manifest::{find_game_manifest, parse_game_manifest};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,10 +71,10 @@ impl TitleSyncContext {
     ) -> Result<Self, String> {
         let p = Path::new(target);
         let (title_id, manifest_scid, manifest_pfn, display_name) = if p.is_dir() {
-            if let Some(cfg_path) = find_game_config(p) {
+            if let Some((cfg_path, kind)) = find_game_manifest(p) {
                 let xml = fs::read_to_string(&cfg_path)
                     .map_err(|e| format!("failed to read {}: {e}", cfg_path.display()))?;
-                let manifest = parse_microsoft_game_config(&xml);
+                let manifest = parse_game_manifest(kind, &xml);
                 let tid = manifest
                     .title_id
                     .as_deref()
@@ -98,9 +98,9 @@ impl TitleSyncContext {
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            if let Some(cfg_path) = find_game_config(parent) {
+            if let Some((cfg_path, kind)) = find_game_manifest(parent) {
                 let xml = fs::read_to_string(&cfg_path).unwrap_or_default();
-                let manifest = parse_microsoft_game_config(&xml);
+                let manifest = parse_game_manifest(kind, &xml);
                 let tid = manifest
                     .title_id
                     .as_deref()

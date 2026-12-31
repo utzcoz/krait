@@ -290,9 +290,89 @@ pub fn parse_microsoft_game_config(xml: &str) -> GameManifest {
     }
 }
 
-/// Locates `MicrosoftGame.config` inside `dir`, matching case-insensitively on Linux filesystems.
-pub fn find_game_config(dir: &Path) -> Option<PathBuf> {
-    let canonical = dir.join("MicrosoftGame.config");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestKind {
+    MicrosoftGameConfig,
+    AppxManifest,
+}
+
+/// Parses a legacy/UWP `AppxManifest.xml` into a `GameManifest`.
+pub fn parse_appx_manifest(xml: &str) -> GameManifest {
+    let cleaned = strip_xml_comments(xml);
+    let xml = cleaned.as_str();
+    let identity = find_tags(xml, "Identity").first().map(|tag| IdentityInfo {
+        name: extract_attr(tag, "Name").unwrap_or_default(),
+        publisher: extract_attr(tag, "Publisher").unwrap_or_default(),
+        version: extract_attr(tag, "Version").unwrap_or_default(),
+    });
+
+    let target_family = find_tags(xml, "TargetDeviceFamily")
+        .first()
+        .and_then(|tag| extract_attr(tag, "Name"))
+        .map(|n| {
+            if n.contains("Xbox") {
+                "XboxOne".to_owned()
+            } else {
+                "PC".to_owned()
+            }
+        })
+        .unwrap_or_else(|| "PC".to_owned());
+
+    let visuals = find_tags(xml, "uap:VisualElements")
+        .into_iter()
+        .chain(find_tags(xml, "VisualElements"))
+        .next();
+    let display_name = visuals
+        .and_then(|tag| extract_attr(tag, "DisplayName"))
+        .or_else(|| extract_element_text(xml, "DisplayName"));
+    let square_150_logo = visuals.and_then(|tag| extract_attr(tag, "Square150x150Logo"));
+    let splash_screen_image = find_tags(xml, "uap:SplashScreen")
+        .into_iter()
+        .chain(find_tags(xml, "SplashScreen"))
+        .next()
+        .and_then(|tag| extract_attr(tag, "Image"));
+
+    let title_id = extract_element_text(xml, "TitleId");
+    let store_id = extract_element_text(xml, "StoreId");
+    let msa_app_id = extract_element_text(xml, "MSAAppId");
+    let scid =
+        extract_element_text(xml, "ServiceConfigId").or_else(|| extract_element_text(xml, "Scid"));
+
+    let executables = find_tags(xml, "Application")
+        .into_iter()
+        .filter_map(|tag| {
+            let exe = extract_attr(tag, "Executable").filter(|s| !s.trim().is_empty())?;
+            let id = extract_attr(tag, "Id").unwrap_or_else(|| "App".to_owned());
+            Some(ExecutableEntry {
+                name: exe,
+                target_device_family: target_family.clone(),
+                id,
+            })
+        })
+        .collect();
+
+    GameManifest {
+        identity,
+        title_id,
+        display_name,
+        square_150_logo,
+        splash_screen_image,
+        store_id,
+        msa_app_id,
+        scid,
+        executables,
+    }
+}
+
+pub fn parse_game_manifest(kind: ManifestKind, xml: &str) -> GameManifest {
+    match kind {
+        ManifestKind::MicrosoftGameConfig => parse_microsoft_game_config(xml),
+        ManifestKind::AppxManifest => parse_appx_manifest(xml),
+    }
+}
+
+fn find_file_case_insensitive(dir: &Path, target: &str) -> Option<PathBuf> {
+    let canonical = dir.join(target);
     if canonical.is_file() {
         return Some(canonical);
     }
@@ -302,13 +382,26 @@ pub fn find_game_config(dir: &Path) -> Option<PathBuf> {
         .filter(|e| {
             e.file_name()
                 .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case("MicrosoftGame.config"))
+                .is_some_and(|n| n.eq_ignore_ascii_case(target))
         })
         .map(|e| e.path())
         .filter(|p| p.is_file())
         .collect();
     matches.sort();
     matches.into_iter().next()
+}
+
+/// Locates `MicrosoftGame.config` inside `dir`, matching case-insensitively on Linux filesystems.
+pub fn find_game_config(dir: &Path) -> Option<PathBuf> {
+    find_file_case_insensitive(dir, "MicrosoftGame.config")
+}
+
+/// Locates `MicrosoftGame.config` or falls back to `AppxManifest.xml` inside `dir`.
+pub fn find_game_manifest(dir: &Path) -> Option<(PathBuf, ManifestKind)> {
+    if let Some(p) = find_file_case_insensitive(dir, "MicrosoftGame.config") {
+        return Some((p, ManifestKind::MicrosoftGameConfig));
+    }
+    find_file_case_insensitive(dir, "AppxManifest.xml").map(|p| (p, ManifestKind::AppxManifest))
 }
 
 #[cfg(test)]
@@ -415,5 +508,56 @@ mod tests {
         );
         assert_eq!(m.executables.len(), 1);
         assert_eq!(m.executables[0].name, "SampleGame.exe");
+    }
+
+    #[test]
+    fn parses_appx_manifest_and_falls_back_when_game_config_absent() {
+        let appx = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10">
+  <Identity Name="SampleUwp.Title" Publisher="CN=SamplePublisher" Version="2.3.4.5" />
+  <Properties>
+    <DisplayName>Sample UWP Title</DisplayName>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.22621.0" />
+  </Dependencies>
+  <Applications>
+    <Application Id="App" Executable="SampleGame.exe" EntryPoint="Sample.App">
+      <uap:VisualElements DisplayName="Sample UWP Title" Square150x150Logo="Assets\Logo.png">
+        <uap:SplashScreen Image="Assets\Splash.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+</Package>"#;
+        let m = parse_appx_manifest(appx);
+        assert_eq!(m.identity.as_ref().unwrap().name, "SampleUwp.Title");
+        assert_eq!(m.identity.as_ref().unwrap().publisher, "CN=SamplePublisher");
+        assert_eq!(m.identity.as_ref().unwrap().version, "2.3.4.5");
+        assert_eq!(m.display_name.as_deref(), Some("Sample UWP Title"));
+        assert_eq!(m.square_150_logo.as_deref(), Some("Assets\\Logo.png"));
+        assert_eq!(m.splash_screen_image.as_deref(), Some("Assets\\Splash.png"));
+        assert_eq!(m.executables.len(), 1);
+        assert_eq!(m.executables[0].name, "SampleGame.exe");
+        assert_eq!(m.executables[0].id, "App");
+        assert_eq!(m.executables[0].target_device_family, "PC");
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "krait-manifest-appx-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let appx_path = dir.join("AppxManifest.xml");
+        fs::write(&appx_path, appx).unwrap();
+        let found = find_game_manifest(&dir).unwrap();
+        assert_eq!(found.0, appx_path);
+        assert_eq!(found.1, ManifestKind::AppxManifest);
+        let parsed = parse_game_manifest(found.1, appx);
+        assert_eq!(parsed.executables[0].name, "SampleGame.exe");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

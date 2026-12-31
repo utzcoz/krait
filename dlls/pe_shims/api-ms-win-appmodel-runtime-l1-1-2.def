@@ -1,0 +1,31 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY api-ms-win-appmodel-runtime-l1-1-2.dll
+EXPORTS
+    ClosePackageInfo
+    FindPackagesByPackageFamily
+    GetApplicationUserModelId
+    GetCurrentApplicationUserModelId
+    GetCurrentPackageFamilyName
+    GetCurrentPackageFullName
+    GetCurrentPackageId
+    GetCurrentPackageInfo
+    GetCurrentPackageInfo2
+    GetCurrentPackagePath
+    GetCurrentPackagePath2
+    GetPackageFamilyName
+    GetPackageFullName
+    GetPackageId
+    GetPackageInfo
+    GetPackageInfo2
+    GetPackagePathByFullName
+    GetPackagePathByFullName2
+    OpenPackageInfoByFullName
+    PackageFamilyNameFromFullName
+    PackageFamilyNameFromId
+    PackageFullNameFromId
+    PackageIdFromFullName
+    AppPolicyGetProcessTerminationMethod
+    AppPolicyGetThreadInitializationType
+    AppPolicyGetWindowingModel
+    AppPolicyGetShowDeveloperDiagnostic
+    AppPolicyGetCreateFileAccess

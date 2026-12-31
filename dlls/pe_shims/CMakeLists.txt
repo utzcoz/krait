@@ -569,6 +569,42 @@ krait_add_pe_shim(ucrtbase_app
     "${CMAKE_CURRENT_SOURCE_DIR}/ucrtbase_app.def"
     "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
 )
+krait_add_pe_shim(api-ms-win-appmodel-runtime-l1-1-0
+    "${CMAKE_CURRENT_SOURCE_DIR}/api-ms-win-appmodel-runtime-l1-1-0.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(api-ms-win-appmodel-runtime-l1-1-1
+    "${CMAKE_CURRENT_SOURCE_DIR}/api-ms-win-appmodel-runtime-l1-1-1.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(api-ms-win-appmodel-runtime-l1-1-2
+    "${CMAKE_CURRENT_SOURCE_DIR}/api-ms-win-appmodel-runtime-l1-1-2.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Windows.ApplicationModel
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.ApplicationModel.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Windows.Storage
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.Storage.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Windows.System.UserProfile
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.System.UserProfile.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Windows.Security.Authentication.Web.Core
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.Security.Authentication.Web.Core.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Windows.UI.ViewManagement
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.UI.ViewManagement.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
+krait_add_pe_shim(Windows.Networking.Connectivity
+    "${CMAKE_CURRENT_SOURCE_DIR}/Windows.Networking.Connectivity.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/appmodel_winrt_pe.c"
+)
 
 add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/xgameruntime.dll"
@@ -693,6 +729,15 @@ add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/msvcp140_app.dll"
     "${PE_OUT_DIR}/concrt140_app.dll"
     "${PE_OUT_DIR}/ucrtbase_app.dll"
+    "${PE_OUT_DIR}/api-ms-win-appmodel-runtime-l1-1-0.dll"
+    "${PE_OUT_DIR}/api-ms-win-appmodel-runtime-l1-1-1.dll"
+    "${PE_OUT_DIR}/api-ms-win-appmodel-runtime-l1-1-2.dll"
+    "${PE_OUT_DIR}/Windows.ApplicationModel.dll"
+    "${PE_OUT_DIR}/Windows.Storage.dll"
+    "${PE_OUT_DIR}/Windows.System.UserProfile.dll"
+    "${PE_OUT_DIR}/Windows.Security.Authentication.Web.Core.dll"
+    "${PE_OUT_DIR}/Windows.UI.ViewManagement.dll"
+    "${PE_OUT_DIR}/Windows.Networking.Connectivity.dll"
 )
 
 add_test(

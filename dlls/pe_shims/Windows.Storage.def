@@ -1,0 +1,6 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY Windows.Storage.dll
+EXPORTS
+    DllGetActivationFactory
+    DllGetClassObject
+    DllCanUnloadNow

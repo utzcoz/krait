@@ -127,7 +127,16 @@ for spec in \
     "vcruntime140_app.dll:memcpy:memmove:memset:memcmp:KraitAppCrtGetAbiVersion" \
     "msvcp140_app.dll:KraitAppCrtInit:KraitAppCrtTerminate:KraitAppCrtGetAbiVersion" \
     "concrt140_app.dll:KraitAppCrtInit:KraitAppCrtTerminate:KraitAppCrtGetAbiVersion" \
-    "ucrtbase_app.dll:malloc:calloc:realloc:free:strlen:strcmp:memcpy:memset"; do
+    "ucrtbase_app.dll:malloc:calloc:realloc:free:strlen:strcmp:memcpy:memset" \
+    "api-ms-win-appmodel-runtime-l1-1-0.dll:GetCurrentPackageFullName:GetCurrentPackageFamilyName:GetCurrentPackageId:GetCurrentPackageInfo:GetCurrentPackagePath:GetPackagePathByFullName:OpenPackageInfoByFullName:ClosePackageInfo:FindPackagesByPackageFamily:PackageIdFromFullName" \
+    "api-ms-win-appmodel-runtime-l1-1-1.dll:GetCurrentPackageFullName:GetCurrentPackageFamilyName:AppPolicyGetProcessTerminationMethod:AppPolicyGetWindowingModel" \
+    "api-ms-win-appmodel-runtime-l1-1-2.dll:GetCurrentPackageFullName:GetCurrentPackageInfo2:GetCurrentPackagePath2:GetPackageInfo2:GetPackagePathByFullName2:AppPolicyGetCreateFileAccess" \
+    "Windows.ApplicationModel.dll:DllGetActivationFactory:DllGetClassObject:DllCanUnloadNow" \
+    "Windows.Storage.dll:DllGetActivationFactory:DllGetClassObject:DllCanUnloadNow" \
+    "Windows.System.UserProfile.dll:DllGetActivationFactory:DllGetClassObject:DllCanUnloadNow" \
+    "Windows.Security.Authentication.Web.Core.dll:DllGetActivationFactory:DllGetClassObject:DllCanUnloadNow" \
+    "Windows.UI.ViewManagement.dll:DllGetActivationFactory:DllGetClassObject:DllCanUnloadNow" \
+    "Windows.Networking.Connectivity.dll:DllGetActivationFactory:DllGetClassObject:DllCanUnloadNow"; do
     IFS=':' read -r dll_name syms <<< "$spec"
     dll_path="${PE_DIR}/${dll_name}"
     if [[ ! -f "$dll_path" ]]; then
@@ -213,6 +222,9 @@ min_counts = {
     "api-ms-win-gaming-tcui-l1-1-3.dll": 30,
     "api-ms-win-gaming-tcui-l1-1-4.dll": 30,
     "XAudio2_9Redist.dll": 6,
+    "api-ms-win-appmodel-runtime-l1-1-0.dll": 19,
+    "api-ms-win-appmodel-runtime-l1-1-1.dll": 24,
+    "api-ms-win-appmodel-runtime-l1-1-2.dll": 28,
 }
 if dll_name in min_counts:
     req_n = min_counts[dll_name]

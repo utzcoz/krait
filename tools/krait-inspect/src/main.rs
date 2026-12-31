@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use krait_inspect::audit::{audit_game_dir, format_audit_json, format_audit_text};
-use krait_inspect::manifest::{parse_microsoft_game_config, GameManifest};
+use krait_inspect::manifest::{find_game_manifest, parse_game_manifest, GameManifest};
 use krait_inspect::pe::{parse_pe_file, ImportSymbol, ImportedDll, PeReport};
 use krait_inspect::pkg::{format_pkg_json, format_pkg_text, inspect_pkg_file};
 use krait_inspect::stubgen::write_stubs;
@@ -430,16 +430,19 @@ fn resolve_target(path: &Path) -> Result<(PathBuf, Option<GameManifest>), String
     if path.is_file() {
         let manifest = path
             .parent()
-            .and_then(krait_inspect::manifest::find_game_config)
-            .and_then(|p| fs::read_to_string(p).ok())
-            .map(|xml| parse_microsoft_game_config(&xml));
+            .and_then(find_game_manifest)
+            .and_then(|(p, kind)| {
+                fs::read_to_string(p)
+                    .ok()
+                    .map(|xml| parse_game_manifest(kind, &xml))
+            });
         return Ok((path.to_path_buf(), manifest));
     }
     if path.is_dir() {
-        if let Some(manifest_path) = krait_inspect::manifest::find_game_config(path) {
+        if let Some((manifest_path, kind)) = find_game_manifest(path) {
             let xml = fs::read_to_string(&manifest_path)
                 .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
-            let manifest = parse_microsoft_game_config(&xml);
+            let manifest = parse_game_manifest(kind, &xml);
             let preferred = manifest
                 .executables
                 .iter()
@@ -490,10 +493,10 @@ fn resolve_target(path: &Path) -> Result<(PathBuf, Option<GameManifest>), String
                     exe_path.display()
                 ));
             }
-            return Err("MicrosoftGame.config contains no Executable entries".into());
+            return Err("manifest contains no Executable entries".into());
         }
         return Err(format!(
-            "no MicrosoftGame.config found in {}",
+            "no MicrosoftGame.config or AppxManifest.xml found in {}",
             path.display()
         ));
     }

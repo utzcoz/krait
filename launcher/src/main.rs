@@ -5,7 +5,7 @@ use krait_cloud::achievements::{
 };
 use krait_cloud::notify::NotificationConfig;
 use krait_cloud::sync::{sync_saves, ConflictPolicy, RemoteSpec, SyncDirection};
-use krait_inspect::manifest::{find_game_config, parse_microsoft_game_config};
+use krait_inspect::manifest::{find_game_manifest, parse_game_manifest};
 use krait_run::auth_broker::AuthBrokerHandle;
 use krait_run::cloud_sync::{
     auth_from_session, build_backend_with_options, handle_achievements_command,
@@ -264,9 +264,9 @@ fn handle_audit(args: &[String], full_args: &[String]) -> Result<i32, String> {
         ));
     }
 
-    let (title_id, exe_name) = if let Some(cfg_path) = find_game_config(&gdir) {
+    let (title_id, exe_name) = if let Some((cfg_path, kind)) = find_game_manifest(&gdir) {
         let xml = fs::read_to_string(cfg_path).unwrap_or_default();
-        let manifest = parse_microsoft_game_config(&xml);
+        let manifest = parse_game_manifest(kind, &xml);
         let tid = manifest
             .title_id
             .as_deref()
@@ -415,9 +415,9 @@ fn handle_bake(args: &[String]) -> Result<i32, String> {
             gdir.display()
         ));
     }
-    let tid = if let Some(cfg_path) = find_game_config(&gdir) {
+    let tid = if let Some((cfg_path, kind)) = find_game_manifest(&gdir) {
         let xml = fs::read_to_string(cfg_path).unwrap_or_default();
-        parse_microsoft_game_config(&xml)
+        parse_game_manifest(kind, &xml)
             .title_id
             .map(|t| sanitize_title_id(&t))
             .unwrap_or_else(|| "00000000".to_owned())
@@ -976,54 +976,110 @@ fn run() -> Result<i32, String> {
             .map_err(|e| format!("failed to resolve current directory: {e}"))?
             .join(data_dir);
     }
-    let (source_dir, exe_name, title_id, store_id, msa_app_id) = if input_path.is_dir() {
-        let manifest_path = find_game_config(&input_path)
-            .ok_or_else(|| format!("MicrosoftGame.config not found in {}", input_path.display()))?;
-        let xml = fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
-        let manifest = parse_microsoft_game_config(&xml);
-        let prefer_pc = matches!(runtime, RuntimeBackend::Proton | RuntimeBackend::Wine);
-        let selected = select_executable_for_runtime(&manifest, target_family, prefer_pc)
-            .ok_or("no executable declared in MicrosoftGame.config")?;
-        let exe_name = validate_exe_rel_path(&selected.name)?;
-        let tid = manifest
-            .title_id
-            .map(|t| sanitize_title_id(&t))
-            .unwrap_or_else(|| "00000000".to_owned());
-        (
-            input_path,
-            exe_name,
-            tid,
-            manifest.store_id,
-            manifest.msa_app_id,
-        )
-    } else if input_path.is_file() {
-        let parent = input_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let name = input_path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .ok_or("invalid executable path")?;
-        let manifest = find_game_config(&parent).map(|cfg_path| {
-            let xml = fs::read_to_string(cfg_path).unwrap_or_default();
-            parse_microsoft_game_config(&xml)
-        });
-        let tid = manifest
-            .as_ref()
-            .and_then(|m| m.title_id.as_deref())
-            .map(sanitize_title_id)
-            .unwrap_or_else(|| "00000000".to_owned());
-        let sid = manifest.as_ref().and_then(|m| m.store_id.clone());
-        let aid = manifest.as_ref().and_then(|m| m.msa_app_id.clone());
-        (parent, name, tid, sid, aid)
-    } else {
-        return Err(format!(
-            "input path does not exist: {}",
-            input_path.display()
+    let (source_dir, exe_name, title_id, store_id, msa_app_id, pkg_identity) =
+        if input_path.is_dir() {
+            let (manifest_path, kind) = find_game_manifest(&input_path).ok_or_else(|| {
+                format!(
+                    "MicrosoftGame.config or AppxManifest.xml not found in {}",
+                    input_path.display()
+                )
+            })?;
+            let xml = fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+            let manifest = parse_game_manifest(kind, &xml);
+            let prefer_pc = matches!(runtime, RuntimeBackend::Proton | RuntimeBackend::Wine);
+            let selected = select_executable_for_runtime(&manifest, target_family, prefer_pc)
+                .ok_or("no executable declared in manifest")?;
+            let exe_name = validate_exe_rel_path(&selected.name)?;
+            let tid = manifest
+                .title_id
+                .map(|t| sanitize_title_id(&t))
+                .unwrap_or_else(|| "00000000".to_owned());
+            (
+                input_path,
+                exe_name,
+                tid,
+                manifest.store_id,
+                manifest.msa_app_id,
+                manifest.identity,
+            )
+        } else if input_path.is_file() {
+            let parent = input_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let name = input_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .ok_or("invalid executable path")?;
+            let manifest = find_game_manifest(&parent).map(|(cfg_path, kind)| {
+                let xml = fs::read_to_string(cfg_path).unwrap_or_default();
+                parse_game_manifest(kind, &xml)
+            });
+            let tid = manifest
+                .as_ref()
+                .and_then(|m| m.title_id.as_deref())
+                .map(sanitize_title_id)
+                .unwrap_or_else(|| "00000000".to_owned());
+            let sid = manifest.as_ref().and_then(|m| m.store_id.clone());
+            let aid = manifest.as_ref().and_then(|m| m.msa_app_id.clone());
+            let pid = manifest.as_ref().and_then(|m| m.identity.clone());
+            (parent, name, tid, sid, aid, pid)
+        } else {
+            return Err(format!(
+                "input path does not exist: {}",
+                input_path.display()
+            ));
+        };
+
+    let pkg_env_vars: Vec<(&'static str, String)> = if let Some(ref id) = pkg_identity {
+        let name = id.name.trim();
+        let publisher = id.publisher.trim();
+        let version = if id.version.trim().is_empty() {
+            "1.0.0.0"
+        } else {
+            id.version.trim()
+        };
+        let pub_id = if publisher.is_empty() {
+            "8wekyb3d8bbwe".to_owned()
+        } else {
+            krait_cloud::derive_publisher_id(publisher)
+        };
+        let pfn = krait_cloud::derive_package_family_name(name, publisher).unwrap_or_default();
+        let full = if !name.is_empty() {
+            format!("{name}_{version}_x64__{pub_id}")
+        } else {
+            String::new()
+        };
+        let mut vars = Vec::new();
+        if !name.is_empty() {
+            vars.push(("KRAIT_PACKAGE_NAME", name.to_owned()));
+        }
+        if !publisher.is_empty() {
+            vars.push(("KRAIT_PACKAGE_PUBLISHER", publisher.to_owned()));
+        }
+        if !pub_id.is_empty() {
+            vars.push(("KRAIT_PACKAGE_PUBLISHER_ID", pub_id));
+        }
+        if !pfn.is_empty() {
+            vars.push(("KRAIT_PACKAGE_FAMILY_NAME", pfn));
+        }
+        if !full.is_empty() {
+            vars.push(("KRAIT_PACKAGE_FULL_NAME", full));
+        }
+        vars.push(("KRAIT_PACKAGE_VERSION", version.to_owned()));
+        vars.push((
+            "KRAIT_PACKAGE_PATH",
+            if matches!(runtime, RuntimeBackend::Native) {
+                source_dir.display().to_string()
+            } else {
+                format!("Z:{}", source_dir.display().to_string().replace('/', "\\"))
+            },
         ));
+        vars
+    } else {
+        Vec::new()
     };
 
     install_signal_handlers();
@@ -1425,6 +1481,9 @@ fn run() -> Result<i32, String> {
             if let Some(ref aid) = msa_app_id {
                 cmd.env("KRAIT_MSA_APP_ID", aid);
             }
+            for (k, v) in &pkg_env_vars {
+                cmd.env(k, v);
+            }
             if offline {
                 cmd.env_remove("KRAIT_XODUS_TOKEN");
             } else if let Some(ref tok) = xodus_token {
@@ -1532,6 +1591,9 @@ fn run() -> Result<i32, String> {
             }
             if let Some(ref aid) = msa_app_id {
                 cmd.env("KRAIT_MSA_APP_ID", aid);
+            }
+            for (k, v) in &pkg_env_vars {
+                cmd.env(k, v);
             }
             if auth_dir_env.is_some() || offline {
                 cmd.env_remove("KRAIT_XODUS_TOKEN");
@@ -1757,6 +1819,9 @@ fn run() -> Result<i32, String> {
             }
             if let Some(ref aid) = msa_app_id {
                 cmd.env("KRAIT_MSA_APP_ID", aid);
+            }
+            for (k, v) in &pkg_env_vars {
+                cmd.env(k, v);
             }
             if auth_dir_env.is_some() || offline {
                 cmd.env_remove("KRAIT_XODUS_TOKEN");
