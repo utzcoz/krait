@@ -236,16 +236,28 @@ unsafe extern "win64" fn dml_release(this: *mut DmlComObj) -> u32 {
         return 0;
     }
     let obj = &*this;
-    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
-    if prev == 1 {
-        let parent = obj.parent_device.0 as *mut DmlComObj;
-        let _ = Box::from_raw(this);
-        if !parent.is_null() {
-            dml_release(parent);
+    let mut cur = obj.ref_count.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
         }
-        0
-    } else {
-        prev - 1
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                let rem = cur - 1;
+                if rem == 0 {
+                    let parent = obj.parent_device.0 as *mut DmlComObj;
+                    let _ = Box::from_raw(this);
+                    if !parent.is_null() {
+                        dml_release(parent);
+                    }
+                }
+                return rem;
+            }
+            Err(next) => cur = next,
+        }
     }
 }
 

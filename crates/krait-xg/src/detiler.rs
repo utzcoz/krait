@@ -39,7 +39,7 @@ pub struct XgGpuDetiler {
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     pools: Vec<vk::DescriptorPool>,
-    free_sets: Vec<vk::DescriptorSet>,
+    active_pool_idx: usize,
 }
 
 impl Default for XgGpuDetiler {
@@ -56,15 +56,42 @@ impl XgGpuDetiler {
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
             pools: Vec::new(),
-            free_sets: Vec::new(),
+            active_pool_idx: 0,
         }
     }
 
-    fn allocate_set(&mut self) -> Option<vk::DescriptorSet> {
-        if let Some(set) = self.free_sets.pop() {
-            return Some(set);
+    pub fn reset_pools(&mut self) {
+        if let Some(dev) = self.device.as_ref() {
+            for &pool in &self.pools {
+                if pool != vk::DescriptorPool::null() {
+                    let _ = unsafe {
+                        dev.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
+                    };
+                }
+            }
         }
+        self.active_pool_idx = 0;
+    }
+
+    fn allocate_set(&mut self) -> Option<vk::DescriptorSet> {
         let dev = self.device.as_ref()?;
+        if self.dsl == vk::DescriptorSetLayout::null() {
+            return None;
+        }
+        let dsls = [self.dsl];
+        while self.active_pool_idx < self.pools.len() {
+            let pool = self.pools[self.active_pool_idx];
+            let alloc_ci = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&dsls);
+            match unsafe { dev.allocate_descriptor_sets(&alloc_ci) } {
+                Ok(mut v) => return v.pop(),
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
+                    self.active_pool_idx += 1;
+                }
+                Err(_) => return None,
+            }
+        }
         const SETS_PER_POOL: u32 = 64;
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -73,22 +100,21 @@ impl XgGpuDetiler {
             .max_sets(SETS_PER_POOL)
             .pool_sizes(&pool_sizes);
         let pool = unsafe { dev.create_descriptor_pool(&pool_ci, None) }.ok()?;
-        let layouts = vec![self.dsl; SETS_PER_POOL as usize];
         let alloc_ci = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
-            .set_layouts(&layouts);
-        let mut sets = match unsafe { dev.allocate_descriptor_sets(&alloc_ci) } {
-            Ok(v) if !v.is_empty() => v,
-            _ => {
-                unsafe {
-                    dev.destroy_descriptor_pool(pool, None);
-                }
-                return None;
-            }
+            .set_layouts(&dsls);
+        let set = match unsafe { dev.allocate_descriptor_sets(&alloc_ci) } {
+            Ok(mut v) => v.pop(),
+            Err(_) => None,
         };
-        let chosen = sets.pop()?;
+        let Some(chosen) = set else {
+            unsafe {
+                dev.destroy_descriptor_pool(pool, None);
+            }
+            return None;
+        };
+        self.active_pool_idx = self.pools.len();
         self.pools.push(pool);
-        self.free_sets.extend(sets);
         Some(chosen)
     }
 
@@ -113,43 +139,35 @@ impl XgGpuDetiler {
             Ok(v) => v,
             Err(_) => return false,
         };
-        self.device = Some(device);
-        self.dsl = dsl;
 
         let pcr = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
             .size(core::mem::size_of::<DetilePushConstants>() as u32)];
 
-        let dsls = [self.dsl];
+        let dsls = [dsl];
         let pl_ci = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&dsls)
             .push_constant_ranges(&pcr);
-        let pipeline_layout = match unsafe {
-            self.device
-                .as_ref()
-                .unwrap()
-                .create_pipeline_layout(&pl_ci, None)
-        } {
+        let pipeline_layout = match unsafe { device.create_pipeline_layout(&pl_ci, None) } {
             Ok(v) => v,
             Err(_) => {
-                self.shutdown();
+                unsafe {
+                    device.destroy_descriptor_set_layout(dsl, None);
+                }
                 return false;
             }
         };
-        self.pipeline_layout = pipeline_layout;
 
         let words = spv_words(XG_DETILE_SPV_BYTES);
         let sm_ci = vk::ShaderModuleCreateInfo::default().code(&words);
-        let shader_mod = match unsafe {
-            self.device
-                .as_ref()
-                .unwrap()
-                .create_shader_module(&sm_ci, None)
-        } {
+        let shader_mod = match unsafe { device.create_shader_module(&sm_ci, None) } {
             Ok(v) => v,
             Err(_) => {
-                self.shutdown();
+                unsafe {
+                    device.destroy_pipeline_layout(pipeline_layout, None);
+                    device.destroy_descriptor_set_layout(dsl, None);
+                }
                 return false;
             }
         };
@@ -161,38 +179,27 @@ impl XgGpuDetiler {
             .name(entry);
         let cp_ci = [vk::ComputePipelineCreateInfo::default()
             .stage(stage)
-            .layout(self.pipeline_layout)];
-        let res = unsafe {
-            self.device.as_ref().unwrap().create_compute_pipelines(
-                vk::PipelineCache::null(),
-                &cp_ci,
-                None,
-            )
-        };
+            .layout(pipeline_layout)];
+        let res =
+            unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &cp_ci, None) };
         unsafe {
-            self.device
-                .as_ref()
-                .unwrap()
-                .destroy_shader_module(shader_mod, None);
+            device.destroy_shader_module(shader_mod, None);
         }
         let pipeline = match res {
             Ok(mut list) => list.pop().unwrap_or(vk::Pipeline::null()),
-            Err(_) => {
-                self.shutdown();
-                return false;
-            }
+            Err(_) => vk::Pipeline::null(),
         };
         if pipeline == vk::Pipeline::null() {
-            self.shutdown();
+            unsafe {
+                device.destroy_pipeline_layout(pipeline_layout, None);
+                device.destroy_descriptor_set_layout(dsl, None);
+            }
             return false;
         }
+        self.device = Some(device);
+        self.dsl = dsl;
+        self.pipeline_layout = pipeline_layout;
         self.pipeline = pipeline;
-
-        let Some(first_set) = self.allocate_set() else {
-            self.shutdown();
-            return false;
-        };
-        self.free_sets.push(first_set);
         true
     }
 
@@ -219,7 +226,7 @@ impl XgGpuDetiler {
         self.pipeline = vk::Pipeline::null();
         self.pipeline_layout = vk::PipelineLayout::null();
         self.dsl = vk::DescriptorSetLayout::null();
-        self.free_sets.clear();
+        self.active_pool_idx = 0;
     }
 
     pub fn is_ready(&self) -> bool {

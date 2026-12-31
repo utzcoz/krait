@@ -37,8 +37,7 @@ struct SpatialObjectState {
     write_buf: Vec<f32>,
     render_buf: Vec<f32>,
     write_dirty: bool,
-    delay_l: [f32; MAX_ITD_DELAY_SAMPLES],
-    delay_r: [f32; MAX_ITD_DELAY_SAMPLES],
+    delay_buf: [f32; MAX_ITD_DELAY_SAMPLES],
     delay_pos: usize,
     elev_lp_l: f32,
     elev_lp_r: f32,
@@ -339,8 +338,7 @@ pub unsafe extern "win64" fn KraitSpatialAudioActivateObject(
             write_buf: vec![0.0; SPATIAL_BLOCK_FRAMES as usize],
             render_buf: vec![0.0; SPATIAL_BLOCK_FRAMES as usize],
             write_dirty: false,
-            delay_l: [0.0; MAX_ITD_DELAY_SAMPLES],
-            delay_r: [0.0; MAX_ITD_DELAY_SAMPLES],
+            delay_buf: [0.0; MAX_ITD_DELAY_SAMPLES],
             delay_pos: 0,
             elev_lp_l: 0.0,
             elev_lp_r: 0.0,
@@ -426,9 +424,8 @@ pub unsafe extern "win64" fn KraitSpatialAudioObjectGetBuffer(
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     let mut ost = lock_unpoisoned(&obj.state);
-    let target = SPATIAL_BLOCK_FRAMES as usize;
-    if ost.write_buf.len() < target {
-        ost.write_buf.resize(target, 0.0);
+    if ost.write_buf.is_empty() {
+        ost.write_buf.resize(SPATIAL_BLOCK_FRAMES as usize, 0.0);
     }
     ost.write_dirty = true;
     *out_buffer = ost.write_buf.as_mut_ptr();
@@ -530,10 +527,9 @@ pub unsafe extern "win64" fn KraitSpatialAudioStreamRenderStereo(
                         let raw_s = ost.render_buf.get(f).copied().unwrap_or(0.0);
                         let sample = if raw_s.is_finite() { raw_s } else { 0.0 };
                         let dpos = ost.delay_pos;
-                        ost.delay_l[dpos] = sample;
-                        ost.delay_r[dpos] = sample;
-                        let dl = read_delay_interp(&ost.delay_l, dpos, delay_l);
-                        let dr = read_delay_interp(&ost.delay_r, dpos, delay_r);
+                        ost.delay_buf[dpos] = sample;
+                        let dl = read_delay_interp(&ost.delay_buf, dpos, delay_l);
+                        let dr = read_delay_interp(&ost.delay_buf, dpos, delay_r);
                         ost.delay_pos = (dpos + 1) % MAX_ITD_DELAY_SAMPLES;
 
                         if !ost.elev_lp_l.is_finite() {

@@ -101,11 +101,13 @@ void main() {
     uint tiled_byte;
     if (pc.tiled_row_pitch != 0u) {
         tiled_byte = y * pc.tiled_row_pitch + x * pc.bytes_per_elem;
+    } else if (pc.tile_width_elems == 0u || pc.tile_height_elems == 0u) {
+        return;
     } else {
-        uint tile_x = x / pc.tile_width_elems;
-        uint tile_y = y / pc.tile_height_elems;
-        uint lx = x % pc.tile_width_elems;
-        uint ly = y % pc.tile_height_elems;
+        uint tile_x = x >> pc.w_bits;
+        uint tile_y = y >> pc.h_bits;
+        uint lx = x & (pc.tile_width_elems - 1u);
+        uint ly = y & (pc.tile_height_elems - 1u);
 
         uint in_tile_idx = compute_micro_index(lx, ly, pc.w_bits, pc.h_bits, pc.variant);
         if (pc.pipe_mask != 0u) {

@@ -371,6 +371,7 @@ struct GpuDecoderState {
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     pools: Vec<vk::DescriptorPool>,
+    active_pool_idx: usize,
 }
 
 pub struct BcpackGpuDecoder {
@@ -392,6 +393,7 @@ impl BcpackGpuDecoder {
                 pipeline_layout: vk::PipelineLayout::null(),
                 pipeline: vk::Pipeline::null(),
                 pools: Vec::new(),
+                active_pool_idx: 0,
             }),
         }
     }
@@ -524,7 +526,24 @@ impl BcpackGpuDecoder {
             return false;
         };
         st.pools.push(pool);
+        st.active_pool_idx = 0;
         true
+    }
+
+    pub fn reset_pools(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dev_state) = st.dev_state.as_ref() else {
+            return;
+        };
+        let dev = &dev_state.device;
+        for &pool in &st.pools {
+            if pool != vk::DescriptorPool::null() {
+                let _ = unsafe {
+                    dev.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
+                };
+            }
+        }
+        st.active_pool_idx = 0;
     }
 
     fn allocate_set_locked(st: &mut GpuDecoderState) -> Option<vk::DescriptorSet> {
@@ -534,13 +553,16 @@ impl BcpackGpuDecoder {
             return None;
         }
         let dsls = [st.dsl];
-        if let Some(&pool) = st.pools.last() {
+        while st.active_pool_idx < st.pools.len() {
+            let pool = st.pools[st.active_pool_idx];
             let ai = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(pool)
                 .set_layouts(&dsls);
             match unsafe { dev.allocate_descriptor_sets(&ai) } {
                 Ok(mut sets) => return sets.pop(),
-                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
+                    st.active_pool_idx += 1;
+                }
                 Err(_) => return None,
             }
         }
@@ -552,6 +574,7 @@ impl BcpackGpuDecoder {
             .max_sets(SETS_PER_POOL)
             .pool_sizes(&ps);
         let pool = unsafe { dev.create_descriptor_pool(&dp_ci, None) }.ok()?;
+        st.active_pool_idx = st.pools.len();
         st.pools.push(pool);
         let ai = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)

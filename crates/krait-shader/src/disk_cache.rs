@@ -116,13 +116,26 @@ impl ShaderDiskCache {
     }
 
     pub fn compute_crc32(data: &[u8]) -> u32 {
+        const TABLE: [u32; 256] = {
+            let mut t = [0u32; 256];
+            let mut i = 0usize;
+            while i < 256 {
+                let mut c = i as u32;
+                let mut j = 0;
+                while j < 8 {
+                    let mask = 0u32.wrapping_sub(c & 1);
+                    c = (c >> 1) ^ (0xEDB8_8320 & mask);
+                    j += 1;
+                }
+                t[i] = c;
+                i += 1;
+            }
+            t
+        };
         let mut crc = 0xFFFF_FFFFu32;
         for &byte in data {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                let mask = 0u32.wrapping_sub(crc & 1);
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
+            let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ TABLE[idx];
         }
         !crc
     }

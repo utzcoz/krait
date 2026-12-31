@@ -107,7 +107,11 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
         | DML_OPERATOR_ELEMENT_WISE_SUBTRACT
         | DML_OPERATOR_ELEMENT_WISE_MULTIPLY
         | DML_OPERATOR_ELEMENT_WISE_DIVIDE => {
-            if inputs.len() < 2 || !check_f32_buf(n_out, output) {
+            if inputs.len() < 2
+                || !check_f32_buf(n_out, inputs[0])
+                || !check_f32_buf(n_out, inputs[1])
+                || !check_f32_buf(n_out, output)
+            {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -130,7 +134,10 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ELEMENT_WISE_RELU | DML_OPERATOR_ACTIVATION_RELU => {
-            if inputs.is_empty() || !check_f32_buf(n_out, output) {
+            if inputs.is_empty()
+                || !check_f32_buf(n_out, inputs[0])
+                || !check_f32_buf(n_out, output)
+            {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -138,7 +145,10 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ACTIVATION_LEAKY_RELU => {
-            if inputs.is_empty() || !check_f32_buf(n_out, output) {
+            if inputs.is_empty()
+                || !check_f32_buf(n_out, inputs[0])
+                || !check_f32_buf(n_out, output)
+            {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -149,7 +159,10 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ELEMENT_WISE_SIGMOID | DML_OPERATOR_ACTIVATION_SIGMOID => {
-            if inputs.is_empty() || !check_f32_buf(n_out, output) {
+            if inputs.is_empty()
+                || !check_f32_buf(n_out, inputs[0])
+                || !check_f32_buf(n_out, output)
+            {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -157,7 +170,10 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ELEMENT_WISE_TANH => {
-            if inputs.is_empty() || !check_f32_buf(n_out, output) {
+            if inputs.is_empty()
+                || !check_f32_buf(n_out, inputs[0])
+                || !check_f32_buf(n_out, output)
+            {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -169,6 +185,7 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
                 || desc.clip_min.is_nan()
                 || desc.clip_max.is_nan()
                 || desc.clip_min > desc.clip_max
+                || !check_f32_buf(n_out, inputs[0])
                 || !check_f32_buf(n_out, output)
             {
                 return false;
@@ -181,7 +198,10 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ACTIVATION_SOFTMAX => {
-            if inputs.is_empty() || !check_f32_buf(n_out, output) {
+            if inputs.is_empty()
+                || !check_f32_buf(n_out, inputs[0])
+                || !check_f32_buf(n_out, output)
+            {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -198,7 +218,10 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
         DML_OPERATOR_CAST => execute_cast(desc, inputs, output),
         DML_OPERATOR_RESAMPLE => execute_resample(desc, inputs, output),
         DML_OPERATOR_ACTIVATION_GELU => {
-            if inputs.is_empty() || !check_f32_buf(n_out, output) {
+            if inputs.is_empty()
+                || !check_f32_buf(n_out, inputs[0])
+                || !check_f32_buf(n_out, output)
+            {
                 return false;
             }
             const SQRT_2_OVER_PI: f32 = 0.797_884_6;
@@ -315,16 +338,20 @@ fn execute_gemm(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> 
         let b_base = bi * kn;
         let o_base = bi * mn;
         for row in 0..m {
-            for col in 0..n {
-                let mut acc = 0.0f32;
-                for p in 0..k {
-                    acc += a[a_base + row * k + p] * b[b_base + p * n + col];
+            let o_row = &mut out[o_base + row * n..o_base + (row + 1) * n];
+            for p in 0..k {
+                let a_val = a[a_base + row * k + p];
+                let b_row = &b[b_base + p * n..b_base + (p + 1) * n];
+                for col in 0..n {
+                    o_row[col] += a_val * b_row[col];
                 }
-                acc *= desc.alpha;
+            }
+            for col in 0..n {
+                let mut acc = o_row[col] * desc.alpha;
                 if let Some(ref cv) = c {
                     acc += desc.beta * cv[o_base + row * n + col];
                 }
-                out[o_base + row * n + col] = acc;
+                o_row[col] = acc;
             }
         }
     }

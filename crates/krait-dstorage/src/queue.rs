@@ -36,12 +36,20 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-static EXEC_ORDER: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+const MAX_EXEC_ORDER_ENTRIES: usize = 4096;
+static EXEC_ORDER: OnceLock<Mutex<VecDeque<u64>>> = OnceLock::new();
 static LAST_PARALLEL_BATCH_SIZE: AtomicU32 = AtomicU32::new(0);
 static GLOBAL_CONFIG: OnceLock<Mutex<KraitDStorageConfiguration>> = OnceLock::new();
 
-fn exec_order_lock() -> &'static Mutex<Vec<u64>> {
-    EXEC_ORDER.get_or_init(|| Mutex::new(Vec::new()))
+fn exec_order_lock() -> &'static Mutex<VecDeque<u64>> {
+    EXEC_ORDER.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn push_exec_order(order: &mut VecDeque<u64>, tag: u64) {
+    if order.len() >= MAX_EXEC_ORDER_ENTRIES {
+        order.pop_front();
+    }
+    order.push_back(tag);
 }
 
 fn global_config_lock() -> &'static Mutex<KraitDStorageConfiguration> {
@@ -53,16 +61,27 @@ pub fn dstorage_reset_execution_order() {
 }
 
 pub fn dstorage_get_execution_order() -> Vec<u64> {
-    lock_unpoisoned(exec_order_lock()).clone()
+    let order = lock_unpoisoned(exec_order_lock());
+    order.iter().copied().collect()
 }
 
 pub fn dstorage_last_parallel_batch_size() -> u32 {
     LAST_PARALLEL_BATCH_SIZE.load(Ordering::Relaxed)
 }
 
-#[derive(Clone)]
 struct RetainedComHandle {
     ptr: *mut c_void,
+}
+
+impl Clone for RetainedComHandle {
+    fn clone(&self) -> Self {
+        if !self.ptr.is_null() {
+            unsafe {
+                ComObject::add_ref(self.ptr);
+            }
+        }
+        Self { ptr: self.ptr }
+    }
 }
 
 unsafe impl Send for RetainedComHandle {}
@@ -623,6 +642,13 @@ fn execute_single_request(factory: &DStorageFactory, queue: &DStorageQueue, item
                 return;
             }
         } else {
+            if (req.dst_size as usize) > isize::MAX as usize {
+                record_err(
+                    KRAIT_STATUS_INVALID_PARAMETER,
+                    "destination buffer too large",
+                );
+                return;
+            }
             UmaRegionRegistry::instance().mark_cpu_range_writable_before_kernel_io(
                 req.dst_buffer as u64,
                 req.dst_size as u64,
@@ -665,6 +691,13 @@ fn execute_single_request(factory: &DStorageFactory, queue: &DStorageQueue, item
                 return;
             }
         } else {
+            if (req.dst_size as usize) > isize::MAX as usize {
+                record_err(
+                    KRAIT_STATUS_INVALID_PARAMETER,
+                    "destination buffer too large",
+                );
+                return;
+            }
             UmaRegionRegistry::instance().mark_cpu_range_writable_before_kernel_io(
                 req.dst_buffer as u64,
                 req.dst_size as u64,
@@ -891,6 +924,8 @@ fn execute_single_request(factory: &DStorageFactory, queue: &DStorageQueue, item
                         }
                         decoded = true;
                     }
+                    factory.bcpack_gpu.reset_pools();
+                    lock_unpoisoned(&dev_state.gpu_detiler).reset_pools();
                 }
             }
         }
@@ -1086,7 +1121,7 @@ fn submit_queue_impl(q: &Arc<DStorageQueue>) {
                     }
                     let mut order = lock_unpoisoned(exec_order_lock());
                     for entry in &wave[i..j] {
-                        order.push(entry.1.req.cancellation_tag);
+                        push_exec_order(&mut order, entry.1.req.cancellation_tag);
                     }
                     i = j;
                     continue;
@@ -1097,7 +1132,10 @@ fn submit_queue_impl(q: &Arc<DStorageQueue>) {
             match item.kind {
                 QueueItemKind::Request => {
                     execute_single_request(&f, owner, item);
-                    lock_unpoisoned(exec_order_lock()).push(item.req.cancellation_tag);
+                    push_exec_order(
+                        &mut lock_unpoisoned(exec_order_lock()),
+                        item.req.cancellation_tag,
+                    );
                 }
                 QueueItemKind::Status => {
                     if let Some(sa) = item.status_arr.as_ref() {
@@ -1256,6 +1294,9 @@ pub unsafe extern "win64" fn DStorageCodecCompressBuffer(
         return KRAIT_STATUS_SUCCESS;
     }
 
+    if src_size > isize::MAX as u64 {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
     let input = if src_size == 0 {
         &[]
     } else {
@@ -1298,6 +1339,9 @@ pub unsafe extern "win64" fn DStorageCodecDecompressBuffer(
         return KRAIT_STATUS_SUCCESS;
     }
 
+    if src_size > isize::MAX as u64 || dst_size > isize::MAX as u64 {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
     let input = std::slice::from_raw_parts(src.cast::<u8>(), src_size as usize);
     let output = if dst_size == 0 {
         &mut []

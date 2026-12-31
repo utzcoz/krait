@@ -238,37 +238,80 @@ impl SsaIrBuilder {
     }
 
     pub fn optimize(module: &mut IrModule) {
+        let len = module.insts.len();
         // Constant folding on uniform integer add/sub/mul with immediate operands.
-        for ins in &mut module.insts {
+        // Preserve S_ADD_U32 / S_SUB_U32 whenever a later instruction may observe SCC.
+        for i in 0..len {
+            let op = module.insts[i].opcode;
             let s0_lit = matches!(
-                ins.src[0].kind,
+                module.insts[i].src[0].kind,
                 OperandKind::InlineInt | OperandKind::Literal
             );
             let s1_lit = matches!(
-                ins.src[1].kind,
+                module.insts[i].src[1].kind,
                 OperandKind::InlineInt | OperandKind::Literal
             );
-            if s0_lit && s1_lit {
-                let a = ins.src[0].value as u32;
-                let b = ins.src[1].value as u32;
-                let folded = match ins.opcode {
-                    Gfx10Opcode::S_ADD_U32 | Gfx10Opcode::V_ADD_NC_U32 => Some(a.wrapping_add(b)),
-                    Gfx10Opcode::S_SUB_U32 | Gfx10Opcode::V_SUB_NC_U32 => Some(a.wrapping_sub(b)),
-                    Gfx10Opcode::S_MUL_I32 | Gfx10Opcode::V_MUL_LO_U32 => Some(a.wrapping_mul(b)),
-                    _ => None,
-                };
-                if let Some(val) = folded {
-                    ins.opcode = if ins.dst.kind == OperandKind::Sgpr {
-                        Gfx10Opcode::S_MOV_B32
-                    } else {
-                        Gfx10Opcode::V_MOV_B32
-                    };
-                    ins.format = Gfx10Decoder::format_of(ins.opcode);
-                    ins.src[0] = crate::gfx10_isa::Gfx10Operand::lit(val);
-                    ins.src[1] = crate::gfx10_isa::Gfx10Operand::none();
-                    ins.src_count = 1;
-                    module.opt_stats.folded_constants += 1;
+            if !(s0_lit && s1_lit) {
+                continue;
+            }
+            if matches!(op, Gfx10Opcode::S_ADD_U32 | Gfx10Opcode::S_SUB_U32) {
+                let mut scc_live = false;
+                for later in &module.insts[i + 1..] {
+                    if matches!(
+                        later.opcode,
+                        Gfx10Opcode::S_CBRANCH_SCC0
+                            | Gfx10Opcode::S_CBRANCH_SCC1
+                            | Gfx10Opcode::S_CSELECT_B32
+                    ) {
+                        scc_live = true;
+                        break;
+                    }
+                    if matches!(
+                        later.opcode,
+                        Gfx10Opcode::S_ADD_U32
+                            | Gfx10Opcode::S_SUB_U32
+                            | Gfx10Opcode::S_ADD_I32
+                            | Gfx10Opcode::S_SUB_I32
+                            | Gfx10Opcode::S_AND_B32
+                            | Gfx10Opcode::S_OR_B32
+                            | Gfx10Opcode::S_XOR_B32
+                            | Gfx10Opcode::S_CMP_EQ_I32
+                            | Gfx10Opcode::S_CMP_LG_I32
+                            | Gfx10Opcode::S_CMP_GT_I32
+                            | Gfx10Opcode::S_CMP_LT_I32
+                            | Gfx10Opcode::S_CMP_EQ_U32
+                            | Gfx10Opcode::S_CMP_LT_U32
+                            | Gfx10Opcode::S_CMP_GT_U32
+                            | Gfx10Opcode::S_CMPK_EQ_I32
+                            | Gfx10Opcode::S_CMPK_LT_I32
+                    ) {
+                        break;
+                    }
                 }
+                if scc_live {
+                    continue;
+                }
+            }
+            let ins = &mut module.insts[i];
+            let a = ins.src[0].value as u32;
+            let b = ins.src[1].value as u32;
+            let folded = match op {
+                Gfx10Opcode::S_ADD_U32 | Gfx10Opcode::V_ADD_NC_U32 => Some(a.wrapping_add(b)),
+                Gfx10Opcode::S_SUB_U32 | Gfx10Opcode::V_SUB_NC_U32 => Some(a.wrapping_sub(b)),
+                Gfx10Opcode::S_MUL_I32 | Gfx10Opcode::V_MUL_LO_U32 => Some(a.wrapping_mul(b)),
+                _ => None,
+            };
+            if let Some(val) = folded {
+                ins.opcode = if ins.dst.kind == OperandKind::Sgpr {
+                    Gfx10Opcode::S_MOV_B32
+                } else {
+                    Gfx10Opcode::V_MOV_B32
+                };
+                ins.format = Gfx10Decoder::format_of(ins.opcode);
+                ins.src[0] = crate::gfx10_isa::Gfx10Operand::lit(val);
+                ins.src[1] = crate::gfx10_isa::Gfx10Operand::none();
+                ins.src_count = 1;
+                module.opt_stats.folded_constants += 1;
             }
         }
 

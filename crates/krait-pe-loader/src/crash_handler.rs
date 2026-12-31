@@ -352,13 +352,16 @@ pub fn install_crash_handler() {
             let _ = libc::sigaltstack(&ss, ptr::null_mut());
         }
 
+        // Snapshot prior actions before installing our handler so concurrent faults never observe null.
+        let _ = libc::sigaction(libc::SIGSEGV, ptr::null(), PREV_SEGV.0.get());
+        let _ = libc::sigaction(libc::SIGBUS, ptr::null(), PREV_BUS.0.get());
         let mut sa: libc::sigaction = MaybeUninit::zeroed().assume_init();
         sa.sa_sigaction = crash_signal_handler as *const () as usize;
         sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigemptyset(&mut sa.sa_mask);
         libc::sigaddset(&mut sa.sa_mask, libc::SIGSEGV);
         libc::sigaddset(&mut sa.sa_mask, libc::SIGBUS);
-        libc::sigaction(libc::SIGSEGV, &sa, PREV_SEGV.0.get());
-        libc::sigaction(libc::SIGBUS, &sa, PREV_BUS.0.get());
+        libc::sigaction(libc::SIGSEGV, &sa, ptr::null_mut());
+        libc::sigaction(libc::SIGBUS, &sa, ptr::null_mut());
     });
 }

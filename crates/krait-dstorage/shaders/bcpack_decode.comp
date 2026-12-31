@@ -29,7 +29,11 @@ uint read_u32(uint byte_off) {
 }
 
 void write_byte_pair(uint base_off, uint b0, uint b1, uint b2, uint b3) {
-    dst_words[base_off >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    uint max_words = (pc.out_byte_size + 3u) >> 2;
+    uint word_idx = base_off >> 2;
+    if (word_idx < max_words) {
+        dst_words[word_idx] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
 }
 
 /* Each invocation decodes one independent 12-bit rANS stream (4-byte aligned output). */
@@ -81,6 +85,7 @@ void main() {
         buf_idx++;
         if (buf_idx == 4u) {
             write_byte_pair(write_pos, buf[0], buf[1], buf[2], buf[3]);
+            buf = uint[4](0u, 0u, 0u, 0u);
             write_pos += 4u;
             buf_idx = 0u;
         }

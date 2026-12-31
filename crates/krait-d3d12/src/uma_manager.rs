@@ -145,7 +145,9 @@ extern "C" fn uma_sigsegv_handler(
     info: *mut libc::siginfo_t,
     ucontext: *mut c_void,
 ) {
-    if !info.is_null() {
+    const SEGV_ACCERR: libc::c_int = 2;
+    let saved_errno = unsafe { *libc::__errno_location() };
+    if !info.is_null() && unsafe { (*info).si_code } == SEGV_ACCERR {
         let fault_addr = unsafe { (*info).si_addr() } as u64;
         if fault_addr != 0 {
             for slot in &SIGNAL_SLOTS {
@@ -184,6 +186,7 @@ extern "C" fn uma_sigsegv_handler(
                     }
                     SIGNAL_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
                     slot.readers.fetch_sub(1, Ordering::SeqCst);
+                    unsafe { *libc::__errno_location() = saved_errno };
                     return;
                 }
                 slot.readers.fetch_sub(1, Ordering::SeqCst);
@@ -193,6 +196,7 @@ extern "C" fn uma_sigsegv_handler(
 
     // Read previous sigaction lock-free (async-signal-safe).
     let prev_ptr = PREV_SIGACTION.load(Ordering::Acquire);
+    unsafe { *libc::__errno_location() = saved_errno };
     if !prev_ptr.is_null() {
         let prev = unsafe { *prev_ptr };
         let handler = prev.sa_sigaction;
@@ -222,16 +226,19 @@ fn ensure_sigsegv_handler_installed() {
     if *guard {
         return;
     }
+    // Query and publish the previous sigaction before installing our handler.
+    let mut prev: libc::sigaction = unsafe { core::mem::zeroed() };
+    if unsafe { libc::sigaction(libc::SIGSEGV, core::ptr::null(), &mut prev) } == 0 {
+        let leaked = Box::into_raw(Box::new(prev));
+        PREV_SIGACTION.store(leaked, Ordering::Release);
+    }
     let mut sa: libc::sigaction = unsafe { core::mem::zeroed() };
     sa.sa_sigaction = uma_sigsegv_handler as *const () as usize;
-    sa.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
+    sa.sa_flags = libc::SA_SIGINFO;
     unsafe {
         libc::sigemptyset(&mut sa.sa_mask);
     }
-    let mut prev: libc::sigaction = unsafe { core::mem::zeroed() };
-    if unsafe { libc::sigaction(libc::SIGSEGV, &sa, &mut prev) } == 0 {
-        let leaked = Box::into_raw(Box::new(prev));
-        PREV_SIGACTION.store(leaked, Ordering::Release);
+    if unsafe { libc::sigaction(libc::SIGSEGV, &sa, core::ptr::null_mut()) } == 0 {
         *guard = true;
     }
 }
@@ -1046,9 +1053,11 @@ impl UmaMemoryManager {
             registry_ranges.clear();
             dirty_intervals.clear();
 
-            // Arm write-protection before draining dirty bits and copying so concurrent CPU writes
-            // either fault cleanly (marking the next cycle dirty) or land strictly before the copy.
-            Self::arm_write_protect(self.uffd_fd, reg);
+            // Arm write-protection once for newly tracked regions; for already-protected regions,
+            // only re-arm pages that actually faulted/dirtied to avoid whole-region TLB shootdowns.
+            if !reg.write_protected {
+                Self::arm_write_protect(self.uffd_fd, reg);
+            }
 
             UmaRegionRegistry::instance().drain_dirty_ranges(reg.base_va, &mut registry_ranges);
             for pr in &registry_ranges {
@@ -1068,36 +1077,28 @@ impl UmaMemoryManager {
                 let words = slot.dirty_words.load(Ordering::Acquire);
                 let ps = u64::from(reg.host_page_size);
                 let total_pages = reg.size.div_ceil(ps) as usize;
-                let mut in_run = false;
-                let mut run_start = 0u64;
-
                 for wi in 0..wc {
                     if words.is_null() {
                         break;
                     }
-                    let bits = unsafe { (*words.add(wi)).swap(0, Ordering::AcqRel) };
-                    for bi in 0..64usize {
-                        let page = wi * 64 + bi;
+                    let mut bits = unsafe { (*words.add(wi)).swap(0, Ordering::AcqRel) };
+                    if bits == 0 {
+                        continue;
+                    }
+                    let base_page = wi * 64;
+                    while bits != 0 {
+                        let bi = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let page = base_page + bi;
                         if page >= total_pages {
                             break;
                         }
-                        let dirty = (bits & (1u64 << bi)) != 0;
-                        if dirty {
-                            if !in_run {
-                                in_run = true;
-                                run_start = (page as u64) * ps;
-                            }
-                        } else if in_run {
-                            let run_end = ((page as u64) * ps).min(reg.size);
-                            if run_start < run_end {
-                                dirty_intervals.push((run_start, run_end));
-                            }
-                            in_run = false;
+                        let p_start = (page as u64) * ps;
+                        let p_end = p_start.saturating_add(ps).min(reg.size);
+                        if p_start < p_end {
+                            dirty_intervals.push((p_start, p_end));
                         }
                     }
-                }
-                if in_run && run_start < reg.size {
-                    dirty_intervals.push((run_start, reg.size));
                 }
             } else if !reg.uffd_registered && reg.size > 0 {
                 dirty_intervals.push((0, reg.size));
@@ -1111,6 +1112,12 @@ impl UmaMemoryManager {
                         cur_end = cur_end.max(next_end);
                     } else {
                         let len = cur_end - cur_start;
+                        Self::arm_write_protect_range(
+                            self.uffd_fd,
+                            reg,
+                            reg.base_va + cur_start,
+                            len,
+                        );
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 (reg.base_va + cur_start) as *const u8,
@@ -1130,6 +1137,7 @@ impl UmaMemoryManager {
                     }
                 }
                 let len = cur_end - cur_start;
+                Self::arm_write_protect_range(self.uffd_fd, reg, reg.base_va + cur_start, len);
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         (reg.base_va + cur_start) as *const u8,

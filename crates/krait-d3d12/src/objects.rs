@@ -162,11 +162,27 @@ impl ComObject {
             return 0;
         }
         let obj_ptr = ptr.cast::<Self>();
-        let rem = (*obj_ptr).ref_count.fetch_sub(1, Ordering::AcqRel) - 1;
-        if rem == 0 {
-            drop(Box::from_raw(obj_ptr));
+        let mut cur = (*obj_ptr).ref_count.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return 0;
+            }
+            match (*obj_ptr).ref_count.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let rem = cur - 1;
+                    if rem == 0 {
+                        drop(Box::from_raw(obj_ptr));
+                    }
+                    return rem;
+                }
+                Err(next) => cur = next,
+            }
         }
-        rem
     }
 
     pub unsafe fn query_interface(
@@ -404,6 +420,9 @@ impl D3D12ResourceXProxy {
 
 impl Drop for D3D12ResourceXProxy {
     fn drop(&mut self) {
+        if self.gpu_va != 0 && self.buffer_size > 0 {
+            self.state.remove_alias_range(self.gpu_va, self.buffer_size);
+        }
         unsafe {
             if self.vk_image_view != vk::ImageView::null() {
                 self.state
@@ -645,7 +664,6 @@ struct BoundPsoInfo {
     is_compute: bool,
     layout: vk::PipelineLayout,
     dsl: vk::DescriptorSetLayout,
-    pool: Arc<Mutex<DescriptorPoolChain>>,
     binding_count: u32,
     push_constant_bytes: u32,
 }
@@ -653,6 +671,7 @@ struct BoundPsoInfo {
 pub(crate) struct CommandListInner {
     state: Arc<DeviceState>,
     pool: vk::CommandPool,
+    desc_pool: DescriptorPoolChain,
     pub cmd: vk::CommandBuffer,
     pub open: bool,
     temp_allocs: Vec<(vk::Buffer, vk::DeviceMemory)>,
@@ -709,6 +728,7 @@ impl CommandListInner {
 impl Drop for CommandListInner {
     fn drop(&mut self) {
         self.release_temp_allocations();
+        self.desc_pool.destroy_all(&self.state.device);
         if self.pool != vk::CommandPool::null() {
             unsafe {
                 self.state.device.destroy_command_pool(self.pool, None);
@@ -744,6 +764,7 @@ impl D3D12GraphicsCommandListXProxy {
             inner: Arc::new(Mutex::new(CommandListInner {
                 state,
                 pool,
+                desc_pool: DescriptorPoolChain::new(vk::DescriptorType::STORAGE_BUFFER, 8, 64),
                 cmd,
                 open: false,
                 temp_allocs: Vec::new(),
@@ -915,6 +936,8 @@ impl D3D12GraphicsCommandListXProxy {
         let open = {
             let mut inner = lock_or_recover(&self.inner);
             inner.release_temp_allocations();
+            let dev = inner.state.device.clone();
+            inner.desc_pool.reset_all(&dev);
             inner.bound_pso = None;
             let _ = unsafe {
                 inner
@@ -1074,22 +1097,27 @@ impl D3D12GraphicsCommandListXProxy {
             && gpu_ready;
 
         if use_gpu_detile {
+            let slice_len = m.slice_pitch_bytes as usize;
+            let slice_start = slice_off as usize;
+            let Some(tiled_slice) = tiled_src.get(slice_start..slice_start + slice_len) else {
+                return false;
+            };
             let Some((tiled_buf, tiled_mem, tiled_mapped)) = Self::allocate_staging_buffer(
                 &mut inner,
-                tiled_src.len() as u64,
+                m.slice_pitch_bytes,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
             ) else {
                 return false;
             };
             unsafe {
-                core::ptr::copy_nonoverlapping(tiled_src.as_ptr(), tiled_mapped, tiled_src.len());
+                core::ptr::copy_nonoverlapping(tiled_slice.as_ptr(), tiled_mapped, slice_len);
                 inner.state.device.unmap_memory(tiled_mem);
                 inner.state.device.unmap_memory(linear_mem);
             }
             let ok = lock_or_recover(&inner.state.gpu_detiler).record_convert(
                 inner.cmd,
                 tiled_buf,
-                slice_off,
+                0,
                 m.slice_pitch_bytes,
                 linear_buf,
                 0,
@@ -1501,7 +1529,6 @@ impl D3D12GraphicsCommandListXProxy {
             is_compute: pso.is_compute,
             layout: pso.layout,
             dsl: pso.dsl,
-            pool: Arc::clone(&pso.pool),
             binding_count: pso.binding_count,
             push_constant_bytes: pso.push_constant_bytes,
         });
@@ -1566,8 +1593,8 @@ impl D3D12GraphicsCommandListXProxy {
         true
     }
 
-    fn bind_root_state(inner: &CommandListInner, compute: bool) {
-        let Some(pso) = inner.bound_pso.as_ref() else {
+    fn bind_root_state(inner: &mut CommandListInner, compute: bool) {
+        let Some(pso) = inner.bound_pso.clone() else {
             return;
         };
         let bp = if compute {
@@ -1577,47 +1604,46 @@ impl D3D12GraphicsCommandListXProxy {
         };
         let bcount = pso.binding_count.min(8) as usize;
         if bcount > 0 && pso.dsl != vk::DescriptorSetLayout::null() {
-            let set_opt = {
-                let mut pool_chain = lock_or_recover(&pso.pool);
-                pool_chain
-                    .allocate_set(&inner.state.device, pso.dsl)
-                    .inspect(|&set| {
-                        let slots = if compute {
-                            &inner.compute_buffers
-                        } else {
-                            &inner.graphics_buffers
-                        };
-                        let mut binfo = [vk::DescriptorBufferInfo::default(); 8];
-                        let mut bindings = [0u32; 8];
-                        let mut wcount = 0usize;
-                        for (i, slot) in slots.iter().enumerate().take(bcount) {
-                            if slot.buffer == vk::Buffer::null() {
-                                continue;
-                            }
-                            binfo[wcount] = vk::DescriptorBufferInfo::default()
-                                .buffer(slot.buffer)
-                                .offset(slot.offset)
-                                .range(slot.range);
-                            bindings[wcount] = i as u32;
-                            wcount += 1;
+            let set_opt = inner
+                .desc_pool
+                .allocate_set(&inner.state.device, pso.dsl)
+                .inspect(|&set| {
+                    let slots = if compute {
+                        &inner.compute_buffers
+                    } else {
+                        &inner.graphics_buffers
+                    };
+                    let mut binfo = [vk::DescriptorBufferInfo::default(); 8];
+                    let mut bindings = [0u32; 8];
+                    let mut wcount = 0usize;
+                    for (i, slot) in slots.iter().enumerate().take(bcount) {
+                        if slot.buffer == vk::Buffer::null() {
+                            continue;
                         }
-                        if wcount > 0 {
-                            let mut writes = Vec::with_capacity(wcount);
-                            for i in 0..wcount {
-                                writes.push(
-                                    vk::WriteDescriptorSet::default()
-                                        .dst_set(set)
-                                        .dst_binding(bindings[i])
-                                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                                        .buffer_info(core::slice::from_ref(&binfo[i])),
-                                );
-                            }
-                            unsafe {
-                                inner.state.device.update_descriptor_sets(&writes, &[]);
-                            }
+                        binfo[wcount] = vk::DescriptorBufferInfo::default()
+                            .buffer(slot.buffer)
+                            .offset(slot.offset)
+                            .range(slot.range);
+                        bindings[wcount] = i as u32;
+                        wcount += 1;
+                    }
+                    if wcount > 0 {
+                        let mut writes = [vk::WriteDescriptorSet::default(); 8];
+                        for i in 0..wcount {
+                            writes[i] = vk::WriteDescriptorSet::default()
+                                .dst_set(set)
+                                .dst_binding(bindings[i])
+                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                .buffer_info(core::slice::from_ref(&binfo[i]));
                         }
-                    })
-            };
+                        unsafe {
+                            inner
+                                .state
+                                .device
+                                .update_descriptor_sets(&writes[..wcount], &[]);
+                        }
+                    }
+                });
             if let Some(set) = set_opt {
                 unsafe {
                     inner.state.device.cmd_bind_descriptor_sets(
@@ -1655,11 +1681,11 @@ impl D3D12GraphicsCommandListXProxy {
     }
 
     pub fn dispatch(&self, gx: u32, gy: u32, gz: u32) -> bool {
-        let inner = lock_or_recover(&self.inner);
+        let mut inner = lock_or_recover(&self.inner);
         if !inner.open || !matches!(inner.bound_pso, Some(ref p) if p.is_compute) {
             return false;
         }
-        Self::bind_root_state(&inner, true);
+        Self::bind_root_state(&mut inner, true);
         unsafe {
             inner.state.device.cmd_dispatch(inner.cmd, gx, gy, gz);
         }
@@ -1673,12 +1699,43 @@ impl D3D12GraphicsCommandListXProxy {
         start_vertex: u32,
         start_instance: u32,
     ) -> bool {
-        let inner = lock_or_recover(&self.inner);
+        let mut inner = lock_or_recover(&self.inner);
         if !inner.open || !matches!(inner.bound_pso, Some(ref p) if !p.is_compute) {
             return false;
         }
-        Self::bind_root_state(&inner, false);
+        Self::bind_root_state(&mut inner, false);
+        let color_att = [vk::RenderingAttachmentInfo::default()
+            .image_view(vk::ImageView::null())
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)];
+        let render_area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+        };
+        let rendering_info = vk::RenderingInfo::default()
+            .render_area(render_area)
+            .layer_count(1)
+            .color_attachments(&color_att);
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [render_area];
         unsafe {
+            inner
+                .state
+                .device
+                .cmd_begin_rendering(inner.cmd, &rendering_info);
+            inner.state.device.cmd_set_viewport(inner.cmd, 0, &viewport);
+            inner.state.device.cmd_set_scissor(inner.cmd, 0, &scissor);
             inner.state.device.cmd_draw(
                 inner.cmd,
                 vertex_count,
@@ -1686,6 +1743,7 @@ impl D3D12GraphicsCommandListXProxy {
                 start_vertex,
                 start_instance,
             );
+            inner.state.device.cmd_end_rendering(inner.cmd);
         }
         true
     }
@@ -1870,9 +1928,6 @@ impl D3D12CommandQueueXProxy {
         if lists.is_empty() {
             return false;
         }
-        self.state.run_immediate(|cmd| {
-            self.state.uma_manager.flush_dirty_uploads(cmd);
-        });
         let mut cbs = Vec::with_capacity(lists.len());
         for cl in lists {
             cbs.push(cl.close_and_get_cmd());
@@ -1880,19 +1935,10 @@ impl D3D12CommandQueueXProxy {
         if cbs.is_empty() {
             return false;
         }
-        let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
-        let res = {
-            let _q_guard = lock_or_recover(&self.state.queue_mutex);
-            let r = unsafe {
-                self.state
-                    .device
-                    .queue_submit(self.queue, &si, vk::Fence::null())
-            };
-            let _ = unsafe { self.state.device.queue_wait_idle(self.queue) };
-            r
-        };
+        let ok = self.state.submit_with_uma_flush(self.queue, &cbs);
+        lock_or_recover(&self.state.gpu_detiler).reset_pools();
         self.state.update_stats();
-        res.is_ok()
+        ok
     }
 
     pub fn signal(&self, fence: &D3D12FenceXProxy, value: u64) -> bool {

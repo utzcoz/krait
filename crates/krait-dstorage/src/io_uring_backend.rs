@@ -143,6 +143,7 @@ struct RingInner {
     off_cq_cqes: usize,
     fixed_bufs: [*mut u8; FIXED_BUFFER_COUNT],
     fixed_buffers_registered: bool,
+    next_buf_idx: usize,
 }
 
 unsafe impl Send for RingInner {}
@@ -169,6 +170,7 @@ impl RingInner {
             off_cq_cqes: 0,
             fixed_bufs: [std::ptr::null_mut(); FIXED_BUFFER_COUNT],
             fixed_buffers_registered: false,
+            next_buf_idx: 0,
         }
     }
 
@@ -367,9 +369,13 @@ impl RingInner {
         let sq_mask = *sq_base.add(self.off_sq_mask).cast::<u32>();
         let index = tail & sq_mask;
 
-        let use_fixed = self.fixed_buffers_registered
-            && size <= FIXED_BUFFER_SIZE
-            && !self.fixed_bufs[0].is_null();
+        let buf_idx = self.next_buf_idx % FIXED_BUFFER_COUNT;
+        let buf_ptr = self.fixed_bufs[buf_idx];
+        let use_fixed =
+            self.fixed_buffers_registered && size <= FIXED_BUFFER_SIZE && !buf_ptr.is_null();
+        if use_fixed {
+            self.next_buf_idx = (buf_idx + 1) % FIXED_BUFFER_COUNT;
+        }
         let req_id = self.next_user_data;
         self.next_user_data = self.next_user_data.wrapping_add(1);
 
@@ -383,13 +389,13 @@ impl RingInner {
             fd: use_fd,
             off: offset,
             addr: if use_fixed {
-                self.fixed_bufs[0] as u64
+                buf_ptr as u64
             } else {
                 dst as u64
             },
             len: size as u32,
             user_data: req_id,
-            buf_index: 0,
+            buf_index: if use_fixed { buf_idx as u16 } else { 0 },
             ..Default::default()
         };
 
@@ -433,7 +439,7 @@ impl RingInner {
                 let mut used_fixed = false;
                 if use_fixed && cqe.res > 0 {
                     let copy_n = (cqe.res as usize).min(size);
-                    std::ptr::copy_nonoverlapping(self.fixed_bufs[0], dst, copy_n);
+                    std::ptr::copy_nonoverlapping(buf_ptr, dst, copy_n);
                     used_fixed = true;
                 }
                 return (cqe.res as isize, used_fixed);
@@ -510,10 +516,11 @@ impl IoUringBackend {
         UmaRegionRegistry::instance()
             .mark_cpu_range_writable_before_kernel_io(dst as u64, size as u64);
 
+        let use_fixed_eligible = size <= FIXED_BUFFER_SIZE;
         let can_direct = direct_fd >= 0
             && is_aligned_4k(offset)
             && is_aligned_4k(size as u64)
-            && is_aligned_4k(dst as u64);
+            && (use_fixed_eligible || is_aligned_4k(dst as u64));
 
         if can_direct {
             let (ur, used_fixed) = {

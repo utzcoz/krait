@@ -33,6 +33,7 @@ fn spv_words(bytes: &[u8]) -> Vec<u32> {
 
 pub struct DescriptorPoolChain {
     pools: Vec<vk::DescriptorPool>,
+    active_pool_idx: usize,
     descriptor_type: vk::DescriptorType,
     descriptors_per_set: u32,
     sets_per_pool: u32,
@@ -46,6 +47,7 @@ impl DescriptorPoolChain {
     ) -> Self {
         Self {
             pools: Vec::new(),
+            active_pool_idx: 0,
             descriptor_type,
             descriptors_per_set,
             sets_per_pool,
@@ -77,17 +79,21 @@ impl DescriptorPoolChain {
             return None;
         }
         let dsls = [dsl];
-        if let Some(&pool) = self.pools.last() {
+        while self.active_pool_idx < self.pools.len() {
+            let pool = self.pools[self.active_pool_idx];
             let dsai = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(pool)
                 .set_layouts(&dsls);
             match unsafe { device.allocate_descriptor_sets(&dsai) } {
                 Ok(mut sets) => return sets.pop(),
-                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
+                    self.active_pool_idx += 1;
+                }
                 Err(_) => return None,
             }
         }
         let pool = self.grow(device)?;
+        self.active_pool_idx = self.pools.len().saturating_sub(1);
         let dsai = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
             .set_layouts(&dsls);
@@ -104,6 +110,7 @@ impl DescriptorPoolChain {
                 };
             }
         }
+        self.active_pool_idx = 0;
     }
 
     pub fn destroy_all(&mut self, device: &ash::Device) {
@@ -776,7 +783,9 @@ impl DeviceState {
         let Ok(mut cmds) = (unsafe { self.device.allocate_command_buffers(&cbai) }) else {
             return false;
         };
-        let cmd = cmds.pop().unwrap();
+        let Some(cmd) = cmds.pop() else {
+            return false;
+        };
         let bi = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe {
@@ -808,6 +817,50 @@ impl DeviceState {
         sr.is_ok()
     }
 
+    /// Flushes dirty Tier-2 UMA pages into a reusable pre-command buffer and submits it in the
+    /// same `vkQueueSubmit` batch as `user_cmds`, avoiding a separate fence stall.
+    pub fn submit_with_uma_flush(&self, queue: vk::Queue, user_cmds: &[vk::CommandBuffer]) -> bool {
+        let pool_guard = lock_or_recover(&self.immediate_pool);
+        let pool = *pool_guard;
+        let cbai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let pre_cmd = unsafe { self.device.allocate_command_buffers(&cbai) }
+            .ok()
+            .and_then(|mut v| v.pop());
+        let mut any_uploaded = false;
+        if let Some(cmd) = pre_cmd {
+            let bi = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            if unsafe { self.device.begin_command_buffer(cmd, &bi) }.is_ok() {
+                any_uploaded = self.uma_manager.flush_dirty_uploads(cmd);
+                let _ = unsafe { self.device.end_command_buffer(cmd) };
+            }
+        }
+        let mut batch = Vec::with_capacity(user_cmds.len() + usize::from(any_uploaded));
+        if any_uploaded {
+            if let Some(cmd) = pre_cmd {
+                batch.push(cmd);
+            }
+        }
+        batch.extend_from_slice(user_cmds);
+        let si = [vk::SubmitInfo::default().command_buffers(&batch)];
+        let sr = {
+            let _q_guard = lock_or_recover(&self.queue_mutex);
+            let r = unsafe { self.device.queue_submit(queue, &si, vk::Fence::null()) };
+            let _ = unsafe { self.device.queue_wait_idle(queue) };
+            r
+        };
+        if let Some(cmd) = pre_cmd {
+            unsafe {
+                self.device.free_command_buffers(pool, &[cmd]);
+            }
+        }
+        drop(pool_guard);
+        sr.is_ok()
+    }
+
     pub fn record_alias_range(&self, gpu_va: u64, size: u64) -> bool {
         let mut ranges = lock_or_recover(&self.alias_ranges);
         let end = gpu_va.saturating_add(size);
@@ -820,6 +873,17 @@ impl DeviceState {
         }
         ranges.push((gpu_va, end));
         aliased
+    }
+
+    pub fn remove_alias_range(&self, gpu_va: u64, size: u64) {
+        let mut ranges = lock_or_recover(&self.alias_ranges);
+        let end = gpu_va.saturating_add(size);
+        if let Some(idx) = ranges
+            .iter()
+            .position(|&(lo, hi)| lo == gpu_va && hi == end)
+        {
+            ranges.swap_remove(idx);
+        }
     }
 
     pub fn update_stats(&self) {

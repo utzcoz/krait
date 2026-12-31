@@ -174,6 +174,14 @@ pub fn dstorage_gdeflate_decompress(src: &[u8], dst: &mut [u8]) -> bool {
     if num_tiles == 1 {
         return raw_inflate_tile(&payload[offsets[0]..offsets[1]], out_slice);
     }
+    if expected_len < 64 * 1024 {
+        for (idx, chunk) in out_slice.chunks_mut(GDEFLATE_TILE_SIZE).enumerate() {
+            if !raw_inflate_tile(&payload[offsets[idx]..offsets[idx + 1]], chunk) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     let all_ok = AtomicBool::new(true);
     let worker_count = num_tiles.min(4);

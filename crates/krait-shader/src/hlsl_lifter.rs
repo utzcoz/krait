@@ -746,7 +746,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {{\n\
         res.compiler_used = "glslangValidator".to_owned();
 
         let dxc_mode = std::env::var("KRAIT_DXC_MODE").unwrap_or_default();
-        let allow_dxc = dxc_mode != "glslang";
+        let allow_dxc = dxc_mode == "dxc";
         if allow_dxc && Self::has_libdxcompiler() {
             if let Ok(dxc_out) =
                 Self::compile_hlsl_with_dxc(&res.hlsl_source, container.stage, true)

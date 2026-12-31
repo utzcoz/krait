@@ -126,7 +126,10 @@ struct HostBuffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     capacity: u64,
+    mapped: *mut u8,
 }
+
+unsafe impl Send for HostBuffer {}
 
 pub struct VulkanComputeBackend {
     _entry: ash::Entry,
@@ -146,6 +149,7 @@ pub struct VulkanComputeBackend {
     buf_a: Option<HostBuffer>,
     buf_b: Option<HostBuffer>,
     buf_out: Option<HostBuffer>,
+    last_bound: Option<(vk::Buffer, vk::Buffer, vk::Buffer, u64)>,
     max_workgroup_count_x: u32,
     poisoned: bool,
 }
@@ -218,7 +222,7 @@ impl VulkanComputeBackend {
             pipeline: vk::Pipeline::null(),
         };
 
-        let inst = guard.instance.as_ref().unwrap();
+        let inst = guard.instance.as_ref()?;
         let phys_devices = unsafe { inst.enumerate_physical_devices() }.ok()?;
         if phys_devices.is_empty() {
             return None;
@@ -248,7 +252,7 @@ impl VulkanComputeBackend {
         let dev_info = vk::DeviceCreateInfo::default().queue_create_infos(&q_info);
         let device = unsafe { inst.create_device(phys, &dev_info, None) }.ok()?;
         guard.device = Some(device);
-        let dev = guard.device.as_ref().unwrap();
+        let dev = guard.device.as_ref()?;
         let queue = unsafe { dev.get_device_queue(compute_qf, 0) };
 
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -318,8 +322,8 @@ impl VulkanComputeBackend {
             unsafe { dev.create_compute_pipelines(vk::PipelineCache::null(), &cp_info, None) }
                 .ok()?[0];
 
-        let instance = guard.instance.take().unwrap();
-        let device = guard.device.take().unwrap();
+        let instance = guard.instance.take()?;
+        let device = guard.device.take()?;
         let cmd_pool = guard.cmd_pool;
         let fence = guard.fence;
         let dsl = guard.dsl;
@@ -347,6 +351,7 @@ impl VulkanComputeBackend {
             buf_a: None,
             buf_b: None,
             buf_out: None,
+            last_bound: None,
             max_workgroup_count_x,
             poisoned: false,
         })
@@ -369,14 +374,20 @@ impl VulkanComputeBackend {
         slot: &mut Option<HostBuffer>,
         needed: u64,
     ) -> Option<vk::Buffer> {
-        let target = needed.max(256);
+        let target = needed
+            .checked_next_power_of_two()
+            .unwrap_or(needed)
+            .max(256);
         if let Some(ref hb) = slot {
-            if hb.capacity >= target {
+            if hb.capacity >= needed {
                 return Some(hb.buffer);
             }
         }
         if let Some(old) = slot.take() {
             unsafe {
+                if !old.mapped.is_null() {
+                    device.unmap_memory(old.memory);
+                }
                 device.destroy_buffer(old.buffer, None);
                 device.free_memory(old.memory, None);
             }
@@ -421,41 +432,40 @@ impl VulkanComputeBackend {
             }
             return None;
         }
+        let Ok(ptr) =
+            (unsafe { device.map_memory(memory, 0, target, vk::MemoryMapFlags::empty()) })
+        else {
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            }
+            return None;
+        };
         *slot = Some(HostBuffer {
             buffer,
             memory,
             capacity: target,
+            mapped: ptr.cast::<u8>(),
         });
         Some(buffer)
     }
 
-    fn upload(device: &ash::Device, hb: &HostBuffer, bytes: &[u8]) -> bool {
-        let Ok(ptr) = (unsafe {
-            device.map_memory(
-                hb.memory,
-                0,
-                bytes.len() as u64,
-                vk::MemoryMapFlags::empty(),
-            )
-        }) else {
+    fn upload(hb: &HostBuffer, bytes: &[u8]) -> bool {
+        if hb.mapped.is_null() || (bytes.len() as u64) > hb.capacity {
             return false;
-        };
+        }
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-            device.unmap_memory(hb.memory);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), hb.mapped, bytes.len());
         }
         true
     }
 
-    fn download(device: &ash::Device, hb: &HostBuffer, out: &mut [u8]) -> bool {
-        let Ok(ptr) = (unsafe {
-            device.map_memory(hb.memory, 0, out.len() as u64, vk::MemoryMapFlags::empty())
-        }) else {
+    fn download(hb: &HostBuffer, out: &mut [u8]) -> bool {
+        if hb.mapped.is_null() || (out.len() as u64) > hb.capacity {
             return false;
-        };
+        }
         unsafe {
-            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr(), out.len());
-            device.unmap_memory(hb.memory);
+            std::ptr::copy_nonoverlapping(hb.mapped, out.as_mut_ptr(), out.len());
         }
         true
     }
@@ -481,64 +491,88 @@ impl VulkanComputeBackend {
         if count == 0 || in_a.len() < byte_len || out.len() < byte_len {
             return false;
         }
-        let b_slice = in_b.unwrap_or(in_a);
-        if b_slice.len() < byte_len {
-            return false;
+        if let Some(b_slice) = in_b {
+            if b_slice.len() < byte_len {
+                return false;
+            }
         }
         if self.find_host_mem_type(u32::MAX).is_none() {
             return false;
         }
         let needed = byte_len as u64;
-        let ba = Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_a, needed);
-        let bb = Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_b, needed);
-        let bo = Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_out, needed);
-        let (Some(buf_a), Some(buf_b), Some(buf_out)) = (ba, bb, bo) else {
+        let Some(buf_a) =
+            Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_a, needed)
+        else {
+            return false;
+        };
+        let buf_b = if in_b.is_some() {
+            let Some(bb) =
+                Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_b, needed)
+            else {
+                return false;
+            };
+            bb
+        } else {
+            buf_a
+        };
+        let Some(buf_out) =
+            Self::ensure_buffer(&self.device, &self.mem_props, &mut self.buf_out, needed)
+        else {
             return false;
         };
 
-        if !Self::upload(
-            &self.device,
-            self.buf_a.as_ref().unwrap(),
-            &in_a[..byte_len],
-        ) || !Self::upload(
-            &self.device,
-            self.buf_b.as_ref().unwrap(),
-            &b_slice[..byte_len],
-        ) {
+        let (Some(hb_a), Some(hb_out)) = (self.buf_a.as_ref(), self.buf_out.as_ref()) else {
+            return false;
+        };
+        if !Self::upload(hb_a, &in_a[..byte_len]) {
             return false;
         }
+        if let Some(b_slice) = in_b {
+            let Some(hb_b) = self.buf_b.as_ref() else {
+                return false;
+            };
+            if !Self::upload(hb_b, &b_slice[..byte_len]) {
+                return false;
+            }
+        }
 
-        let bi_a = [vk::DescriptorBufferInfo::default()
-            .buffer(buf_a)
-            .offset(0)
-            .range(needed)];
-        let bi_b = [vk::DescriptorBufferInfo::default()
-            .buffer(buf_b)
-            .offset(0)
-            .range(needed)];
-        let bi_o = [vk::DescriptorBufferInfo::default()
-            .buffer(buf_out)
-            .offset(0)
-            .range(needed)];
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&bi_a),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&bi_b),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&bi_o),
-        ];
+        let bind_key = (buf_a, buf_b, buf_out, needed);
+        if self.last_bound != Some(bind_key) {
+            let bi_a = [vk::DescriptorBufferInfo::default()
+                .buffer(buf_a)
+                .offset(0)
+                .range(needed)];
+            let bi_b = [vk::DescriptorBufferInfo::default()
+                .buffer(buf_b)
+                .offset(0)
+                .range(needed)];
+            let bi_o = [vk::DescriptorBufferInfo::default()
+                .buffer(buf_out)
+                .offset(0)
+                .range(needed)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&bi_a),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&bi_b),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&bi_o),
+            ];
+            unsafe {
+                self.device.update_descriptor_sets(&writes, &[]);
+            }
+            self.last_bound = Some(bind_key);
+        }
         unsafe {
-            self.device.update_descriptor_sets(&writes, &[]);
             if self
                 .device
                 .reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
@@ -616,11 +650,7 @@ impl VulkanComputeBackend {
             }
         }
 
-        Self::download(
-            &self.device,
-            self.buf_out.as_ref().unwrap(),
-            &mut out[..byte_len],
-        )
+        Self::download(hb_out, &mut out[..byte_len])
     }
 }
 
@@ -630,6 +660,9 @@ impl Drop for VulkanComputeBackend {
             let _ = self.device.device_wait_idle();
             for slot in [&mut self.buf_a, &mut self.buf_b, &mut self.buf_out] {
                 if let Some(hb) = slot.take() {
+                    if !hb.mapped.is_null() {
+                        self.device.unmap_memory(hb.memory);
+                    }
                     self.device.destroy_buffer(hb.buffer, None);
                     self.device.free_memory(hb.memory, None);
                 }

@@ -730,6 +730,10 @@ impl PeLoader {
                         && (field_va - mapped_base_u64) < u64::from(size_of_image)
                     {
                         Some((field_va - mapped_base_u64) as u32)
+                    } else if field_va >= image_base
+                        && (field_va - image_base) < u64::from(size_of_image)
+                    {
+                        Some((field_va - image_base) as u32)
                     } else {
                         None
                     }

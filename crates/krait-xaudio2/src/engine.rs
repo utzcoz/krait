@@ -250,9 +250,9 @@ fn worker_loop(engine_weak: Weak<XAudio2Engine>, decode: Arc<DecodeWorkerShared>
     }
 }
 
-fn adapt_channel_stride(src: &[f32], src_ch: u32, dst_ch: u32) -> Vec<f32> {
+fn adapt_channel_stride(src: Vec<f32>, src_ch: u32, dst_ch: u32) -> Vec<f32> {
     if src_ch == dst_ch || src_ch == 0 || dst_ch == 0 {
-        return src.to_vec();
+        return src;
     }
     let sc = src_ch as usize;
     let dc = dst_ch as usize;
@@ -322,7 +322,7 @@ fn decode_and_append_buffer(
             if !xma2.decode_packet(data, &mut decoded) || decoded.channels == 0 {
                 return KRAIT_STATUS_INVALID_PARAMETER;
             }
-            adapt_channel_stride(&decoded.samples, decoded.channels, voice.channels)
+            adapt_channel_stride(decoded.samples, decoded.channels, voice.channels)
         }
         KRAIT_WAVE_FORMAT_XBOX_OPUS => {
             let mut dec = lock_unpoisoned(&voice.decoders);
@@ -333,7 +333,7 @@ fn decode_and_append_buffer(
             if !opus.decode_framed_stream(data, &mut decoded) || decoded.channels == 0 {
                 return KRAIT_STATUS_INVALID_PARAMETER;
             }
-            adapt_channel_stride(&decoded.samples, decoded.channels, voice.channels)
+            adapt_channel_stride(decoded.samples, decoded.channels, voice.channels)
         }
         _ => return KRAIT_STATUS_NOT_SUPPORTED,
     };
@@ -977,6 +977,7 @@ pub unsafe extern "win64" fn XAudio2RenderFrames(
 
     let mut submix_bufs: HashMap<usize, Vec<f32>> = HashMap::new();
     let mut submix_frames: HashMap<usize, u64> = HashMap::new();
+    let mut tmp: Vec<f32> = Vec::new();
     let mut mixed = 0u64;
 
     for (src_key, v) in sources {
@@ -993,11 +994,13 @@ pub unsafe extern "win64" fn XAudio2RenderFrames(
             1.0
         };
 
-        let mut tmp = vec![0.0f32; sample_count];
         let (out_f, output_voice_key) = {
             let mut vst = lock_unpoisoned(&v.state);
             if !vst.running || vst.buffers.is_empty() {
                 continue;
+            }
+            if tmp.len() < sample_count {
+                tmp.resize(sample_count, 0.0);
             }
             let vol = vst.volume;
             let ch = v.channels as usize;
@@ -1019,7 +1022,6 @@ pub unsafe extern "win64" fn XAudio2RenderFrames(
                             buf.loops_remaining -= 1;
                         }
                         buf.cursor_frame = buf.loop_begin;
-                        buf.resample_frac = 0.0;
                         continue;
                     }
                     vst.buffers.pop_front();
@@ -1067,8 +1069,8 @@ pub unsafe extern "win64" fn XAudio2RenderFrames(
         if out_f == 0 {
             continue;
         }
-        tmp.truncate((out_f as usize) * 2);
-        apply_effect_chain(&v, &mut tmp, out_f);
+        let need = (out_f as usize) * 2;
+        apply_effect_chain(&v, &mut tmp[..need], out_f);
 
         let dst_submix = {
             let st = lock_unpoisoned(&eng.state);
@@ -1083,7 +1085,6 @@ pub unsafe extern "win64" fn XAudio2RenderFrames(
             }
         };
 
-        let need = (out_f as usize) * 2;
         if let Some(sm_key) = dst_submix {
             let sb = submix_bufs.entry(sm_key).or_default();
             if sb.len() < need {

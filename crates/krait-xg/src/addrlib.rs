@@ -1,6 +1,48 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use krait_abi::{KRAIT_CONSOLE_DEVICE_SERIES_S, KRAIT_CONSOLE_DEVICE_SERIES_X};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+type SwizzleLutKey = (u32, u32, u32, u32, u32);
+type SwizzleLutCache = Mutex<HashMap<SwizzleLutKey, Arc<Gfx10SwizzleLut>>>;
+
+fn cached_swizzle_lut(tp: &Gfx10TileParams) -> Arc<Gfx10SwizzleLut> {
+    static CACHE: OnceLock<SwizzleLutCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (
+        tp.tile_width_elements,
+        tp.tile_height_elements,
+        tp.w_bits,
+        tp.h_bits,
+        tp.variant,
+    );
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lut) = map.get(&key) {
+        return Arc::clone(lut);
+    }
+    let lut = Arc::new(AddrLibGfx10::build_swizzle_lut(tp));
+    map.insert(key, Arc::clone(&lut));
+    lut
+}
+
+#[inline]
+fn copy_elem(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, bpe: usize) {
+    match bpe {
+        4 => {
+            dst[dst_off..dst_off + 4].copy_from_slice(&src[src_off..src_off + 4]);
+        }
+        8 => {
+            dst[dst_off..dst_off + 8].copy_from_slice(&src[src_off..src_off + 8]);
+        }
+        16 => {
+            dst[dst_off..dst_off + 16].copy_from_slice(&src[src_off..src_off + 16]);
+        }
+        _ => {
+            dst[dst_off..dst_off + bpe].copy_from_slice(&src[src_off..src_off + bpe]);
+        }
+    }
+}
 
 pub const KRAIT_XG_SWIZZLE_LINEAR: u32 = 0;
 pub const KRAIT_XG_SWIZZLE_4KB_S: u32 = 5;
@@ -637,8 +679,12 @@ impl AddrLibGfx10 {
             return true;
         }
 
-        dst_slice.fill(0);
-        let lut = Self::build_swizzle_lut(&tp);
+        if m.width_elements < m.padded_width_elements
+            || m.height_elements < m.padded_height_elements
+        {
+            dst_slice.fill(0);
+        }
+        let lut = cached_swizzle_lut(&tp);
         let row_tiles = m.padded_width_elements / tp.tile_width_elements;
         let base_xor = Self::compute_pipe_xor_for_mip(
             layout.swizzle_mode,
@@ -646,30 +692,37 @@ impl AddrLibGfx10 {
             mip_level,
             array_slice,
         );
+        let tw = tp.tile_width_elements;
+        let th = tp.tile_height_elements;
+        let tiles_y = m.height_elements.div_ceil(th);
+        let tiles_x = m.width_elements.div_ceil(tw);
+        let tile_bytes = tp.tile_bytes as usize;
+        let row_pitch = linear_row_pitch as usize;
 
-        for y in 0..m.height_elements {
-            let tile_y = y / tp.tile_height_elements;
-            let ly = y % tp.tile_height_elements;
-            let oy = lut.oy[ly as usize];
-            let src_row_off = y as usize * linear_row_pitch as usize;
-            for x in 0..m.width_elements {
-                let tile_x = x / tp.tile_width_elements;
-                let lx = x % tp.tile_width_elements;
+        for tile_y in 0..tiles_y {
+            let y_base = tile_y << tp.h_bits;
+            let ly_limit = (m.height_elements - y_base).min(th);
+            let tile_row_base = (tile_y as usize) * (row_tiles as usize);
+            let ty_mix = tile_y.wrapping_mul(3) ^ base_xor;
+            for tile_x in 0..tiles_x {
+                let x_base = tile_x << tp.w_bits;
+                let lx_limit = (m.width_elements - x_base).min(tw);
                 let pipe_xor = if tp.pipe_mask != 0 {
-                    (((tile_x.wrapping_mul(5)) ^ (tile_y.wrapping_mul(3)) ^ base_xor)
-                        & tp.pipe_mask)
-                        << tp.pipe_shift
+                    (((tile_x.wrapping_mul(5)) ^ ty_mix) & tp.pipe_mask) << tp.pipe_shift
                 } else {
                     0
                 };
-                let elem_idx = lut.ox[lx as usize] ^ oy ^ pipe_xor;
-                let tile_index = u64::from(tile_y) * u64::from(row_tiles) + u64::from(tile_x);
-                let dst_off = (tile_index * u64::from(tp.tile_bytes)
-                    + u64::from(elem_idx) * u64::from(fmt.bytes_per_element))
-                    as usize;
-                let src_off = src_row_off + x as usize * bpe;
-                dst_slice[dst_off..dst_off + bpe]
-                    .copy_from_slice(&linear_src[src_off..src_off + bpe]);
+                let tile_base_off = (tile_row_base + tile_x as usize) * tile_bytes;
+                for ly in 0..ly_limit {
+                    let oy_xor = lut.oy[ly as usize] ^ pipe_xor;
+                    let src_row_off = (y_base + ly) as usize * row_pitch + x_base as usize * bpe;
+                    for lx in 0..lx_limit {
+                        let elem_idx = (lut.ox[lx as usize] ^ oy_xor) as usize;
+                        let dst_off = tile_base_off + elem_idx * bpe;
+                        let src_off = src_row_off + lx as usize * bpe;
+                        copy_elem(dst_slice, dst_off, linear_src, src_off, bpe);
+                    }
+                }
             }
         }
         true
@@ -748,7 +801,7 @@ impl AddrLibGfx10 {
             return true;
         }
 
-        let lut = Self::build_swizzle_lut(&tp);
+        let lut = cached_swizzle_lut(&tp);
         let row_tiles = m.padded_width_elements / tp.tile_width_elements;
         let base_xor = Self::compute_pipe_xor_for_mip(
             layout.swizzle_mode,
@@ -756,30 +809,37 @@ impl AddrLibGfx10 {
             mip_level,
             array_slice,
         );
+        let tw = tp.tile_width_elements;
+        let th = tp.tile_height_elements;
+        let tiles_y = m.height_elements.div_ceil(th);
+        let tiles_x = m.width_elements.div_ceil(tw);
+        let tile_bytes = tp.tile_bytes as usize;
+        let row_pitch = linear_row_pitch as usize;
 
-        for y in 0..m.height_elements {
-            let tile_y = y / tp.tile_height_elements;
-            let ly = y % tp.tile_height_elements;
-            let oy = lut.oy[ly as usize];
-            let dst_row_off = y as usize * linear_row_pitch as usize;
-            for x in 0..m.width_elements {
-                let tile_x = x / tp.tile_width_elements;
-                let lx = x % tp.tile_width_elements;
+        for tile_y in 0..tiles_y {
+            let y_base = tile_y << tp.h_bits;
+            let ly_limit = (m.height_elements - y_base).min(th);
+            let tile_row_base = (tile_y as usize) * (row_tiles as usize);
+            let ty_mix = tile_y.wrapping_mul(3) ^ base_xor;
+            for tile_x in 0..tiles_x {
+                let x_base = tile_x << tp.w_bits;
+                let lx_limit = (m.width_elements - x_base).min(tw);
                 let pipe_xor = if tp.pipe_mask != 0 {
-                    (((tile_x.wrapping_mul(5)) ^ (tile_y.wrapping_mul(3)) ^ base_xor)
-                        & tp.pipe_mask)
-                        << tp.pipe_shift
+                    (((tile_x.wrapping_mul(5)) ^ ty_mix) & tp.pipe_mask) << tp.pipe_shift
                 } else {
                     0
                 };
-                let elem_idx = lut.ox[lx as usize] ^ oy ^ pipe_xor;
-                let tile_index = u64::from(tile_y) * u64::from(row_tiles) + u64::from(tile_x);
-                let src_off = (tile_index * u64::from(tp.tile_bytes)
-                    + u64::from(elem_idx) * u64::from(fmt.bytes_per_element))
-                    as usize;
-                let dst_off = dst_row_off + x as usize * bpe;
-                linear_dst[dst_off..dst_off + bpe]
-                    .copy_from_slice(&src_slice[src_off..src_off + bpe]);
+                let tile_base_off = (tile_row_base + tile_x as usize) * tile_bytes;
+                for ly in 0..ly_limit {
+                    let oy_xor = lut.oy[ly as usize] ^ pipe_xor;
+                    let dst_row_off = (y_base + ly) as usize * row_pitch + x_base as usize * bpe;
+                    for lx in 0..lx_limit {
+                        let elem_idx = (lut.ox[lx as usize] ^ oy_xor) as usize;
+                        let src_off = tile_base_off + elem_idx * bpe;
+                        let dst_off = dst_row_off + lx as usize * bpe;
+                        copy_elem(linear_dst, dst_off, src_slice, src_off, bpe);
+                    }
+                }
             }
         }
         true

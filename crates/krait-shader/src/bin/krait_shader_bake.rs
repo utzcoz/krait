@@ -43,7 +43,7 @@ fn main() -> ExitCode {
 
     let game_dir = PathBuf::from(&args[1]);
     let mut cache_path = String::new();
-    let mut backend_name = "hlsl".to_owned();
+    let mut backend_name = "spirv".to_owned();
     let mut threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
