@@ -73,12 +73,12 @@ unsafe fn run_op(dev: *mut DmlComObj, desc: &DmlOperatorDesc, inputs: &[Vec<u8>]
     assert_eq!((tvt.BindOutputs)(tbl, 1, &out_binding), S_OK);
     assert_eq!((rvt.RecordDispatch)(rec, ptr::null_mut(), comp, tbl), S_OK);
 
-    (rvt.base.Release)(rec);
-    (tvt.base.Release)(tbl);
+    (rvt.base.base.Release)(rec);
+    (tvt.base.base.Release)(tbl);
     let cvt = &*((*comp).vtbl as *const IDmlDispatchableVtbl);
-    (cvt.base.Release)(comp);
-    let ovt = &*((*op).vtbl as *const IDmlObjectVtbl);
-    (ovt.Release)(op);
+    (cvt.base.base.Release)(comp);
+    let ovt = &*((*op).vtbl as *const IDmlDeviceChildVtbl);
+    (ovt.base.Release)(op);
 }
 
 #[test]
@@ -295,6 +295,9 @@ fn test_winml_model_session_binding_tensor_evaluate() {
         let mut reg = ptr::null_mut();
         assert_eq!(MLCreateOperatorRegistry(&mut reg), S_OK);
         assert!(!reg.is_null());
+        let reg_obj = reg as *mut WinMlComObj;
+        let reg_vt = &*((*reg_obj).vtbl as *const IWinMlUnknownVtbl);
+        assert_eq!((reg_vt.Release)(reg_obj), 0);
 
         let (mut model, mut dev, mut sess, mut bind, mut tensor, mut res, mut out_t) =
             (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
@@ -725,12 +728,337 @@ fn test_dml_hardening_regressions() {
         assert_eq!((rvt.RecordDispatch)(rec, ptr::null_mut(), comp, tbl), S_OK);
         assert_eq!(from_bytes(&inplace), vec![0.0, 0.0, 2.0, 0.0]);
 
-        (rvt.base.Release)(rec);
-        (tvt.base.Release)(tbl);
+        (rvt.base.base.Release)(rec);
+        (tvt.base.base.Release)(tbl);
         let cvt = &*((*comp).vtbl as *const IDmlDispatchableVtbl);
-        (cvt.base.Release)(comp);
-        let ovt = &*((*op).vtbl as *const IDmlObjectVtbl);
-        (ovt.Release)(op);
+        (cvt.base.base.Release)(comp);
+        let ovt = &*((*op).vtbl as *const IDmlDeviceChildVtbl);
+        (ovt.base.Release)(op);
         assert_eq!((vt.base.Release)(dev), 0);
     }
+}
+
+#[test]
+fn test_dml_device_child_winml_com_and_ops_regressions() {
+    unsafe {
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            DMLCreateDevice(ptr::null_mut(), 0, &IID_IDML_DEVICE, &mut dev_raw),
+            S_OK
+        );
+        let dev = dev_raw as *mut DmlComObj;
+        let dvt = &*((*dev).vtbl as *const IDmlDeviceVtbl);
+
+        // IDMLDeviceChild::GetDevice works at slot 6 on every device-child object.
+        let desc = DmlOperatorDesc::default();
+        let mut op_raw = ptr::null_mut();
+        assert_eq!(
+            (dvt.CreateOperator)(dev, &desc, &IID_IDML_OPERATOR, &mut op_raw),
+            S_OK
+        );
+        let mut comp_raw = ptr::null_mut();
+        assert_eq!(
+            (dvt.CompileOperator)(
+                dev,
+                op_raw.cast(),
+                0,
+                &IID_IDML_COMPILED_OPERATOR,
+                &mut comp_raw
+            ),
+            S_OK
+        );
+        let mut init_raw = ptr::null_mut();
+        assert_eq!(
+            (dvt.CreateOperatorInitializer)(
+                dev,
+                1,
+                &(op_raw.cast()),
+                &IID_IDML_OPERATOR_INITIALIZER,
+                &mut init_raw
+            ),
+            S_OK
+        );
+        let mut tbl_raw = ptr::null_mut();
+        assert_eq!(
+            (dvt.CreateBindingTable)(dev, &IID_IDML_BINDING_TABLE, &mut tbl_raw),
+            S_OK
+        );
+        let mut rec_raw = ptr::null_mut();
+        assert_eq!(
+            (dvt.CreateCommandRecorder)(dev, &IID_IDML_COMMAND_RECORDER, &mut rec_raw),
+            S_OK
+        );
+
+        for child_raw in [op_raw, comp_raw, init_raw, tbl_raw, rec_raw] {
+            let child = child_raw as *mut DmlComObj;
+            let cvt = &*((*child).vtbl as *const IDmlDeviceChildVtbl);
+            let mut got_dev = ptr::null_mut();
+            assert_eq!((cvt.GetDevice)(child, &IID_IDML_DEVICE, &mut got_dev), S_OK);
+            assert_eq!(got_dev, dev_raw);
+            let mut qi_child = ptr::null_mut();
+            assert_eq!(
+                (cvt.base.QueryInterface)(child, &IID_IDML_DEVICE_CHILD, &mut qi_child),
+                S_OK
+            );
+            assert_eq!(qi_child, child_raw);
+            (cvt.base.Release)(qi_child.cast());
+            (dvt.base.Release)(got_dev.cast());
+            (cvt.base.Release)(child);
+        }
+
+        // CheckFeatureSupport rejects undersized query_size.
+        let q = DmlFeatureQueryTensorDataTypeSupport {
+            data_type: DML_TENSOR_DATA_TYPE_FLOAT32,
+        };
+        let mut sup = DmlFeatureDataTensorDataTypeSupport::default();
+        assert_eq!(
+            (dvt.CheckFeatureSupport)(
+                dev,
+                DML_FEATURE_TENSOR_DATA_TYPE_SUPPORT,
+                2,
+                &q as *const _ as *const c_void,
+                core::mem::size_of::<DmlFeatureDataTensorDataTypeSupport>() as u32,
+                &mut sup as *mut _ as *mut c_void,
+            ),
+            E_INVALIDARG
+        );
+
+        // RecordDispatch rejects offset > isize::MAX.
+        let mut comp2 = ptr::null_mut();
+        let mut op2 = ptr::null_mut();
+        let mut tbl2 = ptr::null_mut();
+        let mut rec2 = ptr::null_mut();
+        assert_eq!(
+            (dvt.CreateOperator)(dev, &desc, &IID_IDML_OPERATOR, &mut op2),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.CompileOperator)(dev, op2.cast(), 0, &IID_IDML_COMPILED_OPERATOR, &mut comp2),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.CreateBindingTable)(dev, &IID_IDML_BINDING_TABLE, &mut tbl2),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.CreateCommandRecorder)(dev, &IID_IDML_COMMAND_RECORDER, &mut rec2),
+            S_OK
+        );
+        let mut dummy = [0u8; 4];
+        let bad_b = DmlBufferBinding {
+            buffer: dummy.as_mut_ptr().cast(),
+            offset: (isize::MAX as u64) + 1,
+            size_in_bytes: 4,
+        };
+        let tvt2 = &*((*tbl2.cast::<DmlComObj>()).vtbl as *const IDmlBindingTableVtbl);
+        let rvt2 = &*((*rec2.cast::<DmlComObj>()).vtbl as *const IDmlCommandRecorderVtbl);
+        assert_eq!((tvt2.BindOutputs)(tbl2.cast(), 1, &bad_b), S_OK);
+        assert_eq!(
+            (rvt2.RecordDispatch)(rec2.cast(), ptr::null_mut(), comp2.cast(), tbl2.cast()),
+            E_INVALIDARG
+        );
+        (rvt2.base.base.Release)(rec2.cast());
+        (tvt2.base.base.Release)(tbl2.cast());
+        let cvt2 = &*((*comp2.cast::<DmlComObj>()).vtbl as *const IDmlDeviceChildVtbl);
+        (cvt2.base.Release)(comp2.cast());
+        let ovt2 = &*((*op2.cast::<DmlComObj>()).vtbl as *const IDmlDeviceChildVtbl);
+        (ovt2.base.Release)(op2.cast());
+        assert_eq!((dvt.base.Release)(dev), 0);
+
+        // WinML COM objects implement real vtables.
+        let mut rt = ptr::null_mut();
+        assert_eq!(WinMLCreateRuntime(&mut rt), S_OK);
+        let rt_obj = rt as *mut WinMlComObj;
+        let rt_vt = &*((*rt_obj).vtbl as *const IWinMlUnknownVtbl);
+        assert_eq!((rt_vt.AddRef)(rt_obj), 2);
+        let mut unk = ptr::null_mut();
+        assert_eq!(
+            (rt_vt.QueryInterface)(rt_obj, &IID_IUNKNOWN, &mut unk),
+            S_OK
+        );
+        assert_eq!((rt_vt.Release)(unk.cast()), 2);
+        assert_eq!((rt_vt.Release)(rt_obj), 1);
+        assert_eq!((rt_vt.Release)(rt_obj), 0);
+
+        let mut fac = ptr::null_mut();
+        assert_eq!(WinMlGetActivationFactory(ptr::null(), &mut fac), S_OK);
+        let fac_obj = fac as *mut WinMlComObj;
+        let fac_vt = &*((*fac_obj).vtbl as *const IWinMlActivationFactoryVtbl);
+        let mut fac_qi = ptr::null_mut();
+        assert_eq!(
+            (fac_vt.base.QueryInterface)(fac_obj, &IID_IACTIVATION_FACTORY, &mut fac_qi),
+            S_OK
+        );
+        let mut trust = 99u32;
+        assert_eq!((fac_vt.GetTrustLevel)(fac_obj, &mut trust), S_OK);
+        assert_eq!(trust, 0);
+        let mut inst = ptr::dangling_mut::<c_void>();
+        assert_eq!((fac_vt.ActivateInstance)(fac_obj, &mut inst), E_NOTIMPL);
+        assert!(inst.is_null());
+        assert_eq!((fac_vt.base.Release)(fac_qi.cast()), 1);
+        assert_eq!((fac_vt.base.Release)(fac_obj), 0);
+
+        // Missing file returns DXGI_ERROR_NOT_FOUND instead of S_OK.
+        let missing = CString::new("/nonexistent/krait_missing_model.onnx").unwrap();
+        let mut bad_model = 123u64;
+        assert_eq!(
+            LearningModelCreateFromFilePath(missing.as_ptr(), &mut bad_model),
+            DXGI_ERROR_NOT_FOUND
+        );
+        assert_eq!(bad_model, 0);
+
+        // Unretrieved WinML evaluation outputs are dropped on ResultClose without leak.
+        let (mut model, mut dev_id, mut sess, mut bind, mut t, mut res) =
+            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        assert_eq!(
+            LearningModelCreateFromBuffer(b"m".as_ptr(), 1, &mut model),
+            S_OK
+        );
+        assert_eq!(LearningModelDeviceCreate(0, &mut dev_id), S_OK);
+        assert_eq!(LearningModelSessionCreate(model, dev_id, &mut sess), S_OK);
+        assert_eq!(LearningModelBindingCreate(sess, &mut bind), S_OK);
+        let dims = [2u32];
+        let vals = [3.0f32, 4.0];
+        assert_eq!(
+            TensorFloatCreate(dims.as_ptr(), 1, vals.as_ptr(), 2, &mut t),
+            S_OK
+        );
+        let key = CString::new("x").unwrap();
+        assert_eq!(LearningModelBindingBind(bind, key.as_ptr(), t), S_OK);
+        assert_eq!(LearningModelSessionEvaluate(sess, bind, &mut res), S_OK);
+        assert_eq!(LearningModelEvaluationResultClose(res), S_OK);
+        assert_eq!(TensorFloatClose(t), S_OK);
+        assert_eq!(LearningModelBindingClose(bind), S_OK);
+        assert_eq!(LearningModelSessionClose(sess), S_OK);
+        assert_eq!(LearningModelDeviceClose(dev_id), S_OK);
+        assert_eq!(LearningModelClose(model), S_OK);
+    }
+
+    // Ops regressions: 0-sized dims, byte size overflow, pre-alloc output check.
+    let zero_desc = DmlBufferTensorDesc {
+        dimension_count: 2,
+        sizes: [4, 0, 1, 1],
+        ..Default::default()
+    };
+    assert_eq!(checked_tensor_element_count(&zero_desc), None);
+    let huge_desc = DmlBufferTensorDesc {
+        dimension_count: 4,
+        sizes: [u32::MAX, u32::MAX, u32::MAX, 1],
+        ..Default::default()
+    };
+    assert_eq!(compute_tensor_byte_size(&huge_desc), 0);
+    let big_op = DmlOperatorDesc {
+        op_type: DML_OPERATOR_ACTIVATION_RELU,
+        input_count: 1,
+        output_desc: DmlBufferTensorDesc {
+            dimension_count: 1,
+            sizes: [1_000_000, 1, 1, 1],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let tiny_in = [0u8; 4];
+    let mut tiny_out = [0u8; 4];
+    assert!(!execute_operator_cpu(&big_op, &[&tiny_in], &mut tiny_out));
+
+    // 4D GEMM [1, 1, 2, 2] * [1, 1, 2, 2].
+    let mut g4 = DmlOperatorDesc {
+        op_type: DML_OPERATOR_GEMM,
+        alpha: 1.0,
+        beta: 0.0,
+        input_count: 2,
+        ..Default::default()
+    };
+    g4.input_descs[0].dimension_count = 4;
+    g4.input_descs[0].sizes = [1, 1, 2, 2];
+    g4.input_descs[1].dimension_count = 4;
+    g4.input_descs[1].sizes = [1, 1, 2, 2];
+    g4.output_desc.dimension_count = 4;
+    g4.output_desc.sizes = [1, 1, 2, 2];
+    let mut gout = vec![0u8; 16];
+    assert!(execute_operator_cpu(
+        &g4,
+        &[
+            &to_bytes(&[1.0, 2.0, 3.0, 4.0]),
+            &to_bytes(&[5.0, 6.0, 7.0, 8.0]),
+        ],
+        &mut gout
+    ));
+    assert_eq!(from_bytes(&gout), vec![19.0, 22.0, 43.0, 50.0]);
+
+    // 4D NCHW resample [1, 1, 2, 2] -> [1, 1, 4, 4] nearest.
+    let mut rs4 = DmlOperatorDesc {
+        op_type: DML_OPERATOR_RESAMPLE,
+        interpolation_mode: DML_INTERPOLATION_NEAREST_NEIGHBOR,
+        input_count: 1,
+        ..Default::default()
+    };
+    rs4.input_descs[0].dimension_count = 4;
+    rs4.input_descs[0].sizes = [1, 1, 2, 2];
+    rs4.output_desc.dimension_count = 4;
+    rs4.output_desc.sizes = [1, 1, 4, 4];
+    let mut rs_out = vec![0u8; 16 * 4];
+    assert!(execute_operator_cpu(
+        &rs4,
+        &[&to_bytes(&[1.0, 2.0, 3.0, 4.0])],
+        &mut rs_out
+    ));
+    assert_eq!(
+        from_bytes(&rs_out),
+        vec![1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 3.0, 3.0, 4.0, 4.0]
+    );
+
+    // 3D transpose [2, 2, 3] -> [2, 3, 2].
+    let mut tr3 = DmlOperatorDesc {
+        op_type: DML_OPERATOR_TRANSPOSE,
+        input_count: 1,
+        ..Default::default()
+    };
+    tr3.input_descs[0].dimension_count = 3;
+    tr3.input_descs[0].sizes = [2, 2, 3, 99];
+    tr3.output_desc.dimension_count = 3;
+    tr3.output_desc.sizes = [2, 3, 2, 99];
+    let mut tr3_out = vec![0u8; 12 * 4];
+    assert!(execute_operator_cpu(
+        &tr3,
+        &[&to_bytes(&[
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0
+        ])],
+        &mut tr3_out
+    ));
+    assert_eq!(
+        from_bytes(&tr3_out),
+        vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0, 7.0, 10.0, 8.0, 11.0, 9.0, 12.0]
+    );
+
+    // Non-divisible Pool2D (3x3 -> 2x2) and upsampling Pool2D (2x2 -> 3x3).
+    let mut p_nd = DmlOperatorDesc {
+        op_type: DML_OPERATOR_MAX_POOLING,
+        input_count: 1,
+        ..Default::default()
+    };
+    p_nd.input_descs[0].dimension_count = 4;
+    p_nd.input_descs[0].sizes = [1, 1, 3, 3];
+    p_nd.output_desc.dimension_count = 4;
+    p_nd.output_desc.sizes = [1, 1, 2, 2];
+    let mut p_out = vec![0u8; 16];
+    assert!(execute_operator_cpu(
+        &p_nd,
+        &[&to_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])],
+        &mut p_out
+    ));
+    assert_eq!(from_bytes(&p_out), vec![5.0, 6.0, 8.0, 9.0]);
+
+    p_nd.input_descs[0].sizes = [1, 1, 2, 2];
+    p_nd.output_desc.sizes = [1, 1, 3, 3];
+    let mut p_up = vec![0u8; 36];
+    assert!(execute_operator_cpu(
+        &p_nd,
+        &[&to_bytes(&[1.0, 2.0, 3.0, 4.0])],
+        &mut p_up
+    ));
+    assert_eq!(
+        from_bytes(&p_up),
+        vec![1.0, 2.0, 2.0, 3.0, 4.0, 4.0, 3.0, 4.0, 4.0]
+    );
 }

@@ -238,9 +238,10 @@ fn test_ws2_32_x_loopback_tcp_udp_events_and_endian() {
             ),
             0
         );
+        let expected_addr_str = format!("127.0.0.1:{}", u16::from_be(addr.sin_port));
         assert_eq!(
             CStr::from_ptr(str_buf.as_ptr()).to_str().unwrap(),
-            "127.0.0.1"
+            expected_addr_str
         );
         let w_ip = utf16_null("127.0.0.1");
         let mut parsed: libc::sockaddr_in = std::mem::zeroed();
@@ -702,5 +703,402 @@ fn test_console_os_hardening_regressions() {
         assert_eq!(closesocket(rx), 0);
         assert_eq!(closesocket(tx), 0);
         assert_eq!(WSACleanup(), 0);
+    }
+}
+
+#[test]
+fn test_console_os_audit_regressions() {
+    unsafe {
+        // 1. WinAddrInfo struct offsets & ws2x_getaddrinfo/ws2x_freeaddrinfo round-trip (IPv4 + IPv6).
+        assert_eq!(core::mem::offset_of!(WinAddrInfo, ai_canonname), 24);
+        assert_eq!(core::mem::offset_of!(WinAddrInfo, ai_addr), 32);
+        let mut wsa = [0u8; 16];
+        assert_eq!(WSAStartup(0x0202, wsa.as_mut_ptr()), 0);
+        let host4 = CString::new("127.0.0.1").unwrap();
+        let serv = CString::new("8080").unwrap();
+        let hints4 = WinAddrInfo {
+            ai_flags: 0,
+            ai_family: libc::AF_INET,
+            ai_socktype: libc::SOCK_STREAM,
+            ai_protocol: 0,
+            ai_addrlen: 0,
+            ai_canonname: ptr::null_mut(),
+            ai_addr: ptr::null_mut(),
+            ai_next: ptr::null_mut(),
+        };
+        let mut res4: *mut WinAddrInfo = ptr::null_mut();
+        assert_eq!(
+            ws2x_getaddrinfo(host4.as_ptr(), serv.as_ptr(), &hints4, &mut res4),
+            0
+        );
+        assert!(!res4.is_null());
+        assert_eq!((*res4).ai_family, libc::AF_INET);
+        assert!(!(*res4).ai_addr.is_null());
+        assert_eq!(
+            u16::from_be((*(*res4).ai_addr.cast::<libc::sockaddr_in>()).sin_port),
+            8080
+        );
+        ws2x_freeaddrinfo(res4);
+
+        let host6 = CString::new("::1").unwrap();
+        let hints6 = WinAddrInfo {
+            ai_flags: 0,
+            ai_family: WIN_AF_INET6,
+            ai_socktype: libc::SOCK_STREAM,
+            ai_protocol: 0,
+            ai_addrlen: 0,
+            ai_canonname: ptr::null_mut(),
+            ai_addr: ptr::null_mut(),
+            ai_next: ptr::null_mut(),
+        };
+        let mut res6: *mut WinAddrInfo = ptr::null_mut();
+        assert_eq!(
+            ws2x_getaddrinfo(host6.as_ptr(), serv.as_ptr(), &hints6, &mut res6),
+            0
+        );
+        assert!(!res6.is_null());
+        assert_eq!((*res6).ai_family, WIN_AF_INET6);
+        assert_eq!((*(*res6).ai_addr).sa_family, WIN_AF_INET6 as u16);
+        ws2x_freeaddrinfo(res6);
+
+        // 2. Non-blocking recv sets WSAEWOULDBLOCK; WIN_SOL_SOCKET / SO_REUSEADDR / SO_RCVTIMEO / SO_LINGER.
+        let s = ws2x_socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        assert!(s >= 0);
+        let mut nb = 1u32;
+        assert_eq!(ioctlsocket(s, u64::from(WIN_FIONBIO), &mut nb), 0);
+        let mut rx_buf = [0u8; 8];
+        assert_eq!(ws2x_recv(s, rx_buf.as_mut_ptr().cast(), 8, 0), -1);
+        assert_eq!(WSAGetLastError(), WSAEWOULDBLOCK);
+
+        let reuse = 1i32;
+        assert_eq!(
+            ws2x_setsockopt(
+                s,
+                WIN_SOL_SOCKET,
+                WIN_SO_REUSEADDR,
+                (&reuse as *const i32).cast(),
+                core::mem::size_of::<i32>() as u32
+            ),
+            0
+        );
+        let timeout_ms = 250u32;
+        assert_eq!(
+            ws2x_setsockopt(
+                s,
+                WIN_SOL_SOCKET,
+                WIN_SO_RCVTIMEO,
+                (&timeout_ms as *const u32).cast(),
+                core::mem::size_of::<u32>() as u32
+            ),
+            0
+        );
+        let mut got_timeout = 0u32;
+        let mut opt_len = core::mem::size_of::<u32>() as u32;
+        assert_eq!(
+            ws2x_getsockopt(
+                s,
+                WIN_SOL_SOCKET,
+                WIN_SO_RCVTIMEO,
+                (&mut got_timeout as *mut u32).cast(),
+                &mut opt_len
+            ),
+            0
+        );
+        assert!(got_timeout >= 240);
+
+        let linger = WinLinger {
+            l_onoff: 1,
+            l_linger: 3,
+        };
+        assert_eq!(
+            ws2x_setsockopt(
+                s,
+                WIN_SOL_SOCKET,
+                WIN_SO_LINGER,
+                (&linger as *const WinLinger).cast(),
+                core::mem::size_of::<WinLinger>() as u32
+            ),
+            0
+        );
+        let mut got_linger = WinLinger::default();
+        let mut l_len = core::mem::size_of::<WinLinger>() as u32;
+        assert_eq!(
+            ws2x_getsockopt(
+                s,
+                WIN_SOL_SOCKET,
+                WIN_SO_LINGER,
+                (&mut got_linger as *mut WinLinger).cast(),
+                &mut l_len
+            ),
+            0
+        );
+        assert_eq!(got_linger, linger);
+        assert_eq!(closesocket(s), 0);
+
+        // 3. WSAWaitForMultipleEvents wait_all + cross-thread Condvar wakeup.
+        let e1 = WSACreateEvent();
+        let e2 = WSACreateEvent();
+        let hs = [e1, e2];
+        assert_eq!(WSASetEvent(e1), 1);
+        assert_eq!(
+            WSAWaitForMultipleEvents(2, hs.as_ptr(), 1, 0, 0),
+            WSA_WAIT_TIMEOUT
+        );
+        let e2_addr = e2 as usize;
+        let sig = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            WSASetEvent(e2_addr as *mut c_void);
+        });
+        assert_eq!(WSAWaitForMultipleEvents(2, hs.as_ptr(), 1, 2000, 0), 0);
+        sig.join().unwrap();
+        assert_eq!(WSACloseEvent(e1), 1);
+        assert_eq!(WSACloseEvent(e2), 1);
+
+        // 4. WSAAddressToStringA/WSAStringToAddressA port formatting/parsing and *out_len updates.
+        let mut sin4: libc::sockaddr_in = std::mem::zeroed();
+        let mut len4 = core::mem::size_of::<libc::sockaddr_in>() as i32;
+        let s4 = CString::new("127.0.0.1:8080").unwrap();
+        assert_eq!(
+            WSAStringToAddressA(
+                s4.as_ptr(),
+                libc::AF_INET,
+                ptr::null_mut(),
+                (&mut sin4 as *mut libc::sockaddr_in).cast(),
+                &mut len4
+            ),
+            0
+        );
+        assert_eq!(u16::from_be(sin4.sin_port), 8080);
+        let mut tiny = [0 as c_char; 4];
+        let mut tiny_len = 4u32;
+        assert_eq!(
+            WSAAddressToStringA(
+                (&sin4 as *const libc::sockaddr_in).cast(),
+                core::mem::size_of::<libc::sockaddr_in>() as u32,
+                ptr::null_mut(),
+                tiny.as_mut_ptr(),
+                &mut tiny_len
+            ),
+            -1
+        );
+        assert_eq!(tiny_len, "127.0.0.1:8080".len() as u32 + 1);
+        let mut full = [0 as c_char; 64];
+        let mut full_len = 64u32;
+        assert_eq!(
+            WSAAddressToStringA(
+                (&sin4 as *const libc::sockaddr_in).cast(),
+                core::mem::size_of::<libc::sockaddr_in>() as u32,
+                ptr::null_mut(),
+                full.as_mut_ptr(),
+                &mut full_len
+            ),
+            0
+        );
+        assert_eq!(
+            CStr::from_ptr(full.as_ptr()).to_str().unwrap(),
+            "127.0.0.1:8080"
+        );
+        sin4.sin_port = 0;
+        full_len = 64;
+        assert_eq!(
+            WSAAddressToStringA(
+                (&sin4 as *const libc::sockaddr_in).cast(),
+                core::mem::size_of::<libc::sockaddr_in>() as u32,
+                ptr::null_mut(),
+                full.as_mut_ptr(),
+                &mut full_len
+            ),
+            0
+        );
+        assert_eq!(CStr::from_ptr(full.as_ptr()).to_str().unwrap(), "127.0.0.1");
+
+        let mut sin6: libc::sockaddr_in6 = std::mem::zeroed();
+        let mut len6 = core::mem::size_of::<libc::sockaddr_in6>() as i32;
+        let s6 = CString::new("[::1]:8080").unwrap();
+        assert_eq!(
+            WSAStringToAddressA(
+                s6.as_ptr(),
+                WIN_AF_INET6,
+                ptr::null_mut(),
+                (&mut sin6 as *mut libc::sockaddr_in6).cast(),
+                &mut len6
+            ),
+            0
+        );
+        assert_eq!(sin6.sin6_family, WIN_AF_INET6 as u16);
+        assert_eq!(u16::from_be(sin6.sin6_port), 8080);
+        full_len = 64;
+        assert_eq!(
+            WSAAddressToStringA(
+                (&sin6 as *const libc::sockaddr_in6).cast(),
+                core::mem::size_of::<libc::sockaddr_in6>() as u32,
+                ptr::null_mut(),
+                full.as_mut_ptr(),
+                &mut full_len
+            ),
+            0
+        );
+        assert_eq!(
+            CStr::from_ptr(full.as_ptr()).to_str().unwrap(),
+            "[::1]:8080"
+        );
+        assert_eq!(WSACleanup(), 0);
+
+        // 5. DxcCreateInstance rejects unimplemented CLSIDs and mismatched IIDs.
+        let mut out_dxc = ptr::dangling_mut::<c_void>();
+        assert_eq!(
+            DxcCreateInstance(&CLSID_DXC_COMPILER, &IID_IUNKNOWN, &mut out_dxc),
+            CLASS_E_CLASSNOTAVAILABLE
+        );
+        assert!(out_dxc.is_null());
+        assert_eq!(
+            DxcCreateInstance(&CLSID_DXC_UTILS, &IID_IUNKNOWN, &mut out_dxc),
+            CLASS_E_CLASSNOTAVAILABLE
+        );
+        assert_eq!(
+            DxcCreateInstance(&CLSID_DXC_VALIDATOR, &IID_IUNKNOWN, &mut out_dxc),
+            CLASS_E_CLASSNOTAVAILABLE
+        );
+        assert_eq!(
+            DxcCreateInstance(
+                &CLSID_DXC_CONTAINER_REFLECTION,
+                &IID_IDXC_VALIDATOR,
+                &mut out_dxc
+            ),
+            E_NOINTERFACE
+        );
+
+        // 6. CoCreateFreeThreadedMarshaler returns E_NOTIMPL; fast-pass WindowsCreateStringReference.
+        let mut marsh = ptr::dangling_mut::<c_void>();
+        assert_eq!(
+            CoCreateFreeThreadedMarshaler(ptr::null_mut(), &mut marsh),
+            E_NOTIMPL
+        );
+        assert!(marsh.is_null());
+        let src_w = utf16_null("FastPass");
+        let mut hdr = HStringHeader {
+            flags: 0,
+            length: 0,
+            padding1: 0,
+            padding2: 0,
+            data: ptr::null(),
+        };
+        let mut hs_ref = ptr::null_mut();
+        assert_eq!(
+            WindowsCreateStringReference(
+                src_w.as_ptr(),
+                8,
+                (&mut hdr as *mut HStringHeader).cast(),
+                &mut hs_ref
+            ),
+            S_OK
+        );
+        assert_eq!(hs_ref, (&mut hdr as *mut HStringHeader).cast());
+        let mut hs_dup = ptr::null_mut();
+        assert_eq!(WindowsDuplicateString(hs_ref, &mut hs_dup), S_OK);
+        assert_ne!(hs_dup, hs_ref);
+        assert_eq!(WindowsGetStringLen(hs_dup), 8);
+        assert_eq!(WindowsDeleteString(hs_ref), S_OK); // no-op for fast-pass reference
+        assert_eq!(WindowsDeleteString(hs_dup), S_OK);
+
+        // 7. ImageDirectoryEntryToData validates Magic & NumberOfRvaAndSizes; Toolhelp safety & close.
+        let mut fake_pe = vec![0u8; 512];
+        fake_pe[0..2].copy_from_slice(b"MZ");
+        fake_pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        fake_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // SizeOfOptionalHeader = 112 (no data directories), bad Magic = 0x9999.
+        fake_pe[0x80 + 20..0x80 + 22].copy_from_slice(&112u16.to_le_bytes());
+        fake_pe[0x80 + 24..0x80 + 26].copy_from_slice(&0x9999u16.to_le_bytes());
+        let mut dir_sz = 99u32;
+        assert!(
+            ImageDirectoryEntryToData(fake_pe.as_mut_ptr().cast(), 1, 0, &mut dir_sz).is_null()
+        );
+        assert_eq!(dir_sz, 0);
+        // Valid PE32+ Magic = 0x020B, NumberOfRvaAndSizes = 1, SizeOfOptionalHeader = 120.
+        fake_pe[0x80 + 20..0x80 + 22].copy_from_slice(&120u16.to_le_bytes());
+        fake_pe[0x80 + 24..0x80 + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
+        fake_pe[0x80 + 24 + 108..0x80 + 24 + 112].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            ImageDirectoryEntryToData(fake_pe.as_mut_ptr().cast(), 1, 1, &mut dir_sz).is_null()
+        );
+
+        let mut dst_unmapped = [0u8; 8];
+        let mut rd = 99usize;
+        assert_eq!(
+            Toolhelp32ReadProcessMemory(
+                0,
+                0x1000usize as *const c_void,
+                dst_unmapped.as_mut_ptr().cast(),
+                8,
+                &mut rd
+            ),
+            0
+        );
+        assert_eq!(rd, 0);
+        let mut overlap = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut ov_rd = 0usize;
+        assert_eq!(
+            Toolhelp32ReadProcessMemory(
+                0,
+                overlap.as_ptr().cast(),
+                overlap.as_mut_ptr().add(2).cast(),
+                4,
+                &mut ov_rd
+            ),
+            1
+        );
+        assert_eq!(ov_rd, 4);
+        assert_eq!(overlap, [1, 2, 1, 2, 3, 4, 7, 8]);
+
+        let snap = CreateToolhelp32Snapshot(0, 0);
+        assert!(!snap.is_null());
+        assert_eq!(CloseToolhelp32Snapshot(snap), 1);
+        assert_eq!(CloseToolhelp32Snapshot(snap), 0);
+
+        // 8. D3D11.X rejects immediate DmaFill/CopyResource while mapped, succeeds after Unmap.
+        let (mut dev, mut ctx) = (ptr::null_mut(), ptr::null_mut());
+        assert_eq!(D3D11XCreateDeviceX(&mut dev, &mut ctx), S_OK);
+        let dvt = &*((*dev).vtbl as *const ID3D11DeviceXVtbl);
+        let cvt = &*((*ctx).vtbl as *const ID3D11ContextXVtbl);
+        let (mut r1, mut r2) = (ptr::null_mut(), ptr::null_mut());
+        assert_eq!((dvt.CreateBuffer)(dev, 4, ptr::null(), &mut r1), S_OK);
+        assert_eq!((dvt.CreateBuffer)(dev, 4, ptr::null(), &mut r2), S_OK);
+        let mut mapped = ptr::null_mut();
+        assert_eq!((cvt.MapResource)(ctx, r1, &mut mapped), S_OK);
+        assert_eq!((cvt.DmaFill)(ctx, r1, 0xCC, 4), E_INVALIDARG);
+        assert_eq!((cvt.CopyResource)(ctx, r2, r1), E_INVALIDARG);
+        assert_eq!((cvt.UnmapResource)(ctx, r1), S_OK);
+        assert_eq!((cvt.DmaFill)(ctx, r1, 0xCC, 4), S_OK);
+        assert_eq!((cvt.CopyResource)(ctx, r2, r1), S_OK);
+        assert_eq!(D3D11XRelease(r2), 0);
+        assert_eq!(D3D11XRelease(r1), 0);
+        assert_eq!(D3D11XRelease(ctx), 0);
+        assert_eq!(D3D11XRelease(dev), 0);
+
+        // 9. ACP: in-place overlapping SRC and bounded XMA packet queue.
+        {
+            let _acp_guard = ACP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hal = ptr::null_mut();
+            assert_eq!(AcpHalCreate(&mut hal), S_OK);
+            let mut src_ctx = 0u64;
+            let mut xma_ctx = 0u64;
+            assert_eq!(AcpHalCreateSrcContext(&mut src_ctx), S_OK);
+            assert_eq!(AcpHalCreateXmaContext(48_000, 2, &mut xma_ctx), S_OK);
+            let mut buf = [0.0f32, 10.0, 20.0, 30.0];
+            assert_eq!(
+                AcpHalProcessSrc(src_ctx, buf.as_ptr(), 2, buf.as_mut_ptr(), 3),
+                S_OK
+            );
+            assert_eq!(&buf[..3], &[0.0, 5.0, 10.0]);
+            for _ in 0..100 {
+                assert_eq!(AcpHalSubmitXmaPacket(xma_ctx, b"pkt".as_ptr(), 3), S_OK);
+            }
+            let mut pos = 0u64;
+            assert_eq!(AcpHalGetXmaPosition(xma_ctx, &mut pos), S_OK);
+            assert_eq!(pos, 100 * 512);
+            assert_eq!(AcpHalDestroyXmaContext(xma_ctx), S_OK);
+            assert_eq!(AcpHalDestroySrcContext(src_ctx), S_OK);
+            assert_eq!(AcpHalRelease(hal), S_OK);
+        }
     }
 }

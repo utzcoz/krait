@@ -10,7 +10,11 @@ use crate::vulkan_compute::{
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Default)]
 struct ObjectMeta {
@@ -87,14 +91,20 @@ pub struct IDmlDeviceVtbl {
 }
 
 #[repr(C)]
-pub struct IDmlDispatchableVtbl {
+pub struct IDmlDeviceChildVtbl {
     pub base: IDmlObjectVtbl,
+    pub GetDevice: unsafe extern "win64" fn(*mut DmlComObj, *const Guid, *mut *mut c_void) -> i32,
+}
+
+#[repr(C)]
+pub struct IDmlDispatchableVtbl {
+    pub base: IDmlDeviceChildVtbl,
     pub GetBindingProperties: unsafe extern "win64" fn(*mut DmlComObj, *mut DmlBindingProperties),
 }
 
 #[repr(C)]
 pub struct IDmlBindingTableVtbl {
-    pub base: IDmlObjectVtbl,
+    pub base: IDmlDeviceChildVtbl,
     pub BindInputs: unsafe extern "win64" fn(*mut DmlComObj, u32, *const DmlBufferBinding) -> i32,
     pub BindOutputs: unsafe extern "win64" fn(*mut DmlComObj, u32, *const DmlBufferBinding) -> i32,
     pub BindTemporaryResource:
@@ -106,7 +116,7 @@ pub struct IDmlBindingTableVtbl {
 
 #[repr(C)]
 pub struct IDmlCommandRecorderVtbl {
-    pub base: IDmlObjectVtbl,
+    pub base: IDmlDeviceChildVtbl,
     pub RecordDispatch: unsafe extern "win64" fn(
         *mut DmlComObj,
         *mut c_void,
@@ -153,7 +163,6 @@ unsafe fn alloc_obj(
     op_desc: Option<DmlOperatorDesc>,
     parent: *mut DmlComObj,
 ) -> *mut DmlComObj {
-    let _ = Arc::new(0u8);
     if !parent.is_null() {
         dml_add_ref(parent);
     }
@@ -250,7 +259,7 @@ unsafe extern "win64" fn dml_get_private_data(
         return E_INVALIDARG;
     }
     let obj = &*this;
-    let meta = obj.meta.lock().unwrap();
+    let meta = lock_or_recover(&obj.meta);
     let Some(bytes) = meta.private_data.get(&guid_key(&*guid)) else {
         return DXGI_ERROR_NOT_FOUND;
     };
@@ -275,7 +284,7 @@ unsafe extern "win64" fn dml_set_private_data(
         return E_INVALIDARG;
     }
     let obj = &*this;
-    let mut meta = obj.meta.lock().unwrap();
+    let mut meta = lock_or_recover(&obj.meta);
     if data_size == 0 {
         meta.private_data.remove(&guid_key(&*guid));
     } else {
@@ -298,7 +307,7 @@ unsafe extern "win64" fn dml_set_name(this: *mut DmlComObj, name: *const u16) ->
         text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
     }
     let obj = &*this;
-    obj.meta.lock().unwrap().name = text;
+    lock_or_recover(&obj.meta).name = text;
     S_OK
 }
 
@@ -306,7 +315,26 @@ pub unsafe fn dml_object_name(obj: *const DmlComObj) -> String {
     if obj.is_null() {
         return String::new();
     }
-    (*obj).meta.lock().unwrap().name.clone()
+    lock_or_recover(&(*obj).meta).name.clone()
+}
+
+unsafe extern "win64" fn dml_get_device(
+    this: *mut DmlComObj,
+    riid: *const Guid,
+    out_ppv: *mut *mut c_void,
+) -> i32 {
+    if out_ppv.is_null() {
+        return E_POINTER;
+    }
+    *out_ppv = std::ptr::null_mut();
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let parent = (*this).parent_device.0 as *mut DmlComObj;
+    if parent.is_null() {
+        return E_NOINTERFACE;
+    }
+    dml_qi(parent, riid, out_ppv)
 }
 
 const BASE_OBJ_VTBL: IDmlObjectVtbl = IDmlObjectVtbl {
@@ -318,10 +346,17 @@ const BASE_OBJ_VTBL: IDmlObjectVtbl = IDmlObjectVtbl {
     SetName: dml_set_name,
 };
 
+const DEVICE_CHILD_VTBL: IDmlDeviceChildVtbl = IDmlDeviceChildVtbl {
+    base: BASE_OBJ_VTBL,
+    GetDevice: dml_get_device,
+};
+
+static OPERATOR_VTBL: IDmlDeviceChildVtbl = DEVICE_CHILD_VTBL;
+
 unsafe extern "win64" fn dml_check_feature_support(
     this: *mut DmlComObj,
     feature: u32,
-    _query_size: u32,
+    query_size: u32,
     query_data: *const c_void,
     support_size: u32,
     support_data: *mut c_void,
@@ -341,6 +376,8 @@ unsafe extern "win64" fn dml_check_feature_support(
         }
         DML_FEATURE_TENSOR_DATA_TYPE_SUPPORT => {
             if query_data.is_null()
+                || (query_size as usize)
+                    < core::mem::size_of::<DmlFeatureQueryTensorDataTypeSupport>()
                 || (support_size as usize)
                     < core::mem::size_of::<DmlFeatureDataTensorDataTypeSupport>()
             {
@@ -366,7 +403,7 @@ unsafe extern "win64" fn dml_create_operator(
     }
     let dev = &*this;
     let op = alloc_obj(
-        &BASE_OBJ_VTBL as *const _ as *const c_void,
+        &OPERATOR_VTBL as *const _ as *const c_void,
         DmlObjectKind::Operator,
         dev.feature_level,
         Some(*desc),
@@ -533,7 +570,7 @@ unsafe extern "win64" fn dml_get_binding_properties(
         return;
     }
     let obj = &*this;
-    let req = obj.op_desc.map_or(1, |d| d.input_count + 1);
+    let req = obj.op_desc.map_or(1, |d| d.input_count.saturating_add(1));
     let temp = obj
         .op_desc
         .map_or(0, |d| compute_tensor_byte_size(&d.output_desc));
@@ -552,8 +589,15 @@ unsafe extern "win64" fn dml_bind_inputs(
     if this.is_null() || (count > 0 && bindings.is_null()) {
         return E_INVALIDARG;
     }
+    let Some(byte_len) = (count as usize).checked_mul(core::mem::size_of::<DmlBufferBinding>())
+    else {
+        return E_INVALIDARG;
+    };
+    if byte_len > isize::MAX as usize {
+        return E_INVALIDARG;
+    }
     let obj = &*this;
-    let mut st = obj.bindings.lock().unwrap();
+    let mut st = lock_or_recover(&obj.bindings);
     st.inputs = if count == 0 {
         Vec::new()
     } else {
@@ -570,8 +614,15 @@ unsafe extern "win64" fn dml_bind_outputs(
     if this.is_null() || (count > 0 && bindings.is_null()) {
         return E_INVALIDARG;
     }
+    let Some(byte_len) = (count as usize).checked_mul(core::mem::size_of::<DmlBufferBinding>())
+    else {
+        return E_INVALIDARG;
+    };
+    if byte_len > isize::MAX as usize {
+        return E_INVALIDARG;
+    }
     let obj = &*this;
-    let mut st = obj.bindings.lock().unwrap();
+    let mut st = lock_or_recover(&obj.bindings);
     st.outputs = if count == 0 {
         Vec::new()
     } else {
@@ -588,7 +639,7 @@ unsafe extern "win64" fn dml_bind_temp(
         return E_INVALIDARG;
     }
     let obj = &*this;
-    obj.bindings.lock().unwrap().temp = *binding;
+    lock_or_recover(&obj.bindings).temp = *binding;
     S_OK
 }
 
@@ -600,7 +651,7 @@ unsafe extern "win64" fn dml_bind_persistent(
         return E_INVALIDARG;
     }
     let obj = &*this;
-    obj.bindings.lock().unwrap().persistent = *binding;
+    lock_or_recover(&obj.bindings).persistent = *binding;
     S_OK
 }
 
@@ -609,7 +660,7 @@ unsafe extern "win64" fn dml_bind_reset(this: *mut DmlComObj) -> i32 {
         return E_INVALIDARG;
     }
     let obj = &*this;
-    *obj.bindings.lock().unwrap() = BindingState::default();
+    *lock_or_recover(&obj.bindings) = BindingState::default();
     S_OK
 }
 
@@ -630,7 +681,7 @@ unsafe extern "win64" fn dml_record_dispatch(
         return E_INVALIDARG;
     };
     let tbl = &*binding_table;
-    let st = tbl.bindings.lock().unwrap();
+    let st = lock_or_recover(&tbl.bindings);
     if st.outputs.is_empty() || st.outputs[0].buffer.is_null() {
         return E_INVALIDARG;
     }
@@ -641,11 +692,16 @@ unsafe extern "win64" fn dml_record_dispatch(
     ) else {
         return E_INVALIDARG;
     };
-    let out_ptr = out_b.buffer.cast::<u8>().add(out_off);
-    let out_start = out_ptr as usize;
+    if out_off > isize::MAX as usize || out_len > isize::MAX as usize {
+        return E_INVALIDARG;
+    }
+    let Some(out_start) = (out_b.buffer as usize).checked_add(out_off) else {
+        return E_INVALIDARG;
+    };
     let Some(out_end) = out_start.checked_add(out_len) else {
         return E_INVALIDARG;
     };
+    let out_ptr = out_b.buffer.cast::<u8>().add(out_off);
 
     enum InputBuf<'a> {
         Borrowed(&'a [u8]),
@@ -661,11 +717,16 @@ unsafe extern "win64" fn dml_record_dispatch(
         else {
             return E_INVALIDARG;
         };
-        let ptr = b.buffer.cast::<u8>().add(in_off);
-        let in_start = ptr as usize;
+        if in_off > isize::MAX as usize || in_len > isize::MAX as usize {
+            return E_INVALIDARG;
+        }
+        let Some(in_start) = (b.buffer as usize).checked_add(in_off) else {
+            return E_INVALIDARG;
+        };
         let Some(in_end) = in_start.checked_add(in_len) else {
             return E_INVALIDARG;
         };
+        let ptr = b.buffer.cast::<u8>().add(in_off);
         let overlaps = in_start < out_end && out_start < in_end;
         let slice = std::slice::from_raw_parts(ptr, in_len);
         if overlaps {
@@ -709,12 +770,12 @@ static DEVICE_VTBL: IDmlDeviceVtbl = IDmlDeviceVtbl {
 };
 
 static DISPATCHABLE_VTBL: IDmlDispatchableVtbl = IDmlDispatchableVtbl {
-    base: BASE_OBJ_VTBL,
+    base: DEVICE_CHILD_VTBL,
     GetBindingProperties: dml_get_binding_properties,
 };
 
 static BINDING_TABLE_VTBL: IDmlBindingTableVtbl = IDmlBindingTableVtbl {
-    base: BASE_OBJ_VTBL,
+    base: DEVICE_CHILD_VTBL,
     BindInputs: dml_bind_inputs,
     BindOutputs: dml_bind_outputs,
     BindTemporaryResource: dml_bind_temp,
@@ -723,7 +784,7 @@ static BINDING_TABLE_VTBL: IDmlBindingTableVtbl = IDmlBindingTableVtbl {
 };
 
 static CMD_RECORDER_VTBL: IDmlCommandRecorderVtbl = IDmlCommandRecorderVtbl {
-    base: BASE_OBJ_VTBL,
+    base: DEVICE_CHILD_VTBL,
     RecordDispatch: dml_record_dispatch,
 };
 

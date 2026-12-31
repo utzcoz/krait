@@ -1,12 +1,45 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{Guid, CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_POINTER, S_OK};
+use crate::{
+    Guid, CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, S_OK,
+};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+pub const HSTRING_REF_FLAG: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HStringHeader {
+    pub flags: u32,
+    pub length: u32,
+    pub padding1: u32,
+    pub padding2: u32,
+    pub data: *const u16,
+}
+
+const _: () = assert!(core::mem::size_of::<HStringHeader>() == 24);
+
+#[repr(C)]
 struct HStringObj {
+    header: HStringHeader,
     ref_count: AtomicU32,
-    data: Vec<u16>, // NUL-terminated UTF-16
+    buf_ptr: *mut u16,
+    buf_cap: usize,
+}
+
+impl Drop for HStringObj {
+    fn drop(&mut self) {
+        if !self.buf_ptr.is_null() && self.buf_cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(
+                    self.buf_ptr,
+                    self.buf_cap,
+                    self.buf_cap,
+                ));
+            }
+        }
+    }
 }
 
 static COM_INIT_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -17,9 +50,20 @@ unsafe fn make_hstring(slice: &[u16]) -> *mut c_void {
     let mut data = Vec::with_capacity(slice.len() + 1);
     data.extend_from_slice(slice);
     data.push(0);
+    let cap = data.len();
+    let ptr = data.as_mut_ptr();
+    std::mem::forget(data);
     Box::into_raw(Box::new(HStringObj {
+        header: HStringHeader {
+            flags: 0,
+            length: slice.len() as u32,
+            padding1: 0,
+            padding2: 0,
+            data: ptr,
+        },
         ref_count: AtomicU32::new(1),
-        data,
+        buf_ptr: ptr,
+        buf_cap: cap,
     }))
     .cast()
 }
@@ -153,7 +197,7 @@ pub unsafe extern "win64" fn CoCreateFreeThreadedMarshaler(
         return E_POINTER;
     }
     *out_marshaler = std::ptr::null_mut();
-    S_OK
+    E_NOTIMPL
 }
 
 #[no_mangle]
@@ -254,15 +298,51 @@ pub unsafe extern "win64" fn WindowsCreateString(
 pub unsafe extern "win64" fn WindowsCreateStringReference(
     source_string: *const u16,
     length: u32,
-    _header: *mut c_void,
+    header: *mut c_void,
     out_string: *mut *mut c_void,
 ) -> i32 {
-    WindowsCreateString(source_string, length, out_string)
+    if out_string.is_null() {
+        return E_POINTER;
+    }
+    *out_string = std::ptr::null_mut();
+    if length == 0 {
+        return S_OK;
+    }
+    if source_string.is_null() {
+        return E_INVALIDARG;
+    }
+    if header.is_null() {
+        return WindowsCreateString(source_string, length, out_string);
+    }
+    if !(length as usize)
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(2))
+        .is_some_and(|b| b <= isize::MAX as usize)
+    {
+        return E_INVALIDARG;
+    }
+    if *source_string.add(length as usize) != 0 {
+        return E_INVALIDARG;
+    }
+    let hdr = &mut *header.cast::<HStringHeader>();
+    *hdr = HStringHeader {
+        flags: HSTRING_REF_FLAG,
+        length,
+        padding1: 0,
+        padding2: 0,
+        data: source_string,
+    };
+    *out_string = header;
+    S_OK
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn WindowsDeleteString(hstring: *mut c_void) -> i32 {
     if hstring.is_null() {
+        return S_OK;
+    }
+    let hdr = &*(hstring as *const HStringHeader);
+    if (hdr.flags & HSTRING_REF_FLAG) != 0 {
         return S_OK;
     }
     let obj = &*(hstring as *const HStringObj);
@@ -284,6 +364,20 @@ pub unsafe extern "win64" fn WindowsDuplicateString(
         *out_string = std::ptr::null_mut();
         return S_OK;
     }
+    let hdr = &*(hstring as *const HStringHeader);
+    if (hdr.flags & HSTRING_REF_FLAG) != 0 {
+        let slice = if hdr.length == 0 || hdr.data.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(hdr.data, hdr.length as usize)
+        };
+        *out_string = if slice.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            make_hstring(slice)
+        };
+        return S_OK;
+    }
     let obj = &*(hstring as *const HStringObj);
     obj.ref_count.fetch_add(1, Ordering::Relaxed);
     *out_string = hstring;
@@ -302,11 +396,15 @@ pub unsafe extern "win64" fn WindowsGetStringRawBuffer(
         }
         return EMPTY.as_ptr();
     }
-    let obj = &*(hstring as *const HStringObj);
+    let hdr = &*(hstring as *const HStringHeader);
     if !out_length.is_null() {
-        *out_length = obj.data.len().saturating_sub(1) as u32;
+        *out_length = hdr.length;
     }
-    obj.data.as_ptr()
+    if hdr.data.is_null() {
+        EMPTY.as_ptr()
+    } else {
+        hdr.data
+    }
 }
 
 #[no_mangle]
@@ -314,8 +412,7 @@ pub unsafe extern "win64" fn WindowsGetStringLen(hstring: *mut c_void) -> u32 {
     if hstring.is_null() {
         return 0;
     }
-    let obj = &*(hstring as *const HStringObj);
-    obj.data.len().saturating_sub(1) as u32
+    (*(hstring as *const HStringHeader)).length
 }
 
 #[no_mangle]
@@ -357,7 +454,13 @@ pub unsafe extern "win64" fn WindowsConcatString(
     let (mut l1, mut l2) = (0u32, 0u32);
     let p1 = WindowsGetStringRawBuffer(s1, &mut l1);
     let p2 = WindowsGetStringRawBuffer(s2, &mut l2);
-    let mut joined = Vec::with_capacity((l1 + l2) as usize);
+    let Some(total) = (l1 as usize).checked_add(l2 as usize) else {
+        return E_OUTOFMEMORY;
+    };
+    if total > u32::MAX as usize {
+        return E_OUTOFMEMORY;
+    }
+    let mut joined = Vec::with_capacity(total);
     joined.extend_from_slice(std::slice::from_raw_parts(p1, l1 as usize));
     joined.extend_from_slice(std::slice::from_raw_parts(p2, l2 as usize));
     *out_string = if joined.is_empty() {

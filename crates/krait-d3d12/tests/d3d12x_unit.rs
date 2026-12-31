@@ -7,7 +7,7 @@ use krait_abi::{
     KRAIT_STATUS_SUCCESS,
 };
 use krait_d3d12::{
-    as_device, as_queue_mut, as_resource_mut, D3D12XCloseCommandList, D3D12XConfigureVirtualMemory,
+    as_device, as_queue, as_resource, D3D12XCloseCommandList, D3D12XConfigureVirtualMemory,
     D3D12XCreateCommandList, D3D12XCreateCommandQueue, D3D12XCreateComputePipelineStateSpirv,
     D3D12XCreateFence, D3D12XCreatePlacedResource, D3D12XDispatch, D3D12XExecuteCommandLists,
     D3D12XGetCaps, D3D12XGetFenceCompletedValue, D3D12XPresentX, D3D12XQueryInterface,
@@ -406,7 +406,7 @@ fn test_uma_tier2_dirty_tracking_and_readback() {
             D3D12XCreatePlacedResource(dev_h, va, &bd, &mut res_b),
             KRAIT_STATUS_SUCCESS
         );
-        assert!(as_resource_mut(res_b).unwrap().aliased);
+        assert!(as_resource(res_b).unwrap().aliased);
 
         let mut q = ptr::null_mut();
         let mut cl = ptr::null_mut();
@@ -565,7 +565,7 @@ fn test_uma_tier2_dirty_tracking_and_readback() {
         );
         assert!(frame_idx == 1 && ts_ns > 0);
 
-        let (fb, fb_w, fb_h) = as_queue_mut(q).unwrap().readback_presented_frame().unwrap();
+        let (fb, fb_w, fb_h) = as_queue(q).unwrap().readback_presented_frame().unwrap();
         assert_eq!(fb_w, W);
         assert_eq!(fb_h, H);
         assert_eq!(fb.len(), (W * H * 4) as usize);

@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{Guid, E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_IUNKNOWN, S_OK};
+use crate::{
+    Guid, CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_IUNKNOWN, S_OK,
+};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub const CLSID_DXC_COMPILER: Guid = Guid::new(
     0x73E2_2D93,
@@ -73,7 +80,7 @@ pub struct DxcObj {
     ref_count: AtomicU32,
     iid: Guid,
     data: Vec<u8>,
-    parts: Vec<(u32, Vec<u8>)>,
+    parts: Mutex<Vec<(u32, Vec<u8>)>>,
 }
 
 fn parse_dxbc_parts(bytes: &[u8]) -> Option<Vec<(u32, Vec<u8>)>> {
@@ -81,14 +88,17 @@ fn parse_dxbc_parts(bytes: &[u8]) -> Option<Vec<(u32, Vec<u8>)>> {
         return None;
     }
     let part_count = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
-    if bytes.len() < 32 + part_count * 4 {
+    let table_bytes = part_count.checked_mul(4)?;
+    let table_end = 32usize.checked_add(table_bytes)?;
+    if table_end > bytes.len() {
         return None;
     }
     let mut parts = Vec::with_capacity(part_count);
     for i in 0..part_count {
         let o = 32 + i * 4;
         let off = u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]) as usize;
-        if off + 8 > bytes.len() {
+        let hdr_end = off.checked_add(8)?;
+        if hdr_end > bytes.len() {
             return None;
         }
         let kind = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
@@ -98,10 +108,11 @@ fn parse_dxbc_parts(bytes: &[u8]) -> Option<Vec<(u32, Vec<u8>)>> {
             bytes[off + 6],
             bytes[off + 7],
         ]) as usize;
-        if off + 8 + sz > bytes.len() {
+        let end = hdr_end.checked_add(sz)?;
+        if end > bytes.len() {
             return None;
         }
-        parts.push((kind, bytes[off + 8..off + 8 + sz].to_vec()));
+        parts.push((kind, bytes[hdr_end..end].to_vec()));
     }
     Some(parts)
 }
@@ -168,15 +179,14 @@ static BLOB_VTBL: IDxcBlobVtbl = IDxcBlobVtbl {
 };
 
 unsafe extern "win64" fn refl_load(this: *mut DxcObj, data: *const u8, size: usize) -> i32 {
-    if this.is_null() || data.is_null() {
+    if this.is_null() || data.is_null() || size > isize::MAX as usize {
         return E_INVALIDARG;
     }
     let slice = std::slice::from_raw_parts(data, size);
     let Some(parts) = parse_dxbc_parts(slice) else {
         return E_INVALIDARG;
     };
-    let obj = &mut *this;
-    obj.parts = parts;
+    *lock_or_recover(&(*this).parts) = parts;
     S_OK
 }
 
@@ -184,8 +194,7 @@ unsafe extern "win64" fn refl_part_count(this: *mut DxcObj, out_count: *mut u32)
     if this.is_null() || out_count.is_null() {
         return E_INVALIDARG;
     }
-    let obj = &*this;
-    *out_count = obj.parts.len() as u32;
+    *out_count = lock_or_recover(&(*this).parts).len() as u32;
     S_OK
 }
 
@@ -193,8 +202,8 @@ unsafe extern "win64" fn refl_part_kind(this: *mut DxcObj, idx: u32, out_kind: *
     if this.is_null() || out_kind.is_null() {
         return E_INVALIDARG;
     }
-    let obj = &*this;
-    let Some((kind, _)) = obj.parts.get(idx as usize) else {
+    let parts = lock_or_recover(&(*this).parts);
+    let Some((kind, _)) = parts.get(idx as usize) else {
         return E_INVALIDARG;
     };
     *out_kind = *kind;
@@ -209,16 +218,19 @@ unsafe extern "win64" fn refl_part_content(
     if this.is_null() || out_blob.is_null() {
         return E_INVALIDARG;
     }
-    let obj = &*this;
-    let Some((_, bytes)) = obj.parts.get(idx as usize) else {
-        return E_INVALIDARG;
+    let bytes = {
+        let parts = lock_or_recover(&(*this).parts);
+        let Some((_, b)) = parts.get(idx as usize) else {
+            return E_INVALIDARG;
+        };
+        b.clone()
     };
     *out_blob = Box::into_raw(Box::new(DxcObj {
         vtbl: &BLOB_VTBL as *const _ as *const c_void,
         ref_count: AtomicU32::new(1),
         iid: IID_IDXC_BLOB,
-        data: bytes.clone(),
-        parts: Vec::new(),
+        data: bytes,
+        parts: Mutex::new(Vec::new()),
     }));
     S_OK
 }
@@ -243,19 +255,33 @@ pub unsafe extern "win64" fn DxcCreateInstance(
         return E_POINTER;
     }
     *out_ppv = std::ptr::null_mut();
-    let is_refl = !rclsid.is_null() && *rclsid == CLSID_DXC_CONTAINER_REFLECTION
-        || *riid == IID_IDXC_CONTAINER_REFLECTION;
-    let (vtbl, iid) = if is_refl {
-        (&REFL_VTBL as *const _ as *const c_void, *riid)
+    let req_iid = *riid;
+    let clsid_is_refl = !rclsid.is_null() && *rclsid == CLSID_DXC_CONTAINER_REFLECTION;
+    let clsid_is_blob = !rclsid.is_null() && *rclsid == IID_IDXC_BLOB;
+    let (vtbl, iid) = if clsid_is_refl {
+        if req_iid != IID_IDXC_CONTAINER_REFLECTION && req_iid != IID_IUNKNOWN {
+            return E_NOINTERFACE;
+        }
+        (
+            &REFL_VTBL as *const _ as *const c_void,
+            IID_IDXC_CONTAINER_REFLECTION,
+        )
+    } else if rclsid.is_null() && req_iid == IID_IDXC_CONTAINER_REFLECTION {
+        (
+            &REFL_VTBL as *const _ as *const c_void,
+            IID_IDXC_CONTAINER_REFLECTION,
+        )
+    } else if (rclsid.is_null() || clsid_is_blob) && req_iid == IID_IDXC_BLOB {
+        (&BLOB_VTBL as *const _ as *const c_void, IID_IDXC_BLOB)
     } else {
-        (&BLOB_VTBL as *const _ as *const c_void, *riid)
+        return CLASS_E_CLASSNOTAVAILABLE;
     };
     let obj = Box::into_raw(Box::new(DxcObj {
         vtbl,
         ref_count: AtomicU32::new(1),
         iid,
         data: Vec::new(),
-        parts: Vec::new(),
+        parts: Mutex::new(Vec::new()),
     }));
     *out_ppv = obj.cast();
     S_OK

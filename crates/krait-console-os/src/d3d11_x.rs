@@ -2,8 +2,83 @@
 
 use crate::{Guid, E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_IUNKNOWN, S_OK};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct ResourceBacking {
+    bytes: Box<[AtomicU8]>,
+    mapped_count: AtomicU32,
+    op_lock: Mutex<()>,
+}
+
+impl ResourceBacking {
+    fn from_vec(v: Vec<u8>) -> Self {
+        let bytes = v
+            .into_iter()
+            .map(AtomicU8::new)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            bytes,
+            mapped_count: AtomicU32::new(0),
+            op_lock: Mutex::new(()),
+        }
+    }
+
+    fn zeroed(len: usize) -> Self {
+        let mut vec = Vec::with_capacity(len);
+        vec.resize_with(len, || AtomicU8::new(0));
+        Self {
+            bytes: vec.into_boxed_slice(),
+            mapped_count: AtomicU32::new(0),
+            op_lock: Mutex::new(()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn is_mapped(&self) -> bool {
+        self.mapped_count.load(Ordering::Acquire) > 0
+    }
+
+    fn as_mut_ptr(&self) -> *mut u8 {
+        self.bytes.as_ptr() as *mut u8
+    }
+
+    fn fill_prefix(&self, value: u8, size: usize) {
+        let n = size.min(self.bytes.len());
+        for b in &self.bytes[..n] {
+            b.store(value, Ordering::Relaxed);
+        }
+    }
+
+    fn copy_from_slice_at(&self, offset: usize, src: &[u8]) {
+        if offset >= self.bytes.len() {
+            return;
+        }
+        let n = src.len().min(self.bytes.len() - offset);
+        for (dst, &val) in self.bytes[offset..offset + n].iter().zip(src.iter()) {
+            dst.store(val, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot_range(&self, offset: usize, size: usize) -> Vec<u8> {
+        if offset >= self.bytes.len() || size == 0 {
+            return Vec::new();
+        }
+        let n = size.min(self.bytes.len() - offset);
+        self.bytes[offset..offset + n]
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .collect()
+    }
+}
 
 pub const IID_ID3D11_DEVICE_X: Guid = Guid::new(
     0xB11D_1101,
@@ -82,18 +157,18 @@ impl DeviceStatsAtomic {
 #[derive(Clone)]
 enum DeferredOp {
     DmaFill {
-        dst: Arc<Mutex<Vec<u8>>>,
+        dst: Arc<ResourceBacking>,
         value: u8,
         size: usize,
     },
     CopyResource {
-        dst: Arc<Mutex<Vec<u8>>>,
-        src: Arc<Mutex<Vec<u8>>>,
+        dst: Arc<ResourceBacking>,
+        src: Arc<ResourceBacking>,
     },
     DmaCopy {
-        dst: Arc<Mutex<Vec<u8>>>,
+        dst: Arc<ResourceBacking>,
         dst_offset: usize,
-        src: Arc<Mutex<Vec<u8>>>,
+        src: Arc<ResourceBacking>,
         src_offset: usize,
         size: usize,
     },
@@ -175,7 +250,7 @@ pub struct D3D11XObj {
     pub vtbl: *const c_void,
     ref_count: AtomicU32,
     pub kind: D3D11XKind,
-    data: Arc<Mutex<Vec<u8>>>,
+    backing: Arc<ResourceBacking>,
     placement_va: u64,
     frame_count: AtomicU64,
     stats: Arc<DeviceStatsAtomic>,
@@ -187,7 +262,7 @@ pub struct D3D11XObj {
 fn make_obj(
     vtbl: *const c_void,
     kind: D3D11XKind,
-    bytes: Vec<u8>,
+    backing: ResourceBacking,
     placement_va: u64,
     stats: Arc<DeviceStatsAtomic>,
     is_deferred: bool,
@@ -197,7 +272,7 @@ fn make_obj(
         vtbl,
         ref_count: AtomicU32::new(1),
         kind,
-        data: Arc::new(Mutex::new(bytes)),
+        backing: Arc::new(backing),
         placement_va,
         frame_count: AtomicU64::new(0),
         stats,
@@ -250,12 +325,12 @@ unsafe extern "win64" fn d11_release(this: *mut D3D11XObj) -> u32 {
     if this.is_null() {
         return 0;
     }
-    let obj = &*this;
-    if obj.ref_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+    let prev = (*this).ref_count.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
         let _ = Box::from_raw(this);
         0
     } else {
-        obj.ref_count.load(Ordering::Relaxed)
+        prev.saturating_sub(1)
     }
 }
 
@@ -265,22 +340,24 @@ unsafe extern "win64" fn dev_create_buffer(
     init_data: *const u8,
     out_res: *mut *mut D3D11XObj,
 ) -> i32 {
-    if out_res.is_null() {
-        return E_POINTER;
+    if out_res.is_null() || size > isize::MAX as usize {
+        return E_INVALIDARG;
     }
     let stats = if this.is_null() {
         Arc::new(DeviceStatsAtomic::default())
     } else {
         Arc::clone(&(*this).stats)
     };
-    let mut buf = vec![0u8; size];
-    if !init_data.is_null() && size > 0 {
-        std::ptr::copy_nonoverlapping(init_data, buf.as_mut_ptr(), size);
-    }
+    let backing = if !init_data.is_null() && size > 0 {
+        let slice = std::slice::from_raw_parts(init_data, size);
+        ResourceBacking::from_vec(slice.to_vec())
+    } else {
+        ResourceBacking::zeroed(size)
+    };
     *out_res = make_obj(
         &RES_VTBL as *const _ as *const c_void,
         D3D11XKind::Resource,
-        buf,
+        backing,
         0,
         stats,
         false,
@@ -295,8 +372,8 @@ unsafe extern "win64" fn dev_create_placement_buffer(
     gpu_va: u64,
     out_res: *mut *mut D3D11XObj,
 ) -> i32 {
-    if out_res.is_null() {
-        return E_POINTER;
+    if out_res.is_null() || size > isize::MAX as usize {
+        return E_INVALIDARG;
     }
     let stats = if this.is_null() {
         Arc::new(DeviceStatsAtomic::default())
@@ -306,7 +383,7 @@ unsafe extern "win64" fn dev_create_placement_buffer(
     *out_res = make_obj(
         &RES_VTBL as *const _ as *const c_void,
         D3D11XKind::Resource,
-        vec![0u8; size],
+        ResourceBacking::zeroed(size),
         gpu_va,
         stats,
         false,
@@ -344,16 +421,21 @@ unsafe extern "win64" fn dev_create_texture2d(
     else {
         return E_INVALIDARG;
     };
-    let mut buf = vec![0u8; total];
-    if !init_data.is_null() && total > 0 {
-        std::ptr::copy_nonoverlapping(init_data, buf.as_mut_ptr(), total);
+    if total > isize::MAX as usize {
+        return E_INVALIDARG;
     }
+    let backing = if !init_data.is_null() && total > 0 {
+        let slice = std::slice::from_raw_parts(init_data, total);
+        ResourceBacking::from_vec(slice.to_vec())
+    } else {
+        ResourceBacking::zeroed(total)
+    };
     let dev = &*this;
     dev.stats.textures_created.fetch_add(1, Ordering::Relaxed);
     *out_res = make_obj(
         &RES_VTBL as *const _ as *const c_void,
         D3D11XKind::Resource,
-        buf,
+        backing,
         0,
         Arc::clone(&dev.stats),
         false,
@@ -368,20 +450,24 @@ unsafe extern "win64" fn dev_create_shader_object(
     bytecode_len: usize,
     out_shader: *mut *mut D3D11XObj,
 ) -> i32 {
-    if this.is_null() || out_shader.is_null() || (bytecode_len > 0 && bytecode.is_null()) {
+    if this.is_null()
+        || out_shader.is_null()
+        || bytecode_len > isize::MAX as usize
+        || (bytecode_len > 0 && bytecode.is_null())
+    {
         return E_INVALIDARG;
     }
-    let bytes = if bytecode_len == 0 {
-        Vec::new()
+    let backing = if bytecode_len == 0 {
+        ResourceBacking::zeroed(0)
     } else {
-        std::slice::from_raw_parts(bytecode, bytecode_len).to_vec()
+        ResourceBacking::from_vec(std::slice::from_raw_parts(bytecode, bytecode_len).to_vec())
     };
     let dev = &*this;
     dev.stats.shaders_created.fetch_add(1, Ordering::Relaxed);
     *out_shader = make_obj(
         &RES_VTBL as *const _ as *const c_void,
         D3D11XKind::Shader,
-        bytes,
+        backing,
         0,
         Arc::clone(&dev.stats),
         false,
@@ -404,7 +490,7 @@ unsafe extern "win64" fn dev_create_deferred_context(
     *out_ctx = make_obj(
         &CTX_VTBL as *const _ as *const c_void,
         D3D11XKind::Context,
-        Vec::new(),
+        ResourceBacking::zeroed(0),
         0,
         Arc::clone(&dev.stats),
         true,
@@ -422,8 +508,9 @@ unsafe extern "win64" fn ctx_map(
         return E_INVALIDARG;
     }
     let r = &*res;
-    let mut guard = r.data.lock().unwrap();
-    *out_ptr = guard.as_mut_ptr();
+    let _guard = lock_or_recover(&r.backing.op_lock);
+    r.backing.mapped_count.fetch_add(1, Ordering::AcqRel);
+    *out_ptr = r.backing.as_mut_ptr();
     let _ = r.placement_va;
     S_OK
 }
@@ -432,24 +519,55 @@ unsafe extern "win64" fn ctx_unmap(_this: *mut D3D11XObj, res: *mut D3D11XObj) -
     if res.is_null() {
         return E_INVALIDARG;
     }
+    let r = &*res;
+    if r.backing
+        .mapped_count
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1))
+        .is_err()
+    {
+        return E_INVALIDARG;
+    }
     S_OK
 }
 
-fn apply_deferred_op(op: &DeferredOp) {
+fn lock_pair<'a>(
+    a: &'a Arc<ResourceBacking>,
+    b: &'a Arc<ResourceBacking>,
+) -> (MutexGuard<'a, ()>, Option<MutexGuard<'a, ()>>) {
+    if Arc::ptr_eq(a, b) {
+        (lock_or_recover(&a.op_lock), None)
+    } else if (Arc::as_ptr(a) as usize) < (Arc::as_ptr(b) as usize) {
+        let g1 = lock_or_recover(&a.op_lock);
+        let g2 = lock_or_recover(&b.op_lock);
+        (g1, Some(g2))
+    } else {
+        let g1 = lock_or_recover(&b.op_lock);
+        let g2 = lock_or_recover(&a.op_lock);
+        (g1, Some(g2))
+    }
+}
+
+fn apply_deferred_op(op: &DeferredOp) -> bool {
     match op {
         DeferredOp::DmaFill { dst, value, size } => {
-            let mut buf = dst.lock().unwrap();
-            let n = (*size).min(buf.len());
-            buf[..n].fill(*value);
+            let _g = lock_or_recover(&dst.op_lock);
+            if dst.is_mapped() {
+                return false;
+            }
+            dst.fill_prefix(*value, *size);
+            true
         }
         DeferredOp::CopyResource { dst, src } => {
             if Arc::ptr_eq(dst, src) {
-                return;
+                return true;
             }
-            let src_bytes = src.lock().unwrap().clone();
-            let mut dst_bytes = dst.lock().unwrap();
-            let n = src_bytes.len().min(dst_bytes.len());
-            dst_bytes[..n].copy_from_slice(&src_bytes[..n]);
+            let _guards = lock_pair(dst, src);
+            if dst.is_mapped() || src.is_mapped() {
+                return false;
+            }
+            let snap = src.snapshot_range(0, src.len());
+            dst.copy_from_slice_at(0, &snap);
+            true
         }
         DeferredOp::DmaCopy {
             dst,
@@ -458,33 +576,16 @@ fn apply_deferred_op(op: &DeferredOp) {
             src_offset,
             size,
         } => {
+            let _guards = lock_pair(dst, src);
+            if dst.is_mapped() || src.is_mapped() {
+                return false;
+            }
             if *size == 0 {
-                return;
+                return true;
             }
-            if Arc::ptr_eq(dst, src) {
-                let mut buf = dst.lock().unwrap();
-                if *src_offset < buf.len() && *dst_offset < buf.len() {
-                    let n = (*size)
-                        .min(buf.len() - *src_offset)
-                        .min(buf.len() - *dst_offset);
-                    buf.copy_within(*src_offset..*src_offset + n, *dst_offset);
-                }
-                return;
-            }
-            let src_snapshot = {
-                let sb = src.lock().unwrap();
-                if *src_offset >= sb.len() {
-                    return;
-                }
-                let n = (*size).min(sb.len() - *src_offset);
-                sb[*src_offset..*src_offset + n].to_vec()
-            };
-            let mut db = dst.lock().unwrap();
-            if *dst_offset >= db.len() {
-                return;
-            }
-            let n = src_snapshot.len().min(db.len() - *dst_offset);
-            db[*dst_offset..*dst_offset + n].copy_from_slice(&src_snapshot[..n]);
+            let snap = src.snapshot_range(*src_offset, *size);
+            dst.copy_from_slice_at(*dst_offset, &snap);
+            true
         }
     }
 }
@@ -498,15 +599,18 @@ unsafe extern "win64" fn ctx_copy(
         return E_INVALIDARG;
     }
     let op = DeferredOp::CopyResource {
-        dst: Arc::clone(&(*dst).data),
-        src: Arc::clone(&(*src).data),
+        dst: Arc::clone(&(*dst).backing),
+        src: Arc::clone(&(*src).backing),
     };
     if !this.is_null() && (*this).is_deferred {
-        (*this).recorded_ops.lock().unwrap().push(op);
+        lock_or_recover(&(*this).recorded_ops).push(op);
         return S_OK;
     }
-    apply_deferred_op(&op);
-    S_OK
+    if apply_deferred_op(&op) {
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
 }
 
 unsafe extern "win64" fn ctx_dma_fill(
@@ -519,16 +623,19 @@ unsafe extern "win64" fn ctx_dma_fill(
         return E_INVALIDARG;
     }
     let op = DeferredOp::DmaFill {
-        dst: Arc::clone(&(*dst).data),
+        dst: Arc::clone(&(*dst).backing),
         value,
         size,
     };
     if !this.is_null() && (*this).is_deferred {
-        (*this).recorded_ops.lock().unwrap().push(op);
+        lock_or_recover(&(*this).recorded_ops).push(op);
         return S_OK;
     }
-    apply_deferred_op(&op);
-    S_OK
+    if apply_deferred_op(&op) {
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
 }
 
 unsafe extern "win64" fn ctx_finish_cmd_list(
@@ -540,11 +647,11 @@ unsafe extern "win64" fn ctx_finish_cmd_list(
         return E_INVALIDARG;
     }
     let ctx = &*this;
-    let ops = std::mem::take(&mut *ctx.recorded_ops.lock().unwrap());
+    let ops = std::mem::take(&mut *lock_or_recover(&ctx.recorded_ops));
     *out_cmd_list = make_obj(
         &RES_VTBL as *const _ as *const c_void,
         D3D11XKind::CommandList,
-        Vec::new(),
+        ResourceBacking::zeroed(0),
         0,
         Arc::clone(&ctx.stats),
         false,
@@ -565,9 +672,9 @@ unsafe extern "win64" fn ctx_execute_cmd_list(
     if cl.kind != D3D11XKind::CommandList {
         return E_INVALIDARG;
     }
-    let ops = cl.recorded_ops.lock().unwrap().clone();
+    let ops = lock_or_recover(&cl.recorded_ops).clone();
     for op in &ops {
-        apply_deferred_op(op);
+        let _ = apply_deferred_op(op);
     }
     (&*this)
         .stats
@@ -588,9 +695,9 @@ unsafe extern "win64" fn ctx_dma_copy(
         return E_INVALIDARG;
     }
     let op = DeferredOp::DmaCopy {
-        dst: Arc::clone(&(*dst).data),
+        dst: Arc::clone(&(*dst).backing),
         dst_offset,
-        src: Arc::clone(&(*src).data),
+        src: Arc::clone(&(*src).backing),
         src_offset,
         size,
     };
@@ -598,12 +705,15 @@ unsafe extern "win64" fn ctx_dma_copy(
         let ctx = &*this;
         ctx.stats.dma_copies.fetch_add(1, Ordering::Relaxed);
         if ctx.is_deferred {
-            ctx.recorded_ops.lock().unwrap().push(op);
+            lock_or_recover(&ctx.recorded_ops).push(op);
             return S_OK;
         }
     }
-    apply_deferred_op(&op);
-    S_OK
+    if apply_deferred_op(&op) {
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
 }
 
 unsafe extern "win64" fn ctx_wait_until_idle(this: *mut D3D11XObj) -> i32 {
@@ -707,7 +817,7 @@ pub unsafe extern "win64" fn D3D11XCreateDeviceX(
     *out_device = make_obj(
         &DEV_VTBL as *const _ as *const c_void,
         D3D11XKind::Device,
-        Vec::new(),
+        ResourceBacking::zeroed(0),
         0,
         Arc::clone(&stats),
         false,
@@ -716,7 +826,7 @@ pub unsafe extern "win64" fn D3D11XCreateDeviceX(
     *out_context = make_obj(
         &CTX_VTBL as *const _ as *const c_void,
         D3D11XKind::Context,
-        Vec::new(),
+        ResourceBacking::zeroed(0),
         0,
         stats,
         false,
@@ -742,7 +852,7 @@ pub unsafe extern "win64" fn D3D11XCreateDeviceXAndSwapChain(
     *out_swapchain = make_obj(
         &SC_VTBL as *const _ as *const c_void,
         D3D11XKind::SwapChain,
-        Vec::new(),
+        ResourceBacking::zeroed(0),
         0,
         stats,
         false,
@@ -759,7 +869,7 @@ pub unsafe extern "win64" fn D3D11XCreateComputeContextX(out_ctx: *mut *mut D3D1
     *out_ctx = make_obj(
         &CTX_VTBL as *const _ as *const c_void,
         D3D11XKind::Context,
-        Vec::new(),
+        ResourceBacking::zeroed(0),
         0,
         Arc::new(DeviceStatsAtomic::default()),
         false,

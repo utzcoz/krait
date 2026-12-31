@@ -132,9 +132,16 @@ pub unsafe extern "win64" fn XGCopyTexture2DLinearToTiled(
     if linear_row_pitch < min_row {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let Some(src_len_u64) = u64::from(linear_row_pitch).checked_mul(u64::from(m.height_elements))
-    else {
-        return KRAIT_STATUS_INVALID_PARAMETER;
+    let src_len_u64 = if m.height_elements == 0 {
+        0
+    } else {
+        let Some(v) = u64::from(linear_row_pitch)
+            .checked_mul(u64::from(m.height_elements - 1))
+            .and_then(|v| v.checked_add(u64::from(min_row)))
+        else {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        };
+        v
     };
     let (Ok(src_len), Ok(dst_len)) = (
         usize::try_from(src_len_u64),
@@ -142,6 +149,9 @@ pub unsafe extern "win64" fn XGCopyTexture2DLinearToTiled(
     ) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
+    if src_len > isize::MAX as usize || dst_len > isize::MAX as usize {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
     let src_slice = std::slice::from_raw_parts(linear_src.cast::<u8>(), src_len);
     let dst_slice = std::slice::from_raw_parts_mut(tiled_dst.cast::<u8>(), dst_len);
     if AddrLibGfx10::copy_linear_to_tiled_cpu(
@@ -194,9 +204,16 @@ pub unsafe extern "win64" fn XGCopyTexture2DTiledToLinear(
     if linear_row_pitch < min_row {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let Some(dst_len_u64) = u64::from(linear_row_pitch).checked_mul(u64::from(m.height_elements))
-    else {
-        return KRAIT_STATUS_INVALID_PARAMETER;
+    let dst_len_u64 = if m.height_elements == 0 {
+        0
+    } else {
+        let Some(v) = u64::from(linear_row_pitch)
+            .checked_mul(u64::from(m.height_elements - 1))
+            .and_then(|v| v.checked_add(u64::from(min_row)))
+        else {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        };
+        v
     };
     let (Ok(src_len), Ok(dst_len)) = (
         usize::try_from(tiled_src_size),
@@ -204,6 +221,9 @@ pub unsafe extern "win64" fn XGCopyTexture2DTiledToLinear(
     ) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
+    if src_len > isize::MAX as usize || dst_len > isize::MAX as usize {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
     let src_slice = std::slice::from_raw_parts(tiled_src.cast::<u8>(), src_len);
     let dst_slice = std::slice::from_raw_parts_mut(linear_dst.cast::<u8>(), dst_len);
     if AddrLibGfx10::copy_tiled_to_linear_cpu(
@@ -336,10 +356,17 @@ pub unsafe extern "win64" fn XGComputeCmaskSize(
     }
     let tiles_x = width.div_ceil(8) as u64;
     let tiles_y = height.div_ceil(8) as u64;
-    let nibbles = tiles_x.saturating_mul(tiles_y);
+    let Some(nibbles) = tiles_x.checked_mul(tiles_y) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
     let slice_bytes = nibbles.div_ceil(2);
-    let raw = slice_bytes.saturating_mul(u64::from(array_size.max(1)));
-    let aligned = (raw + 255) & !255;
+    let Some(raw) = slice_bytes.checked_mul(u64::from(array_size.max(1))) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let Some(padded) = raw.checked_add(255) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let aligned = padded & !255;
     *out_size_bytes = aligned.max(256);
     if !out_alignment_bytes.is_null() {
         *out_alignment_bytes = 256;
@@ -360,9 +387,16 @@ pub unsafe extern "win64" fn XGComputeHtileSize(
     }
     let tiles_x = width.div_ceil(8) as u64;
     let tiles_y = height.div_ceil(8) as u64;
-    let slice_bytes = tiles_x.saturating_mul(tiles_y).saturating_mul(4);
-    let raw = slice_bytes.saturating_mul(u64::from(array_size.max(1)));
-    let aligned = (raw + 255) & !255;
+    let Some(slice_bytes) = tiles_x.checked_mul(tiles_y).and_then(|v| v.checked_mul(4)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let Some(raw) = slice_bytes.checked_mul(u64::from(array_size.max(1))) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let Some(padded) = raw.checked_add(255) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let aligned = padded & !255;
     *out_size_bytes = aligned.max(256);
     if !out_alignment_bytes.is_null() {
         *out_alignment_bytes = 256;
@@ -382,16 +416,25 @@ pub unsafe extern "win64" fn XGComputeFmaskSize(
     if width == 0 || height == 0 || !matches!(sample_count, 2 | 4 | 8) || out_size_bytes.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let bits_per_pixel = match sample_count {
-        2 => 8u64,
-        4 => 16u64,
-        8 => 32u64,
+    let bytes_per_pixel = match sample_count {
+        2 => 1u64,
+        4 => 2u64,
+        8 => 4u64,
         _ => return KRAIT_STATUS_INVALID_PARAMETER,
     };
-    let pixels = u64::from(width).saturating_mul(u64::from(height));
-    let slice_bytes = pixels.saturating_mul(bits_per_pixel).div_ceil(8);
-    let raw = slice_bytes.saturating_mul(u64::from(array_size.max(1)));
-    let aligned = (raw + 255) & !255;
+    let Some(pixels) = u64::from(width).checked_mul(u64::from(height)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let Some(slice_bytes) = pixels.checked_mul(bytes_per_pixel) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let Some(raw) = slice_bytes.checked_mul(u64::from(array_size.max(1))) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let Some(padded) = raw.checked_add(255) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let aligned = padded & !255;
     *out_size_bytes = aligned.max(256);
     if !out_alignment_bytes.is_null() {
         *out_alignment_bytes = 256;

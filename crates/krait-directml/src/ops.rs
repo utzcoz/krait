@@ -19,10 +19,16 @@ pub fn data_type_byte_size(data_type: u32) -> usize {
 }
 
 pub fn checked_tensor_element_count(desc: &DmlBufferTensorDesc) -> Option<usize> {
-    let dims = (desc.dimension_count as usize).clamp(1, 4);
+    if !(1..=4).contains(&desc.dimension_count) {
+        return None;
+    }
+    let dims = desc.dimension_count as usize;
     let mut n = 1usize;
     for &sz in desc.sizes.iter().take(dims) {
-        n = n.checked_mul(sz.max(1) as usize)?;
+        if sz == 0 {
+            return None;
+        }
+        n = n.checked_mul(sz as usize)?;
     }
     Some(n)
 }
@@ -33,9 +39,52 @@ pub fn tensor_element_count(desc: &DmlBufferTensorDesc) -> usize {
 
 pub fn compute_tensor_byte_size(desc: &DmlBufferTensorDesc) -> u64 {
     let elem = data_type_byte_size(desc.data_type) as u64;
-    let count = checked_tensor_element_count(desc).unwrap_or(0) as u64;
-    let raw = elem.saturating_mul(count);
-    raw.saturating_add(3) & !3
+    let Some(count) = checked_tensor_element_count(desc) else {
+        return 0;
+    };
+    let Some(raw) = elem.checked_mul(count as u64) else {
+        return 0;
+    };
+    let Some(padded) = raw.checked_add(3) else {
+        return 0;
+    };
+    padded & !3
+}
+
+fn check_f32_buf(elems: usize, buf: &[u8]) -> bool {
+    elems.checked_mul(4).is_some_and(|bytes| buf.len() >= bytes)
+}
+
+fn dim_or_err(desc: &DmlBufferTensorDesc, idx: usize) -> Option<usize> {
+    if idx >= desc.dimension_count as usize || idx >= 4 {
+        return None;
+    }
+    let v = desc.sizes[idx];
+    if v == 0 {
+        None
+    } else {
+        Some(v as usize)
+    }
+}
+
+fn nchw_dims(desc: &DmlBufferTensorDesc) -> Option<(usize, usize, usize, usize)> {
+    match desc.dimension_count {
+        1 => Some((1, 1, 1, dim_or_err(desc, 0)?)),
+        2 => Some((1, 1, dim_or_err(desc, 0)?, dim_or_err(desc, 1)?)),
+        3 => Some((
+            1,
+            dim_or_err(desc, 0)?,
+            dim_or_err(desc, 1)?,
+            dim_or_err(desc, 2)?,
+        )),
+        4 => Some((
+            dim_or_err(desc, 0)?,
+            dim_or_err(desc, 1)?,
+            dim_or_err(desc, 2)?,
+            dim_or_err(desc, 3)?,
+        )),
+        _ => None,
+    }
 }
 
 pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> bool {
@@ -58,7 +107,7 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
         | DML_OPERATOR_ELEMENT_WISE_SUBTRACT
         | DML_OPERATOR_ELEMENT_WISE_MULTIPLY
         | DML_OPERATOR_ELEMENT_WISE_DIVIDE => {
-            if inputs.len() < 2 {
+            if inputs.len() < 2 || !check_f32_buf(n_out, output) {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -81,7 +130,7 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ELEMENT_WISE_RELU | DML_OPERATOR_ACTIVATION_RELU => {
-            if inputs.is_empty() {
+            if inputs.is_empty() || !check_f32_buf(n_out, output) {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -89,7 +138,7 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ACTIVATION_LEAKY_RELU => {
-            if inputs.is_empty() {
+            if inputs.is_empty() || !check_f32_buf(n_out, output) {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -100,7 +149,7 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ELEMENT_WISE_SIGMOID | DML_OPERATOR_ACTIVATION_SIGMOID => {
-            if inputs.is_empty() {
+            if inputs.is_empty() || !check_f32_buf(n_out, output) {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -108,7 +157,7 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ELEMENT_WISE_TANH => {
-            if inputs.is_empty() {
+            if inputs.is_empty() || !check_f32_buf(n_out, output) {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -120,6 +169,7 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
                 || desc.clip_min.is_nan()
                 || desc.clip_max.is_nan()
                 || desc.clip_min > desc.clip_max
+                || !check_f32_buf(n_out, output)
             {
                 return false;
             }
@@ -131,7 +181,7 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
             write_f32_slice(&res, output)
         }
         DML_OPERATOR_ACTIVATION_SOFTMAX => {
-            if inputs.is_empty() || n_out == 0 {
+            if inputs.is_empty() || !check_f32_buf(n_out, output) {
                 return false;
             }
             let a = read_f32_slice(inputs[0], n_out);
@@ -148,7 +198,7 @@ pub fn execute_operator_cpu(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &m
         DML_OPERATOR_CAST => execute_cast(desc, inputs, output),
         DML_OPERATOR_RESAMPLE => execute_resample(desc, inputs, output),
         DML_OPERATOR_ACTIVATION_GELU => {
-            if inputs.is_empty() {
+            if inputs.is_empty() || !check_f32_buf(n_out, output) {
                 return false;
             }
             const SQRT_2_OVER_PI: f32 = 0.797_884_6;
@@ -197,36 +247,85 @@ fn write_f32_slice(vals: &[f32], out: &mut [u8]) -> bool {
     true
 }
 
+fn gemm_shape(desc: &DmlBufferTensorDesc) -> Option<(usize, usize, usize)> {
+    match desc.dimension_count {
+        1 => Some((1, 1, dim_or_err(desc, 0)?)),
+        2 => Some((1, dim_or_err(desc, 0)?, dim_or_err(desc, 1)?)),
+        3 => Some((
+            dim_or_err(desc, 0)?,
+            dim_or_err(desc, 1)?,
+            dim_or_err(desc, 2)?,
+        )),
+        4 => {
+            let n = dim_or_err(desc, 0)?;
+            let c = dim_or_err(desc, 1)?;
+            Some((
+                n.checked_mul(c)?,
+                dim_or_err(desc, 2)?,
+                dim_or_err(desc, 3)?,
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn execute_gemm(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> bool {
     if inputs.len() < 2 {
         return false;
     }
-    let m = desc.input_descs[0].sizes[0].max(1) as usize;
-    let k = desc.input_descs[0].sizes[1].max(1) as usize;
-    let n = desc.input_descs[1].sizes[1].max(1) as usize;
+    let (Some((batch_a, m, k)), Some((batch_b, k_b, n))) = (
+        gemm_shape(&desc.input_descs[0]),
+        gemm_shape(&desc.input_descs[1]),
+    ) else {
+        return false;
+    };
+    if k != k_b || batch_a != batch_b {
+        return false;
+    }
     let (Some(mk), Some(kn), Some(mn)) = (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
     else {
         return false;
     };
-    let a = read_f32_slice(inputs[0], mk);
-    let b = read_f32_slice(inputs[1], kn);
+    let (Some(a_total), Some(b_total), Some(out_total)) = (
+        batch_a.checked_mul(mk),
+        batch_a.checked_mul(kn),
+        batch_a.checked_mul(mn),
+    ) else {
+        return false;
+    };
+    if !check_f32_buf(a_total, inputs[0])
+        || !check_f32_buf(b_total, inputs[1])
+        || !check_f32_buf(out_total, output)
+    {
+        return false;
+    }
+    let a = read_f32_slice(inputs[0], a_total);
+    let b = read_f32_slice(inputs[1], b_total);
     let c = if inputs.len() >= 3 {
-        Some(read_f32_slice(inputs[2], mn))
+        if !check_f32_buf(out_total, inputs[2]) {
+            return false;
+        }
+        Some(read_f32_slice(inputs[2], out_total))
     } else {
         None
     };
-    let mut out = vec![0.0f32; mn];
-    for row in 0..m {
-        for col in 0..n {
-            let mut acc = 0.0f32;
-            for p in 0..k {
-                acc += a[row * k + p] * b[p * n + col];
+    let mut out = vec![0.0f32; out_total];
+    for bi in 0..batch_a {
+        let a_base = bi * mk;
+        let b_base = bi * kn;
+        let o_base = bi * mn;
+        for row in 0..m {
+            for col in 0..n {
+                let mut acc = 0.0f32;
+                for p in 0..k {
+                    acc += a[a_base + row * k + p] * b[b_base + p * n + col];
+                }
+                acc *= desc.alpha;
+                if let Some(ref cv) = c {
+                    acc += desc.beta * cv[o_base + row * n + col];
+                }
+                out[o_base + row * n + col] = acc;
             }
-            acc *= desc.alpha;
-            if let Some(ref cv) = c {
-                acc += desc.beta * cv[row * n + col];
-            }
-            out[row * n + col] = acc;
         }
     }
     write_f32_slice(&out, output)
@@ -237,13 +336,12 @@ fn execute_conv2d(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -
         return false;
     }
     // NCHW layout: sizes = [N, C, H, W]
-    let n = desc.input_descs[0].sizes[0].max(1) as usize;
-    let in_c = desc.input_descs[0].sizes[1].max(1) as usize;
-    let in_h = desc.input_descs[0].sizes[2].max(1) as usize;
-    let in_w = desc.input_descs[0].sizes[3].max(1) as usize;
-    let out_c = desc.input_descs[1].sizes[0].max(1) as usize;
-    let kh = desc.input_descs[1].sizes[2].max(1) as usize;
-    let kw = desc.input_descs[1].sizes[3].max(1) as usize;
+    let (Some((n, in_c, in_h, in_w)), Some((out_c, _w_in_c, kh, kw))) = (
+        nchw_dims(&desc.input_descs[0]),
+        nchw_dims(&desc.input_descs[1]),
+    ) else {
+        return false;
+    };
     if kh > in_h || kw > in_w {
         return false;
     }
@@ -273,9 +371,18 @@ fn execute_conv2d(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -
     ) else {
         return false;
     };
+    if !check_f32_buf(x_len, inputs[0])
+        || !check_f32_buf(w_len, inputs[1])
+        || !check_f32_buf(out_len, output)
+    {
+        return false;
+    }
     let x = read_f32_slice(inputs[0], x_len);
     let w = read_f32_slice(inputs[1], w_len);
     let bias = if inputs.len() >= 3 {
+        if !check_f32_buf(out_c, inputs[2]) {
+            return false;
+        }
         Some(read_f32_slice(inputs[2], out_c))
     } else {
         None
@@ -307,20 +414,43 @@ fn execute_conv2d(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -
 }
 
 fn execute_reduce(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]) -> bool {
-    if inputs.is_empty() {
+    if inputs.is_empty() || !check_f32_buf(1, output) {
         return false;
     }
-    let count = tensor_element_count(&desc.input_descs[0]);
-    if count == 0 {
+    let Some(count) = checked_tensor_element_count(&desc.input_descs[0]) else {
+        return false;
+    };
+    if count == 0 || !check_f32_buf(count, inputs[0]) {
         return false;
     }
-    let a = read_f32_slice(inputs[0], count);
-    let val = match desc.reduce_function {
-        DML_REDUCE_FUNCTION_SUM => a.iter().sum(),
-        DML_REDUCE_FUNCTION_AVERAGE => a.iter().sum::<f32>() / (count as f32),
-        DML_REDUCE_FUNCTION_MIN => a.iter().copied().fold(f32::INFINITY, f32::min),
-        DML_REDUCE_FUNCTION_MAX => a.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+    let bytes = &inputs[0][..count * 4];
+    let mut acc = match desc.reduce_function {
+        DML_REDUCE_FUNCTION_SUM | DML_REDUCE_FUNCTION_AVERAGE => 0.0f32,
+        DML_REDUCE_FUNCTION_MIN => f32::INFINITY,
+        DML_REDUCE_FUNCTION_MAX => f32::NEG_INFINITY,
         _ => return false,
+    };
+    for &chunk in bytes.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes(chunk);
+        match desc.reduce_function {
+            DML_REDUCE_FUNCTION_SUM | DML_REDUCE_FUNCTION_AVERAGE => acc += v,
+            DML_REDUCE_FUNCTION_MIN => {
+                if v < acc {
+                    acc = v;
+                }
+            }
+            DML_REDUCE_FUNCTION_MAX => {
+                if v > acc {
+                    acc = v;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    let val = if desc.reduce_function == DML_REDUCE_FUNCTION_AVERAGE {
+        acc / (count as f32)
+    } else {
+        acc
     };
     write_f32_slice(&[val], output)
 }
@@ -371,23 +501,78 @@ fn execute_resample(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8])
     if inputs.is_empty() {
         return false;
     }
-    let in_w = desc.input_descs[0].sizes[0].max(1) as usize;
-    let out_w = desc.output_desc.sizes[0].max(1) as usize;
-    let src = read_f32_slice(inputs[0], in_w);
-    let mut dst = vec![0.0f32; out_w];
-    if desc.interpolation_mode == DML_INTERPOLATION_LINEAR && in_w > 1 && out_w > 1 {
-        let scale = (in_w - 1) as f32 / (out_w - 1) as f32;
-        for (i, slot) in dst.iter_mut().enumerate() {
-            let pos = (i as f32) * scale;
-            let lo = (pos.floor() as usize).min(in_w - 1);
-            let hi = (lo + 1).min(in_w - 1);
-            let frac = pos - (lo as f32);
-            *slot = src[lo] * (1.0 - frac) + src[hi] * frac;
-        }
+    let (Some((in_n, in_c, in_h, in_w)), Some((out_n, out_c, out_h, out_w))) = (
+        nchw_dims(&desc.input_descs[0]),
+        nchw_dims(&desc.output_desc),
+    ) else {
+        return false;
+    };
+    let n = in_n.min(out_n);
+    let c = in_c.min(out_c);
+    let (Some(in_spatial), Some(out_spatial)) = (in_h.checked_mul(in_w), out_h.checked_mul(out_w))
+    else {
+        return false;
+    };
+    let (Some(in_total), Some(out_total)) = (
+        in_n.checked_mul(in_c)
+            .and_then(|v| v.checked_mul(in_spatial)),
+        out_n
+            .checked_mul(out_c)
+            .and_then(|v| v.checked_mul(out_spatial)),
+    ) else {
+        return false;
+    };
+    if !check_f32_buf(in_total, inputs[0]) || !check_f32_buf(out_total, output) {
+        return false;
+    }
+    let src = read_f32_slice(inputs[0], in_total);
+    let mut dst = vec![0.0f32; out_total];
+    let linear = desc.interpolation_mode == DML_INTERPOLATION_LINEAR;
+    let y_scale = if linear && in_h > 1 && out_h > 1 {
+        (in_h - 1) as f32 / (out_h - 1) as f32
     } else {
-        for (i, slot) in dst.iter_mut().enumerate() {
-            let idx = (i * in_w / out_w).min(in_w - 1);
-            *slot = src[idx];
+        0.0
+    };
+    let x_scale = if linear && in_w > 1 && out_w > 1 {
+        (in_w - 1) as f32 / (out_w - 1) as f32
+    } else {
+        0.0
+    };
+    for bi in 0..n {
+        for ci in 0..c {
+            let in_base = (bi * in_c + ci) * in_spatial;
+            let out_base = (bi * out_c + ci) * out_spatial;
+            for oy in 0..out_h {
+                let (y0, y1, fy) = if linear && in_h > 1 && out_h > 1 {
+                    let pos = (oy as f32) * y_scale;
+                    let lo = (pos.floor() as usize).min(in_h - 1);
+                    let hi = (lo + 1).min(in_h - 1);
+                    (lo, hi, pos - (lo as f32))
+                } else {
+                    let idx = ((oy as u128 * in_h as u128) / out_h as u128) as usize;
+                    let clamped = idx.min(in_h - 1);
+                    (clamped, clamped, 0.0)
+                };
+                for ox in 0..out_w {
+                    let (x0, x1, fx) = if linear && in_w > 1 && out_w > 1 {
+                        let pos = (ox as f32) * x_scale;
+                        let lo = (pos.floor() as usize).min(in_w - 1);
+                        let hi = (lo + 1).min(in_w - 1);
+                        (lo, hi, pos - (lo as f32))
+                    } else {
+                        let idx = ((ox as u128 * in_w as u128) / out_w as u128) as usize;
+                        let clamped = idx.min(in_w - 1);
+                        (clamped, clamped, 0.0)
+                    };
+                    let v00 = src[in_base + y0 * in_w + x0];
+                    let v01 = src[in_base + y0 * in_w + x1];
+                    let v10 = src[in_base + y1 * in_w + x0];
+                    let v11 = src[in_base + y1 * in_w + x1];
+                    let top = v00 * (1.0 - fx) + v01 * fx;
+                    let bot = v10 * (1.0 - fx) + v11 * fx;
+                    dst[out_base + oy * out_w + ox] = top * (1.0 - fy) + bot * fy;
+                }
+            }
         }
     }
     write_f32_slice(&dst, output)
@@ -402,36 +587,41 @@ fn execute_pool2d(
     if inputs.is_empty() {
         return false;
     }
-    let n = desc.input_descs[0].sizes[0].max(1) as usize;
-    let c = desc.input_descs[0].sizes[1].max(1) as usize;
-    let in_h = desc.input_descs[0].sizes[2].max(1) as usize;
-    let in_w = desc.input_descs[0].sizes[3].max(1) as usize;
-    let out_h = desc.output_desc.sizes[2].max(1) as usize;
-    let out_w = desc.output_desc.sizes[3].max(1) as usize;
-    let kh = (in_h / out_h).max(1);
-    let kw = (in_w / out_w).max(1);
-    let (Some(in_total), Some(out_total)) = (
-        n.checked_mul(c)
-            .and_then(|v| v.checked_mul(in_h))
-            .and_then(|v| v.checked_mul(in_w)),
-        n.checked_mul(c)
-            .and_then(|v| v.checked_mul(out_h))
-            .and_then(|v| v.checked_mul(out_w)),
+    let (Some((n, c, in_h, in_w)), Some((_on, _oc, out_h, out_w))) = (
+        nchw_dims(&desc.input_descs[0]),
+        nchw_dims(&desc.output_desc),
     ) else {
         return false;
     };
+    let (Some(in_spatial), Some(out_spatial)) = (in_h.checked_mul(in_w), out_h.checked_mul(out_w))
+    else {
+        return false;
+    };
+    let (Some(in_total), Some(out_total)) = (
+        n.checked_mul(c).and_then(|v| v.checked_mul(in_spatial)),
+        n.checked_mul(c).and_then(|v| v.checked_mul(out_spatial)),
+    ) else {
+        return false;
+    };
+    if !check_f32_buf(in_total, inputs[0]) || !check_f32_buf(out_total, output) {
+        return false;
+    }
     let x = read_f32_slice(inputs[0], in_total);
     let mut out = vec![0.0f32; out_total];
     for bi in 0..n {
         for ci in 0..c {
-            let in_base = (bi * c + ci) * in_h * in_w;
-            let out_base = (bi * c + ci) * out_h * out_w;
+            let in_base = (bi * c + ci) * in_spatial;
+            let out_base = (bi * c + ci) * out_spatial;
             for oh in 0..out_h {
+                let h0 = ((oh as u128 * in_h as u128) / out_h as u128) as usize;
+                let h1 = (((oh + 1) as u128 * in_h as u128).div_ceil(out_h as u128) as usize)
+                    .max(h0 + 1)
+                    .min(in_h);
                 for ow in 0..out_w {
-                    let h0 = oh * kh;
-                    let w0 = ow * kw;
-                    let h1 = (h0 + kh).min(in_h);
-                    let w1 = (w0 + kw).min(in_w);
+                    let w0 = ((ow as u128 * in_w as u128) / out_w as u128) as usize;
+                    let w1 = (((ow + 1) as u128 * in_w as u128).div_ceil(out_w as u128) as usize)
+                        .max(w0 + 1)
+                        .min(in_w);
                     let mut acc = if is_avg { 0.0f32 } else { f32::NEG_INFINITY };
                     let mut cnt = 0usize;
                     for ih in h0..h1 {
@@ -463,19 +653,24 @@ fn execute_batch_norm(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8
     if inputs.is_empty() {
         return false;
     }
-    let n = desc.input_descs[0].sizes[0].max(1) as usize;
-    let c = desc.input_descs[0].sizes[1].max(1) as usize;
-    let h = desc.input_descs[0].sizes[2].max(1) as usize;
-    let w = desc.input_descs[0].sizes[3].max(1) as usize;
+    let Some((n, c, h, w)) = nchw_dims(&desc.input_descs[0]) else {
+        return false;
+    };
     let Some(spatial) = h.checked_mul(w) else {
         return false;
     };
     let Some(total) = n.checked_mul(c).and_then(|v| v.checked_mul(spatial)) else {
         return false;
     };
+    if !check_f32_buf(total, inputs[0]) || !check_f32_buf(total, output) {
+        return false;
+    }
     let eps = if desc.alpha > 0.0 { desc.alpha } else { 1e-5 };
     let x = read_f32_slice(inputs[0], total);
     let (mean, var) = if inputs.len() >= 3 {
+        if !check_f32_buf(c, inputs[1]) || !check_f32_buf(c, inputs[2]) {
+            return false;
+        }
         (read_f32_slice(inputs[1], c), read_f32_slice(inputs[2], c))
     } else {
         let mut m = vec![0.0f32; c];
@@ -507,11 +702,17 @@ fn execute_batch_norm(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8
         (m, v)
     };
     let scale = if inputs.len() >= 4 {
+        if !check_f32_buf(c, inputs[3]) {
+            return false;
+        }
         read_f32_slice(inputs[3], c)
     } else {
         vec![1.0f32; c]
     };
     let bias = if inputs.len() >= 5 {
+        if !check_f32_buf(c, inputs[4]) {
+            return false;
+        }
         read_f32_slice(inputs[4], c)
     } else {
         vec![0.0f32; c]
@@ -533,21 +734,32 @@ fn execute_layer_norm(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8
     if inputs.is_empty() {
         return false;
     }
-    let total = tensor_element_count(&desc.input_descs[0]);
-    if total == 0 {
+    let Some(total) = checked_tensor_element_count(&desc.input_descs[0]) else {
+        return false;
+    };
+    if total == 0 || !check_f32_buf(total, inputs[0]) || !check_f32_buf(total, output) {
         return false;
     }
-    let dims = (desc.input_descs[0].dimension_count as usize).clamp(1, 4);
-    let inner = desc.input_descs[0].sizes[dims - 1].max(1) as usize;
+    let dims = desc.input_descs[0].dimension_count as usize;
+    let inner = desc.input_descs[0].sizes[dims - 1] as usize;
+    if inner == 0 {
+        return false;
+    }
     let outer = total / inner;
     let eps = if desc.alpha > 0.0 { desc.alpha } else { 1e-5 };
     let x = read_f32_slice(inputs[0], total);
     let scale = if inputs.len() >= 2 {
+        if !check_f32_buf(inner, inputs[1]) {
+            return false;
+        }
         read_f32_slice(inputs[1], inner)
     } else {
         vec![1.0f32; inner]
     };
     let bias = if inputs.len() >= 3 {
+        if !check_f32_buf(inner, inputs[2]) {
+            return false;
+        }
         read_f32_slice(inputs[2], inner)
     } else {
         vec![0.0f32; inner]
@@ -576,7 +788,9 @@ fn execute_join(inputs: &[&[u8]], output: &mut [u8], n_out: usize) -> bool {
     if inputs.is_empty() {
         return false;
     }
-    let needed_bytes = n_out.saturating_mul(4);
+    let Some(needed_bytes) = n_out.checked_mul(4) else {
+        return false;
+    };
     if output.len() < needed_bytes {
         return false;
     }
@@ -605,8 +819,10 @@ fn execute_slice(
         return false;
     }
     let start_elems = desc.reduce_function as usize;
-    let start_bytes = start_elems.saturating_mul(4);
-    let len_bytes = n_out.saturating_mul(4);
+    let (Some(start_bytes), Some(len_bytes)) = (start_elems.checked_mul(4), n_out.checked_mul(4))
+    else {
+        return false;
+    };
     if output.len() < len_bytes || start_bytes >= inputs[0].len() {
         return false;
     }
@@ -622,46 +838,36 @@ fn execute_transpose(desc: &DmlOperatorDesc, inputs: &[&[u8]], output: &mut [u8]
     if inputs.is_empty() {
         return false;
     }
-    let dims = desc.input_descs[0].dimension_count.clamp(1, 4);
-    if dims >= 3 {
-        let n = desc.input_descs[0].sizes[0].max(1) as usize;
-        let c = desc.input_descs[0].sizes[1].max(1) as usize;
-        let h = desc.input_descs[0].sizes[2].max(1) as usize;
-        let w = desc.input_descs[0].sizes[3].max(1) as usize;
-        let (Some(spatial), Some(total)) = (
-            h.checked_mul(w),
-            n.checked_mul(c)
-                .and_then(|v| v.checked_mul(h))
-                .and_then(|v| v.checked_mul(w)),
-        ) else {
-            return false;
-        };
-        let x = read_f32_slice(inputs[0], total);
-        let mut out = vec![0.0f32; total];
-        for bi in 0..n {
-            for ci in 0..c {
-                let base = (bi * c + ci) * spatial;
-                for y in 0..h {
-                    for xi in 0..w {
-                        out[base + xi * h + y] = x[base + y * w + xi];
-                    }
+    let Some((n, c, h, w)) = nchw_dims(&desc.input_descs[0]) else {
+        return false;
+    };
+    let (Some(spatial), Some(total)) = (
+        h.checked_mul(w),
+        n.checked_mul(c)
+            .and_then(|v| v.checked_mul(h))
+            .and_then(|v| v.checked_mul(w)),
+    ) else {
+        return false;
+    };
+    if !check_f32_buf(total, inputs[0]) || !check_f32_buf(total, output) {
+        return false;
+    }
+    if desc.input_descs[0].dimension_count == 1 {
+        let byte_len = total * 4;
+        output[..byte_len].copy_from_slice(&inputs[0][..byte_len]);
+        return true;
+    }
+    let x = read_f32_slice(inputs[0], total);
+    let mut out = vec![0.0f32; total];
+    for bi in 0..n {
+        for ci in 0..c {
+            let base = (bi * c + ci) * spatial;
+            for y in 0..h {
+                for xi in 0..w {
+                    out[base + xi * h + y] = x[base + y * w + xi];
                 }
             }
         }
-        write_f32_slice(&out, output)
-    } else {
-        let rows = desc.input_descs[0].sizes[0].max(1) as usize;
-        let cols = desc.input_descs[0].sizes[1].max(1) as usize;
-        let Some(total) = rows.checked_mul(cols) else {
-            return false;
-        };
-        let x = read_f32_slice(inputs[0], total);
-        let mut out = vec![0.0f32; total];
-        for r in 0..rows {
-            for c in 0..cols {
-                out[c * rows + r] = x[r * cols + c];
-            }
-        }
-        write_f32_slice(&out, output)
     }
+    write_f32_slice(&out, output)
 }

@@ -146,6 +146,8 @@ pub struct VulkanComputeBackend {
     buf_a: Option<HostBuffer>,
     buf_b: Option<HostBuffer>,
     buf_out: Option<HostBuffer>,
+    max_workgroup_count_x: u32,
+    poisoned: bool,
 }
 
 impl VulkanComputeBackend {
@@ -229,6 +231,8 @@ impl VulkanComputeBackend {
             .get(requested_idx)
             .copied()
             .unwrap_or(phys_devices[0]);
+        let phys_props = unsafe { inst.get_physical_device_properties(phys) };
+        let max_workgroup_count_x = phys_props.limits.max_compute_work_group_count[0];
 
         let qf_props = unsafe { inst.get_physical_device_queue_family_properties(phys) };
         let compute_qf = qf_props
@@ -343,6 +347,8 @@ impl VulkanComputeBackend {
             buf_a: None,
             buf_b: None,
             buf_out: None,
+            max_workgroup_count_x,
+            poisoned: false,
         })
     }
 
@@ -461,7 +467,14 @@ impl VulkanComputeBackend {
         in_b: Option<&[u8]>,
         out: &mut [u8],
     ) -> bool {
+        if self.poisoned {
+            return false;
+        }
         let count = pc.count;
+        let groups = count.div_ceil(64);
+        if groups == 0 || groups > self.max_workgroup_count_x {
+            return false;
+        }
         let Some(byte_len) = (count as usize).checked_mul(4) else {
             return false;
         };
@@ -566,7 +579,6 @@ impl VulkanComputeBackend {
                 0,
                 pc_bytes,
             );
-            let groups = count.div_ceil(64);
             self.device.cmd_dispatch(self.cmd_buf, groups, 1, 1);
 
             let barrier = [vk::MemoryBarrier::default()
@@ -599,6 +611,7 @@ impl VulkanComputeBackend {
                 .wait_for_fences(&[self.fence], true, 5_000_000_000)
                 .is_err()
             {
+                self.poisoned = true;
                 return false;
             }
         }

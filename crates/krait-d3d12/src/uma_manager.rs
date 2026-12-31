@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::lock_or_recover;
 use ash::ext::external_memory_host;
 use ash::vk::{self, Handle};
 use krait_kernelx::log::{KraitLogger, LogChannel, LogLevel};
@@ -148,18 +149,30 @@ extern "C" fn uma_sigsegv_handler(
         let fault_addr = unsafe { (*info).si_addr() } as u64;
         if fault_addr != 0 {
             for slot in &SIGNAL_SLOTS {
-                if !slot.active.load(Ordering::Acquire) {
+                if !slot.active.load(Ordering::SeqCst) {
                     continue;
                 }
-                slot.readers.fetch_add(1, Ordering::AcqRel);
-                if !slot.active.load(Ordering::Acquire) {
-                    slot.readers.fetch_sub(1, Ordering::Release);
+                slot.readers.fetch_add(1, Ordering::SeqCst);
+                if !slot.active.load(Ordering::SeqCst) {
+                    slot.readers.fetch_sub(1, Ordering::SeqCst);
                     continue;
                 }
                 let base = slot.base_va.load(Ordering::Relaxed);
                 let size = slot.size.load(Ordering::Relaxed);
                 if fault_addr >= base && fault_addr < base.saturating_add(size) {
                     let ps = slot.host_page_size.load(Ordering::Relaxed) as u64;
+                    let aligned_page = fault_addr & !(ps - 1);
+                    let mp_rc = unsafe {
+                        libc::mprotect(
+                            aligned_page as *mut c_void,
+                            ps as usize,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                        )
+                    };
+                    if mp_rc != 0 {
+                        slot.readers.fetch_sub(1, Ordering::SeqCst);
+                        break;
+                    }
                     let page_idx = (fault_addr - base) / ps;
                     let word_idx = (page_idx / 64) as usize;
                     let bit = 1u64 << (page_idx % 64);
@@ -169,19 +182,11 @@ extern "C" fn uma_sigsegv_handler(
                             (*words.add(word_idx)).fetch_or(bit, Ordering::Release);
                         }
                     }
-                    let aligned_page = fault_addr & !(ps - 1);
-                    unsafe {
-                        libc::mprotect(
-                            aligned_page as *mut c_void,
-                            ps as usize,
-                            libc::PROT_READ | libc::PROT_WRITE,
-                        );
-                    }
                     SIGNAL_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
-                    slot.readers.fetch_sub(1, Ordering::Release);
+                    slot.readers.fetch_sub(1, Ordering::SeqCst);
                     return;
                 }
-                slot.readers.fetch_sub(1, Ordering::Release);
+                slot.readers.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -213,7 +218,7 @@ extern "C" fn uma_sigsegv_handler(
 }
 
 fn ensure_sigsegv_handler_installed() {
-    let mut guard = SIG_LOCK.lock().unwrap();
+    let mut guard = lock_or_recover(&SIG_LOCK);
     if *guard {
         return;
     }
@@ -242,7 +247,7 @@ fn allocate_signal_slot(base_va: u64, size: u64, host_page_size: u32) -> i32 {
     let boxed: Box<[AtomicU64]> = vec.into_boxed_slice();
     let raw_ptr = Box::into_raw(boxed).cast::<AtomicU64>();
 
-    let _guard = SIG_LOCK.lock().unwrap();
+    let _guard = lock_or_recover(&SIG_LOCK);
     for (idx, slot) in SIGNAL_SLOTS.iter().enumerate() {
         if !slot.active.load(Ordering::Relaxed) {
             slot.base_va.store(base_va, Ordering::Relaxed);
@@ -250,7 +255,7 @@ fn allocate_signal_slot(base_va: u64, size: u64, host_page_size: u32) -> i32 {
             slot.host_page_size.store(host_page_size, Ordering::Relaxed);
             slot.word_count.store(word_count, Ordering::Relaxed);
             slot.dirty_words.store(raw_ptr, Ordering::Release);
-            slot.active.store(true, Ordering::Release);
+            slot.active.store(true, Ordering::SeqCst);
             return idx as i32;
         }
     }
@@ -266,10 +271,10 @@ fn release_signal_slot(slot_idx: i32) {
         return;
     }
     let (raw_ptr, word_count) = {
-        let _guard = SIG_LOCK.lock().unwrap();
+        let _guard = lock_or_recover(&SIG_LOCK);
         let slot = &SIGNAL_SLOTS[slot_idx as usize];
-        slot.active.store(false, Ordering::Release);
-        while slot.readers.load(Ordering::Acquire) != 0 {
+        slot.active.store(false, Ordering::SeqCst);
+        while slot.readers.load(Ordering::SeqCst) != 0 {
             core::hint::spin_loop();
         }
         let ptr = slot
@@ -559,7 +564,7 @@ impl UmaMemoryManager {
         let dev_opt = self.device.as_ref();
         let uffd_fd = self.uffd_fd;
         {
-            let mut regions = self.regions.lock().unwrap();
+            let mut regions = lock_or_recover(&self.regions);
             for (_, mut reg) in regions.drain() {
                 Self::destroy_region_inner(dev_opt, uffd_fd, &mut reg);
             }
@@ -875,12 +880,65 @@ impl UmaMemoryManager {
         if reg.tier != UmaTier::Tier2ShadowDirty {
             return;
         }
+        Self::disarm_write_protect_range(uffd_fd, reg, reg.base_va, reg.size);
+        reg.write_protected = false;
+    }
+
+    fn page_aligned_subrange(reg: &TrackedRegion, va: u64, size: u64) -> Option<(u64, u64)> {
+        if size == 0 || reg.size == 0 {
+            return None;
+        }
+        let ps = u64::from(reg.host_page_size.max(1));
+        let reg_end = reg.base_va.checked_add(reg.size)?;
+        let req_end = va.checked_add(size)?;
+        let start = va.max(reg.base_va) & !(ps - 1);
+        let end = req_end
+            .min(reg_end)
+            .div_ceil(ps)
+            .checked_mul(ps)?
+            .min(reg_end);
+        if end <= start {
+            None
+        } else {
+            Some((start, end - start))
+        }
+    }
+
+    fn arm_write_protect_range(uffd_fd: i32, reg: &TrackedRegion, va: u64, size: u64) {
+        if reg.tier != UmaTier::Tier2ShadowDirty {
+            return;
+        }
+        let Some((start, len)) = Self::page_aligned_subrange(reg, va, size) else {
+            return;
+        };
         if reg.uffd_registered && uffd_fd >= 0 {
             let wp = UffdioWriteProtect {
-                range: UffdioRange {
-                    start: reg.base_va,
-                    len: reg.size,
-                },
+                range: UffdioRange { start, len },
+                mode: UFFDIO_WRITEPROTECT_MODE_WP,
+            };
+            unsafe {
+                libc::ioctl(uffd_fd, UFFDIO_WRITEPROTECT, &wp);
+            }
+            return;
+        }
+        if reg.signal_slot < 0 {
+            return;
+        }
+        unsafe {
+            libc::mprotect(start as *mut c_void, len as usize, libc::PROT_READ);
+        }
+    }
+
+    fn disarm_write_protect_range(uffd_fd: i32, reg: &TrackedRegion, va: u64, size: u64) {
+        if reg.tier != UmaTier::Tier2ShadowDirty {
+            return;
+        }
+        let Some((start, len)) = Self::page_aligned_subrange(reg, va, size) else {
+            return;
+        };
+        if reg.uffd_registered && uffd_fd >= 0 {
+            let wp = UffdioWriteProtect {
+                range: UffdioRange { start, len },
                 mode: 0,
             };
             unsafe {
@@ -889,13 +947,12 @@ impl UmaMemoryManager {
         } else {
             unsafe {
                 libc::mprotect(
-                    reg.base_va as *mut c_void,
-                    reg.size as usize,
+                    start as *mut c_void,
+                    len as usize,
                     libc::PROT_READ | libc::PROT_WRITE,
                 );
             }
         }
-        reg.write_protected = false;
     }
 
     fn destroy_region_inner(dev: Option<&ash::Device>, uffd_fd: i32, reg: &mut TrackedRegion) {
@@ -945,7 +1002,7 @@ impl UmaMemoryManager {
 
     pub fn ensure_region_mapped(&self, any_va: u64) -> Option<UmaBufferBinding> {
         let snap = UmaRegionRegistry::instance().lookup(any_va)?;
-        let mut regions = self.regions.lock().unwrap();
+        let mut regions = lock_or_recover(&self.regions);
         if let std::collections::hash_map::Entry::Vacant(e) = regions.entry(snap.base_va) {
             let reg = if !self.force_tier2 && self.active_tier == UmaTier::Tier1ZeroCopy {
                 self.try_map_tier1_host_pointer(snap.base_va, snap.size)
@@ -975,7 +1032,7 @@ impl UmaMemoryManager {
         let Some(dev) = self.device.as_ref() else {
             return false;
         };
-        let mut regions = self.regions.lock().unwrap();
+        let mut regions = lock_or_recover(&self.regions);
         let mut any_uploaded = false;
         let mut copies = Vec::<vk::BufferCopy>::new();
         let mut registry_ranges = Vec::<PageRange>::new();
@@ -988,6 +1045,10 @@ impl UmaMemoryManager {
             copies.clear();
             registry_ranges.clear();
             dirty_intervals.clear();
+
+            // Arm write-protection before draining dirty bits and copying so concurrent CPU writes
+            // either fault cleanly (marking the next cycle dirty) or land strictly before the copy.
+            Self::arm_write_protect(self.uffd_fd, reg);
 
             UmaRegionRegistry::instance().drain_dirty_ranges(reg.base_va, &mut registry_ranges);
             for pr in &registry_ranges {
@@ -1106,22 +1167,27 @@ impl UmaMemoryManager {
                 any_uploaded = true;
                 self.flush_batches.fetch_add(1, Ordering::Relaxed);
             }
-
-            Self::arm_write_protect(self.uffd_fd, reg);
         }
         any_uploaded
     }
 
     pub fn readback_gpu_to_host(&self, va: u64, size: u64) -> bool {
+        let Some(req_end) = va.checked_add(size) else {
+            return false;
+        };
         if size == 0 {
             return false;
         }
         let Some(dev) = self.device.as_ref() else {
             return false;
         };
-        let mut regions = self.regions.lock().unwrap();
+        let mut regions = lock_or_recover(&self.regions);
         let Some(target) = regions.values_mut().find(|reg| {
-            va >= reg.base_va && va.saturating_add(size) <= reg.base_va.saturating_add(reg.size)
+            va >= reg.base_va
+                && reg
+                    .base_va
+                    .checked_add(reg.size)
+                    .is_some_and(|reg_end| req_end <= reg_end)
         }) else {
             return false;
         };
@@ -1189,7 +1255,7 @@ impl UmaMemoryManager {
         let submit_cmds = [cmd];
         let si = [vk::SubmitInfo::default().command_buffers(&submit_cmds)];
         let sr = {
-            let _q_guard = self.queue_mutex.lock().unwrap();
+            let _q_guard = lock_or_recover(&self.queue_mutex);
             unsafe { dev.queue_submit(self.queue, &si, fence) }
         };
         if sr.is_ok() {
@@ -1205,7 +1271,7 @@ impl UmaMemoryManager {
 
         let was_protected = target.write_protected;
         if was_protected {
-            Self::disarm_write_protect(self.uffd_fd, target);
+            Self::disarm_write_protect_range(self.uffd_fd, target, va, size);
         }
         unsafe {
             core::ptr::copy_nonoverlapping(
@@ -1215,21 +1281,21 @@ impl UmaMemoryManager {
             );
         }
         if was_protected {
-            Self::arm_write_protect(self.uffd_fd, target);
+            Self::arm_write_protect_range(self.uffd_fd, target, va, size);
         }
         self.readback_bytes.fetch_add(size, Ordering::Relaxed);
         true
     }
 
     pub fn unmap_region(&self, base_va: u64) {
-        let mut regions = self.regions.lock().unwrap();
+        let mut regions = lock_or_recover(&self.regions);
         if let Some(mut reg) = regions.remove(&base_va) {
             Self::destroy_region_inner(self.device.as_ref(), self.uffd_fd, &mut reg);
         }
     }
 
     pub fn get_stats(&self) -> UmaManagerStats {
-        let regions = self.regions.lock().unwrap();
+        let regions = lock_or_recover(&self.regions);
         UmaManagerStats {
             upload_bytes: self.upload_bytes.load(Ordering::Relaxed),
             readback_bytes: self.readback_bytes.load(Ordering::Relaxed),

@@ -509,6 +509,240 @@ fn d3d12x_hardening_regressions() {
             assert_eq!(D3D12XPresentX(queue, &pp), KRAIT_STATUS_SUCCESS);
         }
 
+        // Over 300 compute dispatches in a single open command list grow descriptor pools cleanly.
+        let buf_comp_spv = [
+            0x0723_0203u32,
+            0x0001_0600,
+            0x0008_000B,
+            0x0000_000B,
+            0x0000_0000,
+            0x0002_0011,
+            0x0000_0001,
+            0x0003_000E,
+            0x0000_0000,
+            0x0000_0001,
+            0x0006_000F,
+            0x0000_0005,
+            0x0000_0004,
+            0x6E69_616D,
+            0x0000_0000,
+            0x0000_0009,
+            0x0006_0010,
+            0x0000_0004,
+            0x0000_0011,
+            0x0000_0001,
+            0x0000_0001,
+            0x0000_0001,
+            0x0003_0047,
+            0x0000_0007,
+            0x0000_0002,
+            0x0004_0047,
+            0x0000_0009,
+            0x0000_0021,
+            0x0000_0000,
+            0x0004_0047,
+            0x0000_0009,
+            0x0000_0022,
+            0x0000_0000,
+            0x0005_0048,
+            0x0000_0007,
+            0x0000_0000,
+            0x0000_0023,
+            0x0000_0000,
+            0x0004_0047,
+            0x0000_0006,
+            0x0000_0006,
+            0x0000_0004,
+            0x0002_0013,
+            0x0000_0002,
+            0x0003_0021,
+            0x0000_0003,
+            0x0000_0002,
+            0x0004_0015,
+            0x0000_0005,
+            0x0000_0020,
+            0x0000_0000,
+            0x0003_001D,
+            0x0000_0006,
+            0x0000_0005,
+            0x0003_001E,
+            0x0000_0007,
+            0x0000_0006,
+            0x0004_0020,
+            0x0000_0008,
+            0x0000_000C,
+            0x0000_0007,
+            0x0004_003B,
+            0x0000_0008,
+            0x0000_0009,
+            0x0000_000C,
+            0x0005_0036,
+            0x0000_0002,
+            0x0000_0004,
+            0x0000_0000,
+            0x0000_0003,
+            0x0002_00F8,
+            0x0000_000A,
+            0x0001_00FD,
+            0x0001_0038,
+        ];
+        let mut buf_pso = ptr::null_mut();
+        assert_eq!(
+            D3D12XCreateComputePipelineStateSpirv(
+                dev,
+                buf_comp_spv.as_ptr(),
+                buf_comp_spv.len() as u64,
+                c"main".as_ptr(),
+                1,
+                0,
+                &mut buf_pso,
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(D3D12XResetCommandList(list), KRAIT_STATUS_SUCCESS);
+        assert_eq!(D3D12XSetPipelineState(list, buf_pso), KRAIT_STATUS_SUCCESS);
+        assert_eq!(
+            D3D12XSetComputeRootBufferView(list, 0, buf_res, 0),
+            KRAIT_STATUS_SUCCESS
+        );
+        for _ in 0..300 {
+            assert_eq!(D3D12XDispatch(list, 1, 1, 1), KRAIT_STATUS_SUCCESS);
+        }
+        assert_eq!(D3D12XCloseCommandList(list), KRAIT_STATUS_SUCCESS);
+        let one = [list];
+        assert_eq!(
+            D3D12XExecuteCommandLists(queue, 1, one.as_ptr()),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            krait_d3d12::as_device(dev)
+                .unwrap()
+                .state
+                .validation_error_count(),
+            0
+        );
+        D3D12XRelease(buf_pso);
+
+        // Truncated tiled texture upload is rejected cleanly.
+        assert_eq!(D3D12XResetCommandList(list), KRAIT_STATUS_SUCCESS);
+        let tiny_tiled = [0u8; 4];
+        assert_eq!(
+            D3D12XUploadTiledTexture(
+                list,
+                rgba_tex,
+                tiny_tiled.as_ptr().cast(),
+                tiny_tiled.len() as u64,
+                0,
+                0,
+            ),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        // Over 70 GPU detile dispatches in a single command buffer allocate growable descriptor pools.
+        {
+            let dev_proxy = krait_d3d12::as_device(dev).unwrap();
+            let xg_desc = krait_xg::KraitXgTexture2DDesc {
+                width: 8,
+                height: 8,
+                array_size: 1,
+                mip_levels: 1,
+                format: KRAIT_XG_FMT_R8G8B8A8_UNORM,
+                swizzle_mode: KRAIT_XG_SWIZZLE_LINEAR,
+                bind_flags: 0,
+                sample_count: 1,
+            };
+            let xg_layout = krait_xg::AddrLibGfx10::compute_surface_layout(
+                &xg_desc,
+                KRAIT_CONSOLE_DEVICE_SERIES_X,
+            )
+            .unwrap();
+            let bsize = xg_layout.total_size_bytes.max(256);
+            let bci = ash::vk::BufferCreateInfo::default()
+                .size(bsize)
+                .usage(ash::vk::BufferUsageFlags::STORAGE_BUFFER);
+            let b1 = dev_proxy.state.device.create_buffer(&bci, None).unwrap();
+            let b2 = dev_proxy.state.device.create_buffer(&bci, None).unwrap();
+            let req = dev_proxy.state.device.get_buffer_memory_requirements(b1);
+            let mt = dev_proxy
+                .state
+                .find_memory_type(
+                    req.memory_type_bits,
+                    ash::vk::MemoryPropertyFlags::HOST_VISIBLE,
+                )
+                .unwrap();
+            let mai = ash::vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mt);
+            let m1 = dev_proxy.state.device.allocate_memory(&mai, None).unwrap();
+            let m2 = dev_proxy.state.device.allocate_memory(&mai, None).unwrap();
+            dev_proxy
+                .state
+                .device
+                .bind_buffer_memory(b1, m1, 0)
+                .unwrap();
+            dev_proxy
+                .state
+                .device
+                .bind_buffer_memory(b2, m2, 0)
+                .unwrap();
+            assert!(dev_proxy.state.run_immediate(|cmd| {
+                let mut det = dev_proxy.state.gpu_detiler.lock().unwrap();
+                for _ in 0..72 {
+                    assert!(det.record_convert(
+                        cmd,
+                        b1,
+                        0,
+                        bsize,
+                        b2,
+                        0,
+                        bsize,
+                        &xg_desc,
+                        &xg_layout,
+                        0,
+                        0,
+                        8 * 4,
+                        false,
+                    ));
+                }
+            }));
+            dev_proxy.state.device.destroy_buffer(b1, None);
+            dev_proxy.state.device.destroy_buffer(b2, None);
+            dev_proxy.state.device.free_memory(m1, None);
+            dev_proxy.state.device.free_memory(m2, None);
+        }
+
+        // PIX label trampoline stays safe after command list close & release.
+        krait_d3d12::device::pix_label_trampoline(1, c"AfterRelease".as_ptr(), 0xFF00_00FF);
+        krait_d3d12::device::pix_label_trampoline(2, ptr::null(), 0);
+
+        // Concurrent fence signal and completion polling never observe out-of-order values.
+        let mut poll_fence = ptr::null_mut();
+        assert_eq!(
+            D3D12XCreateFence(dev, 0, &mut poll_fence),
+            KRAIT_STATUS_SUCCESS
+        );
+        let fence_addr = poll_fence as usize;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_r = std::sync::Arc::clone(&stop);
+        let poller = std::thread::spawn(move || {
+            let mut last = 0u64;
+            while !stop_r.load(std::sync::atomic::Ordering::Acquire) {
+                let v = D3D12XGetFenceCompletedValue(fence_addr as *mut _);
+                assert!(v >= last, "fence moved backwards: {v} < {last}");
+                last = v;
+            }
+        });
+        for v in 1..=20u64 {
+            assert_eq!(
+                D3D12XSignalFence(queue, poll_fence, v),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert!(D3D12XGetFenceCompletedValue(poll_fence) >= v);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        poller.join().unwrap();
+        D3D12XRelease(poll_fence);
+
         D3D12XRelease(pso);
         D3D12XRelease(fence);
         D3D12XRelease(queue);

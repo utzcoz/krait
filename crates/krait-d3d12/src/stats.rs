@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::lock_or_recover;
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
@@ -49,7 +50,7 @@ impl KraitRuntimeStats {
     }
 
     pub fn record_frame_time_ms(&self, ms: f64) {
-        let mut s = self.inner.lock().unwrap();
+        let mut s = lock_or_recover(&self.inner);
         s.frames_presented += 1;
         if s.frame_times_ms.len() < 4096 {
             s.frame_times_ms.push(ms);
@@ -60,42 +61,42 @@ impl KraitRuntimeStats {
     }
 
     pub fn record_shader_cache_hit(&self) {
-        self.inner.lock().unwrap().shader_cache_hits += 1;
+        lock_or_recover(&self.inner).shader_cache_hits += 1;
     }
 
     pub fn record_shader_cache_miss(&self) {
-        self.inner.lock().unwrap().shader_cache_misses += 1;
+        lock_or_recover(&self.inner).shader_cache_misses += 1;
     }
 
     pub fn record_hlsl_compile_ms(&self, ms: f64) {
-        self.inner.lock().unwrap().hlsl_compile_ms += ms;
+        lock_or_recover(&self.inner).hlsl_compile_ms += ms;
     }
 
     pub fn record_spirv_compile_ms(&self, ms: f64) {
-        self.inner.lock().unwrap().spirv_compile_ms += ms;
+        lock_or_recover(&self.inner).spirv_compile_ms += ms;
     }
 
     pub fn record_dstorage_bytes(&self, bytes: u64) {
-        self.inner.lock().unwrap().dstorage_bytes_read += bytes;
+        lock_or_recover(&self.inner).dstorage_bytes_read += bytes;
     }
 
     pub fn set_uma_snapshot(&self, upload_bytes: u64, readback_bytes: u64, fault_count: u64) {
-        let mut s = self.inner.lock().unwrap();
+        let mut s = lock_or_recover(&self.inner);
         s.uma_upload_bytes = upload_bytes;
         s.uma_readback_bytes = readback_bytes;
         s.uma_fault_count = fault_count;
     }
 
     pub fn set_validation_errors(&self, errors: u64) {
-        self.inner.lock().unwrap().validation_error_count = errors;
+        lock_or_recover(&self.inner).validation_error_count = errors;
     }
 
     pub fn reset(&self) {
-        *self.inner.lock().unwrap() = StatsInner::default();
+        *lock_or_recover(&self.inner) = StatsInner::default();
     }
 
     pub fn snapshot(&self) -> KraitRuntimeStatsSnapshot {
-        let s = self.inner.lock().unwrap();
+        let s = lock_or_recover(&self.inner);
         let mut out = KraitRuntimeStatsSnapshot {
             frames_presented: s.frames_presented,
             frame_time_p50_ms: 0.0,

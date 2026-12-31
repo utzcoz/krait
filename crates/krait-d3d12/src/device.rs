@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::lock_or_recover;
 use crate::stats::KraitRuntimeStats;
 use crate::uma_manager::UmaMemoryManager;
 use ash::ext::debug_utils;
@@ -17,8 +18,8 @@ use krait_xg::{
 };
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 const PRESENT_QUAD_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/present_quad_vert.spv"));
@@ -30,7 +31,94 @@ fn spv_words(bytes: &[u8]) -> Vec<u32> {
     chunks.iter().map(|&c| u32::from_le_bytes(c)).collect()
 }
 
-pub static PIX_ACTIVE_CMD: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+pub struct DescriptorPoolChain {
+    pools: Vec<vk::DescriptorPool>,
+    descriptor_type: vk::DescriptorType,
+    descriptors_per_set: u32,
+    sets_per_pool: u32,
+}
+
+impl DescriptorPoolChain {
+    pub fn new(
+        descriptor_type: vk::DescriptorType,
+        descriptors_per_set: u32,
+        sets_per_pool: u32,
+    ) -> Self {
+        Self {
+            pools: Vec::new(),
+            descriptor_type,
+            descriptors_per_set,
+            sets_per_pool,
+        }
+    }
+
+    fn grow(&mut self, device: &ash::Device) -> Option<vk::DescriptorPool> {
+        if self.descriptors_per_set == 0 || self.sets_per_pool == 0 {
+            return None;
+        }
+        let desc_count = self.sets_per_pool.checked_mul(self.descriptors_per_set)?;
+        let ps = [vk::DescriptorPoolSize::default()
+            .ty(self.descriptor_type)
+            .descriptor_count(desc_count)];
+        let ci = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(self.sets_per_pool)
+            .pool_sizes(&ps);
+        let pool = unsafe { device.create_descriptor_pool(&ci, None) }.ok()?;
+        self.pools.push(pool);
+        Some(pool)
+    }
+
+    pub fn allocate_set(
+        &mut self,
+        device: &ash::Device,
+        dsl: vk::DescriptorSetLayout,
+    ) -> Option<vk::DescriptorSet> {
+        if dsl == vk::DescriptorSetLayout::null() || self.descriptors_per_set == 0 {
+            return None;
+        }
+        let dsls = [dsl];
+        if let Some(&pool) = self.pools.last() {
+            let dsai = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&dsls);
+            match unsafe { device.allocate_descriptor_sets(&dsai) } {
+                Ok(mut sets) => return sets.pop(),
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
+                Err(_) => return None,
+            }
+        }
+        let pool = self.grow(device)?;
+        let dsai = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&dsls);
+        unsafe { device.allocate_descriptor_sets(&dsai) }
+            .ok()
+            .and_then(|mut s| s.pop())
+    }
+
+    pub fn reset_all(&mut self, device: &ash::Device) {
+        for &pool in &self.pools {
+            if pool != vk::DescriptorPool::null() {
+                let _ = unsafe {
+                    device.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
+                };
+            }
+        }
+    }
+
+    pub fn destroy_all(&mut self, device: &ash::Device) {
+        for pool in self.pools.drain(..) {
+            if pool != vk::DescriptorPool::null() {
+                unsafe {
+                    device.destroy_descriptor_pool(pool, None);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) static PIX_ACTIVE_CMD: Mutex<Option<Weak<Mutex<crate::objects::CommandListInner>>>> =
+    Mutex::new(None);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -119,10 +207,13 @@ unsafe extern "system" fn debug_callback(
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn pix_label_trampoline(kind: i32, label: *const c_char, color: u32) {
-    let ptr = PIX_ACTIVE_CMD.load(Ordering::Acquire);
-    if !ptr.is_null() {
-        unsafe {
-            crate::objects::dispatch_pix_label(ptr, kind, label, color);
+    let weak = lock_or_recover(&PIX_ACTIVE_CMD).clone();
+    if let Some(arc) = weak.and_then(|w| w.upgrade()) {
+        let cl = lock_or_recover(&arc);
+        if cl.open {
+            unsafe {
+                cl.set_debug_label(kind, label, color);
+            }
         }
     }
 }
@@ -148,7 +239,6 @@ pub struct DeviceState {
     pub present_dsl: vk::DescriptorSetLayout,
     pub present_pipeline_layout: vk::PipelineLayout,
     pub present_pipeline: vk::Pipeline,
-    pub present_pool: Mutex<vk::DescriptorPool>,
     pub linear_sampler: vk::Sampler,
     pub pix_labels_enabled: AtomicBool,
     pub alias_ranges: Mutex<Vec<(u64, u64)>>,
@@ -408,7 +498,7 @@ impl DeviceState {
         let mut gpu_detiler = XgGpuDetiler::new();
         gpu_detiler.initialize(device.clone());
 
-        let (present_dsl, present_pipeline_layout, present_pipeline, present_pool, linear_sampler) =
+        let (present_dsl, present_pipeline_layout, present_pipeline, linear_sampler) =
             Self::create_present_pipeline(&device);
 
         let mut debug_utils_dev = None;
@@ -449,7 +539,6 @@ impl DeviceState {
             present_dsl,
             present_pipeline_layout,
             present_pipeline,
-            present_pool: Mutex::new(present_pool),
             linear_sampler,
             pix_labels_enabled: AtomicBool::new(pix_labels_enabled),
             alias_ranges: Mutex::new(Vec::new()),
@@ -462,7 +551,6 @@ impl DeviceState {
         vk::DescriptorSetLayout,
         vk::PipelineLayout,
         vk::Pipeline,
-        vk::DescriptorPool,
         vk::Sampler,
     ) {
         let binding = [vk::DescriptorSetLayoutBinding::default()
@@ -476,7 +564,6 @@ impl DeviceState {
                 vk::DescriptorSetLayout::null(),
                 vk::PipelineLayout::null(),
                 vk::Pipeline::null(),
-                vk::DescriptorPool::null(),
                 vk::Sampler::null(),
             );
         };
@@ -497,7 +584,6 @@ impl DeviceState {
                 vk::DescriptorSetLayout::null(),
                 vk::PipelineLayout::null(),
                 vk::Pipeline::null(),
-                vk::DescriptorPool::null(),
                 vk::Sampler::null(),
             );
         };
@@ -520,7 +606,6 @@ impl DeviceState {
                 vk::DescriptorSetLayout::null(),
                 vk::PipelineLayout::null(),
                 vk::Pipeline::null(),
-                vk::DescriptorPool::null(),
                 vk::Sampler::null(),
             );
         };
@@ -532,16 +617,7 @@ impl DeviceState {
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         let sampler = unsafe { device.create_sampler(&sci, None) }.unwrap_or(vk::Sampler::null());
-
-        let ps = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(256)];
-        let dpci = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(256)
-            .pool_sizes(&ps);
-        let pool = unsafe { device.create_descriptor_pool(&dpci, None) }
-            .unwrap_or(vk::DescriptorPool::null());
-        (dsl, layout, pipeline, pool, sampler)
+        (dsl, layout, pipeline, sampler)
     }
 
     pub fn validation_error_count(&self) -> u64 {
@@ -691,7 +767,7 @@ impl DeviceState {
     }
 
     pub fn run_immediate<F: FnOnce(vk::CommandBuffer)>(&self, record: F) -> bool {
-        let pool_guard = self.immediate_pool.lock().unwrap();
+        let pool_guard = lock_or_recover(&self.immediate_pool);
         let pool = *pool_guard;
         let cbai = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
@@ -718,7 +794,7 @@ impl DeviceState {
         let submit_cmds = [cmd];
         let si = [vk::SubmitInfo::default().command_buffers(&submit_cmds)];
         let sr = {
-            let _q_guard = self.queue_mutex.lock().unwrap();
+            let _q_guard = lock_or_recover(&self.queue_mutex);
             unsafe { self.device.queue_submit(self.graphics_queue, &si, fence) }
         };
         if sr.is_ok() {
@@ -733,7 +809,7 @@ impl DeviceState {
     }
 
     pub fn record_alias_range(&self, gpu_va: u64, size: u64) -> bool {
-        let mut ranges = self.alias_ranges.lock().unwrap();
+        let mut ranges = lock_or_recover(&self.alias_ranges);
         let end = gpu_va.saturating_add(size);
         let mut aliased = false;
         for &(lo, hi) in ranges.iter() {
@@ -772,10 +848,6 @@ impl Drop for DeviceState {
             if self.linear_sampler != vk::Sampler::null() {
                 self.device.destroy_sampler(self.linear_sampler, None);
             }
-            let pool = *self.present_pool.lock().unwrap();
-            if pool != vk::DescriptorPool::null() {
-                self.device.destroy_descriptor_pool(pool, None);
-            }
             if self.present_pipeline != vk::Pipeline::null() {
                 self.device.destroy_pipeline(self.present_pipeline, None);
             }
@@ -787,13 +859,13 @@ impl Drop for DeviceState {
                 self.device
                     .destroy_descriptor_set_layout(self.present_dsl, None);
             }
-            let imm_pool = *self.immediate_pool.lock().unwrap();
+            let imm_pool = *lock_or_recover(&self.immediate_pool);
             if imm_pool != vk::CommandPool::null() {
                 self.device.destroy_command_pool(imm_pool, None);
             }
             self.device.destroy_device(None);
 
-            let msg = *self.debug_messenger.lock().unwrap();
+            let msg = *lock_or_recover(&self.debug_messenger);
             if msg != vk::DebugUtilsMessengerEXT::null() {
                 if let Some(du) = self.debug_utils_inst.as_ref() {
                     du.destroy_debug_utils_messenger(msg, None);

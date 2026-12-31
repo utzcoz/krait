@@ -578,5 +578,111 @@ fn hardening_3d_mip_depth_overflow_and_linear_pitch() {
         );
         assert_eq!(lin_dst, lin_src);
         XGReleaseTextureComputer(comp_lin);
+
+        // Overflowing Cmask/Htile/Fmask dimensions return INVALID_PARAMETER cleanly.
+        let mut out_sz = 0u64;
+        let mut out_al = 0u64;
+        assert_eq!(
+            XGComputeCmaskSize(u32::MAX, u32::MAX, u32::MAX, &mut out_sz, &mut out_al),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            XGComputeHtileSize(u32::MAX, u32::MAX, u32::MAX, &mut out_sz, &mut out_al),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            XGComputeFmaskSize(u32::MAX, u32::MAX, 8, u32::MAX, &mut out_sz, &mut out_al),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        // Tightly sized last row ((height - 1) * padded_row_pitch + min_row) succeeds.
+        let padded_desc = KraitXgTexture2DDesc {
+            width: 8,
+            height: 4,
+            array_size: 1,
+            mip_levels: 1,
+            format: KRAIT_XG_FMT_R8G8B8A8_UNORM,
+            swizzle_mode: KRAIT_XG_SWIZZLE_LINEAR,
+            bind_flags: KRAIT_XG_BIND_SHADER_RESOURCE,
+            sample_count: 1,
+        };
+        let mut comp_pad = ptr::null_mut();
+        assert_eq!(
+            XGCreateTexture2DComputer(&padded_desc, KRAIT_CONSOLE_DEVICE_SERIES_X, &mut comp_pad),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut pad_layout = KraitXgTextureLayout::default();
+        assert_eq!(
+            XGComputeTexture2DLayout(comp_pad, &mut pad_layout),
+            KRAIT_STATUS_SUCCESS
+        );
+        let min_row = 8u32 * 4;
+        let padded_pitch = 256u32;
+        let tight_len = (4usize - 1) * (padded_pitch as usize) + (min_row as usize);
+        let mut pad_src = vec![0u8; tight_len];
+        for y in 0..4usize {
+            for x in 0..(min_row as usize) {
+                pad_src[y * (padded_pitch as usize) + x] = (y * 37 + x + 1) as u8;
+            }
+        }
+        let mut pad_tiled = vec![0u8; pad_layout.total_size_bytes as usize];
+        assert_eq!(
+            XGCopyTexture2DLinearToTiled(
+                comp_pad,
+                0,
+                0,
+                pad_src.as_ptr().cast(),
+                padded_pitch,
+                pad_tiled.as_mut_ptr().cast(),
+                pad_tiled.len() as u64,
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut pad_dst = vec![0u8; tight_len];
+        assert_eq!(
+            XGCopyTexture2DTiledToLinear(
+                comp_pad,
+                0,
+                0,
+                pad_tiled.as_ptr().cast(),
+                pad_tiled.len() as u64,
+                pad_dst.as_mut_ptr().cast(),
+                padded_pitch,
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        for y in 0..4usize {
+            let off = y * (padded_pitch as usize);
+            assert_eq!(
+                &pad_dst[off..off + min_row as usize],
+                &pad_src[off..off + min_row as usize]
+            );
+        }
+        // Reject tiled sizes above isize::MAX without forming invalid slices.
+        assert_eq!(
+            XGCopyTexture2DLinearToTiled(
+                comp_pad,
+                0,
+                0,
+                pad_src.as_ptr().cast(),
+                padded_pitch,
+                pad_tiled.as_mut_ptr().cast(),
+                (isize::MAX as u64) + 1,
+            ),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            XGCopyTexture2DTiledToLinear(
+                comp_pad,
+                0,
+                0,
+                pad_tiled.as_ptr().cast(),
+                (isize::MAX as u64) + 1,
+                pad_dst.as_mut_ptr().cast(),
+                padded_pitch,
+            ),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        XGReleaseTextureComputer(comp_pad);
     }
 }

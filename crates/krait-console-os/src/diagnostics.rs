@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr};
 use std::fs;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+const MAX_SNAPSHOTS: usize = 256;
+
+fn lock_state() -> MutexGuard<'static, DiagState> {
+    state().lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -53,6 +59,7 @@ struct SymState {
 
 struct DiagState {
     snapshots: HashMap<u64, Snapshot>,
+    snapshot_order: VecDeque<u64>,
     sym: SymState,
 }
 
@@ -61,6 +68,7 @@ fn state() -> &'static Mutex<DiagState> {
     STATE.get_or_init(|| {
         Mutex::new(DiagState {
             snapshots: HashMap::new(),
+            snapshot_order: VecDeque::new(),
             sym: SymState {
                 initialized: false,
                 options: 0,
@@ -155,8 +163,29 @@ pub unsafe extern "win64" fn CreateToolhelp32Snapshot(_flags: u32, _pid: u32) ->
         heap_idx: 0,
     };
     let id = NEXT_SNAP.fetch_add(1, Ordering::Relaxed);
-    state().lock().unwrap().snapshots.insert(id, snap);
+    let mut st = lock_state();
+    while st.snapshot_order.len() >= MAX_SNAPSHOTS {
+        if let Some(old_id) = st.snapshot_order.pop_front() {
+            st.snapshots.remove(&old_id);
+        }
+    }
+    st.snapshot_order.push_back(id);
+    st.snapshots.insert(id, snap);
     id as usize as *mut c_void
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn CloseToolhelp32Snapshot(snap: *mut c_void) -> i32 {
+    if snap.is_null() {
+        return 0;
+    }
+    let id = snap as usize as u64;
+    let mut st = lock_state();
+    let removed = st.snapshots.remove(&id).is_some();
+    if removed {
+        st.snapshot_order.retain(|&x| x != id);
+    }
+    i32::from(removed)
 }
 
 #[no_mangle]
@@ -165,7 +194,7 @@ pub unsafe extern "win64" fn Module32First(snap: *mut c_void, out: *mut ModuleEn
         return 0;
     }
     let id = snap as usize as u64;
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     let Some(s) = st.snapshots.get_mut(&id) else {
         return 0;
     };
@@ -187,7 +216,7 @@ pub unsafe extern "win64" fn Module32Next(snap: *mut c_void, out: *mut ModuleEnt
         return 0;
     }
     let id = snap as usize as u64;
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     let Some(s) = st.snapshots.get_mut(&id) else {
         return 0;
     };
@@ -228,7 +257,7 @@ pub unsafe extern "win64" fn Thread32First(snap: *mut c_void, out_tid: *mut u32)
         return 0;
     }
     let id = snap as usize as u64;
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     let Some(s) = st.snapshots.get_mut(&id) else {
         return 0;
     };
@@ -248,7 +277,7 @@ pub unsafe extern "win64" fn Thread32Next(snap: *mut c_void, out_tid: *mut u32) 
         return 0;
     }
     let id = snap as usize as u64;
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     let Some(s) = st.snapshots.get_mut(&id) else {
         return 0;
     };
@@ -267,7 +296,7 @@ pub unsafe extern "win64" fn Process32First(snap: *mut c_void, out_pid: *mut u32
         return 0;
     }
     let id = snap as usize as u64;
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     let Some(s) = st.snapshots.get_mut(&id) else {
         return 0;
     };
@@ -287,7 +316,7 @@ pub unsafe extern "win64" fn Process32Next(snap: *mut c_void, out_pid: *mut u32)
         return 0;
     }
     let id = snap as usize as u64;
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     let Some(s) = st.snapshots.get_mut(&id) else {
         return 0;
     };
@@ -306,7 +335,7 @@ pub unsafe extern "win64" fn Heap32ListFirst(snap: *mut c_void, out_heap_id: *mu
         return 0;
     }
     let id = snap as usize as u64;
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     let Some(s) = st.snapshots.get_mut(&id) else {
         return 0;
     };
@@ -336,20 +365,97 @@ pub unsafe extern "win64" fn Heap32Next(_out_block: *mut u64) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn Toolhelp32ReadProcessMemory(
-    _pid: u32,
+    pid: u32,
     base_addr: *const c_void,
     buf: *mut c_void,
     size: usize,
     out_read: *mut usize,
 ) -> i32 {
+    if !out_read.is_null() {
+        *out_read = 0;
+    }
     if base_addr.is_null() || buf.is_null() {
         return 0;
     }
-    std::ptr::copy_nonoverlapping(base_addr.cast::<u8>(), buf.cast::<u8>(), size);
-    if !out_read.is_null() {
-        *out_read = size;
+    if size == 0 {
+        return 1;
     }
-    1
+    let self_pid = libc::getpid();
+    let target_pid = if pid == 0 {
+        self_pid
+    } else {
+        pid as libc::pid_t
+    };
+    let mut scratch = vec![0u8; size];
+    let local_iov = libc::iovec {
+        iov_base: scratch.as_mut_ptr().cast(),
+        iov_len: size,
+    };
+    let remote_iov = libc::iovec {
+        iov_base: base_addr as *mut c_void,
+        iov_len: size,
+    };
+    let n = libc::process_vm_readv(target_pid, &local_iov, 1, &remote_iov, 1, 0);
+    if n >= 0 {
+        let got = n as usize;
+        if got > 0 {
+            std::ptr::copy_nonoverlapping(scratch.as_ptr(), buf.cast::<u8>(), got);
+        }
+        if !out_read.is_null() {
+            *out_read = got;
+        }
+        return i32::from(got == size);
+    }
+    let err = *libc::__errno_location();
+    if target_pid == self_pid && (err == libc::EPERM || err == libc::ENOSYS) {
+        // Fallback for restricted containers: kernel-checked copy via /proc/self/mem or pipe.
+        if let Ok(file) = fs::File::open("/proc/self/mem") {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            let mut tmp = vec![0u8; size];
+            let got = libc::pread(
+                fd,
+                tmp.as_mut_ptr().cast(),
+                size,
+                base_addr as usize as libc::off_t,
+            );
+            if got >= 0 {
+                let got_usize = got as usize;
+                std::ptr::copy_nonoverlapping(tmp.as_ptr(), buf.cast::<u8>(), got_usize);
+                if !out_read.is_null() {
+                    *out_read = got_usize;
+                }
+                return i32::from(got_usize == size);
+            }
+        }
+        let mut fds = [0 as libc::c_int; 2];
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) == 0 {
+            let mut tmp = vec![0u8; size];
+            let mut done = 0usize;
+            while done < size {
+                let chunk = (size - done).min(4096);
+                let w = libc::write(fds[1], base_addr.cast::<u8>().add(done).cast(), chunk);
+                if w <= 0 {
+                    break;
+                }
+                let r = libc::read(fds[0], tmp.as_mut_ptr().add(done).cast(), w as usize);
+                if r <= 0 {
+                    break;
+                }
+                done += r as usize;
+            }
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            if done > 0 {
+                std::ptr::copy_nonoverlapping(tmp.as_ptr(), buf.cast::<u8>(), done);
+            }
+            if !out_read.is_null() {
+                *out_read = done;
+            }
+            return i32::from(done == size);
+        }
+    }
+    0
 }
 
 // ============================================================================
@@ -362,7 +468,7 @@ pub unsafe extern "win64" fn SymInitialize(
     search_path: *const c_char,
     _invade: i32,
 ) -> i32 {
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     st.sym.initialized = true;
     if !search_path.is_null() {
         st.sym.search_path = CStr::from_ptr(search_path).to_string_lossy().into_owned();
@@ -385,7 +491,7 @@ pub unsafe extern "win64" fn SymInitializeW(
 
 #[no_mangle]
 pub unsafe extern "win64" fn SymCleanup(_proc_h: *mut c_void) -> i32 {
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     st.sym.initialized = false;
     st.sym.modules.clear();
     1
@@ -393,12 +499,16 @@ pub unsafe extern "win64" fn SymCleanup(_proc_h: *mut c_void) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn SymGetOptions() -> u32 {
-    state().lock().unwrap().sym.options
+    state()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .sym
+        .options
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn SymSetOptions(opts: u32) -> u32 {
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     let prev = st.sym.options;
     st.sym.options = opts;
     prev
@@ -469,7 +579,7 @@ pub unsafe extern "win64" fn SymGetModuleInfo64(
     out_base: *mut u64,
     out_size: *mut u32,
 ) -> i32 {
-    let st = state().lock().unwrap();
+    let st = state().lock().unwrap_or_else(PoisonError::into_inner);
     for (&base, (_, size)) in &st.sym.modules {
         if addr >= base && addr < base.saturating_add(*size) {
             if !out_base.is_null() {
@@ -562,7 +672,7 @@ pub unsafe extern "win64" fn SymUnloadModule64(_proc_h: *mut c_void, base_of_dll
 
 #[no_mangle]
 pub unsafe extern "win64" fn SymRefreshModuleList(_proc_h: *mut c_void) -> i32 {
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(PoisonError::into_inner);
     for m in read_self_modules() {
         st.sym.modules.insert(m.base_addr, (m.name, m.size));
     }
@@ -639,6 +749,12 @@ pub unsafe extern "win64" fn ImageNtHeader(base: *mut c_void) -> *mut c_void {
         *bytes.add(0x3E),
         *bytes.add(0x3F),
     ]) as usize;
+    if !(0x40..=0x1000_0000).contains(&e_lfanew) {
+        return std::ptr::null_mut();
+    }
+    if (bytes as usize).checked_add(e_lfanew).is_none() {
+        return std::ptr::null_mut();
+    }
     let nt = bytes.add(e_lfanew);
     if *nt == b'P' && *nt.add(1) == b'E' && *nt.add(2) == 0 && *nt.add(3) == 0 {
         nt.cast()
@@ -667,13 +783,38 @@ pub unsafe extern "win64" fn ImageDirectoryEntryToData(
     dir_entry: u16,
     out_size: *mut u32,
 ) -> *mut c_void {
+    if !out_size.is_null() {
+        *out_size = 0;
+    }
     let nt = ImageNtHeader(base);
     if nt.is_null() || dir_entry >= 16 {
         return std::ptr::null_mut();
     }
-    let opt = nt.cast::<u8>().add(24);
+    let nt_b = nt.cast::<u8>();
+    let size_of_opt = u16::from_le_bytes([*nt_b.add(20), *nt_b.add(21)]) as usize;
+    if size_of_opt < 2 {
+        return std::ptr::null_mut();
+    }
+    let opt = nt_b.add(24);
     let magic = u16::from_le_bytes([*opt, *opt.add(1)]);
-    let dd_off = if magic == 0x020B { 112 } else { 96 };
+    let (num_rva_off, dd_off) = match magic {
+        0x010B => (92usize, 96usize),   // PE32
+        0x020B => (108usize, 112usize), // PE32+
+        _ => return std::ptr::null_mut(),
+    };
+    if size_of_opt < dd_off {
+        return std::ptr::null_mut();
+    }
+    let num_rva_and_sizes = u32::from_le_bytes([
+        *opt.add(num_rva_off),
+        *opt.add(num_rva_off + 1),
+        *opt.add(num_rva_off + 2),
+        *opt.add(num_rva_off + 3),
+    ]) as usize;
+    let avail_dirs = ((size_of_opt - dd_off) / 8).min(num_rva_and_sizes).min(16);
+    if usize::from(dir_entry) >= avail_dirs {
+        return std::ptr::null_mut();
+    }
     let entry = opt.add(dd_off + usize::from(dir_entry) * 8);
     let rva = u32::from_le_bytes([*entry, *entry.add(1), *entry.add(2), *entry.add(3)]);
     let sz = u32::from_le_bytes([*entry.add(4), *entry.add(5), *entry.add(6), *entry.add(7)]);
@@ -700,7 +841,11 @@ pub unsafe extern "win64" fn SymSetSearchPath(_proc_h: *mut c_void, path: *const
     if path.is_null() {
         return 0;
     }
-    state().lock().unwrap().sym.search_path = CStr::from_ptr(path).to_string_lossy().into_owned();
+    state()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .sym
+        .search_path = CStr::from_ptr(path).to_string_lossy().into_owned();
     1
 }
 
@@ -713,7 +858,12 @@ pub unsafe extern "win64" fn SymGetSearchPath(
     if out_buf.is_null() || cap == 0 {
         return 0;
     }
-    let sp = state().lock().unwrap().sym.search_path.clone();
+    let sp = state()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .sym
+        .search_path
+        .clone();
     let dst = std::slice::from_raw_parts_mut(out_buf, cap as usize);
     copy_cstr(&sp, dst);
     1

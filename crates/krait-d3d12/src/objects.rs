@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::device::{DeviceState, PresentPushConstants, PIX_ACTIVE_CMD};
+use crate::device::{DescriptorPoolChain, DeviceState, PresentPushConstants, PIX_ACTIVE_CMD};
+use crate::lock_or_recover;
 use crate::stats::KraitRuntimeStats;
 use crate::{
     guid_equals, guid_to_string, KraitGuid, KRAIT_D3D12_RES_TEXTURE2D, KRAIT_E_NOINTERFACE,
@@ -15,7 +16,7 @@ use krait_xg::{AddrLibGfx10, KraitXgTexture2DDesc, KraitXgTextureLayout};
 use krait_xmem::UmaRegionRegistry;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 fn is_depth_format(fmt: vk::Format) -> bool {
@@ -124,6 +125,7 @@ fn now_ns() -> u64 {
     monotonic_origin().elapsed().as_nanos() as u64
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum ComProxyInner {
     Device(D3D12DeviceXProxy),
     CommandQueue(D3D12CommandQueueXProxy),
@@ -205,13 +207,6 @@ impl ComObject {
     }
 }
 
-pub unsafe fn dispatch_pix_label(ptr: *mut c_void, kind: i32, label: *const c_char, color: u32) {
-    let obj = &mut *ptr.cast::<ComObject>();
-    if let ComProxyInner::CommandList(ref mut cl) = obj.inner {
-        cl.set_debug_label(kind, label, color);
-    }
-}
-
 pub struct D3D12DeviceXProxy {
     pub state: Arc<DeviceState>,
 }
@@ -238,7 +233,7 @@ impl D3D12DeviceXProxy {
             vk_image_mem: vk::DeviceMemory::null(),
             vk_image_view: vk::ImageView::null(),
             vk_format: vk::Format::UNDEFINED,
-            current_layout: vk::ImageLayout::UNDEFINED,
+            current_layout: Mutex::new(vk::ImageLayout::UNDEFINED),
         };
 
         let mut range_size = desc.buffer_size;
@@ -394,7 +389,17 @@ pub struct D3D12ResourceXProxy {
     pub vk_image_mem: vk::DeviceMemory,
     pub vk_image_view: vk::ImageView,
     pub vk_format: vk::Format,
-    pub current_layout: vk::ImageLayout,
+    current_layout: Mutex<vk::ImageLayout>,
+}
+
+impl D3D12ResourceXProxy {
+    pub fn current_layout(&self) -> vk::ImageLayout {
+        *lock_or_recover(&self.current_layout)
+    }
+
+    pub fn set_current_layout(&self, layout: vk::ImageLayout) {
+        *lock_or_recover(&self.current_layout) = layout;
+    }
 }
 
 impl Drop for D3D12ResourceXProxy {
@@ -415,11 +420,16 @@ impl Drop for D3D12ResourceXProxy {
     }
 }
 
+struct FenceSubmitState {
+    vk_fence: vk::Fence,
+    pending_value: u64,
+    submitted: bool,
+}
+
 pub struct D3D12FenceXProxy {
     state: Arc<DeviceState>,
-    pub vk_fence: vk::Fence,
+    fence_state: Mutex<FenceSubmitState>,
     completed_value: AtomicU64,
-    pending_value: AtomicU64,
     wait_lock: Mutex<u64>,
     wait_cv: Condvar,
     readback_ranges: Mutex<Vec<(u64, u64)>>,
@@ -432,9 +442,12 @@ impl D3D12FenceXProxy {
             unsafe { state.device.create_fence(&fci, None) }.unwrap_or(vk::Fence::null());
         Self {
             state,
-            vk_fence,
+            fence_state: Mutex::new(FenceSubmitState {
+                vk_fence,
+                pending_value: initial_value,
+                submitted: false,
+            }),
             completed_value: AtomicU64::new(initial_value),
-            pending_value: AtomicU64::new(initial_value),
             wait_lock: Mutex::new(initial_value),
             wait_cv: Condvar::new(),
             readback_ranges: Mutex::new(Vec::new()),
@@ -442,19 +455,25 @@ impl D3D12FenceXProxy {
     }
 
     pub fn get_completed_value(&self) -> u64 {
-        if self.vk_fence != vk::Fence::null() {
-            if let Ok(true) = unsafe { self.state.device.get_fence_status(self.vk_fence) } {
-                let pv = self.pending_value.load(Ordering::Acquire);
-                if pv > self.completed_value.load(Ordering::Relaxed) {
-                    self.mark_completed(pv);
+        let signaled_pending = {
+            let mut fs = lock_or_recover(&self.fence_state);
+            if fs.submitted && fs.vk_fence != vk::Fence::null() {
+                if let Ok(true) = unsafe { self.state.device.get_fence_status(fs.vk_fence) } {
+                    fs.submitted = false;
+                    Some(fs.pending_value)
+                } else {
+                    None
                 }
+            } else {
+                None
+            }
+        };
+        if let Some(pv) = signaled_pending {
+            if pv > self.completed_value.load(Ordering::Relaxed) {
+                self.mark_completed(pv);
             }
         }
         self.completed_value.load(Ordering::Acquire)
-    }
-
-    pub fn record_pending_value(&self, value: u64) {
-        self.pending_value.store(value, Ordering::Release);
     }
 
     pub fn mark_completed(&self, value: u64) {
@@ -471,13 +490,13 @@ impl D3D12FenceXProxy {
             }
         }
         {
-            let mut guard = self.wait_lock.lock().unwrap();
+            let mut guard = lock_or_recover(&self.wait_lock);
             if value > *guard {
                 *guard = value;
             }
             self.wait_cv.notify_all();
         }
-        let ranges = std::mem::take(&mut *self.readback_ranges.lock().unwrap());
+        let ranges = std::mem::take(&mut *lock_or_recover(&self.readback_ranges));
         for (va, sz) in ranges {
             self.state.uma_manager.readback_gpu_to_host(va, sz);
         }
@@ -487,18 +506,25 @@ impl D3D12FenceXProxy {
         if self.get_completed_value() >= value {
             return true;
         }
-        if self.pending_value.load(Ordering::Acquire) >= value && self.vk_fence != vk::Fence::null()
-        {
-            if unsafe {
-                self.state
-                    .device
-                    .wait_for_fences(&[self.vk_fence], true, timeout_ns)
+        let waited_pending = {
+            let mut fs = lock_or_recover(&self.fence_state);
+            if fs.submitted && fs.pending_value >= value && fs.vk_fence != vk::Fence::null() {
+                if unsafe {
+                    self.state
+                        .device
+                        .wait_for_fences(&[fs.vk_fence], true, timeout_ns)
+                }
+                .is_err()
+                {
+                    return false;
+                }
+                fs.submitted = false;
+                Some(fs.pending_value)
+            } else {
+                None
             }
-            .is_err()
-            {
-                return false;
-            }
-            let pv = self.pending_value.load(Ordering::Acquire);
+        };
+        if let Some(pv) = waited_pending {
             self.mark_completed(pv);
             return self.get_completed_value() >= value;
         }
@@ -507,7 +533,7 @@ impl D3D12FenceXProxy {
         } else {
             Instant::now().checked_add(Duration::from_nanos(timeout_ns))
         };
-        let mut guard = self.wait_lock.lock().unwrap();
+        let mut guard = lock_or_recover(&self.wait_lock);
         loop {
             if *guard >= value || self.get_completed_value() >= value {
                 return true;
@@ -519,27 +545,34 @@ impl D3D12FenceXProxy {
                 if rem.is_zero() {
                     return false;
                 }
-                let (g, res) = self.wait_cv.wait_timeout(guard, rem).unwrap();
+                let (g, res) = self
+                    .wait_cv
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(PoisonError::into_inner);
                 guard = g;
                 if res.timed_out() && *guard < value && self.get_completed_value() < value {
                     return false;
                 }
             } else {
-                guard = self.wait_cv.wait(guard).unwrap();
+                guard = self
+                    .wait_cv
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
         }
     }
 
     pub fn register_readback_range(&self, va: u64, size: u64) {
-        self.readback_ranges.lock().unwrap().push((va, size));
+        lock_or_recover(&self.readback_ranges).push((va, size));
     }
 }
 
 impl Drop for D3D12FenceXProxy {
     fn drop(&mut self) {
-        if self.vk_fence != vk::Fence::null() {
+        let vk_fence = lock_or_recover(&self.fence_state).vk_fence;
+        if vk_fence != vk::Fence::null() {
             unsafe {
-                self.state.device.destroy_fence(self.vk_fence, None);
+                self.state.device.destroy_fence(vk_fence, None);
             }
         }
     }
@@ -551,7 +584,7 @@ pub struct D3D12PipelineStateXProxy {
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
     pub dsl: vk::DescriptorSetLayout,
-    pub pool: Arc<Mutex<vk::DescriptorPool>>,
+    pub pool: Arc<Mutex<DescriptorPoolChain>>,
     pub binding_count: u32,
     pub push_constant_bytes: u32,
 }
@@ -564,7 +597,7 @@ impl D3D12PipelineStateXProxy {
         pipeline: vk::Pipeline,
         layout: vk::PipelineLayout,
         dsl: vk::DescriptorSetLayout,
-        pool: Arc<Mutex<vk::DescriptorPool>>,
+        pool: Arc<Mutex<DescriptorPoolChain>>,
         binding_count: u32,
         push_constant_bytes: u32,
     ) -> Self {
@@ -584,10 +617,7 @@ impl D3D12PipelineStateXProxy {
 impl Drop for D3D12PipelineStateXProxy {
     fn drop(&mut self) {
         unsafe {
-            let pool = *self.pool.lock().unwrap();
-            if pool != vk::DescriptorPool::null() {
-                self.state.device.destroy_descriptor_pool(pool, None);
-            }
+            lock_or_recover(&self.pool).destroy_all(&self.state.device);
             if self.pipeline != vk::Pipeline::null() {
                 self.state.device.destroy_pipeline(self.pipeline, None);
             }
@@ -615,12 +645,12 @@ struct BoundPsoInfo {
     is_compute: bool,
     layout: vk::PipelineLayout,
     dsl: vk::DescriptorSetLayout,
-    pool: Arc<Mutex<vk::DescriptorPool>>,
+    pool: Arc<Mutex<DescriptorPoolChain>>,
     binding_count: u32,
     push_constant_bytes: u32,
 }
 
-pub struct D3D12GraphicsCommandListXProxy {
+pub(crate) struct CommandListInner {
     state: Arc<DeviceState>,
     pool: vk::CommandPool,
     pub cmd: vk::CommandBuffer,
@@ -631,10 +661,66 @@ pub struct D3D12GraphicsCommandListXProxy {
     graphics_constants: [u32; 64],
     compute_buffers: [RootBufferBinding; 8],
     graphics_buffers: [RootBufferBinding; 8],
-    self_raw: *mut c_void,
 }
 
-unsafe impl Send for D3D12GraphicsCommandListXProxy {}
+impl CommandListInner {
+    fn release_temp_allocations(&mut self) {
+        for (buf, mem) in self.temp_allocs.drain(..) {
+            unsafe {
+                if buf != vk::Buffer::null() {
+                    self.state.device.destroy_buffer(buf, None);
+                }
+                if mem != vk::DeviceMemory::null() {
+                    self.state.device.free_memory(mem, None);
+                }
+            }
+        }
+    }
+
+    pub unsafe fn set_debug_label(&self, kind: i32, label: *const c_char, color: u32) {
+        if !self.open {
+            return;
+        }
+        let Some(du) = self.state.debug_utils_dev.as_ref() else {
+            return;
+        };
+        let label_cstr = if label.is_null() {
+            c"PIX"
+        } else {
+            CStr::from_ptr(label)
+        };
+        let info = vk::DebugUtilsLabelEXT::default()
+            .label_name(label_cstr)
+            .color([
+                ((color >> 16) & 0xFF) as f32 / 255.0,
+                ((color >> 8) & 0xFF) as f32 / 255.0,
+                (color & 0xFF) as f32 / 255.0,
+                1.0,
+            ]);
+        match kind {
+            1 => du.cmd_begin_debug_utils_label(self.cmd, &info),
+            2 => du.cmd_end_debug_utils_label(self.cmd),
+            3 => du.cmd_insert_debug_utils_label(self.cmd, &info),
+            _ => {}
+        }
+    }
+}
+
+impl Drop for CommandListInner {
+    fn drop(&mut self) {
+        self.release_temp_allocations();
+        if self.pool != vk::CommandPool::null() {
+            unsafe {
+                self.state.device.destroy_command_pool(self.pool, None);
+            }
+        }
+    }
+}
+
+pub struct D3D12GraphicsCommandListXProxy {
+    state: Arc<DeviceState>,
+    inner: Arc<Mutex<CommandListInner>>,
+}
 
 impl D3D12GraphicsCommandListXProxy {
     pub fn new(state: Arc<DeviceState>) -> Option<Self> {
@@ -653,18 +739,20 @@ impl D3D12GraphicsCommandListXProxy {
             return None;
         };
         let cmd = cmds.pop()?;
-        let mut obj = Self {
-            state,
-            pool,
-            cmd,
-            open: false,
-            temp_allocs: Vec::new(),
-            bound_pso: None,
-            compute_constants: [0; 64],
-            graphics_constants: [0; 64],
-            compute_buffers: [RootBufferBinding::default(); 8],
-            graphics_buffers: [RootBufferBinding::default(); 8],
-            self_raw: core::ptr::null_mut(),
+        let obj = Self {
+            state: Arc::clone(&state),
+            inner: Arc::new(Mutex::new(CommandListInner {
+                state,
+                pool,
+                cmd,
+                open: false,
+                temp_allocs: Vec::new(),
+                bound_pso: None,
+                compute_constants: [0; 64],
+                graphics_constants: [0; 64],
+                compute_buffers: [RootBufferBinding::default(); 8],
+                graphics_buffers: [RootBufferBinding::default(); 8],
+            })),
         };
         if !obj.reset() {
             return None;
@@ -672,28 +760,24 @@ impl D3D12GraphicsCommandListXProxy {
         Some(obj)
     }
 
-    pub fn set_self_raw(&mut self, raw: *mut c_void) {
-        self.self_raw = raw;
-        if self.open && self.state.pix_labels_enabled.load(Ordering::Acquire) {
-            PIX_ACTIVE_CMD.store(raw, Ordering::Release);
+    fn set_pix_active(&self) {
+        if self.state.pix_labels_enabled.load(Ordering::Acquire) {
+            *lock_or_recover(&PIX_ACTIVE_CMD) = Some(Arc::downgrade(&self.inner));
         }
     }
 
-    fn release_temp_allocations(&mut self) {
-        for (buf, mem) in self.temp_allocs.drain(..) {
-            unsafe {
-                if buf != vk::Buffer::null() {
-                    self.state.device.destroy_buffer(buf, None);
-                }
-                if mem != vk::DeviceMemory::null() {
-                    self.state.device.free_memory(mem, None);
-                }
+    fn clear_pix_active(&self) {
+        let mut active = lock_or_recover(&PIX_ACTIVE_CMD);
+        if let Some(ref weak) = *active {
+            let self_weak = Arc::downgrade(&self.inner);
+            if Weak::ptr_eq(weak, &self_weak) {
+                *active = None;
             }
         }
     }
 
     fn allocate_staging_buffer(
-        &mut self,
+        inner: &mut CommandListInner,
         size: u64,
         usage: vk::BufferUsageFlags,
     ) -> Option<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
@@ -704,50 +788,51 @@ impl D3D12GraphicsCommandListXProxy {
             .size(size)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buf = unsafe { self.state.device.create_buffer(&bci, None) }.ok()?;
-        let req = unsafe { self.state.device.get_buffer_memory_requirements(buf) };
-        let Some(mt) = self.state.find_memory_type(
+        let buf = unsafe { inner.state.device.create_buffer(&bci, None) }.ok()?;
+        let req = unsafe { inner.state.device.get_buffer_memory_requirements(buf) };
+        let Some(mt) = inner.state.find_memory_type(
             req.memory_type_bits,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         ) else {
             unsafe {
-                self.state.device.destroy_buffer(buf, None);
+                inner.state.device.destroy_buffer(buf, None);
             }
             return None;
         };
         let mai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(mt);
-        let Ok(mem) = (unsafe { self.state.device.allocate_memory(&mai, None) }) else {
+        let Ok(mem) = (unsafe { inner.state.device.allocate_memory(&mai, None) }) else {
             unsafe {
-                self.state.device.destroy_buffer(buf, None);
+                inner.state.device.destroy_buffer(buf, None);
             }
             return None;
         };
-        if unsafe { self.state.device.bind_buffer_memory(buf, mem, 0) }.is_err() {
+        if unsafe { inner.state.device.bind_buffer_memory(buf, mem, 0) }.is_err() {
             unsafe {
-                self.state.device.free_memory(mem, None);
-                self.state.device.destroy_buffer(buf, None);
+                inner.state.device.free_memory(mem, None);
+                inner.state.device.destroy_buffer(buf, None);
             }
             return None;
         }
         let Ok(mapped) = (unsafe {
-            self.state
+            inner
+                .state
                 .device
                 .map_memory(mem, 0, size, vk::MemoryMapFlags::empty())
         }) else {
             unsafe {
-                self.state.device.free_memory(mem, None);
-                self.state.device.destroy_buffer(buf, None);
+                inner.state.device.free_memory(mem, None);
+                inner.state.device.destroy_buffer(buf, None);
             }
             return None;
         };
-        self.temp_allocs.push((buf, mem));
+        inner.temp_allocs.push((buf, mem));
         Some((buf, mem, mapped.cast::<u8>()))
     }
 
     fn transition_image(
-        &self,
+        inner: &CommandListInner,
         image: vk::Image,
         aspect_mask: vk::ImageAspectFlags,
         old_layout: vk::ImageLayout,
@@ -814,8 +899,8 @@ impl D3D12GraphicsCommandListXProxy {
                 layer_count: vk::REMAINING_ARRAY_LAYERS,
             })];
         unsafe {
-            self.state.device.cmd_pipeline_barrier(
-                self.cmd,
+            inner.state.device.cmd_pipeline_barrier(
+                inner.cmd,
                 src_stage,
                 dst_stage,
                 vk::DependencyFlags::empty(),
@@ -826,61 +911,72 @@ impl D3D12GraphicsCommandListXProxy {
         }
     }
 
-    pub fn reset(&mut self) -> bool {
-        self.release_temp_allocations();
-        self.bound_pso = None;
-        let _ = unsafe {
-            self.state
-                .device
-                .reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())
+    pub fn reset(&self) -> bool {
+        let open = {
+            let mut inner = lock_or_recover(&self.inner);
+            inner.release_temp_allocations();
+            inner.bound_pso = None;
+            let _ = unsafe {
+                inner
+                    .state
+                    .device
+                    .reset_command_buffer(inner.cmd, vk::CommandBufferResetFlags::empty())
+            };
+            let bi = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            inner.open = unsafe { inner.state.device.begin_command_buffer(inner.cmd, &bi) }.is_ok();
+            inner.open
         };
-        let bi = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        self.open = unsafe { self.state.device.begin_command_buffer(self.cmd, &bi) }.is_ok();
-        if self.open
-            && !self.self_raw.is_null()
-            && self.state.pix_labels_enabled.load(Ordering::Acquire)
-        {
-            PIX_ACTIVE_CMD.store(self.self_raw, Ordering::Release);
+        if open {
+            self.set_pix_active();
+        } else {
+            self.clear_pix_active();
         }
-        self.open
+        open
     }
 
-    pub fn close(&mut self) -> bool {
-        if !self.open {
+    pub fn close(&self) -> bool {
+        self.clear_pix_active();
+        let mut inner = lock_or_recover(&self.inner);
+        if !inner.open {
             return false;
         }
-        if !self.self_raw.is_null() {
-            let _ = PIX_ACTIVE_CMD.compare_exchange(
-                self.self_raw,
-                core::ptr::null_mut(),
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
+        inner.open = false;
+        unsafe { inner.state.device.end_command_buffer(inner.cmd) }.is_ok()
+    }
+
+    fn close_and_get_cmd(&self) -> vk::CommandBuffer {
+        self.clear_pix_active();
+        let mut inner = lock_or_recover(&self.inner);
+        if inner.open {
+            inner.open = false;
+            let _ = unsafe { inner.state.device.end_command_buffer(inner.cmd) };
         }
-        self.open = false;
-        unsafe { self.state.device.end_command_buffer(self.cmd) }.is_ok()
+        inner.cmd
     }
 
     pub fn clear_render_target(
         &self,
-        target: &mut D3D12ResourceXProxy,
+        target: &D3D12ResourceXProxy,
         r: f32,
         g: f32,
         b: f32,
         a: f32,
     ) -> bool {
-        if !self.open
+        let inner = lock_or_recover(&self.inner);
+        if !inner.open
             || target.vk_image == vk::Image::null()
             || is_depth_format(target.vk_format)
             || is_block_compressed_format(target.vk_format)
         {
             return false;
         }
-        self.transition_image(
+        let mut layout = lock_or_recover(&target.current_layout);
+        Self::transition_image(
+            &inner,
             target.vk_image,
             vk::ImageAspectFlags::COLOR,
-            target.current_layout,
+            *layout,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         );
         let color = vk::ClearColorValue {
@@ -894,26 +990,27 @@ impl D3D12GraphicsCommandListXProxy {
             layer_count: 1,
         }];
         unsafe {
-            self.state.device.cmd_clear_color_image(
-                self.cmd,
+            inner.state.device.cmd_clear_color_image(
+                inner.cmd,
                 target.vk_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &color,
                 &range,
             );
         }
-        target.current_layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        *layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         true
     }
 
     pub fn upload_tiled_texture(
-        &mut self,
-        dst_tex: &mut D3D12ResourceXProxy,
+        &self,
+        dst_tex: &D3D12ResourceXProxy,
         tiled_src: &[u8],
         mip_level: u32,
         array_slice: u32,
     ) -> bool {
-        if !self.open || dst_tex.vk_image == vk::Image::null() {
+        let mut inner = lock_or_recover(&self.inner);
+        if !inner.open || dst_tex.vk_image == vk::Image::null() {
             return false;
         }
         let d = dst_tex.desc;
@@ -925,8 +1022,32 @@ impl D3D12GraphicsCommandListXProxy {
             return false;
         };
         let m = &layout.mips[mip_level as usize];
-        let tight_row = m.width_elements * fmt.bytes_per_element;
-        let linear_bytes = u64::from(tight_row) * u64::from(m.height_elements);
+        let Some(tight_row) = m.width_elements.checked_mul(fmt.bytes_per_element) else {
+            return false;
+        };
+        let Some(linear_bytes) = u64::from(tight_row).checked_mul(u64::from(m.height_elements))
+        else {
+            return false;
+        };
+        if linear_bytes == 0 || m.slice_pitch_bytes == 0 {
+            return false;
+        }
+        let Some(slice_off) = m
+            .slice_pitch_bytes
+            .checked_mul(u64::from(array_slice))
+            .and_then(|v| m.offset_bytes.checked_add(v))
+        else {
+            return false;
+        };
+        let Some(slice_end) = slice_off.checked_add(m.slice_pitch_bytes) else {
+            return false;
+        };
+        if slice_end > tiled_src.len() as u64 {
+            return false;
+        }
+        if !usize::try_from(linear_bytes).is_ok_and(|n| n <= isize::MAX as usize) {
+            return false;
+        }
 
         let xg_desc = KraitXgTexture2DDesc {
             width: d.width,
@@ -939,20 +1060,22 @@ impl D3D12GraphicsCommandListXProxy {
             sample_count: 1,
         };
 
-        let Some((linear_buf, linear_mem, linear_mapped)) = self.allocate_staging_buffer(
+        let Some((linear_buf, linear_mem, linear_mapped)) = Self::allocate_staging_buffer(
+            &mut inner,
             linear_bytes,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER,
         ) else {
             return false;
         };
 
-        let gpu_ready = self.state.gpu_detiler.lock().unwrap().is_ready();
+        let gpu_ready = lock_or_recover(&inner.state.gpu_detiler).is_ready();
         let use_gpu_detile = linear_bytes >= AddrLibGfx10::GPU_DETILE_THRESHOLD_BYTES
             && (fmt.bytes_per_element & 3) == 0
             && gpu_ready;
 
         if use_gpu_detile {
-            let Some((tiled_buf, tiled_mem, tiled_mapped)) = self.allocate_staging_buffer(
+            let Some((tiled_buf, tiled_mem, tiled_mapped)) = Self::allocate_staging_buffer(
+                &mut inner,
                 tiled_src.len() as u64,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
             ) else {
@@ -960,12 +1083,11 @@ impl D3D12GraphicsCommandListXProxy {
             };
             unsafe {
                 core::ptr::copy_nonoverlapping(tiled_src.as_ptr(), tiled_mapped, tiled_src.len());
-                self.state.device.unmap_memory(tiled_mem);
-                self.state.device.unmap_memory(linear_mem);
+                inner.state.device.unmap_memory(tiled_mem);
+                inner.state.device.unmap_memory(linear_mem);
             }
-            let slice_off = m.offset_bytes + m.slice_pitch_bytes * u64::from(array_slice);
-            let ok = self.state.gpu_detiler.lock().unwrap().record_convert(
-                self.cmd,
+            let ok = lock_or_recover(&inner.state.gpu_detiler).record_convert(
+                inner.cmd,
                 tiled_buf,
                 slice_off,
                 m.slice_pitch_bytes,
@@ -989,8 +1111,8 @@ impl D3D12GraphicsCommandListXProxy {
                 .offset(0)
                 .size(linear_bytes)];
             unsafe {
-                self.state.device.cmd_pipeline_barrier(
-                    self.cmd,
+                inner.state.device.cmd_pipeline_barrier(
+                    inner.cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
@@ -1012,17 +1134,19 @@ impl D3D12GraphicsCommandListXProxy {
                 tight_row,
             );
             unsafe {
-                self.state.device.unmap_memory(linear_mem);
+                inner.state.device.unmap_memory(linear_mem);
             }
             if !ok {
                 return false;
             }
         }
 
-        self.transition_image(
+        let mut img_layout = lock_or_recover(&dst_tex.current_layout);
+        Self::transition_image(
+            &inner,
             dst_tex.vk_image,
             image_aspect_for_format(dst_tex.vk_format),
-            dst_tex.current_layout,
+            *img_layout,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         );
         let region = [vk::BufferImageCopy::default()
@@ -1042,28 +1166,30 @@ impl D3D12GraphicsCommandListXProxy {
                 depth: 1,
             })];
         unsafe {
-            self.state.device.cmd_copy_buffer_to_image(
-                self.cmd,
+            inner.state.device.cmd_copy_buffer_to_image(
+                inner.cmd,
                 linear_buf,
                 dst_tex.vk_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &region,
             );
         }
-        self.transition_image(
+        Self::transition_image(
+            &inner,
             dst_tex.vk_image,
             image_aspect_for_format(dst_tex.vk_format),
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
-        dst_tex.current_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        *img_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         true
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn composite_textured_quad(
         &self,
-        src_tex: &mut D3D12ResourceXProxy,
+        present_pool: &mut DescriptorPoolChain,
+        src_tex: &D3D12ResourceXProxy,
         dst_image: vk::Image,
         dst_view: vk::ImageView,
         dst_width: u32,
@@ -1071,74 +1197,51 @@ impl D3D12GraphicsCommandListXProxy {
         tint: [f32; 4],
         clear_first: bool,
     ) -> bool {
-        if !self.open
+        let inner = lock_or_recover(&self.inner);
+        if !inner.open
             || src_tex.vk_image_view == vk::ImageView::null()
-            || self.state.present_pipeline == vk::Pipeline::null()
+            || inner.state.present_pipeline == vk::Pipeline::null()
         {
             return false;
         }
-        if src_tex.current_layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
-            self.transition_image(
-                src_tex.vk_image,
-                image_aspect_for_format(src_tex.vk_format),
-                src_tex.current_layout,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            );
-            src_tex.current_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        {
+            let mut img_layout = lock_or_recover(&src_tex.current_layout);
+            if *img_layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+                Self::transition_image(
+                    &inner,
+                    src_tex.vk_image,
+                    image_aspect_for_format(src_tex.vk_format),
+                    *img_layout,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                );
+                *img_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            }
         }
 
-        let set = {
-            let pool_guard = self.state.present_pool.lock().unwrap();
-            let pool = *pool_guard;
-            if pool == vk::DescriptorPool::null() {
-                return false;
-            }
-            let dsls = [self.state.present_dsl];
-            let dsai = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(pool)
-                .set_layouts(&dsls);
-            let mut sets = match unsafe { self.state.device.allocate_descriptor_sets(&dsai) } {
-                Ok(s) => s,
-                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
-                    {
-                        let _q_guard = self.state.queue_mutex.lock().unwrap();
-                        let _ =
-                            unsafe { self.state.device.queue_wait_idle(self.state.graphics_queue) };
-                    }
-                    let _ = unsafe {
-                        self.state
-                            .device
-                            .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
-                    };
-                    match unsafe { self.state.device.allocate_descriptor_sets(&dsai) } {
-                        Ok(s) => s,
-                        Err(_) => return false,
-                    }
-                }
-                Err(_) => return false,
-            };
-            let set = sets.pop().unwrap();
-            let img_info = [vk::DescriptorImageInfo::default()
-                .sampler(self.state.linear_sampler)
-                .image_view(src_tex.vk_image_view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let writes = [vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&img_info)];
-            unsafe {
-                self.state.device.update_descriptor_sets(&writes, &[]);
-            }
-            set
+        let Some(set) = present_pool.allocate_set(&inner.state.device, inner.state.present_dsl)
+        else {
+            return false;
         };
+        let img_info = [vk::DescriptorImageInfo::default()
+            .sampler(inner.state.linear_sampler)
+            .image_view(src_tex.vk_image_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&img_info)];
+        unsafe {
+            inner.state.device.update_descriptor_sets(&writes, &[]);
+        }
 
         let old_layout = if clear_first {
             vk::ImageLayout::UNDEFINED
         } else {
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
         };
-        self.transition_image(
+        Self::transition_image(
+            &inner,
             dst_image,
             vk::ImageAspectFlags::COLOR,
             old_layout,
@@ -1193,31 +1296,31 @@ impl D3D12GraphicsCommandListXProxy {
             },
         }];
         unsafe {
-            self.state.device.cmd_begin_rendering(self.cmd, &ri);
-            self.state.device.cmd_set_viewport(self.cmd, 0, &vp);
-            self.state.device.cmd_set_scissor(self.cmd, 0, &scissor);
-            self.state.device.cmd_bind_pipeline(
-                self.cmd,
+            inner.state.device.cmd_begin_rendering(inner.cmd, &ri);
+            inner.state.device.cmd_set_viewport(inner.cmd, 0, &vp);
+            inner.state.device.cmd_set_scissor(inner.cmd, 0, &scissor);
+            inner.state.device.cmd_bind_pipeline(
+                inner.cmd,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.state.present_pipeline,
+                inner.state.present_pipeline,
             );
-            self.state.device.cmd_bind_descriptor_sets(
-                self.cmd,
+            inner.state.device.cmd_bind_descriptor_sets(
+                inner.cmd,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.state.present_pipeline_layout,
+                inner.state.present_pipeline_layout,
                 0,
                 &[set],
                 &[],
             );
-            self.state.device.cmd_push_constants(
-                self.cmd,
-                self.state.present_pipeline_layout,
+            inner.state.device.cmd_push_constants(
+                inner.cmd,
+                inner.state.present_pipeline_layout,
                 vk::ShaderStageFlags::FRAGMENT,
                 0,
                 pc_bytes,
             );
-            self.state.device.cmd_draw(self.cmd, 3, 1, 0, 0);
-            self.state.device.cmd_end_rendering(self.cmd);
+            inner.state.device.cmd_draw(inner.cmd, 3, 1, 0, 0);
+            inner.state.device.cmd_end_rendering(inner.cmd);
         }
         true
     }
@@ -1228,7 +1331,8 @@ impl D3D12GraphicsCommandListXProxy {
         offset: u64,
         value: u32,
     ) -> bool {
-        if !self.open
+        let inner = lock_or_recover(&self.inner);
+        if !inner.open
             || dst_buf.vk_buffer == vk::Buffer::null()
             || (offset & 3) != 0
             || offset
@@ -1245,8 +1349,8 @@ impl D3D12GraphicsCommandListXProxy {
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
         let bytes = value.to_ne_bytes();
         unsafe {
-            self.state.device.cmd_pipeline_barrier(
-                self.cmd,
+            inner.state.device.cmd_pipeline_barrier(
+                inner.cmd,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
@@ -1254,14 +1358,14 @@ impl D3D12GraphicsCommandListXProxy {
                 &[],
                 &[],
             );
-            self.state.device.cmd_update_buffer(
-                self.cmd,
+            inner.state.device.cmd_update_buffer(
+                inner.cmd,
                 dst_buf.vk_buffer,
                 dst_buf.buffer_offset + offset,
                 &bytes,
             );
-            self.state.device.cmd_pipeline_barrier(
-                self.cmd,
+            inner.state.device.cmd_pipeline_barrier(
+                inner.cmd,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
@@ -1281,7 +1385,8 @@ impl D3D12GraphicsCommandListXProxy {
         src_offset: u64,
         size: u64,
     ) -> bool {
-        if !self.open
+        let inner = lock_or_recover(&self.inner);
+        if !inner.open
             || dst_buf.vk_buffer == vk::Buffer::null()
             || src_buf.vk_buffer == vk::Buffer::null()
         {
@@ -1304,8 +1409,8 @@ impl D3D12GraphicsCommandListXProxy {
             .dst_offset(dst_buf.buffer_offset + dst_offset)
             .size(size)];
         unsafe {
-            self.state.device.cmd_copy_buffer(
-                self.cmd,
+            inner.state.device.cmd_copy_buffer(
+                inner.cmd,
                 src_buf.vk_buffer,
                 dst_buf.vk_buffer,
                 &region,
@@ -1315,26 +1420,28 @@ impl D3D12GraphicsCommandListXProxy {
     }
 
     pub fn flush_cpu_cache(&self, gpu_va: u64, size: u64) -> bool {
-        if !self.open {
+        let inner = lock_or_recover(&self.inner);
+        if !inner.open {
             return false;
         }
         if size > 0 && gpu_va != 0 {
             UmaRegionRegistry::instance().mark_cpu_dirty_range(gpu_va, size);
         }
-        self.state.uma_manager.flush_dirty_uploads(self.cmd);
+        inner.state.uma_manager.flush_dirty_uploads(inner.cmd);
         true
     }
 
     pub fn insert_wait_until_idle(&self) -> bool {
-        if !self.open {
+        let inner = lock_or_recover(&self.inner);
+        if !inner.open {
             return false;
         }
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
         unsafe {
-            self.state.device.cmd_pipeline_barrier(
-                self.cmd,
+            inner.state.device.cmd_pipeline_barrier(
+                inner.cmd,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
@@ -1347,11 +1454,26 @@ impl D3D12GraphicsCommandListXProxy {
     }
 
     pub fn kick_off(&self) -> bool {
-        if !self.open {
+        let inner = lock_or_recover(&self.inner);
+        if !inner.open {
             return false;
         }
-        self.state.uma_manager.flush_dirty_uploads(self.cmd);
-        self.insert_wait_until_idle()
+        inner.state.uma_manager.flush_dirty_uploads(inner.cmd);
+        let mb = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+        unsafe {
+            inner.state.device.cmd_pipeline_barrier(
+                inner.cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            );
+        }
+        true
     }
 
     pub fn suspend(&self) {
@@ -1370,39 +1492,12 @@ impl D3D12GraphicsCommandListXProxy {
         );
     }
 
-    pub unsafe fn set_debug_label(&self, kind: i32, label: *const c_char, color: u32) {
-        if !self.open {
-            return;
-        }
-        let Some(du) = self.state.debug_utils_dev.as_ref() else {
-            return;
-        };
-        let label_cstr = if label.is_null() {
-            c"PIX"
-        } else {
-            CStr::from_ptr(label)
-        };
-        let info = vk::DebugUtilsLabelEXT::default()
-            .label_name(label_cstr)
-            .color([
-                ((color >> 16) & 0xFF) as f32 / 255.0,
-                ((color >> 8) & 0xFF) as f32 / 255.0,
-                (color & 0xFF) as f32 / 255.0,
-                1.0,
-            ]);
-        match kind {
-            1 => du.cmd_begin_debug_utils_label(self.cmd, &info),
-            2 => du.cmd_end_debug_utils_label(self.cmd),
-            3 => du.cmd_insert_debug_utils_label(self.cmd, &info),
-            _ => {}
-        }
-    }
-
-    pub fn set_pipeline_state(&mut self, pso: &D3D12PipelineStateXProxy) -> bool {
-        if !self.open {
+    pub fn set_pipeline_state(&self, pso: &D3D12PipelineStateXProxy) -> bool {
+        let mut inner = lock_or_recover(&self.inner);
+        if !inner.open {
             return false;
         }
-        self.bound_pso = Some(BoundPsoInfo {
+        inner.bound_pso = Some(BoundPsoInfo {
             is_compute: pso.is_compute,
             layout: pso.layout,
             dsl: pso.dsl,
@@ -1416,34 +1511,31 @@ impl D3D12GraphicsCommandListXProxy {
             vk::PipelineBindPoint::GRAPHICS
         };
         unsafe {
-            self.state
+            inner
+                .state
                 .device
-                .cmd_bind_pipeline(self.cmd, bp, pso.pipeline);
+                .cmd_bind_pipeline(inner.cmd, bp, pso.pipeline);
         }
         true
     }
 
-    pub fn set_root_32bit_constants(
-        &mut self,
-        compute: bool,
-        dword_offset: u32,
-        data: &[u32],
-    ) -> bool {
+    pub fn set_root_32bit_constants(&self, compute: bool, dword_offset: u32, data: &[u32]) -> bool {
         let start = dword_offset as usize;
         if start.saturating_add(data.len()) > 64 {
             return false;
         }
+        let mut inner = lock_or_recover(&self.inner);
         let dst = if compute {
-            &mut self.compute_constants
+            &mut inner.compute_constants
         } else {
-            &mut self.graphics_constants
+            &mut inner.graphics_constants
         };
         dst[start..start + data.len()].copy_from_slice(data);
         true
     }
 
     pub fn set_root_buffer_view(
-        &mut self,
+        &self,
         compute: bool,
         slot: u32,
         buf: &D3D12ResourceXProxy,
@@ -1456,10 +1548,11 @@ impl D3D12GraphicsCommandListXProxy {
         {
             return false;
         }
+        let mut inner = lock_or_recover(&self.inner);
         let slots = if compute {
-            &mut self.compute_buffers
+            &mut inner.compute_buffers
         } else {
-            &mut self.graphics_buffers
+            &mut inner.graphics_buffers
         };
         slots[slot as usize] = RootBufferBinding {
             buffer: buf.vk_buffer,
@@ -1473,8 +1566,8 @@ impl D3D12GraphicsCommandListXProxy {
         true
     }
 
-    fn bind_root_state(&self, compute: bool) {
-        let Some(pso) = self.bound_pso.as_ref() else {
+    fn bind_root_state(inner: &CommandListInner, compute: bool) {
+        let Some(pso) = inner.bound_pso.as_ref() else {
             return;
         };
         let bp = if compute {
@@ -1485,40 +1578,14 @@ impl D3D12GraphicsCommandListXProxy {
         let bcount = pso.binding_count.min(8) as usize;
         if bcount > 0 && pso.dsl != vk::DescriptorSetLayout::null() {
             let set_opt = {
-                let pool_guard = pso.pool.lock().unwrap();
-                let pool = *pool_guard;
-                if pool == vk::DescriptorPool::null() {
-                    None
-                } else {
-                    let dsls = [pso.dsl];
-                    let dsai = vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(pool)
-                        .set_layouts(&dsls);
-                    let mut sets_res = unsafe { self.state.device.allocate_descriptor_sets(&dsai) };
-                    if matches!(
-                        sets_res,
-                        Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY
-                            | vk::Result::ERROR_FRAGMENTED_POOL)
-                    ) {
-                        {
-                            let _q_guard = self.state.queue_mutex.lock().unwrap();
-                            let _ = unsafe {
-                                self.state.device.queue_wait_idle(self.state.graphics_queue)
-                            };
-                        }
-                        let _ = unsafe {
-                            self.state
-                                .device
-                                .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
-                        };
-                        sets_res = unsafe { self.state.device.allocate_descriptor_sets(&dsai) };
-                    }
-                    if let Ok(mut sets) = sets_res {
-                        let set = sets.pop().unwrap();
+                let mut pool_chain = lock_or_recover(&pso.pool);
+                pool_chain
+                    .allocate_set(&inner.state.device, pso.dsl)
+                    .inspect(|&set| {
                         let slots = if compute {
-                            &self.compute_buffers
+                            &inner.compute_buffers
                         } else {
-                            &self.graphics_buffers
+                            &inner.graphics_buffers
                         };
                         let mut binfo = [vk::DescriptorBufferInfo::default(); 8];
                         let mut bindings = [0u32; 8];
@@ -1546,19 +1613,15 @@ impl D3D12GraphicsCommandListXProxy {
                                 );
                             }
                             unsafe {
-                                self.state.device.update_descriptor_sets(&writes, &[]);
+                                inner.state.device.update_descriptor_sets(&writes, &[]);
                             }
                         }
-                        Some(set)
-                    } else {
-                        None
-                    }
-                }
+                    })
             };
             if let Some(set) = set_opt {
                 unsafe {
-                    self.state.device.cmd_bind_descriptor_sets(
-                        self.cmd,
+                    inner.state.device.cmd_bind_descriptor_sets(
+                        inner.cmd,
                         bp,
                         pso.layout,
                         0,
@@ -1575,28 +1638,30 @@ impl D3D12GraphicsCommandListXProxy {
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
             };
             let src = if compute {
-                &self.compute_constants
+                &inner.compute_constants
             } else {
-                &self.graphics_constants
+                &inner.graphics_constants
             };
             let byte_len = (pso.push_constant_bytes as usize).min(src.len() * 4);
             let src_bytes =
                 unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), byte_len) };
             unsafe {
-                self.state
+                inner
+                    .state
                     .device
-                    .cmd_push_constants(self.cmd, pso.layout, sf, 0, src_bytes);
+                    .cmd_push_constants(inner.cmd, pso.layout, sf, 0, src_bytes);
             }
         }
     }
 
     pub fn dispatch(&self, gx: u32, gy: u32, gz: u32) -> bool {
-        if !self.open || !matches!(self.bound_pso, Some(ref p) if p.is_compute) {
+        let inner = lock_or_recover(&self.inner);
+        if !inner.open || !matches!(inner.bound_pso, Some(ref p) if p.is_compute) {
             return false;
         }
-        self.bind_root_state(true);
+        Self::bind_root_state(&inner, true);
         unsafe {
-            self.state.device.cmd_dispatch(self.cmd, gx, gy, gz);
+            inner.state.device.cmd_dispatch(inner.cmd, gx, gy, gz);
         }
         true
     }
@@ -1608,13 +1673,14 @@ impl D3D12GraphicsCommandListXProxy {
         start_vertex: u32,
         start_instance: u32,
     ) -> bool {
-        if !self.open || !matches!(self.bound_pso, Some(ref p) if !p.is_compute) {
+        let inner = lock_or_recover(&self.inner);
+        if !inner.open || !matches!(inner.bound_pso, Some(ref p) if !p.is_compute) {
             return false;
         }
-        self.bind_root_state(false);
+        Self::bind_root_state(&inner, false);
         unsafe {
-            self.state.device.cmd_draw(
-                self.cmd,
+            inner.state.device.cmd_draw(
+                inner.cmd,
                 vertex_count,
                 instance_count,
                 start_vertex,
@@ -1627,27 +1693,12 @@ impl D3D12GraphicsCommandListXProxy {
 
 impl Drop for D3D12GraphicsCommandListXProxy {
     fn drop(&mut self) {
-        if !self.self_raw.is_null() {
-            let _ = PIX_ACTIVE_CMD.compare_exchange(
-                self.self_raw,
-                core::ptr::null_mut(),
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
-        }
-        self.release_temp_allocations();
-        if self.pool != vk::CommandPool::null() {
-            unsafe {
-                self.state.device.destroy_command_pool(self.pool, None);
-            }
-        }
+        self.clear_pix_active();
     }
 }
 
-pub struct D3D12CommandQueueXProxy {
+struct CommandQueueInner {
     state: Arc<DeviceState>,
-    queue: vk::Queue,
-    submit_mutex: Mutex<()>,
     swap_image: vk::Image,
     swap_mem: vk::DeviceMemory,
     swap_view: vk::ImageView,
@@ -1656,110 +1707,14 @@ pub struct D3D12CommandQueueXProxy {
     target_hz: u64,
     frame_index: u64,
     last_present_ns: u64,
-    pub last_present_mode_name: &'static str,
-    pub has_last_hdr: bool,
-    pub last_hdr: KraitHdr10Metadata,
+    last_present_mode_name: &'static str,
+    has_last_hdr: bool,
+    last_hdr: KraitHdr10Metadata,
     present_list: Option<D3D12GraphicsCommandListXProxy>,
+    present_pool: DescriptorPoolChain,
 }
 
-impl D3D12CommandQueueXProxy {
-    pub fn new(state: Arc<DeviceState>) -> Option<Self> {
-        let queue = state.graphics_queue;
-        let present_list = D3D12GraphicsCommandListXProxy::new(Arc::clone(&state))?;
-        Some(Self {
-            state,
-            queue,
-            submit_mutex: Mutex::new(()),
-            swap_image: vk::Image::null(),
-            swap_mem: vk::DeviceMemory::null(),
-            swap_view: vk::ImageView::null(),
-            swap_width: 0,
-            swap_height: 0,
-            target_hz: 60,
-            frame_index: 0,
-            last_present_ns: 0,
-            last_present_mode_name: "FIFO",
-            has_last_hdr: false,
-            last_hdr: KraitHdr10Metadata::default(),
-            present_list: Some(present_list),
-        })
-    }
-
-    pub fn execute_command_lists(&self, lists: &mut [&mut D3D12GraphicsCommandListXProxy]) -> bool {
-        let _guard = self.submit_mutex.lock().unwrap();
-        if lists.is_empty() {
-            return false;
-        }
-        self.state.run_immediate(|cmd| {
-            self.state.uma_manager.flush_dirty_uploads(cmd);
-        });
-        let mut cbs = Vec::with_capacity(lists.len());
-        for cl in lists.iter_mut() {
-            if cl.open {
-                cl.close();
-            }
-            cbs.push(cl.cmd);
-        }
-        if cbs.is_empty() {
-            return false;
-        }
-        let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
-        let res = {
-            let _q_guard = self.state.queue_mutex.lock().unwrap();
-            let r = unsafe {
-                self.state
-                    .device
-                    .queue_submit(self.queue, &si, vk::Fence::null())
-            };
-            let _ = unsafe { self.state.device.queue_wait_idle(self.queue) };
-            r
-        };
-        self.state.update_stats();
-        res.is_ok()
-    }
-
-    pub fn signal(&self, fence: &D3D12FenceXProxy, value: u64) -> bool {
-        let _guard = self.submit_mutex.lock().unwrap();
-        let submit_ok = {
-            let _q_guard = self.state.queue_mutex.lock().unwrap();
-            fence.record_pending_value(value);
-            let _ = unsafe { self.state.device.reset_fences(&[fence.vk_fence]) };
-            unsafe {
-                self.state
-                    .device
-                    .queue_submit(self.queue, &[], fence.vk_fence)
-            }
-            .is_ok()
-        };
-        if !submit_ok {
-            return false;
-        }
-        fence.wait_for_value(value, u64::MAX)
-    }
-
-    pub fn register_frame_events(&mut self, target_hz: u64) -> bool {
-        self.target_hz = target_hz.max(1);
-        self.last_present_ns = now_ns();
-        true
-    }
-
-    pub fn wait_frame_event(&self, event_type: u32) -> (u64, u64) {
-        if std::env::var("KRAIT_FRAME_PACING").as_deref() == Ok("1")
-            && event_type == KRAIT_FRAME_EVENT_VSYNC
-            && self.target_hz > 0
-            && self.last_present_ns > 0
-        {
-            let interval_ns = 1_000_000_000u64 / self.target_hz;
-            let target_ns = self.last_present_ns.saturating_add(interval_ns);
-            let now = now_ns();
-            if target_ns > now {
-                let sleep_ns = (target_ns - now).min(50_000_000);
-                std::thread::sleep(Duration::from_nanos(sleep_ns));
-            }
-        }
-        (self.frame_index, now_ns())
-    }
-
+impl CommandQueueInner {
     fn ensure_swapchain_target(&mut self, width: u32, height: u32) -> bool {
         if self.swap_image != vk::Image::null()
             && self.swap_width == width
@@ -1809,7 +1764,13 @@ impl D3D12CommandQueueXProxy {
             }
             return false;
         };
-        let _ = unsafe { self.state.device.bind_image_memory(img, mem, 0) };
+        if unsafe { self.state.device.bind_image_memory(img, mem, 0) }.is_err() {
+            unsafe {
+                self.state.device.free_memory(mem, None);
+                self.state.device.destroy_image(img, None);
+            }
+            return false;
+        }
         let ivci = vk::ImageViewCreateInfo::default()
             .image(img)
             .view_type(vk::ImageViewType::TYPE_2D)
@@ -1854,8 +1815,143 @@ impl D3D12CommandQueueXProxy {
         self.swap_width = 0;
         self.swap_height = 0;
     }
+}
 
-    pub unsafe fn present_x(&mut self, params: &KraitPresentParamsX) -> bool {
+impl Drop for CommandQueueInner {
+    fn drop(&mut self) {
+        self.present_list.take();
+        self.present_pool.destroy_all(&self.state.device);
+        self.destroy_swapchain_target();
+    }
+}
+
+pub struct D3D12CommandQueueXProxy {
+    state: Arc<DeviceState>,
+    queue: vk::Queue,
+    submit_mutex: Mutex<()>,
+    inner: Mutex<CommandQueueInner>,
+}
+
+impl D3D12CommandQueueXProxy {
+    pub fn new(state: Arc<DeviceState>) -> Option<Self> {
+        let queue = state.graphics_queue;
+        let present_list = D3D12GraphicsCommandListXProxy::new(Arc::clone(&state))?;
+        let present_pool =
+            DescriptorPoolChain::new(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1, 256);
+        Some(Self {
+            state: Arc::clone(&state),
+            queue,
+            submit_mutex: Mutex::new(()),
+            inner: Mutex::new(CommandQueueInner {
+                state,
+                swap_image: vk::Image::null(),
+                swap_mem: vk::DeviceMemory::null(),
+                swap_view: vk::ImageView::null(),
+                swap_width: 0,
+                swap_height: 0,
+                target_hz: 60,
+                frame_index: 0,
+                last_present_ns: 0,
+                last_present_mode_name: "FIFO",
+                has_last_hdr: false,
+                last_hdr: KraitHdr10Metadata::default(),
+                present_list: Some(present_list),
+                present_pool,
+            }),
+        })
+    }
+
+    pub fn last_present_mode_name(&self) -> &'static str {
+        lock_or_recover(&self.inner).last_present_mode_name
+    }
+
+    pub fn execute_command_lists(&self, lists: &[&D3D12GraphicsCommandListXProxy]) -> bool {
+        let _guard = lock_or_recover(&self.submit_mutex);
+        if lists.is_empty() {
+            return false;
+        }
+        self.state.run_immediate(|cmd| {
+            self.state.uma_manager.flush_dirty_uploads(cmd);
+        });
+        let mut cbs = Vec::with_capacity(lists.len());
+        for cl in lists {
+            cbs.push(cl.close_and_get_cmd());
+        }
+        if cbs.is_empty() {
+            return false;
+        }
+        let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+        let res = {
+            let _q_guard = lock_or_recover(&self.state.queue_mutex);
+            let r = unsafe {
+                self.state
+                    .device
+                    .queue_submit(self.queue, &si, vk::Fence::null())
+            };
+            let _ = unsafe { self.state.device.queue_wait_idle(self.queue) };
+            r
+        };
+        self.state.update_stats();
+        res.is_ok()
+    }
+
+    pub fn signal(&self, fence: &D3D12FenceXProxy, value: u64) -> bool {
+        let _guard = lock_or_recover(&self.submit_mutex);
+        let submit_ok = {
+            let mut fs = lock_or_recover(&fence.fence_state);
+            if fs.vk_fence == vk::Fence::null() {
+                false
+            } else {
+                let _q_guard = lock_or_recover(&self.state.queue_mutex);
+                if unsafe { self.state.device.reset_fences(&[fs.vk_fence]) }.is_err() {
+                    false
+                } else {
+                    let ok =
+                        unsafe { self.state.device.queue_submit(self.queue, &[], fs.vk_fence) }
+                            .is_ok();
+                    if ok {
+                        fs.pending_value = value;
+                        fs.submitted = true;
+                    }
+                    ok
+                }
+            }
+        };
+        if !submit_ok {
+            return false;
+        }
+        fence.wait_for_value(value, u64::MAX)
+    }
+
+    pub fn register_frame_events(&self, target_hz: u64) -> bool {
+        let mut inner = lock_or_recover(&self.inner);
+        inner.target_hz = target_hz.max(1);
+        inner.last_present_ns = now_ns();
+        true
+    }
+
+    pub fn wait_frame_event(&self, event_type: u32) -> (u64, u64) {
+        let (target_hz, last_present_ns, frame_index) = {
+            let inner = lock_or_recover(&self.inner);
+            (inner.target_hz, inner.last_present_ns, inner.frame_index)
+        };
+        if std::env::var("KRAIT_FRAME_PACING").as_deref() == Ok("1")
+            && event_type == KRAIT_FRAME_EVENT_VSYNC
+            && target_hz > 0
+            && last_present_ns > 0
+        {
+            let interval_ns = 1_000_000_000u64 / target_hz;
+            let target_ns = last_present_ns.saturating_add(interval_ns);
+            let now = now_ns();
+            if target_ns > now {
+                let sleep_ns = (target_ns - now).min(50_000_000);
+                std::thread::sleep(Duration::from_nanos(sleep_ns));
+            }
+        }
+        (frame_index, now_ns())
+    }
+
+    pub unsafe fn present_x(&self, params: &KraitPresentParamsX) -> bool {
         if params.plane_count == 0 || params.planes[0].resource.is_null() {
             return false;
         }
@@ -1876,37 +1972,41 @@ impl D3D12CommandQueueXProxy {
             };
             (pw, ph)
         };
-        if w == 0 || h == 0 || !self.ensure_swapchain_target(w, h) {
+        let mut inner = lock_or_recover(&self.inner);
+        if w == 0 || h == 0 || !inner.ensure_swapchain_target(w, h) {
             return false;
         }
 
-        self.last_present_mode_name = if params.swap_interval == 0 {
+        inner.last_present_mode_name = if params.swap_interval == 0 {
             "IMMEDIATE/MAILBOX"
         } else {
             "FIFO"
         };
-        self.has_last_hdr = params.has_hdr_metadata != 0;
-        if self.has_last_hdr {
-            self.last_hdr = params.hdr;
+        inner.has_last_hdr = params.has_hdr_metadata != 0;
+        if inner.has_last_hdr {
+            inner.last_hdr = params.hdr;
         }
 
         let t_start = now_ns();
-        let Some(mut plist) = self.present_list.take() else {
+        let Some(plist) = inner.present_list.take() else {
             return false;
         };
+        let swap_image = inner.swap_image;
+        let swap_view = inner.swap_view;
         let ok = (|| {
             if !plist.reset() {
                 return false;
             }
             {
-                let primary_obj = &mut *params.planes[0].resource.cast::<ComObject>();
-                let ComProxyInner::Resource(ref mut primary) = primary_obj.inner else {
+                let primary_obj = &*params.planes[0].resource.cast::<ComObject>();
+                let ComProxyInner::Resource(ref primary) = primary_obj.inner else {
                     return false;
                 };
                 if !plist.composite_textured_quad(
+                    &mut inner.present_pool,
                     primary,
-                    self.swap_image,
-                    self.swap_view,
+                    swap_image,
+                    swap_view,
                     w,
                     h,
                     params.planes[0].tint,
@@ -1916,12 +2016,13 @@ impl D3D12CommandQueueXProxy {
                 }
             }
             if params.plane_count >= 2 && !params.planes[1].resource.is_null() {
-                let ov_obj = &mut *params.planes[1].resource.cast::<ComObject>();
-                if let ComProxyInner::Resource(ref mut overlay) = ov_obj.inner {
+                let ov_obj = &*params.planes[1].resource.cast::<ComObject>();
+                if let ComProxyInner::Resource(ref overlay) = ov_obj.inner {
                     plist.composite_textured_quad(
+                        &mut inner.present_pool,
                         overlay,
-                        self.swap_image,
-                        self.swap_view,
+                        swap_image,
+                        swap_view,
                         w,
                         h,
                         params.planes[1].tint,
@@ -1932,41 +2033,40 @@ impl D3D12CommandQueueXProxy {
             if !plist.close() {
                 return false;
             }
-            let mut list_arr = [&mut plist];
-            self.execute_command_lists(&mut list_arr)
+            let list_arr = [&plist];
+            self.execute_command_lists(&list_arr)
         })();
-        self.present_list = Some(plist);
-        {
-            let pool = *self.state.present_pool.lock().unwrap();
-            if pool != vk::DescriptorPool::null() {
-                let _ = self
-                    .state
-                    .device
-                    .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty());
-            }
-        }
+        inner.present_list = Some(plist);
+        // execute_command_lists waited for queue idle, so resetting the private queue pool is safe.
+        inner.present_pool.reset_all(&self.state.device);
         if !ok {
             return false;
         }
 
         let now = now_ns();
-        let frame_ms = if self.last_present_ns > 0 {
-            (now.saturating_sub(self.last_present_ns)) as f64 / 1e6
+        let frame_ms = if inner.last_present_ns > 0 {
+            (now.saturating_sub(inner.last_present_ns)) as f64 / 1e6
         } else {
             (now.saturating_sub(t_start)) as f64 / 1e6
         };
-        self.last_present_ns = now;
-        self.frame_index += 1;
+        inner.last_present_ns = now;
+        inner.frame_index += 1;
+        drop(inner);
         KraitRuntimeStats::instance().record_frame_time_ms(frame_ms);
         KraitRuntimeStats::instance().set_validation_errors(self.state.validation_error_count());
         true
     }
 
     pub fn readback_presented_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
-        if self.swap_image == vk::Image::null() || self.swap_width == 0 || self.swap_height == 0 {
+        let inner = lock_or_recover(&self.inner);
+        if inner.swap_image == vk::Image::null() || inner.swap_width == 0 || inner.swap_height == 0
+        {
             return None;
         }
-        let byte_size = u64::from(self.swap_width) * u64::from(self.swap_height) * 4;
+        let swap_image = inner.swap_image;
+        let swap_width = inner.swap_width;
+        let swap_height = inner.swap_height;
+        let byte_size = u64::from(swap_width) * u64::from(swap_height) * 4;
         let bci = vk::BufferCreateInfo::default()
             .size(byte_size)
             .usage(vk::BufferUsageFlags::TRANSFER_DST);
@@ -2000,7 +2100,7 @@ impl D3D12CommandQueueXProxy {
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(self.swap_image)
+                .image(swap_image)
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
@@ -2026,13 +2126,13 @@ impl D3D12CommandQueueXProxy {
                         layer_count: 1,
                     })
                     .image_extent(vk::Extent3D {
-                        width: self.swap_width,
-                        height: self.swap_height,
+                        width: swap_width,
+                        height: swap_height,
                         depth: 1,
                     })];
                 self.state.device.cmd_copy_image_to_buffer(
                     cmd,
-                    self.swap_image,
+                    swap_image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     staging,
                     &reg,
@@ -2069,7 +2169,7 @@ impl D3D12CommandQueueXProxy {
                     );
                     self.state.device.unmap_memory(mem);
                 }
-                out = Some((buf, self.swap_width, self.swap_height));
+                out = Some((buf, swap_width, swap_height));
             }
         }
         unsafe {
@@ -2077,12 +2177,5 @@ impl D3D12CommandQueueXProxy {
             self.state.device.free_memory(mem, None);
         }
         out
-    }
-}
-
-impl Drop for D3D12CommandQueueXProxy {
-    fn drop(&mut self) {
-        self.present_list.take();
-        self.destroy_swapchain_target();
     }
 }
