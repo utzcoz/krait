@@ -55,8 +55,18 @@ int main(int argc, char** argv) {
 
     std::vector<krait::shader::ParsedShaderContainer> work;
     std::error_code ec;
-    for (const auto& entry : fs::recursive_directory_iterator(game_dir, ec)) {
-        if (!entry.is_regular_file()) {
+    if (!fs::is_directory(game_dir, ec) || ec) {
+        std::cerr << "error: game directory not accessible: " << game_dir << "\n";
+        return 2;
+    }
+    fs::recursive_directory_iterator iter(game_dir, ec);
+    if (ec) {
+        std::cerr << "error: failed to scan game directory: " << ec.message() << "\n";
+        return 2;
+    }
+    for (const auto& entry : iter) {
+        if (!entry.is_regular_file(ec) || ec) {
+            ec.clear();
             continue;
         }
         const std::string ext = entry.path().extension().string();
@@ -70,7 +80,10 @@ int main(int argc, char** argv) {
         }
         in.seekg(0, std::ios::beg);
         std::vector<uint8_t> bytes(static_cast<size_t>(sz));
-        in.read(reinterpret_cast<char*>(bytes.data()), sz);
+        if (!in.read(reinterpret_cast<char*>(bytes.data()), sz) || in.gcount() != sz) {
+            std::cerr << "warning: failed to read shader file: " << entry.path().string() << "\n";
+            continue;
+        }
 
         std::string err;
         if (bytes.size() >= 4 && std::memcmp(bytes.data(), "SODB", 4) == 0) {

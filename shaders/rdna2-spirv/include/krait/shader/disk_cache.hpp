@@ -39,7 +39,7 @@ class ShaderDiskCache {
     const std::string& Path() const { return file_path_; }
 
   private:
-    bool LoadExistingLocked();
+    bool LoadExistingLocked(int fd);
 
     mutable std::mutex mutex_;
     std::string file_path_;

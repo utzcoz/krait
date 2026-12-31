@@ -3,6 +3,8 @@
 
 #include <openssl/evp.h>
 
+#include <algorithm>
+#include <climits>
 #include <cstring>
 
 namespace krait::shader {
@@ -70,6 +72,9 @@ bool IsXboxMetadataChunk(const char fourcc[4]) {
 
 std::vector<uint8_t> SerializeDxbcContainer(const std::vector<std::pair<std::string, std::vector<uint8_t>>>& chunks) {
     std::vector<uint8_t> out;
+    if (chunks.size() > (static_cast<size_t>(UINT32_MAX) - 32u) / 4u) {
+        return out;
+    }
     const uint32_t header_size = 32u + static_cast<uint32_t>(chunks.size()) * 4u;
     std::vector<uint32_t> offsets;
     offsets.reserve(chunks.size());
@@ -77,8 +82,15 @@ std::vector<uint8_t> SerializeDxbcContainer(const std::vector<std::pair<std::str
     uint32_t cursor = header_size;
     for (const auto& [tag, bytes] : chunks) {
         (void)tag;
+        if (bytes.size() > static_cast<size_t>(UINT32_MAX) - 8u) {
+            return {};
+        }
+        const uint32_t chunk_total = 8u + static_cast<uint32_t>(bytes.size());
+        if (chunk_total > UINT32_MAX - cursor) {
+            return {};
+        }
         offsets.push_back(cursor);
-        cursor += 8u + static_cast<uint32_t>(bytes.size());
+        cursor += chunk_total;
     }
 
     out.insert(out.end(), {'D', 'X', 'B', 'C'});
@@ -107,33 +119,49 @@ bool StripXboxDxbcChunks(const uint8_t* data, size_t size, ParsedShaderContainer
         return false;
     }
     const uint32_t chunk_count = ReadU32(data + 28);
-    if (32u + static_cast<size_t>(chunk_count) * 4u > size) {
+    if (chunk_count > (size - 32u) / 4u) {
         error = "truncated DXBC chunk offset table";
         return false;
     }
+
+    const size_t min_chunk_off = 32u + static_cast<size_t>(chunk_count) * 4u;
+    std::vector<std::pair<size_t, size_t>> ranges;
+    ranges.reserve(chunk_count);
 
     out = {};
     out.lane = ContainerLane::DxilStrip;
     std::vector<std::pair<std::string, std::vector<uint8_t>>> kept;
     bool has_dxil = false;
+    uint64_t kept_total = 32u;
 
     for (uint32_t i = 0; i < chunk_count; ++i) {
         const uint32_t off = ReadU32(data + 32u + static_cast<size_t>(i) * 4u);
-        if (static_cast<size_t>(off) + 8u > size) {
+        if (static_cast<size_t>(off) < min_chunk_off || static_cast<size_t>(off) > size ||
+            size - static_cast<size_t>(off) < 8u) {
             error = "DXBC chunk offset out of bounds";
             return false;
         }
         const char* cc = reinterpret_cast<const char*>(data + off);
         const uint32_t csize = ReadU32(data + off + 4u);
-        if (static_cast<size_t>(off) + 8u + csize > size) {
+        if (static_cast<size_t>(csize) > size - static_cast<size_t>(off) - 8u) {
             error = "DXBC chunk exceeds container bounds";
             return false;
         }
+        const size_t start = static_cast<size_t>(off);
+        const size_t end = start + 8u + static_cast<size_t>(csize);
+        ranges.emplace_back(start, end);
+
         std::string tag(cc, 4);
         if (IsXboxMetadataChunk(cc)) {
             out.stripped_chunks.push_back(tag);
             continue;
         }
+        const uint64_t add = 4ull + 8ull + static_cast<uint64_t>(csize);
+        if (add > UINT32_MAX - kept_total || kept_total + add > size) {
+            error = "DXBC kept chunks exceed container bounds";
+            return false;
+        }
+        kept_total += add;
         if (tag == "DXIL" || tag == "SHDR" || tag == "SHEX") {
             has_dxil = true;
         }
@@ -141,11 +169,23 @@ bool StripXboxDxbcChunks(const uint8_t* data, size_t size, ParsedShaderContainer
         kept.emplace_back(std::move(tag), std::move(payload));
     }
 
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first < ranges[i - 1].second) {
+            error = "overlapping or duplicate DXBC chunks";
+            return false;
+        }
+    }
+
     if (!has_dxil) {
         error = "DXBC container lacks DXIL/DXBC shader bytecode chunk";
         return false;
     }
     out.payload_bytes = SerializeDxbcContainer(kept);
+    if (out.payload_bytes.empty()) {
+        error = "DXBC serialization overflow";
+        return false;
+    }
     return true;
 }
 
@@ -258,6 +298,10 @@ bool ParseShaderContainerDepth(const uint8_t* data, size_t size, ParsedShaderCon
             return false;
         }
         const uint32_t stage_val = ReadU32(data + 8);
+        if (stage_val > static_cast<uint32_t>(ShaderStage::RayTracing)) {
+            error = "invalid KRSH shader stage";
+            return false;
+        }
         const uint32_t wave = ReadU32(data + 12);
         const uint32_t sgprs = ReadU32(data + 16);
         const uint32_t wx = ReadU32(data + 20);

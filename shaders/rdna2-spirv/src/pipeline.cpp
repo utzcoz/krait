@@ -47,6 +47,10 @@ ShaderCompileOutput ShaderPipeline::TranslateParsed(const ParsedShaderContainer&
         out.ok = true;
         return out;
     }
+    if (parsed.lane != ContainerLane::Rdna2Isa) {
+        out.error = "unsupported or unknown shader container lane";
+        return out;
+    }
 
     const uint32_t backend_flags = static_cast<uint32_t>(preferred_backend_);
     out.backend_used = preferred_backend_;

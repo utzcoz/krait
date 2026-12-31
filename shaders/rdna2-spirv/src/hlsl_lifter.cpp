@@ -2,9 +2,12 @@
 #include "krait/shader/hlsl_lifter.hpp"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-#include <atomic>
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -19,19 +22,125 @@ namespace krait::shader {
 
 namespace {
 
-std::atomic<uint64_t> g_tmp_counter{0};
+class ScopedTempDir {
+  public:
+    ScopedTempDir() {
+        std::string base = "/tmp";
+        if (const char* xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && xdg[0] != '\0') {
+            std::error_code ec;
+            if (std::filesystem::is_directory(xdg, ec) && !ec) {
+                base = xdg;
+            }
+        }
+        std::string tmpl = base + "/krait_sh_XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        if (char* created = ::mkdtemp(buf.data())) {
+            path_ = created;
+        }
+    }
 
-std::string MakeTempPath(const char* ext) {
-    const uint64_t id = g_tmp_counter.fetch_add(1, std::memory_order_relaxed);
-    return "/tmp/krait_sh_" + std::to_string(::getpid()) + "_" + std::to_string(id) + ext;
+    ~ScopedTempDir() {
+        if (!path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path_, ec);
+        }
+    }
+
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+
+    bool Valid() const { return !path_.empty(); }
+    const std::string& Path() const { return path_; }
+
+  private:
+    std::string path_;
+};
+
+bool RunToolCaptureOutput(const std::vector<std::string>& args, std::string& output, int& exit_code) {
+    output.clear();
+    exit_code = -1;
+    if (args.empty()) {
+        return false;
+    }
+    int pipefd[2]{-1, -1};
+    if (::pipe(pipefd) != 0) {
+        return false;
+    }
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        const int devnull = ::open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)::dup2(devnull, STDIN_FILENO);
+            ::close(devnull);
+        }
+        (void)::dup2(pipefd[1], STDOUT_FILENO);
+        (void)::dup2(pipefd[1], STDERR_FILENO);
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& s : args) {
+            argv.push_back(const_cast<char*>(s.c_str()));
+        }
+        argv.push_back(nullptr);
+        ::execvp(argv[0], argv.data());
+        ::_exit(127);
+    }
+    ::close(pipefd[1]);
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+        if (n > 0) {
+            output.append(buf, static_cast<size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    ::close(pipefd[0]);
+
+    int status = 0;
+    pid_t wr = -1;
+    do {
+        wr = ::waitpid(pid, &status, 0);
+    } while (wr < 0 && errno == EINTR);
+    if (wr != pid) {
+        return false;
+    }
+    exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return true;
+}
+
+bool IsBranchOp(Gfx10Opcode op) {
+    switch (op) {
+    case Gfx10Opcode::S_BRANCH:
+    case Gfx10Opcode::S_CBRANCH_SCC0:
+    case Gfx10Opcode::S_CBRANCH_SCC1:
+    case Gfx10Opcode::S_CBRANCH_VCCZ:
+    case Gfx10Opcode::S_CBRANCH_VCCNZ:
+    case Gfx10Opcode::S_CBRANCH_EXECZ:
+    case Gfx10Opcode::S_CBRANCH_EXECNZ:
+        return true;
+    default:
+        return false;
+    }
 }
 
 std::string ReadOperandU32(const Gfx10Operand& op) {
     switch (op.kind) {
     case OperandKind::Sgpr:
-        return "s[" + std::to_string(op.value & 31) + "]";
+        return "s[" + std::to_string(op.value) + "]";
     case OperandKind::Vgpr:
-        return "v[" + std::to_string(op.value & 31) + "]";
+        return "v[" + std::to_string(op.value) + "]";
     case OperandKind::InlineInt:
     case OperandKind::Literal:
     case OperandKind::InlineFloat:
@@ -50,9 +159,9 @@ std::string ReadOperandU32(const Gfx10Operand& op) {
 std::string WriteTarget(const Gfx10Operand& op) {
     switch (op.kind) {
     case OperandKind::Sgpr:
-        return "s[" + std::to_string(op.value & 31) + "]";
+        return "s[" + std::to_string(op.value) + "]";
     case OperandKind::Vgpr:
-        return "v[" + std::to_string(op.value & 31) + "]";
+        return "v[" + std::to_string(op.value) + "]";
     case OperandKind::Exec:
         return "exec_mask";
     case OperandKind::Vcc:
@@ -140,15 +249,68 @@ bool HlslLifterCompiler::LiftToHlsl(const ParsedShaderContainer& container, cons
     bool uses_lds = false;
     std::set<int32_t> uav_bindings;
     std::set<int32_t> srv_bindings;
-    for (const auto& ins : insts) {
+    int32_t max_sgpr = 31;
+    int32_t max_vgpr = 31;
+    auto check_reg = [&](const Gfx10Operand& op) -> bool {
+        if (op.kind == OperandKind::Sgpr) {
+            if (op.value < 0 || op.value >= 106) {
+                error = "SGPR index out of range";
+                return false;
+            }
+            max_sgpr = std::max(max_sgpr, op.value);
+        } else if (op.kind == OperandKind::Vgpr) {
+            if (op.value < 0 || op.value >= 256) {
+                error = "VGPR index out of range";
+                return false;
+            }
+            max_vgpr = std::max(max_vgpr, op.value);
+        }
+        return true;
+    };
+    for (size_t i = 0; i < insts.size(); ++i) {
+        const auto& ins = insts[i];
+        if (!check_reg(ins.dst)) {
+            return false;
+        }
+        for (uint8_t s = 0; s < ins.src_count && s < 4; ++s) {
+            if (!check_reg(ins.src[s])) {
+                return false;
+            }
+        }
+        if (IsBranchOp(ins.opcode)) {
+            if (ins.imm < 0 || static_cast<size_t>(ins.imm) > insts.size()) {
+                error = "branch target out of bounds";
+                return false;
+            }
+            if (ins.opcode == Gfx10Opcode::S_BRANCH || ins.imm <= static_cast<int32_t>(i)) {
+                error = "HLSL lifter does not support backward loops or unconditional branches";
+                return false;
+            }
+        }
         if (ins.format == Gfx10Format::DS) {
             uses_lds = true;
         } else if (ins.format == Gfx10Format::MUBUF) {
+            if (ins.imm < 0) {
+                error = "negative UAV binding slot";
+                return false;
+            }
             uav_bindings.insert(ins.imm);
         } else if (ins.format == Gfx10Format::SMEM) {
+            if (ins.imm < 0) {
+                error = "negative SRV binding slot";
+                return false;
+            }
             srv_bindings.insert(ins.imm);
         }
     }
+    for (int32_t b : uav_bindings) {
+        if (srv_bindings.count(b) != 0u) {
+            error = "overlapping UAV/SRV descriptor binding in set 0";
+            return false;
+        }
+    }
+    const int32_t sgpr_count = max_sgpr + 1;
+    const int32_t vgpr_count = max_vgpr + 1;
 
     /* Emit exact IEEE 754 binary16 packing helpers for VOP3P instructions. */
     ss << "uint krait_pk_add_f16(uint a, uint b) {\n"
@@ -191,8 +353,9 @@ bool HlslLifterCompiler::LiftToHlsl(const ParsedShaderContainer& container, cons
            << "};\n"
            << "VSOut main(uint vid : SV_VertexID) {\n"
            << "    VSOut o; o.pos = float4(0.0, 0.0, 0.0, 1.0); o.param0 = float4(0.0, 0.0, 0.0, 1.0);\n"
-           << "    uint s[32]; uint v[32];\n"
-           << "    [unroll] for (uint ri = 0u; ri < 32u; ++ri) { s[ri] = 0u; v[ri] = 0u; }\n"
+           << "    uint s[" << sgpr_count << "]; uint v[" << vgpr_count << "];\n"
+           << "    [unroll] for (uint ri = 0u; ri < " << sgpr_count << "u; ++ri) { s[ri] = 0u; }\n"
+           << "    [unroll] for (uint ri = 0u; ri < " << vgpr_count << "u; ++ri) { v[ri] = 0u; }\n"
            << "    v[0] = vid;\n";
     } else if (container.stage == ShaderStage::Pixel) {
         ss << "struct PSIn {\n"
@@ -200,16 +363,18 @@ bool HlslLifterCompiler::LiftToHlsl(const ParsedShaderContainer& container, cons
            << "};\n"
            << "float4 main(PSIn inp) : SV_Target0 {\n"
            << "    float4 mrt0 = float4(0.0, 0.0, 0.0, 1.0);\n"
-           << "    uint s[32]; uint v[32];\n"
-           << "    [unroll] for (uint ri = 0u; ri < 32u; ++ri) { s[ri] = 0u; v[ri] = 0u; }\n"
+           << "    uint s[" << sgpr_count << "]; uint v[" << vgpr_count << "];\n"
+           << "    [unroll] for (uint ri = 0u; ri < " << sgpr_count << "u; ++ri) { s[ri] = 0u; }\n"
+           << "    [unroll] for (uint ri = 0u; ri < " << vgpr_count << "u; ++ri) { v[ri] = 0u; }\n"
            << "    v[0] = asuint(inp.param0.x); v[1] = asuint(inp.param0.y);\n"
            << "    v[2] = asuint(inp.param0.z); v[3] = asuint(inp.param0.w);\n";
     } else if (container.stage == ShaderStage::Compute) {
         ss << "[numthreads(" << container.workgroup_size[0] << ", " << container.workgroup_size[1] << ", "
            << container.workgroup_size[2] << ")]\n"
            << "void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {\n"
-           << "    uint s[32]; uint v[32];\n"
-           << "    [unroll] for (uint ri = 0u; ri < 32u; ++ri) { s[ri] = 0u; v[ri] = 0u; }\n"
+           << "    uint s[" << sgpr_count << "]; uint v[" << vgpr_count << "];\n"
+           << "    [unroll] for (uint ri = 0u; ri < " << sgpr_count << "u; ++ri) { s[ri] = 0u; }\n"
+           << "    [unroll] for (uint ri = 0u; ri < " << vgpr_count << "u; ++ri) { v[ri] = 0u; }\n"
            << "    v[0] = tid.x; v[1] = tid.y; v[2] = tid.z; v[3] = gtid.x;\n";
     } else {
         error = "HLSL lifter supports Vertex, Pixel, and Compute stages";
@@ -257,11 +422,31 @@ bool HlslLifterCompiler::LiftToHlsl(const ParsedShaderContainer& container, cons
             ss << "    " << d << " = exec_mask; exec_mask = exec_mask & (" << s0 << ");\n";
             break;
         case Gfx10Opcode::S_CBRANCH_EXECZ:
-            if (ins.imm > static_cast<int32_t>(i)) {
-                ss << "    if (exec_mask != 0u) {\n";
-                open_branch_ends.push_back(ins.imm);
+        case Gfx10Opcode::S_CBRANCH_EXECNZ:
+        case Gfx10Opcode::S_CBRANCH_SCC0:
+        case Gfx10Opcode::S_CBRANCH_SCC1:
+        case Gfx10Opcode::S_CBRANCH_VCCZ:
+        case Gfx10Opcode::S_CBRANCH_VCCNZ: {
+            if (!open_branch_ends.empty() && ins.imm > open_branch_ends.back()) {
+                error = "improperly nested branch region in HLSL lifter";
+                return false;
             }
+            const char* cond_expr = "exec_mask != 0u";
+            if (ins.opcode == Gfx10Opcode::S_CBRANCH_EXECNZ) {
+                cond_expr = "exec_mask == 0u";
+            } else if (ins.opcode == Gfx10Opcode::S_CBRANCH_SCC0) {
+                cond_expr = "scc != 0u";
+            } else if (ins.opcode == Gfx10Opcode::S_CBRANCH_SCC1) {
+                cond_expr = "scc == 0u";
+            } else if (ins.opcode == Gfx10Opcode::S_CBRANCH_VCCZ) {
+                cond_expr = "vcc != 0u";
+            } else if (ins.opcode == Gfx10Opcode::S_CBRANCH_VCCNZ) {
+                cond_expr = "vcc == 0u";
+            }
+            ss << "    if (" << cond_expr << ") {\n";
+            open_branch_ends.push_back(ins.imm);
             break;
+        }
         case Gfx10Opcode::S_ADD_U32:
         case Gfx10Opcode::S_ADD_I32:
         case Gfx10Opcode::S_ADDK_I32:
@@ -551,9 +736,13 @@ bool HlslLifterCompiler::LiftToHlsl(const ParsedShaderContainer& container, cons
 
 bool HlslLifterCompiler::CompileHlslWithGlslang(const std::string& hlsl, ShaderStage stage,
                                                 std::vector<uint32_t>& out_spirv, std::string& error) {
-    const std::string src_path = MakeTempPath(".hlsl");
-    const std::string spv_path = MakeTempPath(".spv");
-    const std::string err_path = MakeTempPath(".err");
+    ScopedTempDir tmp;
+    if (!tmp.Valid()) {
+        error = "failed to create temporary directory for shader compilation";
+        return false;
+    }
+    const std::string src_path = tmp.Path() + "/shader.hlsl";
+    const std::string spv_path = tmp.Path() + "/shader.spv";
     {
         std::ofstream f(src_path, std::ios::binary | std::ios::trunc);
         if (!f) {
@@ -561,20 +750,23 @@ bool HlslLifterCompiler::CompileHlslWithGlslang(const std::string& hlsl, ShaderS
             return false;
         }
         f.write(hlsl.data(), static_cast<std::streamsize>(hlsl.size()));
+        f.flush();
+        if (!f.good()) {
+            error = "failed to flush temp HLSL file";
+            return false;
+        }
     }
 
-    const std::string cmd = "glslangValidator -D -V --target-env vulkan1.3 -S " + std::string(GlslangStage(stage)) +
-                            " -e main \"" + src_path + "\" -o \"" + spv_path + "\" > \"" + err_path + "\" 2>&1";
-    const int rc = std::system(cmd.c_str());
-
+    const std::vector<std::string> argv = {"glslangValidator",  "-D", "-V",   "--target-env", "vulkan1.3", "-S",
+                                           GlslangStage(stage), "-e", "main", src_path,       "-o",        spv_path};
+    std::string tool_out;
+    int rc = -1;
+    if (!RunToolCaptureOutput(argv, tool_out, rc)) {
+        error = "failed to launch glslangValidator";
+        return false;
+    }
     if (rc != 0) {
-        std::ifstream ef(err_path);
-        std::ostringstream ess;
-        ess << ef.rdbuf();
-        error = "glslangValidator failed: " + ess.str();
-        std::filesystem::remove(src_path);
-        std::filesystem::remove(spv_path);
-        std::filesystem::remove(err_path);
+        error = "glslangValidator failed: " + tool_out;
         return false;
     }
 
@@ -582,18 +774,15 @@ bool HlslLifterCompiler::CompileHlslWithGlslang(const std::string& hlsl, ShaderS
     const std::streamsize sz = spv_in ? static_cast<std::streamsize>(spv_in.tellg()) : std::streamsize{0};
     if (sz <= 0 || (sz % 4) != 0) {
         error = "glslangValidator produced invalid SPIR-V output";
-        std::filesystem::remove(src_path);
-        std::filesystem::remove(spv_path);
-        std::filesystem::remove(err_path);
         return false;
     }
     spv_in.seekg(0, std::ios::beg);
     out_spirv.resize(static_cast<size_t>(sz) / 4);
-    spv_in.read(reinterpret_cast<char*>(out_spirv.data()), sz);
-
-    std::filesystem::remove(src_path);
-    std::filesystem::remove(spv_path);
-    std::filesystem::remove(err_path);
+    if (!spv_in.read(reinterpret_cast<char*>(out_spirv.data()), sz) || spv_in.gcount() != sz) {
+        out_spirv.clear();
+        error = "failed to read glslangValidator SPIR-V output";
+        return false;
+    }
     return true;
 }
 
@@ -602,25 +791,36 @@ bool HlslLifterCompiler::ValidateSpirv(const std::vector<uint32_t>& words, std::
         error = "empty SPIR-V module";
         return false;
     }
-    const std::string spv_path = MakeTempPath(".val.spv");
-    const std::string err_path = MakeTempPath(".val.err");
-    {
-        std::ofstream f(spv_path, std::ios::binary | std::ios::trunc);
-        f.write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size() * 4));
-    }
-    const std::string cmd = "spirv-val --target-env vulkan1.3 \"" + spv_path + "\" > \"" + err_path + "\" 2>&1";
-    const int rc = std::system(cmd.c_str());
-    if (rc != 0) {
-        std::ifstream ef(err_path);
-        std::ostringstream ess;
-        ess << ef.rdbuf();
-        error = "spirv-val failed: " + ess.str();
-        std::filesystem::remove(spv_path);
-        std::filesystem::remove(err_path);
+    ScopedTempDir tmp;
+    if (!tmp.Valid()) {
+        error = "failed to create temporary directory for spirv-val";
         return false;
     }
-    std::filesystem::remove(spv_path);
-    std::filesystem::remove(err_path);
+    const std::string spv_path = tmp.Path() + "/module.spv";
+    {
+        std::ofstream f(spv_path, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            error = "failed to write temp SPIR-V file";
+            return false;
+        }
+        f.write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size() * 4));
+        f.flush();
+        if (!f.good()) {
+            error = "failed to flush temp SPIR-V file";
+            return false;
+        }
+    }
+    const std::vector<std::string> argv = {"spirv-val", "--target-env", "vulkan1.3", spv_path};
+    std::string tool_out;
+    int rc = -1;
+    if (!RunToolCaptureOutput(argv, tool_out, rc)) {
+        error = "failed to launch spirv-val";
+        return false;
+    }
+    if (rc != 0) {
+        error = "spirv-val failed: " + tool_out;
+        return false;
+    }
     return true;
 }
 

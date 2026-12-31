@@ -36,6 +36,7 @@ enum SpvOp : uint32_t {
     OpTypeStruct = 30,
     OpTypePointer = 32,
     OpTypeFunction = 33,
+    OpConstantFalse = 42,
     OpConstant = 43,
     OpConstantComposite = 44,
     OpFunction = 54,
@@ -250,6 +251,141 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
         return result;
     }
 
+    auto is_branch_op = [](Gfx10Opcode op) {
+        switch (op) {
+        case Gfx10Opcode::S_BRANCH:
+        case Gfx10Opcode::S_CBRANCH_SCC0:
+        case Gfx10Opcode::S_CBRANCH_SCC1:
+        case Gfx10Opcode::S_CBRANCH_VCCZ:
+        case Gfx10Opcode::S_CBRANCH_VCCNZ:
+        case Gfx10Opcode::S_CBRANCH_EXECZ:
+        case Gfx10Opcode::S_CBRANCH_EXECNZ:
+            return true;
+        default:
+            return false;
+        }
+    };
+
+    /* Pre-validate register indices, multi-dword operand kinds, binding slots, and CFG nesting. */
+    int32_t max_sgpr = 31;
+    int32_t max_vgpr = 31;
+    auto check_reg_span = [&](const Gfx10Operand& op, int32_t span) -> bool {
+        if (op.kind == OperandKind::Sgpr) {
+            if (op.value < 0 || op.value + span >= 106) {
+                result.error = "SGPR index out of range";
+                return false;
+            }
+            max_sgpr = std::max(max_sgpr, op.value + span);
+            return true;
+        }
+        if (op.kind == OperandKind::Vgpr) {
+            if (op.value < 0 || op.value + span >= 256) {
+                result.error = "VGPR index out of range";
+                return false;
+            }
+            max_vgpr = std::max(max_vgpr, op.value + span);
+            return true;
+        }
+        if (span > 0) {
+            result.error = "multi-dword operand must be a register";
+            return false;
+        }
+        return true;
+    };
+
+    for (size_t i = 0; i < mod.insts.size(); ++i) {
+        const auto& ins = mod.insts[i];
+        if (!check_reg_span(ins.dst, 0)) {
+            return result;
+        }
+        for (uint8_t s = 0; s < ins.src_count && s < 4; ++s) {
+            if (!check_reg_span(ins.src[s], 0)) {
+                return result;
+            }
+        }
+        switch (ins.opcode) {
+        case Gfx10Opcode::S_LOAD_DWORDX2:
+            if (!check_reg_span(ins.dst, 1))
+                return result;
+            break;
+        case Gfx10Opcode::S_LOAD_DWORDX4:
+        case Gfx10Opcode::BUFFER_LOAD_DWORDX4:
+            if (!check_reg_span(ins.dst, 3))
+                return result;
+            break;
+        case Gfx10Opcode::BUFFER_STORE_DWORDX4:
+            if (!check_reg_span(ins.src[1], 3))
+                return result;
+            break;
+        case Gfx10Opcode::IMAGE_LOAD:
+        case Gfx10Opcode::IMAGE_SAMPLE:
+            if (!check_reg_span(ins.dst, 3) || !check_reg_span(ins.src[0], 1))
+                return result;
+            break;
+        case Gfx10Opcode::IMAGE_STORE:
+            if (!check_reg_span(ins.src[0], 1) || !check_reg_span(ins.src[1], 3))
+                return result;
+            break;
+        default:
+            break;
+        }
+        if (is_branch_op(ins.opcode) && (ins.imm < 0 || static_cast<size_t>(ins.imm) > mod.insts.size())) {
+            result.error = "branch target out of bounds";
+            return result;
+        }
+    }
+
+    for (size_t i = 0; i < mod.loop_regions.size(); ++i) {
+        const auto& a = mod.loop_regions[i];
+        if (a.header_inst > a.latch_inst || a.latch_inst >= mod.insts.size()) {
+            result.error = "invalid loop region bounds";
+            return result;
+        }
+        for (size_t j = i + 1; j < mod.loop_regions.size(); ++j) {
+            const auto& c = mod.loop_regions[j];
+            if (a.latch_inst == c.latch_inst) {
+                result.error = "duplicate loop latch instruction";
+                return result;
+            }
+            const bool overlap_ac =
+                a.header_inst < c.header_inst && c.header_inst <= a.latch_inst && a.latch_inst < c.latch_inst;
+            const bool overlap_ca =
+                c.header_inst < a.header_inst && a.header_inst <= c.latch_inst && c.latch_inst < a.latch_inst;
+            if (overlap_ac || overlap_ca) {
+                result.error = "overlapping loop regions are not supported in structured SPIR-V";
+                return result;
+            }
+        }
+    }
+
+    std::vector<int32_t> check_merges;
+    for (size_t i = 0; i < mod.insts.size(); ++i) {
+        while (!check_merges.empty() && static_cast<int32_t>(i) == check_merges.back()) {
+            check_merges.pop_back();
+        }
+        const auto& ins = mod.insts[i];
+        if (is_branch_op(ins.opcode) && ins.imm > static_cast<int32_t>(i)) {
+            if (!check_merges.empty() && ins.imm > check_merges.back()) {
+                result.error = "improperly nested selection regions";
+                return result;
+            }
+            for (const auto& lr : mod.loop_regions) {
+                const bool exits_loop =
+                    i >= lr.header_inst && i <= lr.latch_inst && static_cast<uint32_t>(ins.imm) > lr.latch_inst;
+                const bool enters_loop = i<lr.header_inst&& static_cast<uint32_t>(ins.imm)> lr.header_inst &&
+                                         static_cast<uint32_t>(ins.imm) <= lr.latch_inst;
+                if (exits_loop || enters_loop) {
+                    result.error = "forward branch crosses loop boundary";
+                    return result;
+                }
+            }
+            check_merges.push_back(ins.imm);
+        }
+    }
+
+    const size_t sgpr_count = static_cast<size_t>(max_sgpr + 1);
+    const size_t vgpr_count = static_cast<size_t>(max_vgpr + 1);
+
     SpvBuilder b;
     b.AddCap(CapShader);
     if (mod.uses_subgroup || mod.uses_shuffle) {
@@ -316,6 +452,8 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
     const uint32_t c_scope_dev = const_u32(1u);
     const uint32_t c_sem_none = const_u32(0u);
     const uint32_t c_sem_wg_acqrel = const_u32(0x108u); /* AcquireRelease | WorkgroupMemory */
+    const uint32_t c_false = b.Id();
+    SpvBuilder::Emit(b.types_consts, OpConstantFalse, {t_bool, c_false});
     const uint32_t cf0 = b.Id();
     SpvBuilder::Emit(b.types_consts, OpConstant, {t_f32, cf0, 0x00000000u});
     const uint32_t cf1 = b.Id();
@@ -330,6 +468,7 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
     std::vector<uint32_t> iface_vars;
 
     /* Storage buffer bindings (MUBUF / SMEM). */
+    std::set<uint32_t> used_set0_bindings;
     std::map<int32_t, uint32_t> ssbo_vars;
     uint32_t pt_sb_u32 = 0;
     if (!mod.uav_bindings.empty() || !mod.srv_bindings.empty()) {
@@ -348,6 +487,10 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
         std::set<int32_t> all_b = mod.uav_bindings;
         all_b.insert(mod.srv_bindings.begin(), mod.srv_bindings.end());
         for (int32_t slot : all_b) {
+            if (slot < 0 || !used_set0_bindings.insert(static_cast<uint32_t>(slot)).second) {
+                result.error = "descriptor binding collision in set 0";
+                return result;
+            }
             const uint32_t var = b.Id();
             SpvBuilder::Emit(b.types_consts, OpVariable, {pt_sb_struct, var, SC_StorageBuffer});
             SpvBuilder::Emit(b.decorations, OpDecorate, {var, DecDescriptorSet, 0u});
@@ -403,6 +546,10 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
         const uint32_t pt_storage_img = b.Id();
         SpvBuilder::Emit(b.types_consts, OpTypePointer, {pt_storage_img, SC_UniformConstant, t_storage_img});
         for (int32_t slot : mod.storage_image_bindings) {
+            if (slot < 0 || !used_set0_bindings.insert(static_cast<uint32_t>(slot)).second) {
+                result.error = "descriptor binding collision in set 0";
+                return result;
+            }
             const uint32_t var = b.Id();
             SpvBuilder::Emit(b.types_consts, OpVariable, {pt_storage_img, var, SC_UniformConstant});
             SpvBuilder::Emit(b.decorations, OpDecorate, {var, DecDescriptorSet, 0u});
@@ -429,6 +576,11 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
         const uint32_t pt_sampler = b.Id();
         SpvBuilder::Emit(b.types_consts, OpTypePointer, {pt_sampler, SC_UniformConstant, t_sampler});
         for (int32_t slot : mod.sampled_image_bindings) {
+            if (slot < 0 || !used_set0_bindings.insert(static_cast<uint32_t>(slot)).second ||
+                !used_set0_bindings.insert(static_cast<uint32_t>(slot) + 16u).second) {
+                result.error = "descriptor binding collision in set 0";
+                return result;
+            }
             const uint32_t ivar = b.Id();
             SpvBuilder::Emit(b.types_consts, OpVariable, {pt_sampled_img, ivar, SC_UniformConstant});
             SpvBuilder::Emit(b.decorations, OpDecorate, {ivar, DecDescriptorSet, 0u});
@@ -521,11 +673,13 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
     SpvBuilder::Emit(b.body, OpFunction, {t_void, fn_id, 0u, t_fn});
     SpvBuilder::Emit(b.body, OpLabel, {b.Id()});
 
-    uint32_t s_vars[32]{};
-    uint32_t v_vars[32]{};
-    for (int i = 0; i < 32; ++i) {
+    std::vector<uint32_t> s_vars(sgpr_count, 0u);
+    std::vector<uint32_t> v_vars(vgpr_count, 0u);
+    for (size_t i = 0; i < sgpr_count; ++i) {
         s_vars[i] = b.Id();
         SpvBuilder::Emit(b.body, OpVariable, {pt_fn_u32, s_vars[i], SC_Function});
+    }
+    for (size_t i = 0; i < vgpr_count; ++i) {
         v_vars[i] = b.Id();
         SpvBuilder::Emit(b.body, OpVariable, {pt_fn_u32, v_vars[i], SC_Function});
     }
@@ -535,8 +689,10 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
     SpvBuilder::Emit(b.body, OpVariable, {pt_fn_u32, var_vcc, SC_Function});
     const uint32_t var_exec = b.Id();
     SpvBuilder::Emit(b.body, OpVariable, {pt_fn_u32, var_exec, SC_Function});
-    for (int i = 0; i < 32; ++i) {
+    for (size_t i = 0; i < sgpr_count; ++i) {
         SpvBuilder::Emit(b.body, OpStore, {s_vars[i], c0});
+    }
+    for (size_t i = 0; i < vgpr_count; ++i) {
         SpvBuilder::Emit(b.body, OpStore, {v_vars[i], c0});
     }
     SpvBuilder::Emit(b.body, OpStore, {var_scc, c0});
@@ -595,10 +751,10 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
         uint32_t var = 0;
         switch (op.kind) {
         case OperandKind::Sgpr:
-            var = s_vars[op.value & 31];
+            var = s_vars[static_cast<size_t>(op.value)];
             break;
         case OperandKind::Vgpr:
-            var = v_vars[op.value & 31];
+            var = v_vars[static_cast<size_t>(op.value)];
             break;
         case OperandKind::Exec:
             var = var_exec;
@@ -625,10 +781,10 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
         uint32_t var = 0;
         switch (op.kind) {
         case OperandKind::Sgpr:
-            var = s_vars[op.value & 31];
+            var = s_vars[static_cast<size_t>(op.value)];
             break;
         case OperandKind::Vgpr:
-            var = v_vars[op.value & 31];
+            var = v_vars[static_cast<size_t>(op.value)];
             break;
         case OperandKind::Exec:
             var = var_exec;
@@ -643,6 +799,16 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             return;
         }
         SpvBuilder::Emit(b.body, OpStore, {var, val_id});
+    };
+
+    auto find_var = [&](const std::map<int32_t, uint32_t>& m, int32_t slot, const char* what, uint32_t& out) -> bool {
+        auto it = m.find(slot);
+        if (it == m.end() || it->second == 0u) {
+            result.error = std::string("missing ") + what + " binding " + std::to_string(slot);
+            return false;
+        }
+        out = it->second;
+        return true;
     };
 
     auto to_f32 = [&](uint32_t u_id) -> uint32_t {
@@ -791,12 +957,44 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             SpvBuilder::Emit(b.body, OpStore, {var_exec, nv});
             break;
         }
-        case Gfx10Opcode::S_CBRANCH_EXECZ: {
+        case Gfx10Opcode::S_BRANCH:
+        case Gfx10Opcode::S_CBRANCH_EXECZ:
+        case Gfx10Opcode::S_CBRANCH_EXECNZ:
+        case Gfx10Opcode::S_CBRANCH_SCC0:
+        case Gfx10Opcode::S_CBRANCH_SCC1:
+        case Gfx10Opcode::S_CBRANCH_VCCZ:
+        case Gfx10Opcode::S_CBRANCH_VCCNZ: {
             if (ins.imm > static_cast<int32_t>(i)) {
-                const uint32_t ex = b.Id();
-                SpvBuilder::Emit(b.body, OpLoad, {t_u32, ex, var_exec});
-                const uint32_t cond = b.Id();
-                SpvBuilder::Emit(b.body, OpUGreaterThan, {t_bool, cond, ex, c0});
+                uint32_t cond = c_false;
+                if (ins.opcode != Gfx10Opcode::S_BRANCH) {
+                    uint32_t flag_var = var_exec;
+                    bool enter_when_zero = false;
+                    if (ins.opcode == Gfx10Opcode::S_CBRANCH_EXECNZ) {
+                        flag_var = var_exec;
+                        enter_when_zero = true;
+                    } else if (ins.opcode == Gfx10Opcode::S_CBRANCH_SCC0) {
+                        flag_var = var_scc;
+                        enter_when_zero = false;
+                    } else if (ins.opcode == Gfx10Opcode::S_CBRANCH_SCC1) {
+                        flag_var = var_scc;
+                        enter_when_zero = true;
+                    } else if (ins.opcode == Gfx10Opcode::S_CBRANCH_VCCZ) {
+                        flag_var = var_vcc;
+                        enter_when_zero = false;
+                    } else if (ins.opcode == Gfx10Opcode::S_CBRANCH_VCCNZ) {
+                        flag_var = var_vcc;
+                        enter_when_zero = true;
+                    }
+                    const uint32_t fv = b.Id();
+                    SpvBuilder::Emit(b.body, OpLoad, {t_u32, fv, flag_var});
+                    cond = b.Id();
+                    SpvBuilder::Emit(b.body, OpUGreaterThan, {t_bool, cond, fv, c0});
+                    if (enter_when_zero) {
+                        const uint32_t inv = b.Id();
+                        SpvBuilder::Emit(b.body, OpLogicalNot, {t_bool, inv, cond});
+                        cond = inv;
+                    }
+                }
                 const uint32_t then_lbl = b.Id();
                 const uint32_t merge_lbl = b.Id();
                 SpvBuilder::Emit(b.body, OpSelectionMerge, {merge_lbl, 0u});
@@ -1245,6 +1443,9 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             break;
         }
         case Gfx10Opcode::S_LOAD_DWORDX2: {
+            uint32_t sb_var = 0u;
+            if (!find_var(ssbo_vars, ins.imm, "SSBO", sb_var))
+                return result;
             const uint32_t base_idx = b.Id();
             SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, base_idx, load_op(ins.src[0]), c2});
             for (uint32_t k = 0; k < 2; ++k) {
@@ -1253,17 +1454,20 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
                     SpvBuilder::Emit(b.body, OpIAdd, {t_u32, idx, base_idx, const_u32(k)});
                 }
                 const uint32_t ptr = b.Id();
-                SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, ssbo_vars[ins.imm], c0, idx});
+                SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, sb_var, c0, idx});
                 const uint32_t val = b.Id();
                 SpvBuilder::Emit(b.body, OpLoad, {t_u32, val, ptr});
                 Gfx10Operand dst_k = ins.dst;
-                dst_k.value = (ins.dst.value + static_cast<int32_t>(k)) & 31;
+                dst_k.value = ins.dst.value + static_cast<int32_t>(k);
                 store_op(dst_k, val);
             }
             break;
         }
         case Gfx10Opcode::S_LOAD_DWORDX4:
         case Gfx10Opcode::BUFFER_LOAD_DWORDX4: {
+            uint32_t sb_var = 0u;
+            if (!find_var(ssbo_vars, ins.imm, "SSBO", sb_var))
+                return result;
             const uint32_t base_idx = b.Id();
             SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, base_idx, load_op(ins.src[0]), c2});
             for (uint32_t k = 0; k < 4; ++k) {
@@ -1272,16 +1476,19 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
                     SpvBuilder::Emit(b.body, OpIAdd, {t_u32, idx, base_idx, const_u32(k)});
                 }
                 const uint32_t ptr = b.Id();
-                SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, ssbo_vars[ins.imm], c0, idx});
+                SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, sb_var, c0, idx});
                 const uint32_t val = b.Id();
                 SpvBuilder::Emit(b.body, OpLoad, {t_u32, val, ptr});
                 Gfx10Operand dst_k = ins.dst;
-                dst_k.value = (ins.dst.value + static_cast<int32_t>(k)) & 31;
+                dst_k.value = ins.dst.value + static_cast<int32_t>(k);
                 store_op(dst_k, val);
             }
             break;
         }
         case Gfx10Opcode::BUFFER_STORE_DWORDX4: {
+            uint32_t sb_var = 0u;
+            if (!find_var(ssbo_vars, ins.imm, "SSBO", sb_var))
+                return result;
             const uint32_t base_idx = b.Id();
             SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, base_idx, load_op(ins.src[0]), c2});
             for (uint32_t k = 0; k < 4; ++k) {
@@ -1290,18 +1497,21 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
                     SpvBuilder::Emit(b.body, OpIAdd, {t_u32, idx, base_idx, const_u32(k)});
                 }
                 const uint32_t ptr = b.Id();
-                SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, ssbo_vars[ins.imm], c0, idx});
+                SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, sb_var, c0, idx});
                 Gfx10Operand src_k = ins.src[1];
-                src_k.value = (ins.src[1].value + static_cast<int32_t>(k)) & 31;
+                src_k.value = ins.src[1].value + static_cast<int32_t>(k);
                 SpvBuilder::Emit(b.body, OpStore, {ptr, load_op(src_k)});
             }
             break;
         }
         case Gfx10Opcode::IMAGE_LOAD: {
+            uint32_t img_var = 0u;
+            if (!find_var(storage_img_vars, ins.imm, "storage image", img_var))
+                return result;
             const uint32_t img = b.Id();
-            SpvBuilder::Emit(b.body, OpLoad, {t_storage_img, img, storage_img_vars[ins.imm]});
+            SpvBuilder::Emit(b.body, OpLoad, {t_storage_img, img, img_var});
             Gfx10Operand cy = ins.src[0];
-            cy.value = (cy.value + 1) & 31;
+            cy.value = cy.value + 1;
             const uint32_t coord = b.Id();
             SpvBuilder::Emit(b.body, OpCompositeConstruct, {t_v2u, coord, load_op(ins.src[0]), load_op(cy)});
             const uint32_t texel = b.Id();
@@ -1310,22 +1520,25 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
                 const uint32_t fc = b.Id();
                 SpvBuilder::Emit(b.body, OpCompositeExtract, {t_f32, fc, texel, k});
                 Gfx10Operand dst_k = ins.dst;
-                dst_k.value = (ins.dst.value + static_cast<int32_t>(k)) & 31;
+                dst_k.value = ins.dst.value + static_cast<int32_t>(k);
                 store_op(dst_k, to_u32(fc));
             }
             break;
         }
         case Gfx10Opcode::IMAGE_STORE: {
+            uint32_t img_var = 0u;
+            if (!find_var(storage_img_vars, ins.imm, "storage image", img_var))
+                return result;
             const uint32_t img = b.Id();
-            SpvBuilder::Emit(b.body, OpLoad, {t_storage_img, img, storage_img_vars[ins.imm]});
+            SpvBuilder::Emit(b.body, OpLoad, {t_storage_img, img, img_var});
             Gfx10Operand cy = ins.src[0];
-            cy.value = (cy.value + 1) & 31;
+            cy.value = cy.value + 1;
             const uint32_t coord = b.Id();
             SpvBuilder::Emit(b.body, OpCompositeConstruct, {t_v2u, coord, load_op(ins.src[0]), load_op(cy)});
             uint32_t fcomp[4]{};
             for (uint32_t k = 0; k < 4; ++k) {
                 Gfx10Operand sk = ins.src[1];
-                sk.value = (sk.value + static_cast<int32_t>(k)) & 31;
+                sk.value = ins.src[1].value + static_cast<int32_t>(k);
                 fcomp[k] = to_f32(load_op(sk));
             }
             const uint32_t texel = b.Id();
@@ -1334,14 +1547,19 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             break;
         }
         case Gfx10Opcode::IMAGE_SAMPLE: {
+            uint32_t img_var = 0u;
+            uint32_t samp_var = 0u;
+            if (!find_var(sampled_img_vars, ins.imm, "sampled image", img_var) ||
+                !find_var(sampler_vars, ins.imm, "sampler", samp_var))
+                return result;
             const uint32_t img = b.Id();
-            SpvBuilder::Emit(b.body, OpLoad, {t_sampled_img, img, sampled_img_vars[ins.imm]});
+            SpvBuilder::Emit(b.body, OpLoad, {t_sampled_img, img, img_var});
             const uint32_t samp = b.Id();
-            SpvBuilder::Emit(b.body, OpLoad, {t_sampler, samp, sampler_vars[ins.imm]});
+            SpvBuilder::Emit(b.body, OpLoad, {t_sampler, samp, samp_var});
             const uint32_t comb = b.Id();
             SpvBuilder::Emit(b.body, OpSampledImage, {t_combined_img, comb, img, samp});
             Gfx10Operand cv = ins.src[0];
-            cv.value = (cv.value + 1) & 31;
+            cv.value = cv.value + 1;
             const uint32_t uv = b.Id();
             SpvBuilder::Emit(b.body, OpCompositeConstruct,
                              {t_v2f, uv, to_f32(load_op(ins.src[0])), to_f32(load_op(cv))});
@@ -1351,7 +1569,7 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
                 const uint32_t fc = b.Id();
                 SpvBuilder::Emit(b.body, OpCompositeExtract, {t_f32, fc, texel, k});
                 Gfx10Operand dst_k = ins.dst;
-                dst_k.value = (ins.dst.value + static_cast<int32_t>(k)) & 31;
+                dst_k.value = ins.dst.value + static_cast<int32_t>(k);
                 store_op(dst_k, to_u32(fc));
             }
             break;
@@ -1505,6 +1723,10 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             break;
         }
         case Gfx10Opcode::V_MBCNT_LO_U32_B32: {
+            if (var_sg_lid == 0u) {
+                result.error = "missing SubgroupLocalInvocationId variable";
+                return result;
+            }
             const uint32_t lid = b.Id();
             SpvBuilder::Emit(b.body, OpLoad, {t_u32, lid, var_sg_lid});
             const uint32_t cl = b.Id();
@@ -1533,34 +1755,47 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
         case Gfx10Opcode::S_BUFFER_LOAD_DWORD:
         case Gfx10Opcode::S_LOAD_DWORD:
         case Gfx10Opcode::BUFFER_LOAD_DWORD: {
+            uint32_t sb_var = 0u;
+            if (!find_var(ssbo_vars, ins.imm, "SSBO", sb_var))
+                return result;
             const uint32_t idx = b.Id();
             SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, idx, load_op(ins.src[0]), c2});
             const uint32_t ptr = b.Id();
-            SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, ssbo_vars[ins.imm], c0, idx});
+            SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, sb_var, c0, idx});
             const uint32_t val = b.Id();
             SpvBuilder::Emit(b.body, OpLoad, {t_u32, val, ptr});
             store_op(ins.dst, val);
             break;
         }
         case Gfx10Opcode::BUFFER_STORE_DWORD: {
+            uint32_t sb_var = 0u;
+            if (!find_var(ssbo_vars, ins.imm, "SSBO", sb_var))
+                return result;
             const uint32_t idx = b.Id();
             SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, idx, load_op(ins.src[0]), c2});
             const uint32_t ptr = b.Id();
-            SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, ssbo_vars[ins.imm], c0, idx});
+            SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, sb_var, c0, idx});
             SpvBuilder::Emit(b.body, OpStore, {ptr, load_op(ins.src[1])});
             break;
         }
         case Gfx10Opcode::BUFFER_ATOMIC_ADD: {
+            uint32_t sb_var = 0u;
+            if (!find_var(ssbo_vars, ins.imm, "SSBO", sb_var))
+                return result;
             const uint32_t idx = b.Id();
             SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, idx, load_op(ins.src[0]), c2});
             const uint32_t ptr = b.Id();
-            SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, ssbo_vars[ins.imm], c0, idx});
+            SpvBuilder::Emit(b.body, OpAccessChain, {pt_sb_u32, ptr, sb_var, c0, idx});
             const uint32_t prev = b.Id();
             SpvBuilder::Emit(b.body, OpAtomicIAdd, {t_u32, prev, ptr, c_scope_dev, c_sem_none, load_op(ins.src[1])});
             store_op(ins.dst, prev);
             break;
         }
         case Gfx10Opcode::DS_WRITE_B32: {
+            if (lds_var == 0u) {
+                result.error = "missing LDS workgroup variable";
+                return result;
+            }
             const uint32_t raw_idx = b.Id();
             SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, raw_idx, load_op(ins.src[0]), c2});
             const uint32_t idx = b.Id();
@@ -1571,6 +1806,10 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             break;
         }
         case Gfx10Opcode::DS_READ_B32: {
+            if (lds_var == 0u) {
+                result.error = "missing LDS workgroup variable";
+                return result;
+            }
             const uint32_t raw_idx = b.Id();
             SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, raw_idx, load_op(ins.src[0]), c2});
             const uint32_t idx = b.Id();
@@ -1583,6 +1822,10 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
             break;
         }
         case Gfx10Opcode::DS_ADD_U32: {
+            if (lds_var == 0u) {
+                result.error = "missing LDS workgroup variable";
+                return result;
+            }
             const uint32_t raw_idx = b.Id();
             SpvBuilder::Emit(b.body, OpShiftRightLogical, {t_u32, raw_idx, load_op(ins.src[0]), c2});
             const uint32_t idx = b.Id();
@@ -1647,6 +1890,11 @@ SpirvEmitResult DirectSpirvEmitter::EmitFromModule(const IrModule& mod) {
         default:
             break;
         }
+    }
+
+    if (!open_loops.empty()) {
+        result.error = "unclosed loop region";
+        return result;
     }
 
     while (!open_merges.empty()) {

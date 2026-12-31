@@ -35,7 +35,7 @@ void RecomputeControlFlowRegions(IrModule& mod) {
     mod.loop_regions.clear();
     for (size_t i = 0; i < mod.insts.size(); ++i) {
         const auto& ins = mod.insts[i];
-        if (ins.opcode == Gfx10Opcode::S_CBRANCH_EXECZ && ins.imm > static_cast<int32_t>(i)) {
+        if (IsBranchOpcode(ins.opcode) && ins.imm > static_cast<int32_t>(i)) {
             mod.selection_regions.push_back(IrRegion{
                 .branch_inst = static_cast<uint32_t>(i),
                 .merge_inst = static_cast<uint32_t>(ins.imm),
@@ -91,16 +91,36 @@ bool SsaIrBuilder::Build(const ParsedShaderContainer& container, const std::vect
     }
 
     for (const auto& ins : insts) {
+        if (IsBranchOpcode(ins.opcode) && (ins.imm < 0 || static_cast<size_t>(ins.imm) > insts.size())) {
+            error = "branch target out of bounds";
+            return false;
+        }
         if (ins.format == Gfx10Format::MUBUF) {
+            if (ins.imm < 0) {
+                error = "negative descriptor binding slot";
+                return false;
+            }
             out.uav_bindings.insert(ins.imm);
         } else if (ins.format == Gfx10Format::SMEM) {
+            if (ins.imm < 0) {
+                error = "negative descriptor binding slot";
+                return false;
+            }
             out.srv_bindings.insert(ins.imm);
         } else if (ins.format == Gfx10Format::DS) {
             out.uses_lds = true;
         }
         if (ins.opcode == Gfx10Opcode::IMAGE_LOAD || ins.opcode == Gfx10Opcode::IMAGE_STORE) {
+            if (ins.imm < 0) {
+                error = "negative descriptor binding slot";
+                return false;
+            }
             out.storage_image_bindings.insert(ins.imm);
         } else if (ins.opcode == Gfx10Opcode::IMAGE_SAMPLE) {
+            if (ins.imm < 0) {
+                error = "negative descriptor binding slot";
+                return false;
+            }
             out.sampled_image_bindings.insert(ins.imm);
         }
         if (ins.opcode == Gfx10Opcode::V_READFIRSTLANE_B32 || ins.opcode == Gfx10Opcode::V_READLANE_B32 ||
@@ -135,6 +155,7 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
         if (s0_lit && s1_lit) {
             if (ins.opcode == Gfx10Opcode::S_ADD_U32 || ins.opcode == Gfx10Opcode::V_ADD_NC_U32) {
                 ins.opcode = (ins.dst.kind == OperandKind::Sgpr) ? Gfx10Opcode::S_MOV_B32 : Gfx10Opcode::V_MOV_B32;
+                ins.format = Gfx10Decoder::FormatOf(ins.opcode);
                 ins.src[0] = Gfx10Operand::Lit(static_cast<uint32_t>(ins.src[0].value) +
                                                static_cast<uint32_t>(ins.src[1].value));
                 ins.src[1] = {};
@@ -142,6 +163,7 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
                 mod.opt_stats.folded_constants += 1;
             } else if (ins.opcode == Gfx10Opcode::S_SUB_U32 || ins.opcode == Gfx10Opcode::V_SUB_NC_U32) {
                 ins.opcode = (ins.dst.kind == OperandKind::Sgpr) ? Gfx10Opcode::S_MOV_B32 : Gfx10Opcode::V_MOV_B32;
+                ins.format = Gfx10Decoder::FormatOf(ins.opcode);
                 ins.src[0] = Gfx10Operand::Lit(static_cast<uint32_t>(ins.src[0].value) -
                                                static_cast<uint32_t>(ins.src[1].value));
                 ins.src[1] = {};
@@ -149,6 +171,7 @@ void SsaIrBuilder::Optimize(IrModule& mod) {
                 mod.opt_stats.folded_constants += 1;
             } else if (ins.opcode == Gfx10Opcode::S_MUL_I32 || ins.opcode == Gfx10Opcode::V_MUL_LO_U32) {
                 ins.opcode = (ins.dst.kind == OperandKind::Sgpr) ? Gfx10Opcode::S_MOV_B32 : Gfx10Opcode::V_MOV_B32;
+                ins.format = Gfx10Decoder::FormatOf(ins.opcode);
                 ins.src[0] = Gfx10Operand::Lit(static_cast<uint32_t>(ins.src[0].value) *
                                                static_cast<uint32_t>(ins.src[1].value));
                 ins.src[1] = {};

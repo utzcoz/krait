@@ -819,6 +819,219 @@ int main(int argc, char** argv) {
         std::cout << "[OK] Shader container/ISA bounds, cache key, raw RDNA2, and truncation regression tests\n";
     }
 
+    /* 6. Extended shader hardening regressions (DXBC overlap, KRSH stage, disk cache, CFG, bindings, regs >= 32). */
+    {
+        /* 6a. DXBC with duplicate/overlapping chunk offsets is rejected cleanly. */
+        std::vector<uint8_t> dup_dxbc(52, 0);
+        std::memcpy(dup_dxbc.data(), "DXBC", 4);
+        const uint32_t dxbc_ver = 1u;
+        const uint32_t dxbc_total = static_cast<uint32_t>(dup_dxbc.size());
+        const uint32_t dup_count = 2u;
+        const uint32_t dup_off = 40u;
+        const uint32_t chunk_sz = 4u;
+        std::memcpy(dup_dxbc.data() + 20, &dxbc_ver, 4);
+        std::memcpy(dup_dxbc.data() + 24, &dxbc_total, 4);
+        std::memcpy(dup_dxbc.data() + 28, &dup_count, 4);
+        std::memcpy(dup_dxbc.data() + 32, &dup_off, 4);
+        std::memcpy(dup_dxbc.data() + 36, &dup_off, 4);
+        std::memcpy(dup_dxbc.data() + 40, "DXIL", 4);
+        std::memcpy(dup_dxbc.data() + 44, &chunk_sz, 4);
+        ParsedShaderContainer dup_out{};
+        std::string rerr;
+        KRAIT_CHECK(!ParseShaderContainer(dup_dxbc.data(), dup_dxbc.size(), dup_out, rerr));
+
+        /* 6b. KRSH with out-of-range stage_val is rejected cleanly. */
+        auto bad_krsh = fma_krsh;
+        const uint32_t bad_stage = 99u;
+        std::memcpy(bad_krsh.data() + 8, &bad_stage, 4);
+        KRAIT_CHECK(!ParseShaderContainer(bad_krsh.data(), bad_krsh.size(), dup_out, rerr));
+
+        /* 6c. TranslateParsed rejects ContainerLane::Unknown. */
+        ParsedShaderContainer unk{};
+        unk.lane = ContainerLane::Unknown;
+        const auto unk_res = pipe2.TranslateParsed(unk, false);
+        KRAIT_CHECK(!unk_res.ok);
+
+        /* 6d. ShaderDiskCache off-by-48 partial header truncation & < 8-byte recovery. */
+        const fs::path hdr48_cache = tmp_dir / "hdr48_cache.bin";
+        fs::copy_file(cache_file, hdr48_cache, fs::copy_options::overwrite_existing);
+        const uintmax_t h_orig = fs::file_size(hdr48_cache);
+        {
+            std::ofstream tail(hdr48_cache, std::ios::binary | std::ios::app);
+            std::vector<uint8_t> partial(48 + 4, 0u);
+            const uint32_t big_sz = 1024u;
+            std::memcpy(partial.data() + 40, &big_sz, 4);
+            tail.write(reinterpret_cast<const char*>(partial.data()), static_cast<std::streamsize>(partial.size()));
+        }
+        const std::vector<uint8_t> sentinel = {0x03, 0x02, 0x23, 0x07, 0x00, 0x06, 0x01, 0x00};
+        ShaderCacheKey k_sent{};
+        k_sent.digest[0] = 0xABu;
+        {
+            ShaderDiskCache dc;
+            KRAIT_CHECK(dc.Open(hdr48_cache.string()));
+            KRAIT_CHECK(fs::file_size(hdr48_cache) == h_orig);
+            KRAIT_CHECK(dc.Store(k_sent, ShaderStage::Compute, 1u, sentinel));
+        }
+        {
+            ShaderDiskCache dc2;
+            KRAIT_CHECK(dc2.Open(hdr48_cache.string()));
+            ShaderCacheEntry got{};
+            KRAIT_CHECK(dc2.Lookup(k_sent, got) && got.bytes == sentinel);
+        }
+
+        const fs::path short_cache = tmp_dir / "short_cache.bin";
+        {
+            std::ofstream sf(short_cache, std::ios::binary | std::ios::trunc);
+            const char tiny[3] = {'K', 'R', 'S'};
+            sf.write(tiny, sizeof(tiny));
+        }
+        {
+            ShaderDiskCache dc;
+            KRAIT_CHECK(dc.Open(short_cache.string()));
+            KRAIT_CHECK(dc.Store(k_sent, ShaderStage::Compute, 1u, sentinel));
+        }
+        {
+            ShaderDiskCache dc2;
+            KRAIT_CHECK(dc2.Open(short_cache.string()));
+            ShaderCacheEntry got{};
+            KRAIT_CHECK(dc2.Lookup(k_sent, got) && got.bytes == sentinel);
+        }
+
+        /* 6e. Raw RDNA2 rejects truncated literal, unknown sub-op, unsupported format; round-trips new ops. */
+        const uint8_t trunc_lit[4] = {0xFFu, 0x03u, 0x80u, 0xBEu}; /* s_mov_b32 s0, lit32 (missing lit) */
+        std::vector<Gfx10Instruction> rdec;
+        KRAIT_CHECK(!Gfx10Decoder::DecodeRawRdna2(trunc_lit, sizeof(trunc_lit), rdec, rerr));
+        const uint8_t bad_fmt[4] = {0x00u, 0x00u, 0x00u, 0xF8u}; /* unsupported major encoding */
+        KRAIT_CHECK(!Gfx10Decoder::DecodeRawRdna2(bad_fmt, sizeof(bad_fmt), rdec, rerr));
+
+        Gfx10Assembler rtx;
+        rtx.Emit(Gfx10Opcode::S_MIN_I32, Gfx10Operand::Sgpr(0), Gfx10Operand::Int(1), Gfx10Operand::Int(2));
+        rtx.Emit(Gfx10Opcode::S_OR_B64, Gfx10Operand::Sgpr(2), Gfx10Operand::Sgpr(0), Gfx10Operand::Sgpr(1));
+        rtx.Emit(Gfx10Opcode::BUFFER_STORE_DWORDX4, {}, Gfx10Operand::Vgpr(0), Gfx10Operand::Vgpr(4), {}, 0);
+        rtx.Emit(Gfx10Opcode::S_ENDPGM);
+        const auto rtx_bytes = rtx.EncodeRawRdna2();
+        KRAIT_CHECK(!rtx_bytes.empty());
+        KRAIT_CHECK(Gfx10Decoder::DecodeRawRdna2(rtx_bytes.data(), rtx_bytes.size(), rdec, rerr));
+        KRAIT_CHECK(rdec.size() == 4);
+        KRAIT_CHECK(rdec[0].opcode == Gfx10Opcode::S_MIN_I32);
+        KRAIT_CHECK(rdec[1].opcode == Gfx10Opcode::S_OR_B64);
+        KRAIT_CHECK(rdec[2].opcode == Gfx10Opcode::BUFFER_STORE_DWORDX4);
+
+        /* 6f. Registers >= 32 (v40, s40) do not alias v8/s8 on both Direct SPIR-V and HLSL. */
+        {
+            Gfx10Assembler hr;
+            hr.Emit(Gfx10Opcode::S_MOV_B32, Gfx10Operand::Sgpr(8), Gfx10Operand::Int(11));
+            hr.Emit(Gfx10Opcode::S_MOV_B32, Gfx10Operand::Sgpr(40), Gfx10Operand::Int(77));
+            hr.Emit(Gfx10Opcode::V_MOV_B32, Gfx10Operand::Vgpr(8), Gfx10Operand::Int(3));
+            hr.Emit(Gfx10Opcode::V_MOV_B32, Gfx10Operand::Vgpr(40), Gfx10Operand::Int(5));
+            hr.Emit(Gfx10Opcode::V_ADD_NC_U32, Gfx10Operand::Vgpr(1), Gfx10Operand::Sgpr(8), Gfx10Operand::Sgpr(40));
+            hr.Emit(Gfx10Opcode::V_ADD_NC_U32, Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(8));
+            hr.Emit(Gfx10Opcode::V_ADD_NC_U32, Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(1), Gfx10Operand::Vgpr(40));
+            hr.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Int(0), Gfx10Operand::Vgpr(1), {}, 0);
+            hr.Emit(Gfx10Opcode::S_ENDPGM);
+            const uint32_t wg[3] = {1, 1, 1};
+            const auto hr_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 0, wg, {}, hr.Encode());
+            const auto hr_spv = pipe2.TranslateContainer(hr_krsh.data(), hr_krsh.size(), true);
+            const auto hr_hlsl = pipe.TranslateContainer(hr_krsh.data(), hr_krsh.size(), true);
+            KRAIT_CHECK(hr_spv.ok && hr_hlsl.ok);
+            const auto r_spv = RunComputeShader(dev, hr_spv.spirv_words, {0u}, 1);
+            const auto r_hlsl = RunComputeShader(dev, hr_hlsl.spirv_words, {0u}, 1);
+            KRAIT_CHECK(r_spv[0] == 96u && r_hlsl[0] == 96u);
+        }
+
+        /* 6g. Forward S_CBRANCH_SCC0 & S_BRANCH pass spirv-val and execute accurately. */
+        {
+            Gfx10Assembler fb;
+            fb.Emit(Gfx10Opcode::S_MOV_B32, Gfx10Operand::Sgpr(0), Gfx10Operand::Int(10));
+            fb.Emit(Gfx10Opcode::S_CMP_EQ_U32, {}, Gfx10Operand::Int(1), Gfx10Operand::Int(1)); /* scc = 1 */
+            const uint32_t br0 = fb.InstructionCount();
+            fb.Emit(Gfx10Opcode::S_CBRANCH_SCC0);
+            fb.Emit(Gfx10Opcode::S_ADD_U32, Gfx10Operand::Sgpr(0), Gfx10Operand::Sgpr(0), Gfx10Operand::Int(5));
+            fb.PatchBranch(br0, static_cast<int32_t>(fb.InstructionCount()));
+            const uint32_t br1 = fb.InstructionCount();
+            fb.Emit(Gfx10Opcode::S_BRANCH);
+            fb.Emit(Gfx10Opcode::S_ADD_U32, Gfx10Operand::Sgpr(0), Gfx10Operand::Sgpr(0), Gfx10Operand::Int(100));
+            fb.PatchBranch(br1, static_cast<int32_t>(fb.InstructionCount()));
+            fb.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Int(0), Gfx10Operand::Sgpr(0), {}, 0);
+            fb.Emit(Gfx10Opcode::S_ENDPGM);
+            const uint32_t wg[3] = {1, 1, 1};
+            const auto fb_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 0, wg, {}, fb.Encode());
+            const auto fb_spv = pipe2.TranslateContainer(fb_krsh.data(), fb_krsh.size(), true);
+            KRAIT_CHECK(fb_spv.ok);
+            const auto fb_res = RunComputeShader(dev, fb_spv.spirv_words, {0u}, 1);
+            KRAIT_CHECK(fb_res[0] == 15u);
+        }
+
+        /* 6h. Reject overlapping loops, out-of-bounds branches, set-0 collisions, and non-reg IMAGE_LOAD. */
+        {
+            Gfx10Assembler bad_br;
+            bad_br.Emit(Gfx10Opcode::S_BRANCH, {}, {}, {}, {}, 99);
+            bad_br.Emit(Gfx10Opcode::S_ENDPGM);
+            const uint32_t wg[3] = {1, 1, 1};
+            const auto bad_br_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 0, wg, {}, bad_br.Encode());
+            KRAIT_CHECK(!pipe2.TranslateContainer(bad_br_krsh.data(), bad_br_krsh.size(), false).ok);
+
+            ParsedShaderContainer pc{};
+            pc.stage = ShaderStage::Compute;
+            pc.wave_size = 32;
+            pc.workgroup_size[0] = 1;
+            pc.workgroup_size[1] = 1;
+            pc.workgroup_size[2] = 1;
+            IrModule ov_ir{};
+            ov_ir.stage = ShaderStage::Compute;
+            ov_ir.workgroup_size[0] = 1;
+            ov_ir.workgroup_size[1] = 1;
+            ov_ir.workgroup_size[2] = 1;
+            ov_ir.insts.resize(6);
+            ov_ir.loop_regions.push_back({0u, 3u, 4u});
+            ov_ir.loop_regions.push_back({2u, 5u, 6u});
+            KRAIT_CHECK(!DirectSpirvEmitter::EmitFromModule(ov_ir).ok);
+
+            Gfx10Assembler coll;
+            coll.Emit(Gfx10Opcode::BUFFER_STORE_DWORD, {}, Gfx10Operand::Int(0), Gfx10Operand::Int(1), {}, 0);
+            coll.Emit(Gfx10Opcode::IMAGE_LOAD, Gfx10Operand::Vgpr(4), Gfx10Operand::Vgpr(0), {}, {}, 0);
+            coll.Emit(Gfx10Opcode::S_ENDPGM);
+            const auto coll_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 0, wg, {}, coll.Encode());
+            KRAIT_CHECK(!pipe2.TranslateContainer(coll_krsh.data(), coll_krsh.size(), false).ok);
+
+            Gfx10Assembler bad_img;
+            bad_img.Emit(Gfx10Opcode::IMAGE_LOAD, Gfx10Operand::Vgpr(4), Gfx10Operand::Int(0), {}, {}, 0);
+            bad_img.Emit(Gfx10Opcode::S_ENDPGM);
+            const auto bad_img_krsh = SerializeKrshContainer(ShaderStage::Compute, 32, 0, wg, {}, bad_img.Encode());
+            KRAIT_CHECK(!pipe2.TranslateContainer(bad_img_krsh.data(), bad_img_krsh.size(), false).ok);
+        }
+
+        /* 6i. SsaIrBuilder::Optimize updates ins.format after constant folding. */
+        {
+            Gfx10Assembler fold;
+            fold.Emit(Gfx10Opcode::S_ADD_U32, Gfx10Operand::Sgpr(0), Gfx10Operand::Int(2), Gfx10Operand::Int(3));
+            fold.Emit(Gfx10Opcode::V_ADD_NC_U32, Gfx10Operand::Vgpr(1), Gfx10Operand::Int(4), Gfx10Operand::Int(5));
+            fold.Emit(Gfx10Opcode::S_ENDPGM);
+            std::vector<Gfx10Instruction> fdec;
+            const auto fenc = fold.Encode();
+            KRAIT_CHECK(Gfx10Decoder::Decode(fenc.data(), fenc.size(), fdec, rerr));
+            ParsedShaderContainer pc{};
+            pc.stage = ShaderStage::Compute;
+            pc.wave_size = 32;
+            pc.workgroup_size[0] = 1;
+            pc.workgroup_size[1] = 1;
+            pc.workgroup_size[2] = 1;
+            IrModule fir{};
+            KRAIT_CHECK(SsaIrBuilder::Build(pc, fdec, fir, rerr));
+            KRAIT_CHECK(fir.insts.size() == 3);
+            KRAIT_CHECK(fir.insts[0].opcode == Gfx10Opcode::S_MOV_B32 && fir.insts[0].format == Gfx10Format::SOP1);
+            KRAIT_CHECK(fir.insts[1].opcode == Gfx10Opcode::V_MOV_B32 && fir.insts[1].format == Gfx10Format::VOP1);
+        }
+
+        /* 6j. krait-shader-bake returns non-zero for nonexistent directory. */
+        if (!bake_bin.empty()) {
+            const std::string bad_cmd = "\"" + bake_bin + "\" \"" + (tmp_dir / "does_not_exist").string() +
+                                        "\" --cache \"" + (tmp_dir / "no.bin").string() + "\" >/dev/null 2>&1";
+            KRAIT_CHECK(std::system(bad_cmd.c_str()) != 0);
+        }
+        std::cout << "[OK] Extended shader hardening regression tests passed\n";
+    }
+
     D3D12XRelease(dev_h);
     fs::remove_all(tmp_dir);
     return 0;

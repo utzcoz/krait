@@ -99,411 +99,639 @@ uint32_t EncodeRawSrc(const Gfx10Operand& op, bool& needs_lit, uint32_t& lit_wor
     }
 }
 
-Gfx10Operand DecodeRawSrc(uint32_t code, const uint8_t* data, size_t size, size_t& pos) {
+bool DecodeRawSrc(uint32_t code, const uint8_t* data, size_t size, size_t& pos, bool& has_lit, uint32_t& shared_lit,
+                  Gfx10Operand& out, std::string& error) {
     if (code >= 256u && code <= 511u) {
-        return Gfx10Operand::Vgpr(code - 256u);
+        out = Gfx10Operand::Vgpr(code - 256u);
+        return true;
     }
     if (code <= 105u) {
-        return Gfx10Operand::Sgpr(code);
+        out = Gfx10Operand::Sgpr(code);
+        return true;
     }
-    if (code == 106u)
-        return Gfx10Operand::Vcc();
-    if (code == 124u)
-        return {OperandKind::M0, 0};
-    if (code == 125u)
-        return {OperandKind::Null, 0};
-    if (code == 126u)
-        return Gfx10Operand::Exec();
-    if (code == 253u)
-        return Gfx10Operand::Scc();
+    if (code == 106u) {
+        out = Gfx10Operand::Vcc();
+        return true;
+    }
+    if (code == 124u) {
+        out = {OperandKind::M0, 0};
+        return true;
+    }
+    if (code == 125u) {
+        out = {OperandKind::Null, 0};
+        return true;
+    }
+    if (code == 126u) {
+        out = Gfx10Operand::Exec();
+        return true;
+    }
+    if (code == 253u) {
+        out = Gfx10Operand::Scc();
+        return true;
+    }
     if (code >= 128u && code <= 192u) {
-        return Gfx10Operand::Int(static_cast<int32_t>(code - 128u));
+        out = Gfx10Operand::Int(static_cast<int32_t>(code - 128u));
+        return true;
     }
     if (code >= 193u && code <= 208u) {
-        return Gfx10Operand::Int(-static_cast<int32_t>(code - 192u));
+        out = Gfx10Operand::Int(-static_cast<int32_t>(code - 192u));
+        return true;
     }
-    if (code == 240u)
-        return Gfx10Operand::FloatBits(0x3F000000u);
-    if (code == 241u)
-        return Gfx10Operand::FloatBits(0xBF000000u);
-    if (code == 242u)
-        return Gfx10Operand::FloatBits(0x3F800000u);
-    if (code == 243u)
-        return Gfx10Operand::FloatBits(0xBF800000u);
-    if (code == 244u)
-        return Gfx10Operand::FloatBits(0x40000000u);
-    if (code == 245u)
-        return Gfx10Operand::FloatBits(0xC0000000u);
-    if (code == 246u)
-        return Gfx10Operand::FloatBits(0x40800000u);
-    if (code == 247u)
-        return Gfx10Operand::FloatBits(0xC0800000u);
-    if (code == 255u && pos + 4 <= size) {
-        const uint32_t lit = ReadU32(data + pos);
-        pos += 4;
-        return Gfx10Operand::Lit(lit);
+    if (code == 240u) {
+        out = Gfx10Operand::FloatBits(0x3F000000u);
+        return true;
     }
-    return Gfx10Operand::Int(0);
+    if (code == 241u) {
+        out = Gfx10Operand::FloatBits(0xBF000000u);
+        return true;
+    }
+    if (code == 242u) {
+        out = Gfx10Operand::FloatBits(0x3F800000u);
+        return true;
+    }
+    if (code == 243u) {
+        out = Gfx10Operand::FloatBits(0xBF800000u);
+        return true;
+    }
+    if (code == 244u) {
+        out = Gfx10Operand::FloatBits(0x40000000u);
+        return true;
+    }
+    if (code == 245u) {
+        out = Gfx10Operand::FloatBits(0xC0000000u);
+        return true;
+    }
+    if (code == 246u) {
+        out = Gfx10Operand::FloatBits(0x40800000u);
+        return true;
+    }
+    if (code == 247u) {
+        out = Gfx10Operand::FloatBits(0xC0800000u);
+        return true;
+    }
+    if (code == 255u) {
+        if (!has_lit) {
+            if (pos + 4 > size) {
+                error = "truncated RDNA2 literal word";
+                return false;
+            }
+            shared_lit = ReadU32(data + pos);
+            pos += 4;
+            has_lit = true;
+        }
+        out = Gfx10Operand::Lit(shared_lit);
+        return true;
+    }
+    error = "unsupported or reserved RDNA2 source operand code";
+    return false;
 }
 
-uint32_t RawOpCode(Gfx10Opcode op) {
-    return static_cast<uint32_t>(op);
-}
-
-/* Map Krait opcode IDs into clean compact sub-opcode slots per GFX10.3 hardware format. */
-uint32_t RawSubOp(Gfx10Opcode op) {
+/* Map Krait opcode IDs into explicit collision-free sub-opcode slots per GFX10.3 hardware format. */
+bool TryRawSubOp(Gfx10Opcode op, uint32_t& out_subop) {
     switch (op) {
     case Gfx10Opcode::S_MOV_B32:
-        return 0x03u;
+        out_subop = 0x03u;
+        return true;
     case Gfx10Opcode::S_MOV_B64:
-        return 0x04u;
+        out_subop = 0x04u;
+        return true;
     case Gfx10Opcode::S_NOT_B32:
-        return 0x1Eu;
+        out_subop = 0x1Eu;
+        return true;
     case Gfx10Opcode::S_AND_SAVEEXEC_B32:
-        return 0x3Cu;
+        out_subop = 0x3Cu;
+        return true;
     case Gfx10Opcode::S_AND_SAVEEXEC_B64:
-        return 0x24u;
+        out_subop = 0x24u;
+        return true;
     case Gfx10Opcode::S_ADD_U32:
-        return 0x00u;
+        out_subop = 0x00u;
+        return true;
     case Gfx10Opcode::S_SUB_U32:
-        return 0x01u;
+        out_subop = 0x01u;
+        return true;
     case Gfx10Opcode::S_ADD_I32:
-        return 0x02u;
+        out_subop = 0x02u;
+        return true;
     case Gfx10Opcode::S_SUB_I32:
-        return 0x03u;
-    case Gfx10Opcode::S_AND_B32:
-        return 0x0Eu;
-    case Gfx10Opcode::S_OR_B32:
-        return 0x10u;
-    case Gfx10Opcode::S_XOR_B32:
-        return 0x12u;
-    case Gfx10Opcode::S_LSHL_B32:
-        return 0x1Cu;
-    case Gfx10Opcode::S_LSHR_B32:
-        return 0x1Eu;
-    case Gfx10Opcode::S_ASHR_I32:
-        return 0x20u;
-    case Gfx10Opcode::S_MUL_I32:
-        return 0x2Cu;
+        out_subop = 0x03u;
+        return true;
+    case Gfx10Opcode::S_MIN_I32:
+        out_subop = 0x06u;
+        return true;
+    case Gfx10Opcode::S_MAX_I32:
+        out_subop = 0x08u;
+        return true;
     case Gfx10Opcode::S_CSELECT_B32:
-        return 0x0Au;
+        out_subop = 0x0Au;
+        return true;
+    case Gfx10Opcode::S_AND_B32:
+        out_subop = 0x0Eu;
+        return true;
+    case Gfx10Opcode::S_AND_B64:
+        out_subop = 0x0Fu;
+        return true;
+    case Gfx10Opcode::S_OR_B32:
+        out_subop = 0x10u;
+        return true;
+    case Gfx10Opcode::S_OR_B64:
+        out_subop = 0x11u;
+        return true;
+    case Gfx10Opcode::S_XOR_B32:
+        out_subop = 0x12u;
+        return true;
+    case Gfx10Opcode::S_XOR_B64:
+        out_subop = 0x13u;
+        return true;
+    case Gfx10Opcode::S_LSHL_B32:
+        out_subop = 0x1Cu;
+        return true;
+    case Gfx10Opcode::S_LSHR_B32:
+        out_subop = 0x1Eu;
+        return true;
+    case Gfx10Opcode::S_ASHR_I32:
+        out_subop = 0x20u;
+        return true;
+    case Gfx10Opcode::S_MUL_I32:
+        out_subop = 0x2Cu;
+        return true;
     case Gfx10Opcode::S_NOP:
-        return 0x00u;
+        out_subop = 0x00u;
+        return true;
     case Gfx10Opcode::S_ENDPGM:
-        return 0x01u;
+        out_subop = 0x01u;
+        return true;
     case Gfx10Opcode::S_BRANCH:
-        return 0x02u;
+        out_subop = 0x02u;
+        return true;
     case Gfx10Opcode::S_CBRANCH_SCC0:
-        return 0x04u;
+        out_subop = 0x04u;
+        return true;
     case Gfx10Opcode::S_CBRANCH_SCC1:
-        return 0x05u;
+        out_subop = 0x05u;
+        return true;
     case Gfx10Opcode::S_CBRANCH_VCCZ:
-        return 0x06u;
+        out_subop = 0x06u;
+        return true;
     case Gfx10Opcode::S_CBRANCH_VCCNZ:
-        return 0x07u;
+        out_subop = 0x07u;
+        return true;
     case Gfx10Opcode::S_CBRANCH_EXECZ:
-        return 0x08u;
+        out_subop = 0x08u;
+        return true;
     case Gfx10Opcode::S_CBRANCH_EXECNZ:
-        return 0x09u;
+        out_subop = 0x09u;
+        return true;
     case Gfx10Opcode::S_BARRIER:
-        return 0x0Au;
+        out_subop = 0x0Au;
+        return true;
     case Gfx10Opcode::S_WAITCNT:
-        return 0x0Cu;
+        out_subop = 0x0Cu;
+        return true;
     case Gfx10Opcode::V_MOV_B32:
-        return 0x01u;
+        out_subop = 0x01u;
+        return true;
     case Gfx10Opcode::V_READFIRSTLANE_B32:
-        return 0x02u;
+        out_subop = 0x02u;
+        return true;
     case Gfx10Opcode::V_CVT_F32_I32:
-        return 0x05u;
+        out_subop = 0x05u;
+        return true;
     case Gfx10Opcode::V_CVT_F32_U32:
-        return 0x06u;
+        out_subop = 0x06u;
+        return true;
     case Gfx10Opcode::V_CVT_U32_F32:
-        return 0x07u;
+        out_subop = 0x07u;
+        return true;
     case Gfx10Opcode::V_CVT_I32_F32:
-        return 0x08u;
+        out_subop = 0x08u;
+        return true;
     case Gfx10Opcode::V_FRACT_F32:
-        return 0x20u;
+        out_subop = 0x20u;
+        return true;
     case Gfx10Opcode::V_FLOOR_F32:
-        return 0x24u;
+        out_subop = 0x24u;
+        return true;
     case Gfx10Opcode::V_SIN_F32:
-        return 0x29u;
+        out_subop = 0x29u;
+        return true;
     case Gfx10Opcode::V_COS_F32:
-        return 0x2Au;
+        out_subop = 0x2Au;
+        return true;
     case Gfx10Opcode::V_RCP_F32:
-        return 0x2Bu;
+        out_subop = 0x2Bu;
+        return true;
     case Gfx10Opcode::V_RSQ_F32:
-        return 0x2Eu;
+        out_subop = 0x2Eu;
+        return true;
     case Gfx10Opcode::V_SQRT_F32:
-        return 0x33u;
+        out_subop = 0x33u;
+        return true;
     case Gfx10Opcode::V_NOT_B32:
-        return 0x37u;
+        out_subop = 0x37u;
+        return true;
     case Gfx10Opcode::V_CNDMASK_B32:
-        return 0x01u;
+        out_subop = 0x01u;
+        return true;
     case Gfx10Opcode::V_ADD_F32:
-        return 0x03u;
+        out_subop = 0x03u;
+        return true;
     case Gfx10Opcode::V_SUB_F32:
-        return 0x04u;
+        out_subop = 0x04u;
+        return true;
     case Gfx10Opcode::V_SUBREV_F32:
-        return 0x05u;
+        out_subop = 0x05u;
+        return true;
     case Gfx10Opcode::V_MUL_LEGACY_F32:
-        return 0x07u;
+        out_subop = 0x07u;
+        return true;
     case Gfx10Opcode::V_MUL_F32:
-        return 0x08u;
+        out_subop = 0x08u;
+        return true;
     case Gfx10Opcode::V_MIN_F32:
-        return 0x0Fu;
+        out_subop = 0x0Fu;
+        return true;
     case Gfx10Opcode::V_MAX_F32:
-        return 0x10u;
+        out_subop = 0x10u;
+        return true;
     case Gfx10Opcode::V_MIN_I32:
-        return 0x11u;
+        out_subop = 0x11u;
+        return true;
     case Gfx10Opcode::V_MAX_I32:
-        return 0x12u;
+        out_subop = 0x12u;
+        return true;
     case Gfx10Opcode::V_MIN_U32:
-        return 0x13u;
+        out_subop = 0x13u;
+        return true;
     case Gfx10Opcode::V_MAX_U32:
-        return 0x14u;
+        out_subop = 0x14u;
+        return true;
     case Gfx10Opcode::V_LSHRREV_B32:
-        return 0x18u;
+        out_subop = 0x18u;
+        return true;
     case Gfx10Opcode::V_ASHRREV_I32:
-        return 0x19u;
+        out_subop = 0x19u;
+        return true;
     case Gfx10Opcode::V_LSHLREV_B32:
-        return 0x1Au;
+        out_subop = 0x1Au;
+        return true;
     case Gfx10Opcode::V_AND_B32:
-        return 0x1Bu;
+        out_subop = 0x1Bu;
+        return true;
     case Gfx10Opcode::V_OR_B32:
-        return 0x1Cu;
+        out_subop = 0x1Cu;
+        return true;
     case Gfx10Opcode::V_XOR_B32:
-        return 0x1Du;
+        out_subop = 0x1Du;
+        return true;
     case Gfx10Opcode::V_ADD_NC_U32:
-        return 0x25u;
+        out_subop = 0x25u;
+        return true;
     case Gfx10Opcode::V_SUB_NC_U32:
-        return 0x26u;
+        out_subop = 0x26u;
+        return true;
     case Gfx10Opcode::V_FMAC_F32:
-        return 0x2Bu;
+        out_subop = 0x2Bu;
+        return true;
     case Gfx10Opcode::V_MAD_F32:
-        return 0x141u;
+        out_subop = 0x141u;
+        return true;
     case Gfx10Opcode::V_FMA_F32:
-        return 0x14Bu;
+        out_subop = 0x14Bu;
+        return true;
     case Gfx10Opcode::V_MED3_F32:
-        return 0x158u;
+        out_subop = 0x158u;
+        return true;
     case Gfx10Opcode::V_MUL_LO_U32:
-        return 0x169u;
+        out_subop = 0x169u;
+        return true;
     case Gfx10Opcode::V_READLANE_B32:
-        return 0x360u;
+        out_subop = 0x360u;
+        return true;
     case Gfx10Opcode::V_ADD3_U32:
-        return 0x36Du;
+        out_subop = 0x36Du;
+        return true;
     case Gfx10Opcode::V_LSHL_ADD_U32:
-        return 0x36Eu;
+        out_subop = 0x36Eu;
+        return true;
     case Gfx10Opcode::V_MBCNT_LO_U32_B32:
-        return 0x371u;
+        out_subop = 0x371u;
+        return true;
     case Gfx10Opcode::V_PERMLANE16_B32:
-        return 0x377u;
+        out_subop = 0x377u;
+        return true;
     case Gfx10Opcode::BUFFER_LOAD_DWORD:
-        return 0x0Cu;
+        out_subop = 0x0Cu;
+        return true;
+    case Gfx10Opcode::BUFFER_LOAD_DWORDX4:
+        out_subop = 0x0Eu;
+        return true;
     case Gfx10Opcode::BUFFER_STORE_DWORD:
-        return 0x1Cu;
+        out_subop = 0x1Cu;
+        return true;
+    case Gfx10Opcode::BUFFER_STORE_DWORDX4:
+        out_subop = 0x1Eu;
+        return true;
     case Gfx10Opcode::BUFFER_ATOMIC_ADD:
-        return 0x32u;
+        out_subop = 0x32u;
+        return true;
     default:
-        return RawOpCode(op) & 0x7Fu;
+        return false;
     }
 }
 
-Gfx10Opcode DecodeSop1Op(uint32_t op) {
+bool DecodeSop1Op(uint32_t op, Gfx10Opcode& out) {
     switch (op) {
     case 0x03u:
-        return Gfx10Opcode::S_MOV_B32;
+        out = Gfx10Opcode::S_MOV_B32;
+        return true;
     case 0x04u:
-        return Gfx10Opcode::S_MOV_B64;
+        out = Gfx10Opcode::S_MOV_B64;
+        return true;
     case 0x1Eu:
-        return Gfx10Opcode::S_NOT_B32;
+        out = Gfx10Opcode::S_NOT_B32;
+        return true;
     case 0x24u:
-        return Gfx10Opcode::S_AND_SAVEEXEC_B64;
+        out = Gfx10Opcode::S_AND_SAVEEXEC_B64;
+        return true;
     case 0x3Cu:
-        return Gfx10Opcode::S_AND_SAVEEXEC_B32;
+        out = Gfx10Opcode::S_AND_SAVEEXEC_B32;
+        return true;
     default:
-        return Gfx10Opcode::S_MOV_B32;
+        return false;
     }
 }
 
-Gfx10Opcode DecodeSop2Op(uint32_t op) {
+bool DecodeSop2Op(uint32_t op, Gfx10Opcode& out) {
     switch (op) {
     case 0x00u:
-        return Gfx10Opcode::S_ADD_U32;
+        out = Gfx10Opcode::S_ADD_U32;
+        return true;
     case 0x01u:
-        return Gfx10Opcode::S_SUB_U32;
+        out = Gfx10Opcode::S_SUB_U32;
+        return true;
     case 0x02u:
-        return Gfx10Opcode::S_ADD_I32;
+        out = Gfx10Opcode::S_ADD_I32;
+        return true;
     case 0x03u:
-        return Gfx10Opcode::S_SUB_I32;
+        out = Gfx10Opcode::S_SUB_I32;
+        return true;
+    case 0x06u:
+        out = Gfx10Opcode::S_MIN_I32;
+        return true;
+    case 0x08u:
+        out = Gfx10Opcode::S_MAX_I32;
+        return true;
     case 0x0Au:
-        return Gfx10Opcode::S_CSELECT_B32;
+        out = Gfx10Opcode::S_CSELECT_B32;
+        return true;
     case 0x0Eu:
-        return Gfx10Opcode::S_AND_B32;
+        out = Gfx10Opcode::S_AND_B32;
+        return true;
+    case 0x0Fu:
+        out = Gfx10Opcode::S_AND_B64;
+        return true;
     case 0x10u:
-        return Gfx10Opcode::S_OR_B32;
+        out = Gfx10Opcode::S_OR_B32;
+        return true;
+    case 0x11u:
+        out = Gfx10Opcode::S_OR_B64;
+        return true;
     case 0x12u:
-        return Gfx10Opcode::S_XOR_B32;
+        out = Gfx10Opcode::S_XOR_B32;
+        return true;
+    case 0x13u:
+        out = Gfx10Opcode::S_XOR_B64;
+        return true;
     case 0x1Cu:
-        return Gfx10Opcode::S_LSHL_B32;
+        out = Gfx10Opcode::S_LSHL_B32;
+        return true;
     case 0x1Eu:
-        return Gfx10Opcode::S_LSHR_B32;
+        out = Gfx10Opcode::S_LSHR_B32;
+        return true;
     case 0x20u:
-        return Gfx10Opcode::S_ASHR_I32;
+        out = Gfx10Opcode::S_ASHR_I32;
+        return true;
     case 0x2Cu:
-        return Gfx10Opcode::S_MUL_I32;
+        out = Gfx10Opcode::S_MUL_I32;
+        return true;
     default:
-        return Gfx10Opcode::S_ADD_U32;
+        return false;
     }
 }
 
-Gfx10Opcode DecodeSoppOp(uint32_t op) {
+bool DecodeSoppOp(uint32_t op, Gfx10Opcode& out) {
     switch (op) {
     case 0x00u:
-        return Gfx10Opcode::S_NOP;
+        out = Gfx10Opcode::S_NOP;
+        return true;
     case 0x01u:
-        return Gfx10Opcode::S_ENDPGM;
+        out = Gfx10Opcode::S_ENDPGM;
+        return true;
     case 0x02u:
-        return Gfx10Opcode::S_BRANCH;
+        out = Gfx10Opcode::S_BRANCH;
+        return true;
     case 0x04u:
-        return Gfx10Opcode::S_CBRANCH_SCC0;
+        out = Gfx10Opcode::S_CBRANCH_SCC0;
+        return true;
     case 0x05u:
-        return Gfx10Opcode::S_CBRANCH_SCC1;
+        out = Gfx10Opcode::S_CBRANCH_SCC1;
+        return true;
     case 0x06u:
-        return Gfx10Opcode::S_CBRANCH_VCCZ;
+        out = Gfx10Opcode::S_CBRANCH_VCCZ;
+        return true;
     case 0x07u:
-        return Gfx10Opcode::S_CBRANCH_VCCNZ;
+        out = Gfx10Opcode::S_CBRANCH_VCCNZ;
+        return true;
     case 0x08u:
-        return Gfx10Opcode::S_CBRANCH_EXECZ;
+        out = Gfx10Opcode::S_CBRANCH_EXECZ;
+        return true;
     case 0x09u:
-        return Gfx10Opcode::S_CBRANCH_EXECNZ;
+        out = Gfx10Opcode::S_CBRANCH_EXECNZ;
+        return true;
     case 0x0Au:
-        return Gfx10Opcode::S_BARRIER;
+        out = Gfx10Opcode::S_BARRIER;
+        return true;
     case 0x0Cu:
-        return Gfx10Opcode::S_WAITCNT;
+        out = Gfx10Opcode::S_WAITCNT;
+        return true;
     default:
-        return Gfx10Opcode::S_NOP;
+        return false;
     }
 }
 
-Gfx10Opcode DecodeVop1Op(uint32_t op) {
+bool DecodeVop1Op(uint32_t op, Gfx10Opcode& out) {
     switch (op) {
     case 0x01u:
-        return Gfx10Opcode::V_MOV_B32;
+        out = Gfx10Opcode::V_MOV_B32;
+        return true;
     case 0x02u:
-        return Gfx10Opcode::V_READFIRSTLANE_B32;
+        out = Gfx10Opcode::V_READFIRSTLANE_B32;
+        return true;
     case 0x05u:
-        return Gfx10Opcode::V_CVT_F32_I32;
+        out = Gfx10Opcode::V_CVT_F32_I32;
+        return true;
     case 0x06u:
-        return Gfx10Opcode::V_CVT_F32_U32;
+        out = Gfx10Opcode::V_CVT_F32_U32;
+        return true;
     case 0x07u:
-        return Gfx10Opcode::V_CVT_U32_F32;
+        out = Gfx10Opcode::V_CVT_U32_F32;
+        return true;
     case 0x08u:
-        return Gfx10Opcode::V_CVT_I32_F32;
+        out = Gfx10Opcode::V_CVT_I32_F32;
+        return true;
     case 0x20u:
-        return Gfx10Opcode::V_FRACT_F32;
+        out = Gfx10Opcode::V_FRACT_F32;
+        return true;
     case 0x24u:
-        return Gfx10Opcode::V_FLOOR_F32;
+        out = Gfx10Opcode::V_FLOOR_F32;
+        return true;
     case 0x29u:
-        return Gfx10Opcode::V_SIN_F32;
+        out = Gfx10Opcode::V_SIN_F32;
+        return true;
     case 0x2Au:
-        return Gfx10Opcode::V_COS_F32;
+        out = Gfx10Opcode::V_COS_F32;
+        return true;
     case 0x2Bu:
-        return Gfx10Opcode::V_RCP_F32;
+        out = Gfx10Opcode::V_RCP_F32;
+        return true;
     case 0x2Eu:
-        return Gfx10Opcode::V_RSQ_F32;
+        out = Gfx10Opcode::V_RSQ_F32;
+        return true;
     case 0x33u:
-        return Gfx10Opcode::V_SQRT_F32;
+        out = Gfx10Opcode::V_SQRT_F32;
+        return true;
     case 0x37u:
-        return Gfx10Opcode::V_NOT_B32;
+        out = Gfx10Opcode::V_NOT_B32;
+        return true;
     default:
-        return Gfx10Opcode::V_MOV_B32;
+        return false;
     }
 }
 
-Gfx10Opcode DecodeVop2Op(uint32_t op) {
+bool DecodeVop2Op(uint32_t op, Gfx10Opcode& out) {
     switch (op) {
     case 0x01u:
-        return Gfx10Opcode::V_CNDMASK_B32;
+        out = Gfx10Opcode::V_CNDMASK_B32;
+        return true;
     case 0x03u:
-        return Gfx10Opcode::V_ADD_F32;
+        out = Gfx10Opcode::V_ADD_F32;
+        return true;
     case 0x04u:
-        return Gfx10Opcode::V_SUB_F32;
+        out = Gfx10Opcode::V_SUB_F32;
+        return true;
     case 0x05u:
-        return Gfx10Opcode::V_SUBREV_F32;
+        out = Gfx10Opcode::V_SUBREV_F32;
+        return true;
     case 0x07u:
-        return Gfx10Opcode::V_MUL_LEGACY_F32;
+        out = Gfx10Opcode::V_MUL_LEGACY_F32;
+        return true;
     case 0x08u:
-        return Gfx10Opcode::V_MUL_F32;
+        out = Gfx10Opcode::V_MUL_F32;
+        return true;
     case 0x0Fu:
-        return Gfx10Opcode::V_MIN_F32;
+        out = Gfx10Opcode::V_MIN_F32;
+        return true;
     case 0x10u:
-        return Gfx10Opcode::V_MAX_F32;
+        out = Gfx10Opcode::V_MAX_F32;
+        return true;
     case 0x11u:
-        return Gfx10Opcode::V_MIN_I32;
+        out = Gfx10Opcode::V_MIN_I32;
+        return true;
     case 0x12u:
-        return Gfx10Opcode::V_MAX_I32;
+        out = Gfx10Opcode::V_MAX_I32;
+        return true;
     case 0x13u:
-        return Gfx10Opcode::V_MIN_U32;
+        out = Gfx10Opcode::V_MIN_U32;
+        return true;
     case 0x14u:
-        return Gfx10Opcode::V_MAX_U32;
+        out = Gfx10Opcode::V_MAX_U32;
+        return true;
     case 0x18u:
-        return Gfx10Opcode::V_LSHRREV_B32;
+        out = Gfx10Opcode::V_LSHRREV_B32;
+        return true;
     case 0x19u:
-        return Gfx10Opcode::V_ASHRREV_I32;
+        out = Gfx10Opcode::V_ASHRREV_I32;
+        return true;
     case 0x1Au:
-        return Gfx10Opcode::V_LSHLREV_B32;
+        out = Gfx10Opcode::V_LSHLREV_B32;
+        return true;
     case 0x1Bu:
-        return Gfx10Opcode::V_AND_B32;
+        out = Gfx10Opcode::V_AND_B32;
+        return true;
     case 0x1Cu:
-        return Gfx10Opcode::V_OR_B32;
+        out = Gfx10Opcode::V_OR_B32;
+        return true;
     case 0x1Du:
-        return Gfx10Opcode::V_XOR_B32;
+        out = Gfx10Opcode::V_XOR_B32;
+        return true;
     case 0x25u:
-        return Gfx10Opcode::V_ADD_NC_U32;
+        out = Gfx10Opcode::V_ADD_NC_U32;
+        return true;
     case 0x26u:
-        return Gfx10Opcode::V_SUB_NC_U32;
+        out = Gfx10Opcode::V_SUB_NC_U32;
+        return true;
     case 0x2Bu:
-        return Gfx10Opcode::V_FMAC_F32;
+        out = Gfx10Opcode::V_FMAC_F32;
+        return true;
     default:
-        return Gfx10Opcode::V_ADD_NC_U32;
+        return false;
     }
 }
 
-Gfx10Opcode DecodeVop3Op(uint32_t op) {
+bool DecodeVop3Op(uint32_t op, Gfx10Opcode& out) {
     switch (op) {
     case 0x141u:
-        return Gfx10Opcode::V_MAD_F32;
+        out = Gfx10Opcode::V_MAD_F32;
+        return true;
     case 0x14Bu:
-        return Gfx10Opcode::V_FMA_F32;
+        out = Gfx10Opcode::V_FMA_F32;
+        return true;
     case 0x158u:
-        return Gfx10Opcode::V_MED3_F32;
+        out = Gfx10Opcode::V_MED3_F32;
+        return true;
     case 0x169u:
-        return Gfx10Opcode::V_MUL_LO_U32;
+        out = Gfx10Opcode::V_MUL_LO_U32;
+        return true;
     case 0x360u:
-        return Gfx10Opcode::V_READLANE_B32;
+        out = Gfx10Opcode::V_READLANE_B32;
+        return true;
     case 0x36Du:
-        return Gfx10Opcode::V_ADD3_U32;
+        out = Gfx10Opcode::V_ADD3_U32;
+        return true;
     case 0x36Eu:
-        return Gfx10Opcode::V_LSHL_ADD_U32;
+        out = Gfx10Opcode::V_LSHL_ADD_U32;
+        return true;
     case 0x371u:
-        return Gfx10Opcode::V_MBCNT_LO_U32_B32;
+        out = Gfx10Opcode::V_MBCNT_LO_U32_B32;
+        return true;
     case 0x377u:
-        return Gfx10Opcode::V_PERMLANE16_B32;
+        out = Gfx10Opcode::V_PERMLANE16_B32;
+        return true;
     default:
-        return Gfx10Opcode::V_FMA_F32;
+        return false;
     }
 }
 
-Gfx10Opcode DecodeMubufOp(uint32_t op) {
+bool DecodeMubufOp(uint32_t op, Gfx10Opcode& out) {
     switch (op) {
     case 0x0Cu:
-        return Gfx10Opcode::BUFFER_LOAD_DWORD;
+        out = Gfx10Opcode::BUFFER_LOAD_DWORD;
+        return true;
+    case 0x0Eu:
+        out = Gfx10Opcode::BUFFER_LOAD_DWORDX4;
+        return true;
     case 0x1Cu:
-        return Gfx10Opcode::BUFFER_STORE_DWORD;
+        out = Gfx10Opcode::BUFFER_STORE_DWORD;
+        return true;
+    case 0x1Eu:
+        out = Gfx10Opcode::BUFFER_STORE_DWORDX4;
+        return true;
     case 0x32u:
-        return Gfx10Opcode::BUFFER_ATOMIC_ADD;
+        out = Gfx10Opcode::BUFFER_ATOMIC_ADD;
+        return true;
     default:
-        return Gfx10Opcode::BUFFER_LOAD_DWORD;
+        return false;
     }
 }
 
@@ -799,107 +1027,130 @@ std::vector<uint8_t> Gfx10Assembler::Encode() const {
 std::vector<uint8_t> Gfx10Assembler::EncodeRawRdna2() const {
     std::vector<uint8_t> out;
     out.reserve(insts_.size() * 8);
+    auto append_shared_literal = [&](bool l0, uint32_t lit0, bool l1, uint32_t lit1, bool l2, uint32_t lit2) -> bool {
+        bool has = false;
+        uint32_t chosen = 0u;
+        const auto check = [&](bool flag, uint32_t val) -> bool {
+            if (!flag) {
+                return true;
+            }
+            if (!has) {
+                chosen = val;
+                has = true;
+                return true;
+            }
+            return chosen == val;
+        };
+        if (!check(l0, lit0) || !check(l1, lit1) || !check(l2, lit2)) {
+            return false;
+        }
+        if (has) {
+            AppendU32(out, chosen);
+        }
+        return true;
+    };
+
     for (const auto& ins : insts_) {
+        uint32_t subop = 0u;
+        if (!TryRawSubOp(ins.opcode, subop)) {
+            return {};
+        }
         bool l0 = false, l1 = false, l2 = false;
         uint32_t lit0 = 0, lit1 = 0, lit2 = 0;
         const uint32_t dst_raw = ins.dst.kind == OperandKind::Vgpr ? static_cast<uint32_t>(ins.dst.value & 0xFFu)
                                                                    : static_cast<uint32_t>(ins.dst.value & 0x7Fu);
         switch (ins.format) {
         case Gfx10Format::SOPP: {
-            const uint32_t op = RawSubOp(ins.opcode) & 0x7Fu;
+            const uint32_t op = subop & 0x7Fu;
             const uint32_t dw = (0x17Fu << 23) | (op << 16) | (static_cast<uint32_t>(ins.imm) & 0xFFFFu);
             AppendU32(out, dw);
             break;
         }
         case Gfx10Format::SOP1: {
             const uint32_t s0 = EncodeRawSrc(ins.src[0], l0, lit0) & 0xFFu;
-            const uint32_t op = RawSubOp(ins.opcode) & 0xFFu;
+            const uint32_t op = subop & 0xFFu;
             const uint32_t dw = (0x17Du << 23) | ((dst_raw & 0x7Fu) << 16) | (op << 8) | s0;
             AppendU32(out, dw);
-            if (l0)
-                AppendU32(out, lit0);
+            if (!append_shared_literal(l0, lit0, false, 0u, false, 0u)) {
+                return {};
+            }
             break;
         }
         case Gfx10Format::SOP2: {
             const uint32_t s0 = EncodeRawSrc(ins.src[0], l0, lit0) & 0xFFu;
             const uint32_t s1 = EncodeRawSrc(ins.src[1], l1, lit1) & 0xFFu;
-            const uint32_t op = RawSubOp(ins.opcode) & 0x7Fu;
+            const uint32_t op = subop & 0x7Fu;
             const uint32_t dw = (0x2u << 30) | (op << 23) | ((dst_raw & 0x7Fu) << 16) | (s1 << 8) | s0;
             AppendU32(out, dw);
-            if (l0)
-                AppendU32(out, lit0);
-            if (l1)
-                AppendU32(out, lit1);
+            if (!append_shared_literal(l0, lit0, l1, lit1, false, 0u)) {
+                return {};
+            }
             break;
         }
         case Gfx10Format::VOP1: {
             const uint32_t s0 = EncodeRawSrc(ins.src[0], l0, lit0) & 0x1FFu;
-            const uint32_t op = RawSubOp(ins.opcode) & 0xFFu;
+            const uint32_t op = subop & 0xFFu;
             const uint32_t dw = (0x3Fu << 25) | ((dst_raw & 0xFFu) << 17) | (op << 9) | s0;
             AppendU32(out, dw);
-            if (l0)
-                AppendU32(out, lit0);
+            if (!append_shared_literal(l0, lit0, false, 0u, false, 0u)) {
+                return {};
+            }
             break;
         }
         case Gfx10Format::VOP2: {
             if (ins.src[1].kind != OperandKind::Vgpr) {
                 const uint32_t s0 = EncodeRawSrc(ins.src[0], l0, lit0) & 0x1FFu;
                 const uint32_t s1 = EncodeRawSrc(ins.src[1], l1, lit1) & 0x1FFu;
-                const uint32_t op = 0x100u + (RawSubOp(ins.opcode) & 0x3Fu);
+                const uint32_t op = 0x100u + (subop & 0x3Fu);
                 const uint32_t dw0 = (0x35u << 26) | (op << 16) | (dst_raw & 0xFFu);
                 const uint32_t dw1 = s0 | (s1 << 9);
                 AppendU32(out, dw0);
                 AppendU32(out, dw1);
-                if (l0)
-                    AppendU32(out, lit0);
-                if (l1)
-                    AppendU32(out, lit1);
+                if (!append_shared_literal(l0, lit0, l1, lit1, false, 0u)) {
+                    return {};
+                }
                 break;
             }
             const uint32_t s0 = EncodeRawSrc(ins.src[0], l0, lit0) & 0x1FFu;
             const uint32_t v1 = static_cast<uint32_t>(ins.src[1].value & 0xFFu);
-            const uint32_t op = RawSubOp(ins.opcode) & 0x3Fu;
+            const uint32_t op = subop & 0x3Fu;
             const uint32_t dw = (op << 25) | ((dst_raw & 0xFFu) << 17) | (v1 << 9) | s0;
             AppendU32(out, dw);
-            if (l0)
-                AppendU32(out, lit0);
+            if (!append_shared_literal(l0, lit0, false, 0u, false, 0u)) {
+                return {};
+            }
             break;
         }
         case Gfx10Format::VOP3: {
             const uint32_t s0 = EncodeRawSrc(ins.src[0], l0, lit0) & 0x1FFu;
             const uint32_t s1 = EncodeRawSrc(ins.src[1], l1, lit1) & 0x1FFu;
             const uint32_t s2 = EncodeRawSrc(ins.src[2], l2, lit2) & 0x1FFu;
-            const uint32_t op = RawSubOp(ins.opcode) & 0x3FFu;
+            const uint32_t op = subop & 0x3FFu;
             const uint32_t dw0 = (0x35u << 26) | (op << 16) | (dst_raw & 0xFFu);
             const uint32_t dw1 = s0 | (s1 << 9) | (s2 << 18);
             AppendU32(out, dw0);
             AppendU32(out, dw1);
-            if (l0)
-                AppendU32(out, lit0);
-            if (l1)
-                AppendU32(out, lit1);
-            if (l2)
-                AppendU32(out, lit2);
+            if (!append_shared_literal(l0, lit0, l1, lit1, l2, lit2)) {
+                return {};
+            }
             break;
         }
         case Gfx10Format::MUBUF: {
-            const uint32_t op = RawSubOp(ins.opcode) & 0x7Fu;
+            const uint32_t op = subop & 0x7Fu;
             const uint32_t vaddr = static_cast<uint32_t>(ins.src[0].value & 0xFFu);
+            const bool is_store_or_atomic = ins.opcode == Gfx10Opcode::BUFFER_STORE_DWORD ||
+                                            ins.opcode == Gfx10Opcode::BUFFER_STORE_DWORDX4 ||
+                                            ins.opcode == Gfx10Opcode::BUFFER_ATOMIC_ADD;
             const uint32_t vdata =
-                (ins.opcode == Gfx10Opcode::BUFFER_STORE_DWORD || ins.opcode == Gfx10Opcode::BUFFER_ATOMIC_ADD)
-                    ? static_cast<uint32_t>(ins.src[1].value & 0xFFu)
-                    : (dst_raw & 0xFFu);
+                is_store_or_atomic ? static_cast<uint32_t>(ins.src[1].value & 0xFFu) : (dst_raw & 0xFFu);
             const uint32_t dw0 = (0x38u << 26) | (op << 18) | (static_cast<uint32_t>(ins.imm) & 0xFFFu);
             const uint32_t dw1 = vaddr | (vdata << 8) | ((dst_raw & 0xFFu) << 24);
             AppendU32(out, dw0);
             AppendU32(out, dw1);
             break;
         }
-        default: {
-            const uint32_t dw = (0x17Fu << 23) | (0x00u << 16);
-            AppendU32(out, dw);
-            break;
-        }
+        default:
+            return {};
         }
     }
     return out;
@@ -918,36 +1169,61 @@ bool Gfx10Decoder::DecodeRawRdna2(const uint8_t* data, size_t size, std::vector<
         pos += 4;
         Gfx10Instruction ins{};
         ins.pc_index = static_cast<uint32_t>(out.size());
+        bool has_lit = false;
+        uint32_t shared_lit = 0u;
 
         if ((dw0 >> 23) == 0x17Fu) {
             ins.format = Gfx10Format::SOPP;
-            ins.opcode = DecodeSoppOp((dw0 >> 16) & 0x7Fu);
+            if (!DecodeSoppOp((dw0 >> 16) & 0x7Fu, ins.opcode)) {
+                error = "unknown raw RDNA2 SOPP opcode";
+                return false;
+            }
             ins.imm = static_cast<int16_t>(dw0 & 0xFFFFu);
         } else if ((dw0 >> 23) == 0x17Du) {
             ins.format = Gfx10Format::SOP1;
-            ins.opcode = DecodeSop1Op((dw0 >> 8) & 0xFFu);
+            if (!DecodeSop1Op((dw0 >> 8) & 0xFFu, ins.opcode)) {
+                error = "unknown raw RDNA2 SOP1 opcode";
+                return false;
+            }
             ins.dst = Gfx10Operand::Sgpr((dw0 >> 16) & 0x7Fu);
-            ins.src[0] = DecodeRawSrc(dw0 & 0xFFu, data, size, pos);
+            if (!DecodeRawSrc(dw0 & 0xFFu, data, size, pos, has_lit, shared_lit, ins.src[0], error)) {
+                return false;
+            }
             ins.src_count = 1;
         } else if ((dw0 >> 30) == 0x2u && (dw0 >> 28) != 0xBu) {
             ins.format = Gfx10Format::SOP2;
-            ins.opcode = DecodeSop2Op((dw0 >> 23) & 0x7Fu);
+            if (!DecodeSop2Op((dw0 >> 23) & 0x7Fu, ins.opcode)) {
+                error = "unknown raw RDNA2 SOP2 opcode";
+                return false;
+            }
             ins.dst = Gfx10Operand::Sgpr((dw0 >> 16) & 0x7Fu);
-            ins.src[0] = DecodeRawSrc(dw0 & 0xFFu, data, size, pos);
-            ins.src[1] = DecodeRawSrc((dw0 >> 8) & 0xFFu, data, size, pos);
+            if (!DecodeRawSrc(dw0 & 0xFFu, data, size, pos, has_lit, shared_lit, ins.src[0], error) ||
+                !DecodeRawSrc((dw0 >> 8) & 0xFFu, data, size, pos, has_lit, shared_lit, ins.src[1], error)) {
+                return false;
+            }
             ins.src_count = 2;
         } else if ((dw0 >> 25) == 0x3Fu) {
             ins.format = Gfx10Format::VOP1;
-            ins.opcode = DecodeVop1Op((dw0 >> 9) & 0xFFu);
+            if (!DecodeVop1Op((dw0 >> 9) & 0xFFu, ins.opcode)) {
+                error = "unknown raw RDNA2 VOP1 opcode";
+                return false;
+            }
             ins.dst = (ins.opcode == Gfx10Opcode::V_READFIRSTLANE_B32) ? Gfx10Operand::Sgpr((dw0 >> 17) & 0x7Fu)
                                                                        : Gfx10Operand::Vgpr((dw0 >> 17) & 0xFFu);
-            ins.src[0] = DecodeRawSrc(dw0 & 0x1FFu, data, size, pos);
+            if (!DecodeRawSrc(dw0 & 0x1FFu, data, size, pos, has_lit, shared_lit, ins.src[0], error)) {
+                return false;
+            }
             ins.src_count = 1;
         } else if ((dw0 >> 31) == 0u && (dw0 >> 25) != 0x3Eu) {
             ins.format = Gfx10Format::VOP2;
-            ins.opcode = DecodeVop2Op((dw0 >> 25) & 0x3Fu);
+            if (!DecodeVop2Op((dw0 >> 25) & 0x3Fu, ins.opcode)) {
+                error = "unknown raw RDNA2 VOP2 opcode";
+                return false;
+            }
             ins.dst = Gfx10Operand::Vgpr((dw0 >> 17) & 0xFFu);
-            ins.src[0] = DecodeRawSrc(dw0 & 0x1FFu, data, size, pos);
+            if (!DecodeRawSrc(dw0 & 0x1FFu, data, size, pos, has_lit, shared_lit, ins.src[0], error)) {
+                return false;
+            }
             ins.src[1] = Gfx10Operand::Vgpr((dw0 >> 9) & 0xFFu);
             ins.src_count = 2;
         } else if ((dw0 >> 26) == 0x35u) {
@@ -961,19 +1237,29 @@ bool Gfx10Decoder::DecodeRawRdna2(const uint8_t* data, size_t size, std::vector<
             ins.dst = Gfx10Operand::Vgpr(dw0 & 0xFFu);
             if (vop3_op >= 0x100u && vop3_op < 0x140u) {
                 ins.format = Gfx10Format::VOP2;
-                ins.opcode = DecodeVop2Op(vop3_op - 0x100u);
-                ins.src[0] = DecodeRawSrc(dw1 & 0x1FFu, data, size, pos);
-                ins.src[1] = DecodeRawSrc((dw1 >> 9) & 0x1FFu, data, size, pos);
+                if (!DecodeVop2Op(vop3_op - 0x100u, ins.opcode)) {
+                    error = "unknown raw RDNA2 VOP3-encoded VOP2 opcode";
+                    return false;
+                }
+                if (!DecodeRawSrc(dw1 & 0x1FFu, data, size, pos, has_lit, shared_lit, ins.src[0], error) ||
+                    !DecodeRawSrc((dw1 >> 9) & 0x1FFu, data, size, pos, has_lit, shared_lit, ins.src[1], error)) {
+                    return false;
+                }
                 ins.src_count = 2;
             } else {
                 ins.format = Gfx10Format::VOP3;
-                ins.opcode = DecodeVop3Op(vop3_op);
+                if (!DecodeVop3Op(vop3_op, ins.opcode)) {
+                    error = "unknown raw RDNA2 VOP3 opcode";
+                    return false;
+                }
                 if (ins.opcode == Gfx10Opcode::V_READLANE_B32) {
                     ins.dst = Gfx10Operand::Sgpr(dw0 & 0x7Fu);
                 }
-                ins.src[0] = DecodeRawSrc(dw1 & 0x1FFu, data, size, pos);
-                ins.src[1] = DecodeRawSrc((dw1 >> 9) & 0x1FFu, data, size, pos);
-                ins.src[2] = DecodeRawSrc((dw1 >> 18) & 0x1FFu, data, size, pos);
+                if (!DecodeRawSrc(dw1 & 0x1FFu, data, size, pos, has_lit, shared_lit, ins.src[0], error) ||
+                    !DecodeRawSrc((dw1 >> 9) & 0x1FFu, data, size, pos, has_lit, shared_lit, ins.src[1], error) ||
+                    !DecodeRawSrc((dw1 >> 18) & 0x1FFu, data, size, pos, has_lit, shared_lit, ins.src[2], error)) {
+                    return false;
+                }
                 ins.src_count = 3;
             }
         } else if ((dw0 >> 26) == 0x38u) {
@@ -984,11 +1270,15 @@ bool Gfx10Decoder::DecodeRawRdna2(const uint8_t* data, size_t size, std::vector<
             const uint32_t dw1 = ReadU32(data + pos);
             pos += 4;
             ins.format = Gfx10Format::MUBUF;
-            ins.opcode = DecodeMubufOp((dw0 >> 18) & 0x7Fu);
+            if (!DecodeMubufOp((dw0 >> 18) & 0x7Fu, ins.opcode)) {
+                error = "unknown raw RDNA2 MUBUF opcode";
+                return false;
+            }
             ins.imm = static_cast<int32_t>(dw0 & 0xFFFu);
             const uint32_t vaddr = dw1 & 0xFFu;
             const uint32_t vdata = (dw1 >> 8) & 0xFFu;
-            if (ins.opcode == Gfx10Opcode::BUFFER_STORE_DWORD || ins.opcode == Gfx10Opcode::BUFFER_ATOMIC_ADD) {
+            if (ins.opcode == Gfx10Opcode::BUFFER_STORE_DWORD || ins.opcode == Gfx10Opcode::BUFFER_STORE_DWORDX4 ||
+                ins.opcode == Gfx10Opcode::BUFFER_ATOMIC_ADD) {
                 ins.dst = Gfx10Operand::Vgpr((dw1 >> 24) & 0xFFu);
                 ins.src[0] = Gfx10Operand::Vgpr(vaddr);
                 ins.src[1] = Gfx10Operand::Vgpr(vdata);
@@ -999,8 +1289,8 @@ bool Gfx10Decoder::DecodeRawRdna2(const uint8_t* data, size_t size, std::vector<
                 ins.src_count = 1;
             }
         } else {
-            ins.format = Gfx10Format::SOPP;
-            ins.opcode = Gfx10Opcode::S_NOP;
+            error = "unsupported raw RDNA2 instruction format";
+            return false;
         }
         out.push_back(ins);
     }
@@ -1039,13 +1329,23 @@ bool Gfx10Decoder::Decode(const uint8_t* data, size_t size, std::vector<Gfx10Ins
         Gfx10Instruction ins{};
         ins.pc_index = idx;
         ins.opcode = static_cast<Gfx10Opcode>(hdr & 0xFFFFu);
+        if (ins.opcode == Gfx10Opcode::Unknown ||
+            static_cast<uint16_t>(ins.opcode) > static_cast<uint16_t>(Gfx10Opcode::EXP_PRIM)) {
+            error = "invalid GFX10 opcode";
+            return false;
+        }
         ins.format = Gfx10Decoder::FormatOf(ins.opcode);
         ins.src_count = static_cast<uint8_t>((hdr >> 20) & 0x7u);
         if (ins.src_count > 4) {
             error = "invalid GFX10 source operand count";
             return false;
         }
-        ins.dst.kind = static_cast<OperandKind>(kind_mask & 0xFu);
+        const uint8_t dst_kind_raw = static_cast<uint8_t>(kind_mask & 0xFu);
+        if (dst_kind_raw > static_cast<uint8_t>(OperandKind::Null)) {
+            error = "invalid GFX10 destination operand kind";
+            return false;
+        }
+        ins.dst.kind = static_cast<OperandKind>(dst_kind_raw);
         ins.dst.value = static_cast<int32_t>(dst_val);
         ins.imm = imm;
         ins.flags = flags;
@@ -1055,7 +1355,12 @@ bool Gfx10Decoder::Decode(const uint8_t* data, size_t size, std::vector<Gfx10Ins
             return false;
         }
         for (uint8_t s = 0; s < ins.src_count; ++s) {
-            ins.src[s].kind = static_cast<OperandKind>((kind_mask >> (4 + s * 4)) & 0xFu);
+            const uint8_t sk = static_cast<uint8_t>((kind_mask >> (4 + s * 4)) & 0xFu);
+            if (sk > static_cast<uint8_t>(OperandKind::Null)) {
+                error = "invalid GFX10 source operand kind";
+                return false;
+            }
+            ins.src[s].kind = static_cast<OperandKind>(sk);
             ins.src[s].value = static_cast<int32_t>(ReadU32(data + pos));
             pos += 4;
         }
