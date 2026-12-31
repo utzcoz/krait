@@ -116,7 +116,7 @@ bool ShaderDiskCache::Open(const std::string& file_path) {
     if (!flock.Valid()) {
         return false;
     }
-    struct stat st{};
+    struct stat st = {};
     if (::fstat(flock.Fd(), &st) != 0) {
         return false;
     }
@@ -141,7 +141,7 @@ void ShaderDiskCache::Close() {
 }
 
 bool ShaderDiskCache::LoadExistingLocked(int fd) {
-    struct stat st{};
+    struct stat st = {};
     if (::fstat(fd, &st) != 0 || st.st_size < 8) {
         return false;
     }
