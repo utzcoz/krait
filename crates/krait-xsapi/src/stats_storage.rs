@@ -35,12 +35,32 @@ pub struct XblTitleManagedStatistic {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct XblUserStatisticsResult {
-    pub xbox_user_id: u64,
-    pub service_config_statistics: *const c_void,
-    pub service_config_statistics_count: usize,
+pub struct XblStatistic {
+    pub statistic_name: *const c_char,
+    pub statistic_type: *const c_char,
+    pub value: *const c_char,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XblServiceConfigurationStatistic {
+    pub service_configuration_id: [c_char; 40],
+    pub statistics: *const XblStatistic,
+    pub statistics_count: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XblUserStatisticsResult {
+    pub xbox_user_id: u64,
+    pub service_config_statistics: *const XblServiceConfigurationStatistic,
+    pub service_config_statistics_count: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<XblStatistic>() == 24);
+const _: () = assert!(core::mem::size_of::<XblServiceConfigurationStatistic>() == 56);
 const _: () =
     assert!(core::mem::size_of::<XblUserStatisticsResult>() == XBL_USER_STATS_RESULT_SIZE);
 
@@ -68,15 +88,15 @@ pub struct XblTitleStorageBlobMetadata {
     pub blob_path: [c_char; 256],
     pub blob_type: u32,
     pub storage_type: u32,
-    pub display_name: [c_char; 256],
-    pub etag: [c_char; 256],
+    pub display_name: [c_char; 128],
+    pub etag: [c_char; 128],
     pub client_timestamp: i64,
     pub length: u64,
     pub service_configuration_id: [c_char; 40],
     pub xbox_user_id: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<XblTitleStorageBlobMetadata>() == 840);
+const _: () = assert!(core::mem::size_of::<XblTitleStorageBlobMetadata>() == 584);
 
 impl Default for XblTitleStorageBlobMetadata {
     fn default() -> Self {
@@ -84,8 +104,8 @@ impl Default for XblTitleStorageBlobMetadata {
             blob_path: [0; 256],
             blob_type: 0,
             storage_type: 0,
-            display_name: [0; 256],
-            etag: [0; 256],
+            display_name: [0; 128],
+            etag: [0; 128],
             client_timestamp: 0,
             length: 0,
             service_configuration_id: [0; 40],
@@ -110,7 +130,9 @@ pub unsafe extern "win64" fn XblTitleManagedStatsWriteAsync(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     if statistics_count > 0 {
-        let slice = std::slice::from_raw_parts(statistics, statistics_count);
+        let Some(slice) = crate::checked_slice(statistics, statistics_count) else {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        };
         let mut st = xsapi_state().lock().unwrap();
         for stat in slice {
             if stat.statistic_name.is_null() {
@@ -153,7 +175,9 @@ pub unsafe extern "win64" fn XblTitleManagedStatsDeleteStatsAsync(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     if statistic_names_count > 0 {
-        let names = std::slice::from_raw_parts(statistic_names, statistic_names_count);
+        let Some(names) = crate::checked_slice(statistic_names, statistic_names_count) else {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        };
         let mut st = xsapi_state().lock().unwrap();
         for &ptr_name in names {
             if !ptr_name.is_null() {
@@ -167,14 +191,32 @@ pub unsafe extern "win64" fn XblTitleManagedStatsDeleteStatsAsync(
 
 struct StatQueryResult {
     xuid: u64,
+    scid: String,
+    stat_name: CString,
+    stat_type: CString,
     value_cstr: CString,
+    has_stat: bool,
+}
+
+impl StatQueryResult {
+    fn packed_payload_size(&self) -> usize {
+        if self.has_stat {
+            core::mem::size_of::<XblServiceConfigurationStatistic>()
+                + core::mem::size_of::<XblStatistic>()
+                + self.stat_name.as_bytes_with_nul().len()
+                + self.stat_type.as_bytes_with_nul().len()
+                + self.value_cstr.as_bytes_with_nul().len()
+        } else {
+            0
+        }
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblUserStatisticsGetSingleUserStatisticAsync(
     context: XblContextHandle,
     xuid: u64,
-    _scid: *const c_char,
+    scid: *const c_char,
     statistic_name: *const c_char,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
@@ -186,15 +228,31 @@ pub unsafe extern "win64" fn XblUserStatisticsGetSingleUserStatisticAsync(
     } else {
         Some(cstr_to_string(statistic_name))
     };
-    let val = {
+    let (resolved_scid, val) = {
         let st = xsapi_state().lock().unwrap();
-        name.as_deref()
+        let sc = if scid.is_null() {
+            st.scid.clone()
+        } else {
+            cstr_to_string(scid)
+        };
+        let v = name
+            .as_deref()
             .and_then(|k| st.stats.get(k).cloned())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (sc, v)
     };
-    let value_cstr = CString::new(val).unwrap_or_default();
-    let total = XBL_USER_STATS_RESULT_SIZE + value_cstr.as_bytes_with_nul().len();
-    (*async_blk).result_ptr = Box::into_raw(Box::new(StatQueryResult { xuid, value_cstr })).cast();
+    let has_stat = name.is_some();
+    let res = StatQueryResult {
+        xuid,
+        scid: resolved_scid,
+        stat_name: CString::new(name.unwrap_or_default()).unwrap_or_default(),
+        stat_type: CString::new("String").unwrap_or_default(),
+        value_cstr: CString::new(val).unwrap_or_default(),
+        has_stat,
+    };
+    let align_pad = core::mem::align_of::<XblUserStatisticsResult>() - 1;
+    let total = align_pad + XBL_USER_STATS_RESULT_SIZE + res.packed_payload_size();
+    (*async_blk).result_ptr = Box::into_raw(Box::new(res)).cast();
     complete_ok(async_blk, total)
 }
 
@@ -207,14 +265,12 @@ pub unsafe extern "win64" fn XblUserStatisticsGetSingleUserStatisticResultSize(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let extra = if (*async_blk).result_ptr.is_null() {
-        1
+        0
     } else {
-        (&*(*async_blk).result_ptr.cast::<StatQueryResult>())
-            .value_cstr
-            .as_bytes_with_nul()
-            .len()
+        (&*(*async_blk).result_ptr.cast::<StatQueryResult>()).packed_payload_size()
     };
-    *out_size = XBL_USER_STATS_RESULT_SIZE + extra;
+    let align_pad = core::mem::align_of::<XblUserStatisticsResult>() - 1;
+    *out_size = align_pad + XBL_USER_STATS_RESULT_SIZE + extra;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -229,36 +285,109 @@ pub unsafe extern "win64" fn XblUserStatisticsGetSingleUserStatisticResult(
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let (xuid, val_len) = if (*async_blk).result_ptr.is_null() {
-        (0u64, 1usize)
+    let align = core::mem::align_of::<XblUserStatisticsResult>();
+    let align_off = if buf.is_null() {
+        align - 1
     } else {
-        let r = &*(*async_blk).result_ptr.cast::<StatQueryResult>();
-        (r.xuid, r.value_cstr.as_bytes_with_nul().len())
+        (align - ((buf as usize) % align)) % align
     };
-    let required = XBL_USER_STATS_RESULT_SIZE + val_len;
+    let payload_sz = if (*async_blk).result_ptr.is_null() {
+        0
+    } else {
+        (&*(*async_blk).result_ptr.cast::<StatQueryResult>()).packed_payload_size()
+    };
+    let required = align_off + XBL_USER_STATS_RESULT_SIZE + payload_sz;
     if !out_used.is_null() {
         *out_used = required;
     }
     if buf.is_null() || buf_size < required {
         return KRAIT_STATUS_NO_MEMORY;
     }
-    let val_bytes = if (*async_blk).result_ptr.is_null() {
-        vec![0u8]
+    let res = if (*async_blk).result_ptr.is_null() {
+        None
     } else {
         let b = Box::from_raw((*async_blk).result_ptr.cast::<StatQueryResult>());
         (*async_blk).result_ptr = ptr::null_mut();
-        b.value_cstr.into_bytes_with_nul()
+        Some(*b)
     };
-    ptr::write_bytes(buf, 0, required);
-    let hdr = buf.cast::<XblUserStatisticsResult>();
-    *hdr = XblUserStatisticsResult {
-        xbox_user_id: xuid,
-        service_config_statistics: ptr::null(),
-        service_config_statistics_count: 0,
-    };
-    let _ = val_bytes;
+    let base = buf.add(align_off);
+    ptr::write_bytes(base, 0, XBL_USER_STATS_RESULT_SIZE + payload_sz);
+    let hdr = base.cast::<XblUserStatisticsResult>();
+    if let Some(r) = res {
+        if r.has_stat {
+            let sc_sz = core::mem::size_of::<XblServiceConfigurationStatistic>();
+            let st_sz = core::mem::size_of::<XblStatistic>();
+            let sc_ptr = base
+                .add(XBL_USER_STATS_RESULT_SIZE)
+                .cast::<XblServiceConfigurationStatistic>();
+            let st_ptr = base
+                .add(XBL_USER_STATS_RESULT_SIZE + sc_sz)
+                .cast::<XblStatistic>();
+            let mut str_cursor = base.add(XBL_USER_STATS_RESULT_SIZE + sc_sz + st_sz);
+
+            let name_bytes = r.stat_name.as_bytes_with_nul();
+            let name_ptr = str_cursor.cast::<c_char>();
+            ptr::copy_nonoverlapping(name_bytes.as_ptr(), str_cursor, name_bytes.len());
+            str_cursor = str_cursor.add(name_bytes.len());
+
+            let type_bytes = r.stat_type.as_bytes_with_nul();
+            let type_ptr = str_cursor.cast::<c_char>();
+            ptr::copy_nonoverlapping(type_bytes.as_ptr(), str_cursor, type_bytes.len());
+            str_cursor = str_cursor.add(type_bytes.len());
+
+            let val_bytes = r.value_cstr.as_bytes_with_nul();
+            let val_ptr = str_cursor.cast::<c_char>();
+            ptr::copy_nonoverlapping(val_bytes.as_ptr(), str_cursor, val_bytes.len());
+
+            ptr::write(
+                st_ptr,
+                XblStatistic {
+                    statistic_name: name_ptr,
+                    statistic_type: type_ptr,
+                    value: val_ptr,
+                },
+            );
+            let mut sc = XblServiceConfigurationStatistic {
+                service_configuration_id: [0; 40],
+                statistics: st_ptr,
+                statistics_count: 1,
+                _pad: 0,
+            };
+            let _ = copy_cstr(sc.service_configuration_id.as_mut_ptr(), 40, &r.scid);
+            ptr::write(sc_ptr, sc);
+            ptr::write(
+                hdr,
+                XblUserStatisticsResult {
+                    xbox_user_id: r.xuid,
+                    service_config_statistics: sc_ptr,
+                    service_config_statistics_count: 1,
+                    _pad: 0,
+                },
+            );
+        } else {
+            ptr::write(
+                hdr,
+                XblUserStatisticsResult {
+                    xbox_user_id: r.xuid,
+                    service_config_statistics: ptr::null(),
+                    service_config_statistics_count: 0,
+                    _pad: 0,
+                },
+            );
+        }
+    } else {
+        ptr::write(
+            hdr,
+            XblUserStatisticsResult {
+                xbox_user_id: 0,
+                service_config_statistics: ptr::null(),
+                service_config_statistics_count: 0,
+                _pad: 0,
+            },
+        );
+    }
     if !out_result.is_null() {
-        *out_result = buf.cast();
+        *out_result = hdr.cast();
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -321,9 +450,16 @@ pub unsafe extern "win64" fn XblUserStatisticsGetMultipleUserStatisticsResult(
     buf_size: usize,
     buf: *mut u8,
     out_result: *mut *mut c_void,
+    out_count: *mut usize,
     out_used: *mut usize,
 ) -> i32 {
-    XblUserStatisticsGetSingleUserStatisticResult(async_blk, buf_size, buf, out_result, out_used)
+    let hr = XblUserStatisticsGetSingleUserStatisticResult(
+        async_blk, buf_size, buf, out_result, out_used,
+    );
+    if hr == KRAIT_STATUS_SUCCESS && !out_count.is_null() {
+        *out_count = 1;
+    }
+    hr
 }
 
 #[no_mangle]
@@ -352,9 +488,16 @@ pub unsafe extern "win64" fn XblUserStatisticsGetMultipleUserStatisticsForMultip
     buf_size: usize,
     buf: *mut u8,
     out_result: *mut *mut c_void,
+    out_count: *mut usize,
     out_used: *mut usize,
 ) -> i32 {
-    XblUserStatisticsGetSingleUserStatisticResult(async_blk, buf_size, buf, out_result, out_used)
+    let hr = XblUserStatisticsGetSingleUserStatisticResult(
+        async_blk, buf_size, buf, out_result, out_used,
+    );
+    if hr == KRAIT_STATUS_SUCCESS && !out_count.is_null() {
+        *out_count = 1;
+    }
+    hr
 }
 
 #[no_mangle]
@@ -674,7 +817,10 @@ pub unsafe extern "win64" fn XblTitleStorageUploadBlobAsync(
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     let slice = if data_size > 0 && !data.is_null() {
-        std::slice::from_raw_parts(data, data_size)
+        let Some(s) = crate::checked_slice(data, data_size) else {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        };
+        s
     } else {
         &[]
     };

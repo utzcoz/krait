@@ -31,10 +31,10 @@ use krait_libhttpclient::mock::{
     HCMockResponseSetResponseBodyBytes, HCMockResponseSetStatusCode, HCMockSetMockMatchedCallback,
 };
 use krait_libhttpclient::trace::{
-    HCSettingsGetTraceLevel, HCSettingsSetTraceLevel, HCTraceCleanup, HCTraceImplMessage,
-    HCTraceImplMessage_v, HCTraceImplScopeId, HCTraceInit, HCTraceSetClientCallback,
-    HCTraceSetEtwEnabled, HCTraceSetPlatformCallbacks, HCTraceSetTraceToDebugger,
-    HC_TRACE_LEVEL_INFORMATION, HC_TRACE_LEVEL_VERBOSE,
+    HCSettingsGetTraceLevel, HCSettingsSetTraceLevel, HCTraceCleanup, HCTraceImplArea,
+    HCTraceImplMessage, HCTraceImplMessage_v, HCTraceImplScopeId, HCTraceInit,
+    HCTraceSetClientCallback, HCTraceSetEtwEnabled, HCTraceSetPlatformCallbacks,
+    HCTraceSetTraceToDebugger, HC_TRACE_LEVEL_INFORMATION, HC_TRACE_LEVEL_VERBOSE,
 };
 use krait_libhttpclient::websocket::{
     compute_ws_accept_key, HCAddWebSocketRoutedHandler, HCGetWebSocketConnectResult,
@@ -288,17 +288,18 @@ fn lifecycle_mem_hooks_and_trace() {
         assert_eq!(HCSettingsGetTraceLevel(&mut lv), S_OK);
         assert_eq!(lv, HC_TRACE_LEVEL_VERBOSE);
         assert!(HCTraceImplScopeId() >= 1);
-        HCTraceImplMessage(
-            c"Test".as_ptr(),
-            HC_TRACE_LEVEL_INFORMATION,
-            c"hello".as_ptr(),
-        );
+        let area = HCTraceImplArea {
+            name: c"Test".as_ptr(),
+            verbosity: HC_TRACE_LEVEL_VERBOSE,
+        };
+        HCTraceImplMessage(&area, HC_TRACE_LEVEL_INFORMATION, c"hello".as_ptr());
         HCTraceImplMessage_v(
-            c"Test".as_ptr(),
+            &area,
             HC_TRACE_LEVEL_INFORMATION,
             c"fmt".as_ptr(),
             ptr::null(),
         );
+        HCTraceImplMessage(ptr::null(), HC_TRACE_LEVEL_INFORMATION, c"ignored".as_ptr());
         assert_eq!(TRACE_COUNT.load(Ordering::Relaxed), 2);
         HCTraceCleanup();
 
@@ -1100,4 +1101,157 @@ fn websocket_rejects_oversized_frame_without_oom() {
         assert_eq!(HCWebSocketCloseHandle(ws), S_OK);
     }
     srv.join().unwrap();
+}
+
+static LAST_MOCK_CB_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_WS_CLOSE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+extern "win64" fn record_mock_ptr(
+    mock_call: *mut c_void,
+    _method: *const c_char,
+    _uri: *const c_char,
+    _body: *const u8,
+    _size: u32,
+    _ctx: *mut c_void,
+) {
+    LAST_MOCK_CB_PTR.store(mock_call as usize, Ordering::SeqCst);
+}
+
+extern "win64" fn fail_write_fn(
+    _call: *mut c_void,
+    _bytes: *const u8,
+    _size: usize,
+    _ctx: *mut c_void,
+) -> i32 {
+    E_FAIL
+}
+
+extern "win64" fn count_ws_close(_ws: *mut c_void, _status: u32, _ctx: *mut c_void) {
+    LAST_WS_CLOSE_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+extern "win64" fn dummy_req_read(
+    _call: *mut c_void,
+    _offset: usize,
+    _bytes_to_read: usize,
+    _ctx: *mut c_void,
+    _dest: *mut u8,
+    _bytes_written: *mut usize,
+) -> i32 {
+    S_OK
+}
+
+#[test]
+fn libhttpclient_abi_handle_identity_errors_and_ws_close_dedup() {
+    let _g = global_lock().lock().unwrap();
+    LAST_MOCK_CB_PTR.store(0, Ordering::SeqCst);
+    LAST_WS_CLOSE_COUNT.store(0, Ordering::SeqCst);
+    unsafe {
+        assert_eq!(HCInitialize(ptr::null()), S_OK);
+
+        // 1. Mock handle identity matches callback pointer, dup returns same pointer,
+        //    and failing response write callback propagates into async completion status.
+        let mut mock = ptr::null_mut();
+        assert_eq!(HCMockCallCreate(&mut mock), S_OK);
+        let mock_dup = HCMockCallDuplicateHandle(mock);
+        assert_eq!(mock_dup, mock);
+        assert_eq!(HCMockResponseSetStatusCode(mock, 200), S_OK);
+        assert_eq!(
+            HCMockResponseSetResponseBodyBytes(mock, b"abc".as_ptr(), 3),
+            S_OK
+        );
+        assert_eq!(
+            HCMockSetMockMatchedCallback(mock, Some(record_mock_ptr), ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(
+            HCMockAddMock(
+                mock,
+                c"GET".as_ptr(),
+                c"https://id.local/test".as_ptr(),
+                ptr::null(),
+                0
+            ),
+            S_OK
+        );
+
+        let mut call = ptr::null_mut();
+        assert_eq!(HCHttpCallCreate(&mut call), S_OK);
+        assert_eq!(
+            HCHttpCallRequestSetUrl(call, c"GET".as_ptr(), c"https://id.local/test".as_ptr()),
+            S_OK
+        );
+        assert_eq!(
+            HCHttpCallResponseSetResponseBodyWriteFunction(
+                call,
+                Some(fail_write_fn),
+                ptr::null_mut()
+            ),
+            S_OK
+        );
+        let mut blk = KraitAsyncBlock::default();
+        assert_eq!(HCHttpCallPerformAsync(call, &mut blk), S_OK);
+        assert_eq!(LAST_MOCK_CB_PTR.load(Ordering::SeqCst), mock as usize);
+        assert_eq!(blk.status, E_FAIL);
+
+        // 2. SetRequestBodyBytes clears prior req_read_fn; usize::MAX lengths rejected.
+        assert_eq!(
+            HCHttpCallRequestSetRequestBodyReadFunction(
+                call,
+                Some(dummy_req_read),
+                16,
+                ptr::null_mut()
+            ),
+            S_OK
+        );
+        assert_eq!(
+            HCHttpCallRequestSetRequestBodyBytes(call, b"hi".as_ptr(), 2),
+            S_OK
+        );
+        let mut rfn = None;
+        assert_eq!(
+            HCHttpCallRequestGetRequestBodyReadFunction(
+                call,
+                &mut rfn,
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            S_OK
+        );
+        assert!(rfn.is_none());
+        assert_eq!(
+            HCHttpCallResponseSetHeaderWithLength(
+                call,
+                c"X-A".as_ptr(),
+                usize::MAX,
+                c"1".as_ptr(),
+                1
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            HCHttpCallResponseSetResponseBodyBytes(call, b"x".as_ptr(), usize::MAX),
+            E_INVALIDARG
+        );
+
+        assert_eq!(HCMockCallCloseHandle(mock_dup), S_OK);
+        assert_eq!(HCMockCallCloseHandle(mock), S_OK);
+        assert_eq!(HCHttpCallCloseHandle(call), S_OK);
+
+        // 3. WebSocket dup returns identical pointer; disconnect on never-connected does not fire close_fn.
+        let mut ws = ptr::null_mut();
+        assert_eq!(
+            HCWebSocketCreate(&mut ws, None, None, Some(count_ws_close), ptr::null_mut()),
+            S_OK
+        );
+        let ws_dup = HCWebSocketDuplicateHandle(ws);
+        assert_eq!(ws_dup, ws);
+        assert_eq!(HCWebSocketDisconnect(ws), S_OK);
+        assert_eq!(HCWebSocketDisconnect(ws), S_OK);
+        assert_eq!(LAST_WS_CLOSE_COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(HCWebSocketCloseHandle(ws_dup), S_OK);
+        assert_eq!(HCWebSocketCloseHandle(ws), S_OK);
+
+        HCCleanup();
+    }
 }

@@ -98,18 +98,17 @@ _Static_assert(sizeof(KraitXblAchievementRecord) >= 176u, "XblAchievement ABI si
 
 typedef struct KraitXblUserProfile {
     uint64_t xbox_user_id;
-    char app_display_name[256];
-    char app_display_picture_resize_uri[256];
-    char game_display_name[256];
-    char game_display_picture_resize_uri[256];
+    char app_display_name[32];
+    char app_display_picture_resize_uri[225];
+    char game_display_name[32];
+    char game_display_picture_resize_uri[225];
     char gamerscore[16];
     char gamertag[16];
-    char modern_gamertag[16];
-    char modern_gamertag_suffix[16];
-    char unique_modern_gamertag[16];
-    char xbox_one_rep[256];
+    char modern_gamertag[97];
+    char modern_gamertag_suffix[15];
+    char unique_modern_gamertag[101];
 } KraitXblUserProfile;
-_Static_assert(sizeof(KraitXblUserProfile) == 1368u, "XblUserProfile ABI size");
+_Static_assert(sizeof(KraitXblUserProfile) == 768u, "XblUserProfile ABI size");
 
 #define KRAIT_XS_MAX_ACH 64u
 
@@ -1122,9 +1121,22 @@ int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupAsync(void* p0, c
     return 0;
 }
 int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2,
-                                                                      size_t* p3, size_t* p4) {
+                                                                      void** p3, size_t* p4, size_t* p5) {
     (void)p0;
-    return xs_empty_array_result(p1, p2, 0, p3, p4);
+    if (p5) {
+        *p5 = 16u;
+    }
+    if (!p2 || p1 < 16u) {
+        return (int32_t)0xC0000017u;
+    }
+    xs_zero(p2, 16u);
+    if (p3) {
+        *p3 = NULL;
+    }
+    if (p4) {
+        *p4 = 0u;
+    }
+    return 0;
 }
 int32_t XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
@@ -1143,9 +1155,22 @@ int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersAsync(void* p0, const c
     return 0;
 }
 int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2,
-                                                                size_t* p3, size_t* p4) {
+                                                                void** p3, size_t* p4, size_t* p5) {
     (void)p0;
-    return xs_empty_array_result(p1, p2, 0, p3, p4);
+    if (p5) {
+        *p5 = 16u;
+    }
+    if (!p2 || p1 < 16u) {
+        return (int32_t)0xC0000017u;
+    }
+    xs_zero(p2, 16u);
+    if (p3) {
+        *p3 = NULL;
+    }
+    if (p4) {
+        *p4 = 0u;
+    }
+    return 0;
 }
 int32_t XblMultiplayerGetActivitiesWithPropertiesForUsersResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;
@@ -2379,9 +2404,15 @@ int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfiguratio
 }
 int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsResult(KraitXblAsyncBlock* p0,
                                                                                          size_t p1, uint8_t* p2,
-                                                                                         void** p3, size_t* p4) {
+                                                                                         void** p3, size_t* p4,
+                                                                                         size_t* p5) {
+    int32_t hr;
     (void)p0;
-    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
+    hr = xs_zero_struct_result(p1, p2, p3, p5, 64u);
+    if (hr == 0 && p4) {
+        *p4 = 1u;
+    }
+    return hr;
 }
 int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsResultSize(KraitXblAsyncBlock* p0,
                                                                                              size_t* p1) {
@@ -2392,9 +2423,14 @@ int32_t XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfiguratio
     return 0;
 }
 int32_t XblUserStatisticsGetMultipleUserStatisticsResult(KraitXblAsyncBlock* p0, size_t p1, uint8_t* p2, void** p3,
-                                                         size_t* p4) {
+                                                         size_t* p4, size_t* p5) {
+    int32_t hr;
     (void)p0;
-    return xs_zero_struct_result(p1, p2, p3, p4, 64u);
+    hr = xs_zero_struct_result(p1, p2, p3, p5, 64u);
+    if (hr == 0 && p4) {
+        *p4 = 1u;
+    }
+    return hr;
 }
 int32_t XblUserStatisticsGetMultipleUserStatisticsResultSize(KraitXblAsyncBlock* p0, size_t* p1) {
     (void)p0;

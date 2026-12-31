@@ -75,11 +75,7 @@ pub(crate) unsafe fn complete_async_block(async_block: *mut KraitAsyncBlock, sta
     if async_block.is_null() {
         return;
     }
-    (*async_block).status = status;
-    (*async_block).completed = 1;
-    if let Some(cb) = (*async_block).callback {
-        cb(async_block);
-    }
+    krait_xgameruntime::XAsyncComplete(async_block, status, 0);
 }
 
 #[no_mangle]

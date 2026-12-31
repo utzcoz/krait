@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NO_MEMORY, KRAIT_STATUS_SUCCESS};
+use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use krait_xgameruntime::{
     KraitAsyncBlock, KraitUserHandle, XAsyncComplete, XUserAddAsync, XUserAddResult,
     XUserCheckPrivilege, XUserCloseHandle, XUserCompare, XUserDuplicateHandle,
@@ -39,15 +39,17 @@ pub struct XalHttpHeader {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct XalUserGetTokenAndSignatureArgs {
-    pub options: u32,
     pub method: *const c_char,
     pub url: *const c_char,
     pub header_count: usize,
     pub headers: *const XalHttpHeader,
     pub body_size: usize,
     pub body: *const u8,
+    pub force_refresh: u8,
     pub all_users: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<XalUserGetTokenAndSignatureArgs>() == 56);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -411,8 +413,10 @@ pub unsafe extern "win64" fn XalUserGetTokenAndSignatureSilentlyResultSize(
     if hr != KRAIT_STATUS_SUCCESS {
         return hr;
     }
-    // Pack XalUserGetTokenAndSignatureData + NUL-terminated token + empty signature NUL.
-    *out_size = core::mem::size_of::<XalUserGetTokenAndSignatureData>() + tok_sz.max(1) + 1;
+    // Reserve alignment padding + XalUserGetTokenAndSignatureData + NUL-terminated token + empty signature NUL.
+    let align_pad = core::mem::align_of::<XalUserGetTokenAndSignatureData>() - 1;
+    *out_size =
+        align_pad + core::mem::size_of::<XalUserGetTokenAndSignatureData>() + tok_sz.max(1) + 1;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -433,15 +437,24 @@ pub unsafe extern "win64" fn XalUserGetTokenAndSignatureSilentlyResult(
         return sz_hr;
     }
     let hdr_sz = core::mem::size_of::<XalUserGetTokenAndSignatureData>();
+    let align = core::mem::align_of::<XalUserGetTokenAndSignatureData>();
+    let align_off = (align - ((buf as usize) % align)) % align;
     let tok_cap = tok_sz.max(1);
-    let total = hdr_sz + tok_cap + 1;
+    let total = align_off
+        .saturating_add(hdr_sz)
+        .saturating_add(tok_cap)
+        .saturating_add(1);
     if !out_used.is_null() {
         *out_used = total;
     }
     if buf_size < total {
-        return KRAIT_STATUS_NO_MEMORY;
+        return E_INSUFFICIENT_BUFFER;
     }
-    let tok_dst = buf.cast::<u8>().add(hdr_sz).cast::<c_char>();
+    let data = buf
+        .cast::<u8>()
+        .add(align_off)
+        .cast::<XalUserGetTokenAndSignatureData>();
+    let tok_dst = buf.cast::<u8>().add(align_off + hdr_sz).cast::<c_char>();
     let mut used_u64 = 0u64;
     let hr = XUserGetTokenAndSignatureResult(async_blk, tok_dst, tok_cap as u64, &mut used_u64);
     if hr != KRAIT_STATUS_SUCCESS {
@@ -450,21 +463,23 @@ pub unsafe extern "win64" fn XalUserGetTokenAndSignatureSilentlyResult(
     let actual_tok_len = (used_u64 as usize).min(tok_cap);
     let sig_dst = buf
         .cast::<u8>()
-        .add(hdr_sz + actual_tok_len)
+        .add(align_off + hdr_sz + actual_tok_len)
         .cast::<c_char>();
     *sig_dst = 0;
-    let data = buf.cast::<XalUserGetTokenAndSignatureData>();
-    *data = XalUserGetTokenAndSignatureData {
-        token_size: actual_tok_len,
-        signature_size: 1,
-        token: tok_dst,
-        signature: sig_dst,
-    };
+    ptr::write(
+        data,
+        XalUserGetTokenAndSignatureData {
+            token_size: actual_tok_len,
+            signature_size: 1,
+            token: tok_dst,
+            signature: sig_dst,
+        },
+    );
     if !out_result.is_null() {
         *out_result = data;
     }
     if !out_used.is_null() {
-        *out_used = hdr_sz + actual_tok_len + 1;
+        *out_used = align_off + hdr_sz + actual_tok_len + 1;
     }
     KRAIT_STATUS_SUCCESS
 }

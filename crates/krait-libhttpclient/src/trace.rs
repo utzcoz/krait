@@ -85,28 +85,35 @@ pub unsafe extern "win64" fn HCTraceCleanup() {
     st.client_cb = None;
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HCTraceImplArea {
+    pub name: *const c_char,
+    pub verbosity: u32,
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn HCTraceImplMessage(
-    area_name: *const c_char,
+    area: *const HCTraceImplArea,
     level: u32,
     message: *const c_char,
 ) {
-    if area_name.is_null() || message.is_null() {
+    if area.is_null() || (*area).name.is_null() || message.is_null() {
         return;
     }
-    let area = CStr::from_ptr(area_name).to_string_lossy();
+    let area_name = CStr::from_ptr((*area).name).to_string_lossy();
     let msg = CStr::from_ptr(message).to_string_lossy();
-    emit_trace(&area, level, &msg);
+    emit_trace(&area_name, level, &msg);
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn HCTraceImplMessage_v(
-    area_name: *const c_char,
+    area: *const HCTraceImplArea,
     level: u32,
     format: *const c_char,
     _args: *const c_void,
 ) {
-    HCTraceImplMessage(area_name, level, format);
+    HCTraceImplMessage(area, level, format);
 }
 
 #[no_mangle]

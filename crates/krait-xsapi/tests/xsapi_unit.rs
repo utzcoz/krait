@@ -450,16 +450,19 @@ fn test_xbl_user_statistics_and_title_managed_stats() {
                 XblUserStatisticsGetMultipleUserStatisticsResultSize(&mut blk, &mut sz),
                 KRAIT_STATUS_SUCCESS
             );
+            let mut count = 99usize;
             assert_eq!(
                 XblUserStatisticsGetMultipleUserStatisticsResult(
                     &mut blk,
                     buf.len(),
                     buf.as_mut_ptr(),
                     &mut ptr_out,
+                    &mut count,
                     &mut used
                 ),
                 KRAIT_STATUS_SUCCESS
             );
+            assert_eq!(count, 1);
             assert_eq!(
                 XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsAsync(
                     ctx,
@@ -472,16 +475,19 @@ fn test_xbl_user_statistics_and_title_managed_stats() {
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsResultSize(&mut blk, &mut sz), KRAIT_STATUS_SUCCESS);
+            count = 99;
             assert_eq!(
                 XblUserStatisticsGetMultipleUserStatisticsForMultipleServiceConfigurationsResult(
                     &mut blk,
                     buf.len(),
                     buf.as_mut_ptr(),
                     &mut ptr_out,
+                    &mut count,
                     &mut used
                 ),
                 KRAIT_STATUS_SUCCESS
             );
+            assert_eq!(count, 1);
 
             let tok =
                 XblUserStatisticsAddStatisticChangedHandler(ctx, ptr::null_mut(), ptr::null_mut());
@@ -1588,6 +1594,182 @@ fn test_xbl_social_and_presence_online_hydration() {
 
             let _ = krait_cloud::send(&krait_cloud::HttpRequest::new("STOP", base));
             let _ = handle.join();
+        });
+    }
+}
+
+#[test]
+fn test_xsapi_abi_alignment_6arg_and_error_guards() {
+    assert_eq!(core::mem::size_of::<XblUserProfile>(), 768);
+    assert_eq!(core::mem::size_of::<XblTitleStorageBlobMetadata>(), 584);
+    unsafe {
+        with_xbl("hardening_d", |ctx, user| {
+            // 1. Unaligned single-user statistic result populates actual stored value.
+            let sname = CString::new("Score").unwrap();
+            let sval = CString::new("9001").unwrap();
+            let stat = XblTitleManagedStatistic {
+                statistic_name: sname.as_ptr(),
+                statistic_type: XBL_TITLE_MANAGED_STAT_TYPE_STRING,
+                _pad: 0,
+                number_value: 0.0,
+                string_value: sval.as_ptr(),
+            };
+            let mut blk = KraitAsyncBlock::default();
+            assert_eq!(
+                XblTitleManagedStatsWriteAsync(ctx, 1, &stat, 1, &mut blk),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblUserStatisticsGetSingleUserStatisticAsync(
+                    ctx,
+                    12345,
+                    ptr::null(),
+                    sname.as_ptr(),
+                    &mut blk
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut sz = 0usize;
+            assert_eq!(
+                XblUserStatisticsGetSingleUserStatisticResultSize(&mut blk, &mut sz),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut raw = vec![0u8; sz + 1];
+            let mut out_ptr: *mut c_void = ptr::null_mut();
+            let mut used = 0usize;
+            assert_eq!(
+                XblUserStatisticsGetSingleUserStatisticResult(
+                    &mut blk,
+                    sz,
+                    raw.as_mut_ptr().add(1),
+                    &mut out_ptr,
+                    &mut used
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            let res = &*out_ptr.cast::<XblUserStatisticsResult>();
+            assert_eq!((res as *const XblUserStatisticsResult as usize) % 8, 0);
+            assert_eq!(res.xbox_user_id, 12345);
+            assert_eq!(res.service_config_statistics_count, 1);
+            let sc = &*res.service_config_statistics;
+            assert_eq!(sc.statistics_count, 1);
+            let st = &*sc.statistics;
+            assert_eq!(CStr::from_ptr(st.statistic_name).to_str().unwrap(), "Score");
+            assert_eq!(CStr::from_ptr(st.value).to_str().unwrap(), "9001");
+
+            // 2. 6-arg GetActivitiesWithProperties returns null/0/16 and rejects undersized buf.
+            let mut act_ptr: *mut c_void = std::ptr::dangling_mut::<c_void>();
+            let mut act_cnt = 99usize;
+            let mut act_used = 0usize;
+            let mut act_buf = [0u8; 16];
+            assert_ne!(
+                XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResult(
+                    &mut blk,
+                    4,
+                    act_buf.as_mut_ptr(),
+                    &mut act_ptr,
+                    &mut act_cnt,
+                    &mut act_used
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResult(
+                    &mut blk,
+                    act_buf.len(),
+                    act_buf.as_mut_ptr(),
+                    &mut act_ptr,
+                    &mut act_cnt,
+                    &mut act_used
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert!(act_ptr.is_null());
+            assert_eq!(act_cnt, 0);
+            assert_eq!(act_used, 16);
+
+            // 3. *Result functions reject null/undersized buffers instead of returning S_OK.
+            let mut out_res: *mut c_void = ptr::null_mut();
+            assert_ne!(
+                XblStringVerifyStringResult(&mut blk, 0, ptr::null_mut(), &mut out_res, &mut used),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_ne!(
+                XblMatchmakingGetHopperStatisticsResult(
+                    &mut blk,
+                    4,
+                    act_buf.as_mut_ptr(),
+                    &mut out_res,
+                    &mut used
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_ne!(
+                XblMultiplayerActivityGetActivityResult(
+                    &mut blk,
+                    4,
+                    act_buf.as_mut_ptr(),
+                    &mut out_res,
+                    &mut act_cnt,
+                    &mut used
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            // 4. CreateMatchTicket zeroes estimatedWaitTime (bytes 40..48).
+            let mut ticket = [0xAAu8; 48];
+            assert_eq!(
+                XblMatchmakingCreateMatchTicketResult(&mut blk, ticket.as_mut_ptr().cast()),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(&ticket[40..48], &[0u8; 8]);
+
+            // 5. MultiplayerManager members match count.
+            assert_eq!(
+                XblMultiplayerManagerLobbySessionAddLocalUser(user),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut mem = [XblMultiplayerManagerMember {
+                member_id: 0,
+                _pad0: 0,
+                team_id: ptr::null(),
+                initial_team: ptr::null(),
+                xbox_user_id: 0,
+                debug_gamertag: ptr::null(),
+                is_local: 0,
+                is_in_lobby: 0,
+                is_in_game: 0,
+                _pad1: 0,
+                status: 0,
+                connection_address: ptr::null(),
+                properties_json: ptr::null(),
+                device_token: ptr::null(),
+            }; 1];
+            assert_eq!(
+                XblMultiplayerManagerLobbySessionLocalMembers(1, mem.as_mut_ptr().cast()),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(mem[0].is_local, 1);
+            assert_eq!(mem[0].is_in_lobby, 1);
+            assert_eq!(
+                XblMultiplayerManagerLobbySessionRemoveLocalUser(user),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            // 6. Oversized usize::MAX counts rejected cleanly.
+            assert_eq!(
+                XblProfileGetUserProfilesAsync(
+                    ctx,
+                    std::ptr::dangling::<u64>(),
+                    usize::MAX,
+                    &mut blk
+                ),
+                KRAIT_STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                XblTitleManagedStatsWriteAsync(ctx, 1, &stat, usize::MAX, &mut blk),
+                KRAIT_STATUS_INVALID_PARAMETER
+            );
         });
     }
 }

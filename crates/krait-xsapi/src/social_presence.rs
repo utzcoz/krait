@@ -214,7 +214,9 @@ pub unsafe extern "win64" fn XblPresenceGetPresenceForMultipleUsersAsync(
     }
     let mut records = Vec::new();
     if !xuids.is_null() && xuids_count > 0 {
-        let xuid_list = std::slice::from_raw_parts(xuids, xuids_count);
+        let Some(xuid_list) = crate::checked_slice(xuids, xuids_count) else {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        };
         let scid = xsapi_state().lock().unwrap().scid.clone();
         let tid = xsapi_title_id();
         let fetched = xsapi_online_auth(&scid, &tid).and_then(|auth| {
@@ -273,13 +275,14 @@ pub unsafe extern "win64" fn XblPresenceGetPresenceForMultipleUsersResult(
     if (*async_blk).result_ptr.is_null() {
         return KRAIT_STATUS_SUCCESS;
     }
+    let batch_ref = &*(*async_blk).result_ptr.cast::<PresenceBatchResultObj>();
+    if (!batch_ref.records.is_empty() && records_out.is_null()) || count < batch_ref.records.len() {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
     let batch = Box::from_raw((*async_blk).result_ptr.cast::<PresenceBatchResultObj>());
     (*async_blk).result_ptr = ptr::null_mut();
-    if !records_out.is_null() && count > 0 {
-        let take = count.min(batch.records.len());
-        for (i, inner) in batch.records.into_iter().take(take).enumerate() {
-            *records_out.add(i) = Box::into_raw(Box::new(PresenceRecordObj { inner })).cast();
-        }
+    for (i, inner) in batch.records.into_iter().enumerate() {
+        *records_out.add(i) = Box::into_raw(Box::new(PresenceRecordObj { inner })).cast();
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -688,14 +691,18 @@ fn try_rta_ws_handshake() -> bool {
     if host.is_empty() {
         return false;
     }
-    let Ok(mut addr_iter) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)) else {
-        return false;
-    };
-    let Some(addr) = addr_iter.next() else {
+    let Ok(addr_iter) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)) else {
         return false;
     };
     let timeout = std::time::Duration::from_millis(1500);
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+    let mut connected = None;
+    for addr in addr_iter {
+        if let Ok(s) = std::net::TcpStream::connect_timeout(&addr, timeout) {
+            connected = Some(s);
+            break;
+        }
+    }
+    let Some(mut stream) = connected else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(timeout));
@@ -1349,7 +1356,10 @@ pub unsafe extern "win64" fn XblSocialManagerCreateSocialUserGroupFromList(
         return hr;
     }
     let list = if !xuids.is_null() && xuids_count > 0 {
-        std::slice::from_raw_parts(xuids, xuids_count).to_vec()
+        let Some(slice) = crate::checked_slice(xuids, xuids_count) else {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        };
+        slice.to_vec()
     } else {
         Vec::new()
     };
@@ -1412,7 +1422,10 @@ pub unsafe extern "win64" fn XblSocialManagerUpdateSocialUserGroup(
     }
     let g = &mut *group.cast::<SocialGroupObj>();
     g.xuids = if !xuids.is_null() && xuids_count > 0 {
-        std::slice::from_raw_parts(xuids, xuids_count).to_vec()
+        let Some(slice) = crate::checked_slice(xuids, xuids_count) else {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        };
+        slice.to_vec()
     } else {
         Vec::new()
     };
@@ -1422,13 +1435,16 @@ pub unsafe extern "win64" fn XblSocialManagerUpdateSocialUserGroup(
 #[no_mangle]
 pub unsafe extern "win64" fn XblSocialManagerUserGroupGetFilters(
     group: *mut c_void,
-    _out_presence: *mut u32,
+    out_presence: *mut u32,
     out_relationship: *mut u32,
 ) -> i32 {
     if group.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let g = &*group.cast::<SocialGroupObj>();
+    if !out_presence.is_null() {
+        *out_presence = 0;
+    }
     if !out_relationship.is_null() {
         *out_relationship = g.filters;
     }
@@ -1531,9 +1547,10 @@ pub unsafe extern "win64" fn XblStringVerifyStringResult(
     if !out_used.is_null() {
         *out_used = 16;
     }
-    if !buf.is_null() && buf_size >= 16 {
-        ptr::write_bytes(buf, 0, 16); // resultCode = Success (0)
+    if buf.is_null() || buf_size < 16 {
+        return KRAIT_STATUS_NO_MEMORY;
     }
+    ptr::write_bytes(buf, 0, 16); // resultCode = Success (0)
     if !out_res.is_null() {
         *out_res = buf.cast();
     }

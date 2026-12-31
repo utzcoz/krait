@@ -9,13 +9,35 @@ use krait_abi::{
     KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NOT_FOUND, KRAIT_STATUS_NO_MEMORY,
     KRAIT_STATUS_SUCCESS,
 };
-use krait_xgameruntime::{KraitAsyncBlock, KraitUserHandle};
+use krait_xgameruntime::{KraitAsyncBlock, KraitUserHandle, XUserGetId};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
+const XBL_CREATE_MATCH_TICKET_RESPONSE_SIZE: usize = 48;
 const XBL_MATCH_TICKET_DETAILS_RESPONSE_SIZE: usize = 512;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XblMultiplayerManagerMember {
+    pub member_id: u32,
+    pub _pad0: u32,
+    pub team_id: *const c_char,
+    pub initial_team: *const c_char,
+    pub xbox_user_id: u64,
+    pub debug_gamertag: *const c_char,
+    pub is_local: u8,
+    pub is_in_lobby: u8,
+    pub is_in_game: u8,
+    pub _pad1: u8,
+    pub status: u32,
+    pub connection_address: *const c_char,
+    pub properties_json: *const c_char,
+    pub device_token: *const c_char,
+}
+
+const _: () = assert!(core::mem::size_of::<XblMultiplayerManagerMember>() == 72);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,8 +102,8 @@ struct ManagerState {
     initialized: bool,
     lobby_active: bool,
     game_active: bool,
-    lobby_members: usize,
-    game_members: usize,
+    lobby_member_xuids: Vec<u64>,
+    game_member_xuids: Vec<u64>,
     auto_fill: bool,
     joinability: u32,
     match_status: u32,
@@ -100,8 +122,8 @@ fn manager_state() -> &'static Mutex<ManagerState> {
             initialized: false,
             lobby_active: false,
             game_active: false,
-            lobby_members: 0,
-            game_members: 0,
+            lobby_member_xuids: Vec::new(),
+            game_member_xuids: Vec::new(),
             auto_fill: false,
             joinability: 0,
             match_status: 0,
@@ -192,7 +214,7 @@ pub unsafe extern "win64" fn XblMatchmakingCreateMatchTicketAsync(
     _ticket_attrs_json: *const c_char,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
-    complete_ok(async_blk, 64)
+    complete_ok(async_blk, XBL_CREATE_MATCH_TICKET_RESPONSE_SIZE)
 }
 
 #[no_mangle]
@@ -201,7 +223,12 @@ pub unsafe extern "win64" fn XblMatchmakingCreateMatchTicketResult(
     out_ticket: *mut c_char,
 ) -> i32 {
     if !out_ticket.is_null() {
-        let _ = copy_cstr(out_ticket, 64, "krait-ticket-0001");
+        ptr::write_bytes(
+            out_ticket.cast::<u8>(),
+            0,
+            XBL_CREATE_MATCH_TICKET_RESPONSE_SIZE,
+        );
+        let _ = copy_cstr(out_ticket, 40, "krait-ticket-0001");
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -249,9 +276,10 @@ pub unsafe extern "win64" fn XblMatchmakingGetHopperStatisticsResult(
     if !out_used.is_null() {
         *out_used = 32;
     }
-    if !buf.is_null() && buf_size >= 32 {
-        ptr::write_bytes(buf, 0, 32);
+    if buf.is_null() || buf_size < 32 {
+        return KRAIT_STATUS_NO_MEMORY;
     }
+    ptr::write_bytes(buf, 0, 32);
     if !out_res.is_null() {
         *out_res = buf.cast();
     }
@@ -352,14 +380,15 @@ pub unsafe extern "win64" fn XblMultiplayerActivityGetActivityResult(
     out_count: *mut usize,
     out_used: *mut usize,
 ) -> i32 {
-    if !out_count.is_null() {
-        *out_count = 0;
-    }
     if !out_used.is_null() {
         *out_used = 16;
     }
-    if !buf.is_null() && buf_size >= 16 {
-        ptr::write_bytes(buf, 0, 16);
+    if buf.is_null() || buf_size < 16 {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    ptr::write_bytes(buf, 0, 16);
+    if !out_count.is_null() {
+        *out_count = 0;
     }
     if !out_items.is_null() {
         *out_items = buf.cast();
@@ -518,9 +547,15 @@ pub unsafe extern "win64" fn XblMultiplayerDeleteSearchHandleAsync(
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerEventArgsFindMatchCompleted(
     _args: *mut c_void,
-    _out_status: *mut u32,
-    _out_failure: *mut u32,
+    out_status: *mut u32,
+    out_failure: *mut u32,
 ) -> i32 {
+    if !out_status.is_null() {
+        *out_status = 0;
+    }
+    if !out_failure.is_null() {
+        *out_failure = 0;
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -697,11 +732,22 @@ pub unsafe extern "win64" fn XblMultiplayerGetActivitiesWithPropertiesForSocialG
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerGetActivitiesWithPropertiesForSocialGroupResult(
     _async_blk: *mut KraitAsyncBlock,
-    _buf_size: usize,
-    _buf: *mut u8,
+    buf_size: usize,
+    buf: *mut u8,
+    out_results: *mut *mut c_void,
     out_count: *mut usize,
-    _out_used: *mut usize,
+    out_used: *mut usize,
 ) -> i32 {
+    if !out_used.is_null() {
+        *out_used = 16;
+    }
+    if buf.is_null() || buf_size < 16 {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    ptr::write_bytes(buf, 0, 16);
+    if !out_results.is_null() {
+        *out_results = ptr::null_mut();
+    }
     if !out_count.is_null() {
         *out_count = 0;
     }
@@ -733,11 +779,22 @@ pub unsafe extern "win64" fn XblMultiplayerGetActivitiesWithPropertiesForUsersRe
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerGetActivitiesWithPropertiesForUsersResult(
     _async_blk: *mut KraitAsyncBlock,
-    _buf_size: usize,
-    _buf: *mut u8,
+    buf_size: usize,
+    buf: *mut u8,
+    out_results: *mut *mut c_void,
     out_count: *mut usize,
-    _out_used: *mut usize,
+    out_used: *mut usize,
 ) -> i32 {
+    if !out_used.is_null() {
+        *out_used = 16;
+    }
+    if buf.is_null() || buf_size < 16 {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    ptr::write_bytes(buf, 0, 16);
+    if !out_results.is_null() {
+        *out_results = ptr::null_mut();
+    }
     if !out_count.is_null() {
         *out_count = 0;
     }
@@ -1250,7 +1307,11 @@ pub unsafe extern "win64" fn XblMultiplayerManagerJoinGame(
 ) -> i32 {
     let mut st = manager_state().lock().unwrap();
     st.game_active = true;
-    st.game_members = st.lobby_members.max(1);
+    st.game_member_xuids = if st.lobby_member_xuids.is_empty() {
+        vec![crate::XBL_DEFAULT_XUID]
+    } else {
+        st.lobby_member_xuids.clone()
+    };
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1260,18 +1321,28 @@ pub unsafe extern "win64" fn XblMultiplayerManagerJoinGameFromLobby(
 ) -> i32 {
     let mut st = manager_state().lock().unwrap();
     st.game_active = true;
-    st.game_members = st.lobby_members.max(1);
+    st.game_member_xuids = if st.lobby_member_xuids.is_empty() {
+        vec![crate::XBL_DEFAULT_XUID]
+    } else {
+        st.lobby_member_xuids.clone()
+    };
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerJoinLobby(
     _handle_id: *const c_char,
-    _user: KraitUserHandle,
+    user: KraitUserHandle,
 ) -> i32 {
+    let mut xuid = crate::XBL_DEFAULT_XUID;
+    if !user.is_null() {
+        let _ = XUserGetId(user, &mut xuid);
+    }
     let mut st = manager_state().lock().unwrap();
     st.lobby_active = true;
-    st.lobby_members = st.lobby_members.max(1);
+    if st.lobby_member_xuids.is_empty() {
+        st.lobby_member_xuids.push(xuid);
+    }
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1279,7 +1350,7 @@ pub unsafe extern "win64" fn XblMultiplayerManagerJoinLobby(
 pub unsafe extern "win64" fn XblMultiplayerManagerLeaveGame() -> i32 {
     let mut st = manager_state().lock().unwrap();
     st.game_active = false;
-    st.game_members = 0;
+    st.game_member_xuids.clear();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1308,9 +1379,51 @@ pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionIsHost(_xuid: u64) 
     1
 }
 
+unsafe fn write_manager_members(
+    xuids: &[u64],
+    in_lobby: bool,
+    in_game: bool,
+    count: usize,
+    out: *mut c_void,
+) -> i32 {
+    if xuids.is_empty() {
+        return KRAIT_STATUS_SUCCESS;
+    }
+    if out.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    if count < xuids.len() {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    let empty = empty_cstr_ptr();
+    let dst = out.cast::<XblMultiplayerManagerMember>();
+    for (i, &xuid) in xuids.iter().enumerate() {
+        ptr::write_unaligned(
+            dst.add(i),
+            XblMultiplayerManagerMember {
+                member_id: (i as u32) + 1,
+                _pad0: 0,
+                team_id: empty,
+                initial_team: empty,
+                xbox_user_id: xuid,
+                debug_gamertag: empty,
+                is_local: 1,
+                is_in_lobby: u8::from(in_lobby),
+                is_in_game: u8::from(in_game),
+                _pad1: 0,
+                status: 2,
+                connection_address: empty,
+                properties_json: empty,
+                device_token: empty,
+            },
+        );
+    }
+    KRAIT_STATUS_SUCCESS
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionMembersCount() -> usize {
-    manager_state().lock().unwrap().game_members
+    manager_state().lock().unwrap().game_member_xuids.len()
 }
 
 #[no_mangle]
@@ -1318,13 +1431,8 @@ pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionMembers(
     count: usize,
     out: *mut c_void,
 ) -> i32 {
-    if count > 0 && out.is_null() {
-        return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    if manager_state().lock().unwrap().game_members > 0 && count > 0 {
-        return KRAIT_STATUS_NOT_FOUND;
-    }
-    KRAIT_STATUS_SUCCESS
+    let st = manager_state().lock().unwrap();
+    write_manager_members(&st.game_member_xuids, st.lobby_active, true, count, out)
 }
 
 #[no_mangle]
@@ -1372,9 +1480,11 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionAddLocalUser(
     if user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let mut xuid = crate::XBL_DEFAULT_XUID;
+    let _ = XUserGetId(user, &mut xuid);
     let mut st = manager_state().lock().unwrap();
     st.lobby_active = true;
-    st.lobby_members += 1;
+    st.lobby_member_xuids.push(xuid);
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1385,9 +1495,15 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionRemoveLocalUser(
     if user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let mut xuid = crate::XBL_DEFAULT_XUID;
+    let _ = XUserGetId(user, &mut xuid);
     let mut st = manager_state().lock().unwrap();
-    st.lobby_members = st.lobby_members.saturating_sub(1);
-    if st.lobby_members == 0 {
+    if let Some(pos) = st.lobby_member_xuids.iter().rposition(|&x| x == xuid) {
+        st.lobby_member_xuids.remove(pos);
+    } else {
+        st.lobby_member_xuids.pop();
+    }
+    if st.lobby_member_xuids.is_empty() {
         st.lobby_active = false;
     }
     KRAIT_STATUS_SUCCESS
@@ -1450,7 +1566,7 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionLastTournamentTeam
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionLocalMembersCount() -> usize {
-    manager_state().lock().unwrap().lobby_members
+    manager_state().lock().unwrap().lobby_member_xuids.len()
 }
 
 #[no_mangle]
@@ -1458,18 +1574,13 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionLocalMembers(
     count: usize,
     out: *mut c_void,
 ) -> i32 {
-    if count > 0 && out.is_null() {
-        return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    if manager_state().lock().unwrap().lobby_members > 0 && count > 0 {
-        return KRAIT_STATUS_NOT_FOUND;
-    }
-    KRAIT_STATUS_SUCCESS
+    let st = manager_state().lock().unwrap();
+    write_manager_members(&st.lobby_member_xuids, true, st.game_active, count, out)
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionMembersCount() -> usize {
-    manager_state().lock().unwrap().lobby_members
+    manager_state().lock().unwrap().lobby_member_xuids.len()
 }
 
 #[no_mangle]
@@ -1477,13 +1588,8 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionMembers(
     count: usize,
     out: *mut c_void,
 ) -> i32 {
-    if count > 0 && out.is_null() {
-        return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    if manager_state().lock().unwrap().lobby_members > 0 && count > 0 {
-        return KRAIT_STATUS_NOT_FOUND;
-    }
-    KRAIT_STATUS_SUCCESS
+    let st = manager_state().lock().unwrap();
+    write_manager_members(&st.lobby_member_xuids, true, st.game_active, count, out)
 }
 
 #[no_mangle]

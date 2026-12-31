@@ -25,10 +25,6 @@ pub struct HcMockCallObj {
     pub matched_ctx: usize,
 }
 
-pub struct HcMockHandle {
-    pub inner: Arc<Mutex<HcMockCallObj>>,
-}
-
 struct RegisteredMock {
     method: Option<String>,
     uri: String,
@@ -72,16 +68,13 @@ pub fn try_match_mock(method: &str, uri: &str, req_body: &[u8]) -> Option<Matche
     if let Some(f) = cb {
         let c_method = CString::new(method).unwrap_or_default();
         let c_uri = CString::new(uri).unwrap_or_default();
-        let mut tmp_handle = HcMockHandle {
-            inner: Arc::clone(&mock_arc),
-        };
         let body_ptr = if req_body.is_empty() {
             ptr::null()
         } else {
             req_body.as_ptr()
         };
         f(
-            (&mut tmp_handle as *mut HcMockHandle).cast(),
+            Arc::as_ptr(&mock_arc).cast_mut().cast::<c_void>(),
             c_method.as_ptr(),
             c_uri.as_ptr(),
             body_ptr,
@@ -104,13 +97,11 @@ pub unsafe extern "win64" fn HCMockCallCreate(call: *mut *mut c_void) -> i32 {
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let handle = Box::new(HcMockHandle {
-        inner: Arc::new(Mutex::new(HcMockCallObj {
-            status_code: 200,
-            ..Default::default()
-        })),
-    });
-    *call = Box::into_raw(handle).cast();
+    let arc = Arc::new(Mutex::new(HcMockCallObj {
+        status_code: 200,
+        ..Default::default()
+    }));
+    *call = Arc::into_raw(arc).cast_mut().cast::<c_void>();
     S_OK
 }
 
@@ -119,11 +110,8 @@ pub unsafe extern "win64" fn HCMockCallDuplicateHandle(call: *mut c_void) -> *mu
     if call.is_null() {
         return ptr::null_mut();
     }
-    let src = &*call.cast::<HcMockHandle>();
-    Box::into_raw(Box::new(HcMockHandle {
-        inner: Arc::clone(&src.inner),
-    }))
-    .cast()
+    Arc::increment_strong_count(call.cast::<Mutex<HcMockCallObj>>());
+    call
 }
 
 #[no_mangle]
@@ -131,8 +119,14 @@ pub unsafe extern "win64" fn HCMockCallCloseHandle(call: *mut c_void) -> i32 {
     if call.is_null() {
         return E_INVALIDARG;
     }
-    drop(Box::from_raw(call.cast::<HcMockHandle>()));
+    Arc::decrement_strong_count(call.cast::<Mutex<HcMockCallObj>>());
     S_OK
+}
+
+unsafe fn clone_mock_arc(call: *mut c_void) -> Arc<Mutex<HcMockCallObj>> {
+    let p = call.cast::<Mutex<HcMockCallObj>>();
+    Arc::increment_strong_count(p);
+    Arc::from_raw(p)
 }
 
 #[no_mangle]
@@ -146,7 +140,7 @@ pub unsafe extern "win64" fn HCMockAddMock(
     if call.is_null() || uri.is_null() {
         return E_INVALIDARG;
     }
-    let handle = &*call.cast::<HcMockHandle>();
+    let mock_arc = clone_mock_arc(call);
     let method_opt = if method.is_null() {
         None
     } else {
@@ -159,7 +153,11 @@ pub unsafe extern "win64" fn HCMockAddMock(
     };
     let uri_str = CStr::from_ptr(uri).to_string_lossy().into_owned();
     let req_body = if !request_body.is_null() && request_body_size > 0 {
-        core::slice::from_raw_parts(request_body, request_body_size as usize).to_vec()
+        let sz = request_body_size as usize;
+        if sz > isize::MAX as usize {
+            return E_INVALIDARG;
+        }
+        core::slice::from_raw_parts(request_body, sz).to_vec()
     } else {
         Vec::new()
     };
@@ -168,7 +166,7 @@ pub unsafe extern "win64" fn HCMockAddMock(
         method: method_opt,
         uri: uri_str,
         req_body,
-        mock: Arc::clone(&handle.inner),
+        mock: mock_arc,
     });
     S_OK
 }
@@ -178,9 +176,9 @@ pub unsafe extern "win64" fn HCMockRemoveMock(call: *mut c_void) -> i32 {
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let handle = &*call.cast::<HcMockHandle>();
+    let ptr = call.cast::<Mutex<HcMockCallObj>>();
     let mut reg = mock_registry().lock().unwrap();
-    reg.retain(|m| !Arc::ptr_eq(&m.mock, &handle.inner));
+    reg.retain(|m| !std::ptr::eq(Arc::as_ptr(&m.mock), ptr));
     S_OK
 }
 
@@ -199,8 +197,7 @@ pub unsafe extern "win64" fn HCMockSetMockMatchedCallback(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let handle = &*call.cast::<HcMockHandle>();
-    let mut obj = handle.inner.lock().unwrap();
+    let mut obj = (*call.cast::<Mutex<HcMockCallObj>>()).lock().unwrap();
     obj.matched_cb = callback;
     obj.matched_ctx = context as usize;
     S_OK
@@ -214,8 +211,10 @@ pub unsafe extern "win64" fn HCMockResponseSetStatusCode(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let handle = &*call.cast::<HcMockHandle>();
-    handle.inner.lock().unwrap().status_code = status_code;
+    (*call.cast::<Mutex<HcMockCallObj>>())
+        .lock()
+        .unwrap()
+        .status_code = status_code;
     S_OK
 }
 
@@ -228,10 +227,9 @@ pub unsafe extern "win64" fn HCMockResponseSetHeader(
     if call.is_null() || header_name.is_null() || header_value.is_null() {
         return E_INVALIDARG;
     }
-    let handle = &*call.cast::<HcMockHandle>();
     let name = CStr::from_ptr(header_name).to_string_lossy().into_owned();
     let val = CStr::from_ptr(header_value).to_string_lossy().into_owned();
-    let mut obj = handle.inner.lock().unwrap();
+    let mut obj = (*call.cast::<Mutex<HcMockCallObj>>()).lock().unwrap();
     if let Some(entry) = obj
         .headers
         .iter_mut()
@@ -253,13 +251,16 @@ pub unsafe extern "win64" fn HCMockResponseSetResponseBodyBytes(
     if call.is_null() || (body_size > 0 && body_bytes.is_null()) {
         return E_INVALIDARG;
     }
-    let handle = &*call.cast::<HcMockHandle>();
-    let bytes = if body_size > 0 {
-        core::slice::from_raw_parts(body_bytes, body_size as usize).to_vec()
+    let sz = body_size as usize;
+    if sz > isize::MAX as usize {
+        return E_INVALIDARG;
+    }
+    let bytes = if sz > 0 {
+        core::slice::from_raw_parts(body_bytes, sz).to_vec()
     } else {
         Vec::new()
     };
-    handle.inner.lock().unwrap().body = bytes;
+    (*call.cast::<Mutex<HcMockCallObj>>()).lock().unwrap().body = bytes;
     S_OK
 }
 
@@ -272,8 +273,7 @@ pub unsafe extern "win64" fn HCMockResponseSetNetworkErrorCode(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let handle = &*call.cast::<HcMockHandle>();
-    let mut obj = handle.inner.lock().unwrap();
+    let mut obj = (*call.cast::<Mutex<HcMockCallObj>>()).lock().unwrap();
     obj.network_error_code = network_error_code;
     obj.platform_network_error_code = platform_network_error_code;
     S_OK

@@ -38,6 +38,23 @@ pub type XblMemFreeFunction = unsafe extern "win64" fn(pointer: *mut c_void, mem
 pub const XBL_DEFAULT_XUID: u64 = 0x0009_0000_4B52_4149;
 pub const XBL_DEFAULT_SCID: &str = "00000000-0000-0000-0000-00004B524149";
 
+pub(crate) unsafe fn checked_slice<'a, T>(ptr: *const T, count: usize) -> Option<&'a [T]> {
+    if count == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() {
+        return None;
+    }
+    if !(ptr as usize).is_multiple_of(core::mem::align_of::<T>()) {
+        return None;
+    }
+    let bytes = count.checked_mul(core::mem::size_of::<T>())?;
+    if bytes > isize::MAX as usize {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(ptr, count))
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct XblInitArgs {
@@ -498,24 +515,26 @@ pub unsafe extern "win64" fn XblEventsWriteInGameEvent(
     };
     if let Some((title_name, outcomes)) = outcomes_opt {
         let notify_cfg = krait_cloud::NotificationConfig::from_env();
-        let mut st = xsapi_state().lock().unwrap();
-        for outcome in outcomes {
-            let state_str = match outcome.record.state {
-                krait_cloud::AchievementState::Achieved => "Achieved",
-                krait_cloud::AchievementState::InProgress => "InProgress",
-                krait_cloud::AchievementState::NotStarted => "NotStarted",
-            };
-            st.achievements.insert(
-                outcome.record.id.clone(),
-                (outcome.record.progress_percent, state_str.to_owned()),
-            );
-            if outcome.newly_unlocked {
-                let _ = krait_cloud::notify_achievement_unlocked(
-                    &notify_cfg,
-                    &title_name,
-                    &outcome.record,
+        let mut to_notify = Vec::new();
+        {
+            let mut st = xsapi_state().lock().unwrap();
+            for outcome in outcomes {
+                let state_str = match outcome.record.state {
+                    krait_cloud::AchievementState::Achieved => "Achieved",
+                    krait_cloud::AchievementState::InProgress => "InProgress",
+                    krait_cloud::AchievementState::NotStarted => "NotStarted",
+                };
+                st.achievements.insert(
+                    outcome.record.id.clone(),
+                    (outcome.record.progress_percent, state_str.to_owned()),
                 );
+                if outcome.newly_unlocked {
+                    to_notify.push(outcome.record);
+                }
             }
+        }
+        for rec in &to_notify {
+            let _ = krait_cloud::notify_achievement_unlocked(&notify_cfg, &title_name, rec);
         }
     }
     KRAIT_STATUS_SUCCESS

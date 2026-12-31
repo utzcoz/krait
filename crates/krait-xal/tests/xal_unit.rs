@@ -240,13 +240,13 @@ fn test_xal_token_and_signature() {
             let get = CString::new("GET").unwrap();
             let url = CString::new("https://xal.example.org").unwrap();
             let req_args = XalUserGetTokenAndSignatureArgs {
-                options: 0,
                 method: get.as_ptr(),
                 url: url.as_ptr(),
                 header_count: 0,
                 headers: ptr::null(),
                 body_size: 0,
                 body: ptr::null(),
+                force_refresh: 0,
                 all_users: 0,
             };
             assert_eq!(
@@ -427,5 +427,80 @@ fn test_xal_error_paths() {
             XalMemGetFunctions(ptr::null_mut(), ptr::null_mut()),
             KRAIT_STATUS_INVALID_PARAMETER
         );
+    }
+}
+
+#[test]
+fn test_xal_abi_alignment_and_insufficient_buffer() {
+    assert_eq!(core::mem::size_of::<XalUserGetTokenAndSignatureArgs>(), 56);
+    unsafe {
+        with_xal("align_buf", || {
+            let mut blk = KraitAsyncBlock::default();
+            assert_eq!(
+                XalTryAddDefaultUserSilentlyAsync(ptr::null_mut(), &mut blk),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut u: XalUserHandle = ptr::null_mut();
+            assert_eq!(
+                XalTryAddDefaultUserSilentlyResult(&mut blk, &mut u),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            let get = CString::new("GET").unwrap();
+            let url = CString::new("https://xal.example.org").unwrap();
+            let req_args = XalUserGetTokenAndSignatureArgs {
+                method: get.as_ptr(),
+                url: url.as_ptr(),
+                header_count: 0,
+                headers: ptr::null(),
+                body_size: 0,
+                body: ptr::null(),
+                force_refresh: 0,
+                all_users: 0,
+            };
+            assert_eq!(
+                XalUserGetTokenAndSignatureSilentlyAsync(u, &req_args, &mut blk),
+                KRAIT_STATUS_SUCCESS
+            );
+            let mut sz = 0usize;
+            assert_eq!(
+                XalUserGetTokenAndSignatureSilentlyResultSize(&mut blk, &mut sz),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            let mut small = [0u8; 4];
+            let mut out_data: *mut XalUserGetTokenAndSignatureData = ptr::null_mut();
+            let mut used = 0usize;
+            assert_eq!(
+                XalUserGetTokenAndSignatureSilentlyResult(
+                    &mut blk,
+                    small.len(),
+                    small.as_mut_ptr().cast(),
+                    &mut out_data,
+                    &mut used
+                ),
+                0x8007_007Au32 as i32
+            );
+            assert!(used >= sz.saturating_sub(7));
+
+            let mut buf = vec![0u8; sz + 1];
+            let unaligned = buf.as_mut_ptr().add(1);
+            assert_eq!(
+                XalUserGetTokenAndSignatureSilentlyResult(
+                    &mut blk,
+                    sz,
+                    unaligned.cast(),
+                    &mut out_data,
+                    &mut used
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert!(!out_data.is_null());
+            assert_eq!(
+                (out_data as usize) % core::mem::align_of::<XalUserGetTokenAndSignatureData>(),
+                0
+            );
+            XalUserCloseHandle(u);
+        });
     }
 }
