@@ -144,6 +144,9 @@ static uint32_t am_add_ref(AmObj* self) {
     return (uint32_t)__atomic_add_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL);
 }
 
+typedef uint32_t (*AmUnkRefFn)(void*);
+typedef int32_t (*AmAsyncCompletedFn)(void*, void*, uint32_t);
+
 static uint32_t am_release(AmObj* self) {
     int32_t rem;
     if (!self) {
@@ -157,7 +160,7 @@ static uint32_t am_release(AmObj* self) {
         if (self->completed_handler) {
             void** hvtbl = *(void***)self->completed_handler;
             if (hvtbl && hvtbl[2]) {
-                ((uint32_t (*)(void*))(uintptr_t)hvtbl[2])(self->completed_handler);
+                ((AmUnkRefFn)(uintptr_t)hvtbl[2])(self->completed_handler);
             }
         }
         HeapFree(GetProcessHeap(), 0u, self);
@@ -292,17 +295,17 @@ static int32_t async_put_completed(AmObj* self, void* handler) {
     if (self->completed_handler) {
         void** oldv = *(void***)self->completed_handler;
         if (oldv && oldv[2]) {
-            ((uint32_t (*)(void*))(uintptr_t)oldv[2])(self->completed_handler);
+            ((AmUnkRefFn)(uintptr_t)oldv[2])(self->completed_handler);
         }
     }
     self->completed_handler = handler;
     if (handler) {
         void** hvtbl = *(void***)handler;
         if (hvtbl && hvtbl[1]) {
-            ((uint32_t (*)(void*))(uintptr_t)hvtbl[1])(handler);
+            ((AmUnkRefFn)(uintptr_t)hvtbl[1])(handler);
         }
         if (hvtbl && hvtbl[3]) {
-            ((int32_t (*)(void*, void*, uint32_t))(uintptr_t)hvtbl[3])(handler, self, 1u);
+            ((AmAsyncCompletedFn)(uintptr_t)hvtbl[3])(handler, self, 1u);
         }
     }
     return 0;
@@ -316,7 +319,7 @@ static int32_t async_get_completed(AmObj* self, void** out) {
     if (*out) {
         void** hvtbl = *(void***)(*out);
         if (hvtbl && hvtbl[1]) {
-            ((uint32_t (*)(void*))(uintptr_t)hvtbl[1])(*out);
+            ((AmUnkRefFn)(uintptr_t)hvtbl[1])(*out);
         }
     }
     return 0;

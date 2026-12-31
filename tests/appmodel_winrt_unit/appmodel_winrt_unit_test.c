@@ -142,6 +142,9 @@ typedef int32_t (*GetU8Fn)(void*, uint8_t*);
 typedef int32_t (*GetU32Fn)(void*, uint32_t*);
 typedef int32_t (*PutU32Fn)(void*, uint32_t);
 typedef int32_t (*GetAsyncResFn)(void*, void**);
+typedef int32_t (*VvGetAtFn)(void*, uint32_t, void**);
+typedef int32_t (*ReqTokenFn)(void*, void*, void**);
+typedef int32_t (*VoidHrFn)(void*);
 
 static int g_tcui_cb_called = 0;
 static void on_tcui_done(int32_t hr, void* ctx) {
@@ -439,7 +442,7 @@ int main(void) {
             assert(((GetObjFn)(uintptr_t)sv[8])(statics, &obj) == 0 && obj != NULL);
             void** vv = *(void***)obj;
             assert(((GetU32Fn)(uintptr_t)vv[7])(obj, &u) == 0 && u == 1u);
-            assert(((int32_t (*)(void*, uint32_t, void**))(uintptr_t)vv[6])(obj, 0u, &htmp) == 0 && htmp != NULL);
+            assert(((VvGetAtFn)(uintptr_t)vv[6])(obj, 0u, &htmp) == 0 && htmp != NULL);
             assert(((GetObjFn)(uintptr_t)sv[9])(statics, &htmp2) == 0 && htmp2 != NULL);
             test_win_delete_string(htmp);
             test_win_delete_string(htmp2);
@@ -454,7 +457,7 @@ int main(void) {
         assert(DllGetActivationFactory(hc, &statics) == 0 && statics != NULL);
         {
             void** sv = *(void***)statics;
-            assert(((int32_t (*)(void*, void*, void**))(uintptr_t)sv[8])(statics, NULL, &op) == 0 && op != NULL);
+            assert(((ReqTokenFn)(uintptr_t)sv[8])(statics, NULL, &op) == 0 && op != NULL);
             void** ov = *(void***)op;
             assert(((GetAsyncResFn)(uintptr_t)ov[8])(op, &res) == 0 && res != NULL);
             void** rv = *(void***)res;
@@ -475,7 +478,7 @@ int main(void) {
             assert(((GetU8Fn)(uintptr_t)av[6])(obj, &b) == 0 && b == 0u);
             assert(((GetU8Fn)(uintptr_t)av[7])(obj, &b) == 0 && b == 1u);
             assert(((GetU8Fn)(uintptr_t)av[6])(obj, &b) == 0 && b == 1u);
-            assert(((int32_t (*)(void*))(uintptr_t)av[8])(obj) == 0);
+            assert(((VoidHrFn)(uintptr_t)av[8])(obj) == 0);
             assert(((GetU8Fn)(uintptr_t)av[6])(obj, &b) == 0 && b == 0u);
             release_com(obj);
             release_com(statics);

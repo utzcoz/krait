@@ -620,8 +620,9 @@ static void test_gdeflate_codec(void) {
         uint8_t out[160];
         uint64_t out_len = 0u;
         size_t i;
+        static const char kPattern[] = "KraitGDeflate32!";
         for (i = 0u; i < sizeof(expected); ++i) {
-            expected[i] = (uint8_t)"KraitGDeflate32!"[i % 16u];
+            expected[i] = (uint8_t)kPattern[i % 16u];
         }
         assert(krait_gdeflate_decompress(rust_gdeflate_static, sizeof(rust_gdeflate_static), out, sizeof(out), &out_len,
                                          ds_codec_alloc, ds_codec_free) == 1);

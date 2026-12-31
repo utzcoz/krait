@@ -118,6 +118,9 @@ static uint32_t gs_com_add_ref(GsStorageComObj* self) {
     return self ? (uint32_t)__atomic_add_fetch(&self->ref_count, 1, __ATOMIC_ACQ_REL) : 0u;
 }
 
+typedef uint32_t (*GsUnkRefFn)(void*);
+typedef int32_t (*GsAsyncCompletedFn)(void*, void*, uint32_t);
+
 static uint32_t gs_com_release(GsStorageComObj* self) {
     int32_t rem;
     if (!self) {
@@ -131,10 +134,11 @@ static uint32_t gs_com_release(GsStorageComObj* self) {
         if (self->provider) {
             gs_com_release(self->provider);
         }
+
         if (self->completed_handler) {
             void** hv = *(void***)self->completed_handler;
             if (hv && hv[2]) {
-                ((uint32_t (*)(void*))(uintptr_t)hv[2])(self->completed_handler);
+                ((GsUnkRefFn)(uintptr_t)hv[2])(self->completed_handler);
             }
         }
         HeapFree(GetProcessHeap(), 0u, self);
@@ -202,17 +206,17 @@ static int32_t gs_async_put_completed(GsStorageComObj* self, void* handler) {
     if (self->completed_handler) {
         void** oldv = *(void***)self->completed_handler;
         if (oldv && oldv[2]) {
-            ((uint32_t (*)(void*))(uintptr_t)oldv[2])(self->completed_handler);
+            ((GsUnkRefFn)(uintptr_t)oldv[2])(self->completed_handler);
         }
     }
     self->completed_handler = handler;
     if (handler) {
         void** hv = *(void***)handler;
         if (hv && hv[1]) {
-            ((uint32_t (*)(void*))(uintptr_t)hv[1])(handler);
+            ((GsUnkRefFn)(uintptr_t)hv[1])(handler);
         }
         if (hv && hv[3]) {
-            ((int32_t (*)(void*, void*, uint32_t))(uintptr_t)hv[3])(handler, self, 1u);
+            ((GsAsyncCompletedFn)(uintptr_t)hv[3])(handler, self, 1u);
         }
     }
     return 0;
@@ -226,7 +230,7 @@ static int32_t gs_async_get_completed(GsStorageComObj* self, void** out) {
     if (*out) {
         void** hv = *(void***)(*out);
         if (hv && hv[1]) {
-            ((uint32_t (*)(void*))(uintptr_t)hv[1])(*out);
+            ((GsUnkRefFn)(uintptr_t)hv[1])(*out);
         }
     }
     return 0;
