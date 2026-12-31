@@ -5,9 +5,12 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_REDIRECTS: usize = 5;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_INTERIM_RESPONSES: usize = 8;
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -16,6 +19,7 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub timeout_ms: u64,
+    pub max_response_bytes: usize,
 }
 
 impl HttpRequest {
@@ -26,6 +30,7 @@ impl HttpRequest {
             headers: Vec::new(),
             body: Vec::new(),
             timeout_ms: 15_000,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 
@@ -36,6 +41,11 @@ impl HttpRequest {
 
     pub fn body(mut self, bytes: Vec<u8>) -> Self {
         self.body = bytes;
+        self
+    }
+
+    pub fn max_response_bytes(mut self, limit: usize) -> Self {
+        self.max_response_bytes = limit;
         self
     }
 }
@@ -182,22 +192,52 @@ fn format_host_header(parsed: &ParsedUrl) -> String {
     }
 }
 
-fn resolve_redirect(base: &ParsedUrl, location: &str) -> String {
+fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String, String> {
     let trimmed = location.trim();
-    if (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
-        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+    let bytes = trimmed.as_bytes();
+    if bytes
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .get(..8)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
     {
-        return trimmed.to_owned();
+        return Ok(trimmed.to_owned());
+    }
+    // Reject explicit non-HTTP(S) schemes before relative resolution.
+    if let Some(colon) = bytes.iter().position(|&b| b == b':') {
+        let before_delim = bytes[..colon]
+            .iter()
+            .all(|&b| b != b'/' && b != b'?' && b != b'#');
+        if before_delim && colon > 0 {
+            let scheme = &bytes[..colon];
+            let valid_scheme = scheme[0].is_ascii_alphabetic()
+                && scheme
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+            if valid_scheme {
+                return Err(format!(
+                    "unsupported redirect scheme in Location: {trimmed}"
+                ));
+            }
+        }
     }
     if trimmed.starts_with("//") {
-        return format!("{}:{trimmed}", base.scheme);
+        return Ok(format!("{}:{trimmed}", base.scheme));
     }
     let origin = format!("{}://{}", base.scheme, format_host_header(base));
     if trimmed.starts_with('/') {
-        format!("{origin}{trimmed}")
-    } else {
-        format!("{origin}/{trimmed}")
+        return Ok(format!("{origin}{trimmed}"));
     }
+    let base_path = base.target.split('?').next().unwrap_or("/");
+    if trimmed.starts_with('?') {
+        return Ok(format!("{origin}{base_path}{trimmed}"));
+    }
+    let base_dir = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    Ok(format!("{origin}{base_dir}{trimmed}"))
 }
 
 #[allow(deprecated)]
@@ -226,11 +266,22 @@ pub fn connect_tls(host: &str, tcp: TcpStream) -> Result<TlsStream, String> {
     Ok(StreamOwned::new(conn, tcp))
 }
 
-fn read_more<S: Read>(stream: &mut S, buf: &mut Vec<u8>) -> Result<usize, String> {
+fn read_more<S: Read>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+    max_buf_bytes: usize,
+) -> Result<usize, String> {
     let mut tmp = [0u8; 4096];
     loop {
+        if Instant::now() >= deadline {
+            return Err("HTTP request deadline exceeded".to_owned());
+        }
         match stream.read(&mut tmp) {
             Ok(n) => {
+                if buf.len().saturating_add(n) > max_buf_bytes {
+                    return Err("HTTP response exceeded maximum allowed buffer size".to_owned());
+                }
                 buf.extend_from_slice(&tmp[..n]);
                 return Ok(n);
             }
@@ -240,17 +291,26 @@ fn read_more<S: Read>(stream: &mut S, buf: &mut Vec<u8>) -> Result<usize, String
     }
 }
 
-fn read_chunked_body<S: Read>(stream: &mut S, initial: Vec<u8>) -> Result<Vec<u8>, String> {
+fn read_chunked_body<S: Read>(
+    stream: &mut S,
+    initial: Vec<u8>,
+    deadline: Instant,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut raw = initial;
     let mut pos = 0usize;
     let mut out = Vec::new();
+    let max_raw_window = max_body_bytes.saturating_add(MAX_HEADER_BYTES);
 
     loop {
         let line_end = loop {
             if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
                 break pos + rel;
             }
-            if read_more(stream, &mut raw)? == 0 {
+            if raw.len().saturating_sub(pos) > MAX_HEADER_BYTES {
+                return Err("chunked transfer line exceeded maximum size".to_owned());
+            }
+            if read_more(stream, &mut raw, deadline, max_raw_window)? == 0 {
                 return Err("truncated chunked transfer header".to_owned());
             }
         };
@@ -261,21 +321,37 @@ fn read_chunked_body<S: Read>(stream: &mut S, initial: Vec<u8>) -> Result<Vec<u8
         pos = line_end + 2;
 
         if chunk_len == 0 {
+            let mut trailer_bytes = 0usize;
             // Read optional trailer headers until the empty CRLF terminator line.
             loop {
                 let tr_end = loop {
                     if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
                         break pos + rel;
                     }
-                    if read_more(stream, &mut raw)? == 0 {
+                    if trailer_bytes.saturating_add(raw.len().saturating_sub(pos))
+                        > MAX_HEADER_BYTES
+                    {
+                        return Err("chunked transfer trailers exceeded maximum size".to_owned());
+                    }
+                    if read_more(stream, &mut raw, deadline, max_raw_window)? == 0 {
                         return Ok(out);
                     }
                 };
                 if tr_end == pos {
                     return Ok(out);
                 }
+                trailer_bytes = trailer_bytes.saturating_add(tr_end - pos + 2);
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err("chunked transfer trailers exceeded maximum size".to_owned());
+                }
                 pos = tr_end + 2;
             }
+        }
+
+        if out.len().saturating_add(chunk_len) > max_body_bytes {
+            return Err(format!(
+                "chunked HTTP body exceeded limit of {max_body_bytes} bytes"
+            ));
         }
 
         let needed = pos
@@ -283,7 +359,7 @@ fn read_chunked_body<S: Read>(stream: &mut S, initial: Vec<u8>) -> Result<Vec<u8
             .and_then(|v| v.checked_add(2))
             .ok_or_else(|| "chunked transfer length overflow".to_owned())?;
         while raw.len() < needed {
-            if read_more(stream, &mut raw)? == 0 {
+            if read_more(stream, &mut raw, deadline, max_raw_window)? == 0 {
                 return Err("truncated chunked transfer body".to_owned());
             }
         }
@@ -329,26 +405,50 @@ fn parse_status_and_headers(raw_head: &[u8]) -> Result<(u16, Vec<(String, String
     Ok((status, headers))
 }
 
-fn read_http_response<S: Read>(stream: &mut S, method: &str) -> Result<HttpResponse, String> {
+fn read_http_response<S: Read>(
+    stream: &mut S,
+    method: &str,
+    deadline: Instant,
+    max_body_bytes: usize,
+) -> Result<HttpResponse, String> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
+    let mut interim_count = 0usize;
     let (status, headers, body_already) = loop {
         let header_end = loop {
             if let Some(pos) = find_header_end(&buf) {
                 break pos;
             }
+            if buf.len() >= MAX_HEADER_BYTES {
+                return Err("HTTP response headers exceeded maximum size".to_owned());
+            }
+            if Instant::now() >= deadline {
+                return Err("HTTP request deadline exceeded".to_owned());
+            }
             match stream.read(&mut tmp) {
                 Ok(0) => return Err("connection closed before HTTP headers completed".to_owned()),
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > MAX_HEADER_BYTES.saturating_add(4096) {
+                        return Err("HTTP response headers exceeded maximum size".to_owned());
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(format!("HTTP read error: {e}")),
             }
         };
+        if header_end > MAX_HEADER_BYTES {
+            return Err("HTTP response headers exceeded maximum size".to_owned());
+        }
 
         let (status, headers) = parse_status_and_headers(&buf[..header_end])?;
         let rest = buf[header_end + 4..].to_vec();
         // Skip interim 1xx responses (e.g., 100 Continue) except 101 Switching Protocols.
         if (100..200).contains(&status) && status != 101 {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return Err("too many interim 1xx HTTP responses".to_owned());
+            }
             buf = rest;
             continue;
         }
@@ -376,10 +476,18 @@ fn read_http_response<S: Read>(stream: &mut S, method: &str) -> Result<HttpRespo
         .and_then(|(_, v)| v.trim().parse::<usize>().ok());
 
     let body = if is_chunked {
-        read_chunked_body(stream, body_already)?
+        read_chunked_body(stream, body_already, deadline, max_body_bytes)?
     } else if let Some(expected) = content_length {
+        if expected > max_body_bytes {
+            return Err(format!(
+                "HTTP Content-Length {expected} exceeded limit of {max_body_bytes} bytes"
+            ));
+        }
         let mut raw = body_already;
         while raw.len() < expected {
+            if Instant::now() >= deadline {
+                return Err("HTTP request deadline exceeded".to_owned());
+            }
             match stream.read(&mut tmp) {
                 Ok(0) => {
                     return Err(format!(
@@ -387,7 +495,10 @@ fn read_http_response<S: Read>(stream: &mut S, method: &str) -> Result<HttpRespo
                         raw.len()
                     ));
                 }
-                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    let take = n.min(expected - raw.len());
+                    raw.extend_from_slice(&tmp[..take]);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(format!("HTTP body read error: {e}")),
             }
@@ -396,10 +507,25 @@ fn read_http_response<S: Read>(stream: &mut S, method: &str) -> Result<HttpRespo
         raw
     } else {
         let mut raw = body_already;
+        if raw.len() > max_body_bytes {
+            return Err(format!(
+                "HTTP response body exceeded limit of {max_body_bytes} bytes"
+            ));
+        }
         loop {
+            if Instant::now() >= deadline {
+                return Err("HTTP request deadline exceeded".to_owned());
+            }
             match stream.read(&mut tmp) {
                 Ok(0) => break,
-                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    if raw.len().saturating_add(n) > max_body_bytes {
+                        return Err(format!(
+                            "HTTP response body exceeded limit of {max_body_bytes} bytes"
+                        ));
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(format!("HTTP EOF read error: {e}")),
             }
@@ -483,8 +609,10 @@ fn send_once(
     headers: &[(String, String)],
     body: &[u8],
     timeout_ms: u64,
+    max_response_bytes: usize,
 ) -> Result<HttpResponse, String> {
     let timeout = Duration::from_millis(timeout_ms.max(1));
+    let deadline = Instant::now() + timeout;
     let addrs = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
         .map_err(|e| {
@@ -496,7 +624,11 @@ fn send_once(
     let mut last_err = None;
     let mut connected = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "HTTP request deadline exceeded".to_owned())?;
+        match TcpStream::connect_timeout(&addr, rem) {
             Ok(s) => {
                 connected = Some(s);
                 break;
@@ -513,17 +645,21 @@ fn send_once(
             parsed.host, parsed.port
         )
     })?;
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "HTTP request deadline exceeded".to_owned())?;
+    let _ = tcp.set_read_timeout(Some(rem));
+    let _ = tcp.set_write_timeout(Some(rem));
 
     if parsed.scheme == "https" {
         let mut tls = connect_tls(&parsed.host, tcp)?;
         write_http_request(&mut tls, parsed, method, headers, body)?;
-        read_http_response(&mut tls, method)
+        read_http_response(&mut tls, method, deadline, max_response_bytes)
     } else {
         let mut stream = tcp;
         write_http_request(&mut stream, parsed, method, headers, body)?;
-        read_http_response(&mut stream, method)
+        read_http_response(&mut stream, method, deadline, max_response_bytes)
     }
 }
 
@@ -555,7 +691,14 @@ pub fn send(req: &HttpRequest) -> Result<HttpResponse, String> {
         let mut last_err = None;
         let mut maybe_resp = None;
         for attempt in 0..max_attempts {
-            match send_once(&parsed, &method, &active_headers, &body, req.timeout_ms) {
+            match send_once(
+                &parsed,
+                &method,
+                &active_headers,
+                &body,
+                req.timeout_ms,
+                req.max_response_bytes,
+            ) {
                 Ok(resp) => {
                     if is_idempotent
                         && matches!(resp.status, 429 | 503)
@@ -581,7 +724,7 @@ pub fn send(req: &HttpRequest) -> Result<HttpResponse, String> {
         };
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
-                let next_url = resolve_redirect(&parsed, loc);
+                let next_url = resolve_redirect(&parsed, loc)?;
                 let next_parsed = parse_url(&next_url)?;
                 if parsed.scheme == "https" && next_parsed.scheme == "http" {
                     return Err("refusing HTTPS to HTTP redirect downgrade".to_owned());
@@ -677,5 +820,31 @@ mod tests {
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
         assert_eq!(percent_encode_segment("slot 1/a"), "slot%201%2Fa");
+    }
+
+    #[test]
+    fn resolves_redirects_safely_with_utf8_and_relative_paths() {
+        let base = parse_url("https://example.org/dir/sub/page.json?a=1").unwrap();
+        assert_eq!(
+            resolve_redirect(&base, "/save_é123").unwrap(),
+            "https://example.org/save_é123"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "/日本語/save.dat").unwrap(),
+            "https://example.org/日本語/save.dat"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "next.json").unwrap(),
+            "https://example.org/dir/sub/next.json"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "?page=2").unwrap(),
+            "https://example.org/dir/sub/page.json?page=2"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "//cdn.example.org/item").unwrap(),
+            "https://cdn.example.org/item"
+        );
+        assert!(resolve_redirect(&base, "ftp://example.org/file").is_err());
     }
 }

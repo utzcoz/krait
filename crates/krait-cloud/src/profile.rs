@@ -112,12 +112,21 @@ pub fn fetch_xbox_profile(xuid: u64, authorization: &str) -> Result<XboxUserProf
     parse_profile_settings_json(xuid, text)
 }
 
+fn is_valid_image_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"GIF8")
+}
+
 pub fn download_gamerpic(url: &str, dest_path: &Path) -> Result<(), String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") {
         return Err("gamerpic URL must use https://".to_owned());
     }
-    let req = HttpRequest::new("GET", trimmed).header("Accept", "image/png, image/*");
+    let req = HttpRequest::new("GET", trimmed)
+        .header("Accept", "image/png, image/*")
+        .max_response_bytes(MAX_GAMERPIC_BYTES);
     let resp = send(&req)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!("gamerpic download returned HTTP {}", resp.status));
@@ -127,6 +136,9 @@ pub fn download_gamerpic(url: &str, dest_path: &Path) -> Result<(), String> {
             "gamerpic size {} bytes is outside valid bounds",
             resp.body.len()
         ));
+    }
+    if !is_valid_image_magic(&resp.body) {
+        return Err("gamerpic response is not a supported image format".to_owned());
     }
     atomic_write(dest_path, &resp.body).map_err(|e| format!("failed to save gamerpic: {e}"))
 }

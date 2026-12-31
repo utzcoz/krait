@@ -2,7 +2,10 @@
 
 use crate::http::{base64_encode, percent_encode_segment, send, HttpRequest, HttpResponse};
 use crate::xbox_auth::XboxAuthContext;
-use crate::{atomic_write, is_safe_rel_path, normalize_rel_path, sha256_hex, unix_now_secs};
+use crate::{
+    atomic_write, is_safe_path_segment, is_safe_rel_path, normalize_rel_path, sha256_hex,
+    unix_now_secs,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -209,9 +212,11 @@ fn scan_dir_recursive(
             continue;
         }
         let path = entry.path();
-        let meta = entry
-            .metadata()
+        let meta = fs::symlink_metadata(&path)
             .map_err(|e| format!("metadata error for {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
             scan_dir_recursive(root, &path, out)?;
         } else if meta.is_file() {
@@ -321,12 +326,35 @@ enum SyncAction {
     Conflict,
 }
 
+fn parse_atom_etag_parts(etag: &str) -> (Option<(&str, Option<usize>)>, &str) {
+    if let Some((prefix, spec)) = etag.split_once('|') {
+        if let Some((ce, cnt_str)) = prefix.rsplit_once('#') {
+            if let Ok(cnt) = cnt_str.parse::<usize>() {
+                return (Some((ce, Some(cnt))), spec);
+            }
+        }
+        (Some((prefix, None)), spec)
+    } else {
+        (None, etag)
+    }
+}
+
 fn remote_matches_baseline(base: &BlobMeta, remote: &BlobMeta) -> bool {
     match (
         base.etag.as_deref().filter(|s| !s.is_empty()),
         remote.etag.as_deref().filter(|s| !s.is_empty()),
     ) {
-        (Some(be), Some(re)) => be == re,
+        (Some(be), Some(re)) => {
+            if be == re {
+                return true;
+            }
+            if be.contains('|') || re.contains('|') {
+                let (_, b_spec) = parse_atom_etag_parts(be);
+                let (_, r_spec) = parse_atom_etag_parts(re);
+                return !b_spec.is_empty() && b_spec == r_spec;
+            }
+            false
+        }
         _ => base.sha256 == remote.sha256,
     }
 }
@@ -448,10 +476,29 @@ fn conflict_copy_rel_path(rel_path: &str, epoch: u64) -> String {
     format!("{rel_path}.conflict-{epoch}")
 }
 
+fn ensure_no_symlink_components(root: &Path, rel_path: &str) -> Result<(), String> {
+    let mut cur = root.to_path_buf();
+    for seg in rel_path.split('/') {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to follow symlink in save path: {rel_path}"
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("metadata error for {}: {e}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
 fn write_local_blob(save_dir: &Path, rel_path: &str, data: &[u8]) -> Result<BlobMeta, String> {
     if !is_safe_rel_path(rel_path) {
         return Err(format!("unsafe relative save path: {rel_path}"));
     }
+    ensure_no_symlink_components(save_dir, rel_path)?;
     let dst = save_dir.join(rel_path);
     atomic_write(&dst, data).map_err(|e| format!("failed to write local save {rel_path}: {e}"))?;
     Ok(BlobMeta {
@@ -467,8 +514,12 @@ fn remove_local_blob(save_dir: &Path, rel_path: &str) -> Result<(), String> {
     if !is_safe_rel_path(rel_path) {
         return Err(format!("unsafe relative save path: {rel_path}"));
     }
+    ensure_no_symlink_components(save_dir, rel_path)?;
     let target = save_dir.join(rel_path);
-    if target.is_file() {
+    if fs::symlink_metadata(&target)
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
         fs::remove_file(&target)
             .map_err(|e| format!("failed to remove local save {rel_path}: {e}"))?;
     }
@@ -781,7 +832,9 @@ fn sync_saves_locked(
                                 remote_manifest.blobs.insert(copy_rel.clone(), up.clone());
                                 new_baseline.insert(copy_rel.clone(), up);
                                 report.uploaded.push(copy_rel);
-                                new_baseline.insert(rel.clone(), b.unwrap_or(lm).clone());
+                                if let Some(base) = b {
+                                    new_baseline.insert(rel.clone(), base.clone());
+                                }
                                 remote_dirty = true;
                                 report.conflicts.push(SyncConflict {
                                     rel_path: rel,
@@ -820,7 +873,9 @@ fn sync_saves_locked(
                             }
                         } else if pick_local {
                             if direction == SyncDirection::PullOnly {
-                                new_baseline.insert(rel.clone(), b.unwrap_or(rm).clone());
+                                if let Some(base) = b {
+                                    new_baseline.insert(rel.clone(), base.clone());
+                                }
                                 report.conflicts.push(SyncConflict {
                                     rel_path: rel,
                                     resolution: "skipped_local_wins".to_owned(),
@@ -842,7 +897,9 @@ fn sync_saves_locked(
                                 remote_dirty = true;
                             }
                         } else if direction == SyncDirection::PushOnly {
-                            new_baseline.insert(rel.clone(), b.unwrap_or(lm).clone());
+                            if let Some(base) = b {
+                                new_baseline.insert(rel.clone(), base.clone());
+                            }
                             report.conflicts.push(SyncConflict {
                                 rel_path: rel,
                                 resolution: "skipped_remote_wins".to_owned(),
@@ -1143,6 +1200,9 @@ impl WebDavBackend {
     }
 
     fn ensure_parent_collections(&self, title_id: &str, rel_path: &str) -> Result<(), String> {
+        if !is_safe_path_segment(title_id) {
+            return Err(format!("unsafe title_id for WebDAV: {title_id}"));
+        }
         let title_url = format!("{}/{}", self.base_url, percent_encode_segment(title_id));
         self.ensure_collection(&title_url)?;
         let blobs_url = format!("{title_url}/blobs");
@@ -1158,16 +1218,22 @@ impl WebDavBackend {
         Ok(())
     }
 
-    fn manifest_url(&self, title_id: &str) -> String {
-        format!(
+    fn manifest_url(&self, title_id: &str) -> Result<String, String> {
+        if !is_safe_path_segment(title_id) {
+            return Err(format!("unsafe title_id for WebDAV: {title_id}"));
+        }
+        Ok(format!(
             "{}/{}/{}",
             self.base_url,
             percent_encode_segment(title_id),
             MANIFEST_FILE
-        )
+        ))
     }
 
     fn blob_url(&self, title_id: &str, rel_path: &str) -> Result<String, String> {
+        if !is_safe_path_segment(title_id) {
+            return Err(format!("unsafe title_id for WebDAV: {title_id}"));
+        }
         Ok(format!(
             "{}/{}/blobs/{}",
             self.base_url,
@@ -1183,7 +1249,7 @@ impl CloudSaveBackend for WebDavBackend {
     }
 
     fn fetch_manifest(&self, title_id: &str, _scid: &str) -> Result<Option<SaveManifest>, String> {
-        let url = self.manifest_url(title_id);
+        let url = self.manifest_url(title_id)?;
         let resp = send(&self.request("GET", url.clone()))?;
         if resp.status == 404 {
             return Ok(None);
@@ -1263,11 +1329,14 @@ impl CloudSaveBackend for WebDavBackend {
         _scid: &str,
         manifest: &SaveManifest,
     ) -> Result<(), String> {
+        if !is_safe_path_segment(title_id) {
+            return Err(format!("unsafe title_id for WebDAV: {title_id}"));
+        }
         let title_url = format!("{}/{}", self.base_url, percent_encode_segment(title_id));
         self.ensure_collection(&title_url)?;
         let json = serde_json::to_vec_pretty(manifest)
             .map_err(|e| format!("failed to serialize WebDAV manifest: {e}"))?;
-        let url = self.manifest_url(title_id);
+        let url = self.manifest_url(title_id)?;
         let req = self
             .request("PUT", url.clone())
             .header("Content-Type", "application/json")
@@ -1434,12 +1503,18 @@ impl XboxConnectedStorageBackend {
         self.request_with_accept(method, path, "*/*")
     }
 
-    fn root_path(&self, scid: &str) -> String {
-        format!(
+    fn root_path(&self, scid: &str) -> Result<String, String> {
+        if !is_safe_path_segment(&self.auth.xuid) {
+            return Err(format!("unsafe xuid for Xbox storage: {}", self.auth.xuid));
+        }
+        if !is_safe_path_segment(scid) {
+            return Err(format!("unsafe scid for Xbox storage: {scid}"));
+        }
+        Ok(format!(
             "/connectedstorage/users/xuid({})/scids/{}",
             percent_encode_segment(&self.auth.xuid),
             percent_encode_segment(scid)
-        )
+        ))
     }
 
     fn split_container_blob(rel_path: &str) -> Result<(String, String), String> {
@@ -1448,7 +1523,7 @@ impl XboxConnectedStorageBackend {
         if let Some((container, blob)) = norm.split_once('/') {
             Ok((container.to_owned(), blob.to_owned()))
         } else {
-            Ok(("default".to_owned(), norm))
+            Ok(("__root__".to_owned(), norm))
         }
     }
 
@@ -1480,15 +1555,15 @@ impl XboxConnectedStorageBackend {
         let mut manifest = SaveManifest::empty(title_id, scid);
         let mut continuation: Option<String> = None;
 
+        let root = self.root_path(scid)?;
         for _page in 0..50 {
             let list_path = if let Some(ref token) = continuation {
                 format!(
-                    "{}?maxItems=100&continuationToken={}",
-                    self.root_path(scid),
+                    "{root}?maxItems=100&continuationToken={}",
                     percent_encode_segment(token)
                 )
             } else {
-                format!("{}?maxItems=100", self.root_path(scid))
+                format!("{root}?maxItems=100")
             };
             let resp = send(&self.request("GET", list_path))?;
             if resp.status == 404 {
@@ -1560,33 +1635,60 @@ impl XboxConnectedStorageBackend {
                         .unwrap_or_else(unix_now_secs);
 
                     if let (Some(base), Some(ce)) = (baseline, container_etag) {
-                        let key_prefix = format!("{container_name}/");
-                        let etag_prefix = format!("{ce}|");
+                        let key_prefix = if container_name == "__root__" {
+                            String::new()
+                        } else {
+                            format!("{container_name}/")
+                        };
                         let matched: Vec<(&String, &BlobMeta)> = base
                             .iter()
-                            .filter(|(k, _)| k.starts_with(&key_prefix))
-                            .collect();
-                        if !matched.is_empty()
-                            && matched.iter().all(|(_, meta)| {
-                                meta.etag
-                                    .as_deref()
-                                    .and_then(|e| e.strip_prefix(&etag_prefix))
-                                    .is_some_and(|spec| !spec.is_empty())
+                            .filter(|(k, _)| {
+                                if container_name == "__root__" {
+                                    !k.contains('/')
+                                } else {
+                                    k.starts_with(&key_prefix)
+                                }
                             })
-                        {
+                            .collect();
+                        let mut expected_count: Option<usize> = None;
+                        let all_match_complete = !matched.is_empty()
+                            && matched.iter().all(|(_, meta)| {
+                                let Some(etag) = meta.etag.as_deref() else {
+                                    return false;
+                                };
+                                let (prefix, spec) = parse_atom_etag_parts(etag);
+                                if spec.is_empty() {
+                                    return false;
+                                }
+                                let Some((cached_ce, Some(cnt))) = prefix else {
+                                    return false;
+                                };
+                                if cached_ce != ce {
+                                    return false;
+                                }
+                                match expected_count {
+                                    None => {
+                                        expected_count = Some(cnt);
+                                        true
+                                    }
+                                    Some(prev) => prev == cnt,
+                                }
+                            })
+                            && expected_count == Some(matched.len());
+                        if all_match_complete {
                             self.uses_atom_protocol.store(true, Ordering::Release);
                             let mut spec_map = self.atom_specs.lock().unwrap();
                             let mut c_atoms = BTreeMap::new();
                             for (rel, meta) in matched {
-                                if let Some(atom_spec) = meta
-                                    .etag
-                                    .as_deref()
-                                    .and_then(|e| e.strip_prefix(&etag_prefix))
-                                {
+                                if let Some(etag) = meta.etag.as_deref() {
+                                    let (_, atom_spec) = parse_atom_etag_parts(etag);
                                     spec_map.insert(rel.clone(), atom_spec.to_owned());
-                                    if let Some(atom_name) = rel.strip_prefix(&key_prefix) {
-                                        c_atoms.insert(atom_name.to_owned(), atom_spec.to_owned());
-                                    }
+                                    let atom_name = if container_name == "__root__" {
+                                        rel.as_str()
+                                    } else {
+                                        rel.strip_prefix(&key_prefix).unwrap_or(rel.as_str())
+                                    };
+                                    c_atoms.insert(atom_name.to_owned(), atom_spec.to_owned());
                                 }
                                 let mut cached = meta.clone();
                                 cached.mtime_secs = container_mtime;
@@ -1602,16 +1704,11 @@ impl XboxConnectedStorageBackend {
 
                     let cpath = if container_file.contains(',') {
                         format!(
-                            "{}/{}?maxItems=100",
-                            self.root_path(scid),
+                            "{root}/{}?maxItems=100",
                             percent_encode_segment(container_file)
                         )
                     } else {
-                        format!(
-                            "{}/{}",
-                            self.root_path(scid),
-                            percent_encode_segment(container_file)
-                        )
+                        format!("{root}/{}", percent_encode_segment(container_file))
                     };
                     pending_queries.push(ContainerQuery {
                         container_name: container_name.to_owned(),
@@ -1682,20 +1779,25 @@ impl XboxConnectedStorageBackend {
                         self.uses_atom_protocol.store(true, Ordering::Release);
                         let mut spec_map = self.atom_specs.lock().unwrap();
                         let mut c_atoms = BTreeMap::new();
+                        let atom_count = atoms.len();
                         for (atom_name, atom_val) in atoms {
                             let Some(atom_spec) =
                                 atom_val.as_str().filter(|s| Self::is_safe_atom_spec(s))
                             else {
                                 continue;
                             };
-                            let rel = format!("{container_name}/{atom_name}");
+                            let rel = if container_name == "__root__" {
+                                atom_name.clone()
+                            } else {
+                                format!("{container_name}/{atom_name}")
+                            };
                             if !is_safe_rel_path(&rel) {
                                 continue;
                             }
                             spec_map.insert(rel.clone(), atom_spec.to_owned());
                             c_atoms.insert(atom_name.clone(), atom_spec.to_owned());
                             let etag = Some(match container_etag {
-                                Some(ce) => format!("{ce}|{atom_spec}"),
+                                Some(ce) => format!("{ce}#{atom_count}|{atom_spec}"),
                                 None => atom_spec.to_owned(),
                             });
                             manifest.blobs.insert(
@@ -1774,7 +1876,7 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
         if self.is_read_only_retail() {
             return Ok(());
         }
-        let resp = send(&self.request("POST", format!("{}/lock", self.root_path(scid))))?;
+        let resp = send(&self.request("POST", format!("{}/lock", self.root_path(scid)?)))?;
         if matches!(resp.status, 200 | 201 | 204 | 404 | 405) {
             Ok(())
         } else {
@@ -1786,7 +1888,7 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
         if self.is_read_only_retail() {
             return Ok(());
         }
-        let resp = send(&self.request("DELETE", format!("{}/lock", self.root_path(scid))))?;
+        let resp = send(&self.request("DELETE", format!("{}/lock", self.root_path(scid)?)))?;
         if matches!(resp.status, 200 | 204 | 404 | 405) {
             Ok(())
         } else {
@@ -1814,16 +1916,16 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
         rel_path: &str,
     ) -> Result<Vec<u8>, String> {
         let atom_spec = self.atom_specs.lock().unwrap().get(rel_path).cloned();
+        let root = self.root_path(scid)?;
         let path = if let Some(spec) = atom_spec {
             if !Self::is_safe_atom_spec(&spec) {
                 return Err(format!("unsafe Connected Storage atom spec: {spec}"));
             }
-            format!("{}/{}", self.root_path(scid), spec)
+            format!("{root}/{spec}")
         } else {
             let (container, blob) = Self::split_container_blob(rel_path)?;
             format!(
-                "{}/{}/{}",
-                self.root_path(scid),
+                "{root}/{}/{}",
                 percent_encode_segment(&container),
                 blob.split('/')
                     .map(percent_encode_segment)
@@ -1858,10 +1960,11 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
                     .to_owned(),
             );
         }
+        let root = self.root_path(scid)?;
         let (container, blob) = Self::split_container_blob(rel_path)?;
         if self.is_retail_atom_backend() {
             let atom_spec = format!("{},binary", generate_atom_uuid());
-            let path = format!("{}/{atom_spec}", self.root_path(scid));
+            let path = format!("{root}/{atom_spec}");
             let req = self
                 .request_binary("PUT", path)
                 .header("Content-Type", "application/octet-stream")
@@ -1887,8 +1990,7 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
             });
         }
         let path = format!(
-            "{}/{}/{}",
-            self.root_path(scid),
+            "{root}/{}/{}",
             percent_encode_segment(&container),
             blob.split('/')
                 .map(percent_encode_segment)
@@ -1917,6 +2019,7 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
                     .to_owned(),
             );
         }
+        let root = self.root_path(scid)?;
         let (container, blob) = Self::split_container_blob(rel_path)?;
         if self.is_retail_atom_backend() {
             self.atom_specs.lock().unwrap().remove(rel_path);
@@ -1929,8 +2032,7 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
             return Ok(());
         }
         let path = format!(
-            "{}/{}/{}",
-            self.root_path(scid),
+            "{root}/{}/{}",
             percent_encode_segment(&container),
             blob.split('/')
                 .map(percent_encode_segment)
@@ -1959,6 +2061,7 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
             pending.into_iter().collect();
         let client_time = format_iso8601_epoch(manifest.updated_at_epoch.max(1));
 
+        let root = self.root_path(scid)?;
         for (container, changes) in sorted {
             let mut atoms = self
                 .container_atoms
@@ -1991,11 +2094,7 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
                 .cloned()
                 .unwrap_or_else(|| format!("{container},savedgame"));
             if atoms.is_empty() {
-                let path = format!(
-                    "{}/{}",
-                    self.root_path(scid),
-                    percent_encode_segment(&container_file)
-                );
+                let path = format!("{root}/{}", percent_encode_segment(&container_file));
                 let mut req = self.request("DELETE", path);
                 if let Some(ref et) = prev_etag {
                     req = req.header("If-Match", et.clone());
@@ -2015,8 +2114,7 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
                 let body = serde_json::to_vec(&serde_json::json!({ "atoms": atoms }))
                     .map_err(|e| format!("failed to serialize container {container}: {e}"))?;
                 let path = format!(
-                    "{}/{}?clientFileTime={}&displayName={}",
-                    self.root_path(scid),
+                    "{root}/{}?clientFileTime={}&displayName={}",
                     percent_encode_segment(&container_file),
                     percent_encode_segment(&client_time),
                     percent_encode_segment(&container)
@@ -2063,11 +2161,22 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
         let c_etags = self.container_etags.lock().unwrap();
         for (rel, meta) in baseline.iter_mut() {
             if let Ok((container, atom_name)) = Self::split_container_blob(rel) {
-                if let Some(atom_spec) = c_atoms.get(&container).and_then(|m| m.get(&atom_name)) {
-                    meta.etag = Some(match c_etags.get(&container) {
-                        Some(ce) => format!("{ce}|{atom_spec}"),
-                        None => atom_spec.clone(),
-                    });
+                let Some(atoms) = c_atoms.get(&container) else {
+                    continue;
+                };
+                if let Some(atom_spec) = atoms.get(&atom_name) {
+                    let cur_spec = meta
+                        .etag
+                        .as_deref()
+                        .map(|e| parse_atom_etag_parts(e).1)
+                        .unwrap_or("");
+                    if cur_spec == atom_spec || meta.sha256 == *atom_spec {
+                        let count = atoms.len();
+                        meta.etag = Some(match c_etags.get(&container) {
+                            Some(ce) => format!("{ce}#{count}|{atom_spec}"),
+                            None => atom_spec.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -2091,6 +2200,12 @@ impl XboxTitleStorageClient {
     }
 
     fn json_blob_url(&self, scid: &str, blob_path: &str) -> Result<String, String> {
+        if !is_safe_path_segment(&self.auth.xuid) {
+            return Err(format!("unsafe xuid for Title Storage: {}", self.auth.xuid));
+        }
+        if !is_safe_path_segment(scid) {
+            return Err(format!("unsafe scid for Title Storage: {scid}"));
+        }
         let norm = normalize_rel_path(blob_path)
             .ok_or_else(|| format!("unsafe title storage path: {blob_path}"))?;
         let encoded = norm

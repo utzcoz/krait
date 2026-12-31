@@ -1680,3 +1680,240 @@ fn cloud_hardening_regressions() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cloud_http_symlink_etag_and_root_save_regressions() {
+    use krait_cloud::sync::{scan_local_saves, BlobMeta, SaveManifest, SyncState};
+    let root = temp_dir("hardening");
+    let local_dir = root.join("local");
+    let remote_dir = root.join("remote");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    // 1. Symlink skipped in scan_local_saves.
+    let secret = root.join("secret.txt");
+    fs::write(&secret, b"secret").unwrap();
+    fs::write(local_dir.join("real.sav"), b"ok").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, local_dir.join("link.sav")).unwrap();
+    let scanned = scan_local_saves(&local_dir).unwrap();
+    assert!(scanned.contains_key("real.sav"));
+    assert!(!scanned.contains_key("link.sav"));
+
+    // 2. First-sync PullOnly + KeepLocal does not poison baseline.
+    let backend = LocalDirBackend::new(remote_dir.clone());
+    let tid = "12345678";
+    let scid = "00000000-0000-0000-0000-000012345678";
+    let up = backend
+        .upload_blob(tid, scid, "conflict.sav", b"remote-v1")
+        .unwrap();
+    let mut m = SaveManifest::empty(tid, scid);
+    m.blobs.insert("conflict.sav".to_owned(), up);
+    backend.commit_manifest(tid, scid, &m).unwrap();
+    fs::write(local_dir.join("conflict.sav"), b"local-v1").unwrap();
+    let rep = sync_saves(
+        &local_dir,
+        tid,
+        scid,
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepLocal,
+    )
+    .unwrap();
+    assert_eq!(rep.conflicts.len(), 1);
+    let st = SyncState::load(&local_dir).unwrap();
+    assert!(
+        !st.baseline.contains_key("conflict.sav"),
+        "unresolved first-sync conflict must not fabricate baseline"
+    );
+
+    // 3. First-sync PushOnly + KeepRemote also leaves baseline empty.
+    let _ = fs::remove_file(local_dir.join(".krait_sync_state.json"));
+    let rep2 = sync_saves(
+        &local_dir,
+        tid,
+        scid,
+        &backend,
+        SyncDirection::PushOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert_eq!(rep2.conflicts.len(), 1);
+    let st2 = SyncState::load(&local_dir).unwrap();
+    assert!(!st2.baseline.contains_key("conflict.sav"));
+
+    // 4. http::send enforces max_response_bytes incrementally.
+    let (base_url, server) = spawn_mock_server(|_req| (200, vec![], vec![b'X'; 4096]));
+    let req = krait_cloud::http::HttpRequest::new("GET", format!("{base_url}/big"))
+        .max_response_bytes(128);
+    assert!(krait_cloud::http::send(&req).is_err());
+    stop_server(&base_url, server);
+
+    // 5. sync_achievements_with_backend aborts on transient HTTP 500 instead of overwriting.
+    struct Failing500Backend;
+    impl CloudSaveBackend for Failing500Backend {
+        fn remote_id(&self) -> String {
+            "fail500".to_owned()
+        }
+        fn fetch_manifest(&self, _: &str, _: &str) -> Result<Option<SaveManifest>, String> {
+            Ok(None)
+        }
+        fn download_blob(&self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, String> {
+            Err("HTTP 500 internal error".to_owned())
+        }
+        fn upload_blob(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<BlobMeta, String> {
+            panic!("must not overwrite remote after HTTP 500");
+        }
+        fn delete_blob(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn commit_manifest(&self, _: &str, _: &str, _: &SaveManifest) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let mut store =
+        AchievementStore::load_or_create(&root.join("ach500"), tid, scid, "SampleTitle").unwrap();
+    assert!(sync_achievements_with_backend(&mut store, &Failing500Backend, tid, scid).is_err());
+
+    // 6. XboxConnectedStorageBackend root-level save symmetry and partial-baseline ETag guard.
+    #[derive(Default)]
+    struct MockAtomState {
+        world_etag: String,
+        world_atoms: std::collections::BTreeMap<String, String>,
+        root_atoms: std::collections::BTreeMap<String, String>,
+        blobs: std::collections::HashMap<String, Vec<u8>>,
+        world_puts: usize,
+        world_gets: usize,
+    }
+    let ms = Arc::new(Mutex::new(MockAtomState {
+        world_etag: "\"e1\"".to_owned(),
+        world_atoms: [
+            (
+                "a.bin".to_owned(),
+                "11111111-1111-4111-8111-111111111111,binary".to_owned(),
+            ),
+            (
+                "b.bin".to_owned(),
+                "22222222-2222-4222-8222-222222222222,binary".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        root_atoms: [(
+            "root.sav".to_owned(),
+            "33333333-3333-4333-8333-333333333333,binary".to_owned(),
+        )]
+        .into_iter()
+        .collect(),
+        blobs: [
+            (
+                "11111111-1111-4111-8111-111111111111,binary".to_owned(),
+                b"atom-a".to_vec(),
+            ),
+            (
+                "22222222-2222-4222-8222-222222222222,binary".to_owned(),
+                b"atom-b".to_vec(),
+            ),
+            (
+                "33333333-3333-4333-8333-333333333333,binary".to_owned(),
+                b"root-data".to_vec(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        world_puts: 0,
+        world_gets: 0,
+    }));
+    let ms_c = Arc::clone(&ms);
+    let (xbl_url, xbl_srv) = spawn_mock_server(move |req| {
+        let mut st = ms_c.lock().unwrap();
+        if req.method == "GET" && req.path.contains("/scids/scid-h?") {
+            let body = serde_json::json!({
+                "blobs": [
+                    { "fileName": "World1,savedgame", "displayName": "World1", "etag": st.world_etag, "size": 6 },
+                    { "fileName": "__root__,savedgame", "displayName": "__root__", "etag": "\"r1\"", "size": 9 }
+                ]
+            });
+            return (200, vec![], serde_json::to_vec(&body).unwrap());
+        }
+        if req.method == "GET" && req.path.contains("/World1%2Csavedgame") {
+            st.world_gets += 1;
+            let body = serde_json::json!({ "atoms": st.world_atoms });
+            return (200, vec![], serde_json::to_vec(&body).unwrap());
+        }
+        if req.method == "GET" && req.path.contains("/__root__%2Csavedgame") {
+            let body = serde_json::json!({ "atoms": st.root_atoms });
+            return (200, vec![], serde_json::to_vec(&body).unwrap());
+        }
+        if req.method == "GET" && req.path.ends_with(",binary") {
+            let spec = req.path.rsplit('/').next().unwrap_or("");
+            if let Some(data) = st.blobs.get(spec) {
+                return (200, vec![], data.clone());
+            }
+            return (404, vec![], vec![]);
+        }
+        if req.method == "PUT" && req.path.ends_with(",binary") {
+            let spec = req.path.rsplit('/').next().unwrap_or("").to_owned();
+            st.blobs.insert(spec, req.body.clone());
+            return (200, vec![], vec![]);
+        }
+        if req.method == "PUT" && req.path.contains("/World1%2Csavedgame") {
+            st.world_puts += 1;
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) {
+                if let Some(atoms) = v.get("atoms").and_then(|x| x.as_object()) {
+                    st.world_atoms = atoms
+                        .iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect();
+                }
+            }
+            st.world_etag = "\"e2\"".to_owned();
+            return (200, vec![("ETag".to_owned(), "\"e2\"".to_owned())], vec![]);
+        }
+        (200, vec![], vec![])
+    });
+
+    let auth = XboxAuthContext {
+        xuid: "10001".to_owned(),
+        gamertag: "Player".to_owned(),
+        authorization: "XBL3.0 x=u;t".to_owned(),
+        scid: "scid-h".to_owned(),
+        title_id: tid.to_owned(),
+        not_after_epoch: None,
+        pfn: Some("Pub.Title_abc".to_owned()),
+    };
+    let xbl_save = root.join("xbl_save");
+    fs::create_dir_all(xbl_save.join("World1")).unwrap();
+    fs::write(xbl_save.join("World1/a.bin"), b"local-a").unwrap();
+    let xbl_backend =
+        XboxConnectedStorageBackend::new(auth, Some(xbl_url.clone())).with_retail_write(true);
+    // PushOnly with only a.bin locally produces a partial baseline for World1.
+    let _ = sync_saves(
+        &xbl_save,
+        tid,
+        "scid-h",
+        &xbl_backend,
+        SyncDirection::PushOnly,
+        ConflictPolicy::KeepLocal,
+    )
+    .unwrap();
+    // Next PullOnly must NOT skip World1 and MUST download b.bin and root.sav directly at root.
+    let gets_before = ms.lock().unwrap().world_gets;
+    let pull_rep = sync_saves(
+        &xbl_save,
+        tid,
+        "scid-h",
+        &xbl_backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert!(ms.lock().unwrap().world_gets > gets_before);
+    assert!(pull_rep.downloaded.iter().any(|p| p == "World1/b.bin"));
+    assert!(pull_rep.downloaded.iter().any(|p| p == "root.sav"));
+    assert!(xbl_save.join("root.sav").is_file());
+    assert!(!xbl_save.join("default/root.sav").exists());
+
+    stop_server(&xbl_url, xbl_srv);
+    let _ = fs::remove_dir_all(&root);
+}

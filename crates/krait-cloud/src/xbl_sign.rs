@@ -78,29 +78,71 @@ fn base64url_encode_nopad(data: &[u8]) -> String {
 }
 
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for b in input.bytes() {
-        if b == b'\r' || b == b'\n' || b == b' ' || b == b'\t' {
-            continue;
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|&b| !matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_owned());
+    }
+    let decode_val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 character".to_owned()),
         }
-        if b == b'=' {
-            break;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err("invalid base64 character".to_owned()),
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
+    };
+
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    let (chunks, _) = cleaned.as_chunks::<4>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let is_last = ci + 1 == chunks.len();
+        match chunk {
+            [a, b, b'=', b'='] => {
+                if !is_last {
+                    return Err("invalid base64 padding position".to_owned());
+                }
+                let v0 = decode_val(*a)?;
+                let v1 = decode_val(*b)?;
+                if (v1 & 0x0F) != 0 {
+                    return Err("non-canonical base64 padding bits".to_owned());
+                }
+                let n = (u32::from(v0) << 18) | (u32::from(v1) << 12);
+                out.push(((n >> 16) & 0xFF) as u8);
+            }
+            [a, b, c, b'='] => {
+                if !is_last {
+                    return Err("invalid base64 padding position".to_owned());
+                }
+                let v0 = decode_val(*a)?;
+                let v1 = decode_val(*b)?;
+                let v2 = decode_val(*c)?;
+                if (v2 & 0x03) != 0 {
+                    return Err("non-canonical base64 padding bits".to_owned());
+                }
+                let n = (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6);
+                out.push(((n >> 16) & 0xFF) as u8);
+                out.push(((n >> 8) & 0xFF) as u8);
+            }
+            [a, b, c, d] => {
+                let v0 = decode_val(*a)?;
+                let v1 = decode_val(*b)?;
+                let v2 = decode_val(*c)?;
+                let v3 = decode_val(*d)?;
+                let n = (u32::from(v0) << 18)
+                    | (u32::from(v1) << 12)
+                    | (u32::from(v2) << 6)
+                    | u32::from(v3);
+                out.push(((n >> 16) & 0xFF) as u8);
+                out.push(((n >> 8) & 0xFF) as u8);
+                out.push((n & 0xFF) as u8);
+            }
         }
     }
     Ok(out)
@@ -303,5 +345,13 @@ mod tests {
         // Round-trip through PKCS#8 bytes produces a valid verifying signer.
         let reloaded = XblRequestSigner::from_pkcs8(signer.pkcs8_bytes()).unwrap();
         assert_eq!(reloaded.public_key_bytes(), signer.public_key_bytes());
+
+        // Reject malformed base64 padding and trailing garbage.
+        assert_eq!(base64_decode("Zg==").unwrap(), b"f");
+        assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");
+        assert!(base64_decode("Zg==ABCD").is_err());
+        assert!(base64_decode("Zh==").is_err());
+        assert!(base64_decode("Zm9=").is_err());
+        assert!(base64_decode("Zg=").is_err());
     }
 }

@@ -51,9 +51,17 @@ pub use xbox_auth::XboxAuthContext;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn is_safe_path_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains(['/', '\\', '\0'])
+        && !seg.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
 
 pub fn is_safe_rel_path(rel: &str) -> bool {
     if rel.is_empty()
@@ -68,19 +76,20 @@ pub fn is_safe_rel_path(rel: &str) -> bool {
     if normalized.starts_with('/') || normalized.ends_with('/') {
         return false;
     }
-    let path = Path::new(&normalized);
     let mut saw_normal = false;
-    for comp in path.components() {
-        match comp {
-            Component::Normal(part) => {
-                let s = part.to_string_lossy();
-                if s.is_empty() || s == "." || s == ".." {
-                    return false;
-                }
-                saw_normal = true;
-            }
-            _ => return false,
+    for seg in normalized.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || matches!(
+                seg,
+                ".krait_sync_state.json" | ".krait_backups" | ".krait_conflicts"
+            )
+            || seg.contains(".krait_tmp.")
+        {
+            return false;
         }
+        saw_normal = true;
     }
     saw_normal
 }
@@ -114,7 +123,10 @@ pub fn unix_now_secs() -> u64 {
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let pid = std::process::id();
@@ -125,7 +137,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!("{fname}.krait_tmp.{pid}.{stamp}.{seq}"));
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+    if let Err(err) = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_data())
+    {
         drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(err);
@@ -176,6 +192,16 @@ mod tests {
         assert!(!is_safe_rel_path("slot1/../escape"));
         assert!(!is_safe_rel_path("bad\0name"));
         assert!(!is_safe_rel_path("trailing/"));
+        assert!(!is_safe_rel_path(".krait_sync_state.json"));
+        assert!(!is_safe_rel_path(".krait_backups/pre_push_1/a"));
+        assert!(!is_safe_rel_path(".krait_conflicts/a"));
+        assert!(!is_safe_rel_path("a//b"));
+        assert!(!is_safe_rel_path("a/./b"));
+        assert!(is_safe_path_segment("12345678"));
+        assert!(!is_safe_path_segment(".."));
+        assert!(!is_safe_path_segment("."));
+        assert!(!is_safe_path_segment("a/b"));
+        assert!(!is_safe_path_segment(""));
     }
 
     #[test]

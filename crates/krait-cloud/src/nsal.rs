@@ -51,8 +51,10 @@ fn parse_nsal_url(url: &str) -> Option<ParsedNsalUrl> {
     let (raw_scheme, rest) = url.split_once("://")?;
     let scheme_lc = raw_scheme.to_ascii_lowercase();
     let (scheme, default_port) = match scheme_lc.as_str() {
-        "https" | "wss" => ("https".to_owned(), 443u16),
-        "http" | "ws" => ("http".to_owned(), 80u16),
+        "https" => ("https".to_owned(), 443u16),
+        "wss" => ("wss".to_owned(), 443u16),
+        "http" => ("http".to_owned(), 80u16),
+        "ws" => ("ws".to_owned(), 80u16),
         _ => return None,
     };
 
@@ -87,7 +89,7 @@ fn parse_nsal_url(url: &str) -> Option<ParsedNsalUrl> {
     } else {
         (authority, default_port)
     };
-    let host = host_raw.to_ascii_lowercase();
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() || host.contains(':') && !host.starts_with('[') {
         return None;
     }
@@ -143,15 +145,25 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
     pi == pattern.len()
 }
 
+fn protocol_matches(rule_proto: &str, url_scheme: &str) -> bool {
+    if rule_proto.eq_ignore_ascii_case(url_scheme) {
+        return true;
+    }
+    (url_scheme == "wss" && rule_proto.eq_ignore_ascii_case("https"))
+        || (url_scheme == "ws" && rule_proto.eq_ignore_ascii_case("http"))
+}
+
 fn host_matches(rule: &NsalEndpoint, url_host: &str) -> bool {
-    let rule_host = rule.host.trim().to_ascii_lowercase();
+    let rule_host = rule.host.trim().trim_end_matches('.').to_ascii_lowercase();
     if rule_host.is_empty() {
         return false;
     }
     if is_wildcard_rule(rule) {
         if let Some(suffix) = rule_host.strip_prefix("*.") {
-            let dot_suffix = format!(".{suffix}");
-            return url_host.ends_with(&dot_suffix) && url_host.len() > dot_suffix.len();
+            if !suffix.contains('*') {
+                let dot_suffix = format!(".{suffix}");
+                return url_host.ends_with(&dot_suffix) && url_host.len() > dot_suffix.len();
+            }
         }
         return wildcard_match(rule_host.as_bytes(), url_host.as_bytes());
     }
@@ -200,15 +212,14 @@ fn path_matches(rule_path: Option<&str>, url_path: &str) -> bool {
     false
 }
 
-fn best_match<'a>(endpoints: &'a [NsalEndpoint], parsed: &ParsedNsalUrl) -> Option<&'a str> {
+fn best_match<'a>(
+    endpoints: &'a [NsalEndpoint],
+    parsed: &ParsedNsalUrl,
+) -> Option<&'a NsalEndpoint> {
     endpoints
         .iter()
         .filter(|rule| {
-            let rp = rule.relying_party.as_deref().map(str::trim).unwrap_or("");
-            if rp.is_empty() {
-                return false;
-            }
-            if !rule.protocol.eq_ignore_ascii_case(&parsed.scheme) {
+            if !protocol_matches(&rule.protocol, &parsed.scheme) {
                 return false;
             }
             if let Some(port) = rule.port {
@@ -220,14 +231,24 @@ fn best_match<'a>(endpoints: &'a [NsalEndpoint], parsed: &ParsedNsalUrl) -> Opti
         })
         .max_by_key(|rule| {
             let is_fqdn = u8::from(!is_wildcard_rule(rule));
-            let literal_host_chars = rule.host.bytes().filter(|&b| b != b'*').count();
-            let path_len = rule.path.as_deref().map_or(0, str::len);
+            let literal_host_chars = rule
+                .host
+                .trim()
+                .trim_end_matches('.')
+                .bytes()
+                .filter(|&b| b != b'*')
+                .count();
+            let path_len = rule
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(normalize_url_path)
+                .filter(|p| p != "/")
+                .map_or(0, |p| p.len());
             let has_explicit_port = u8::from(rule.port.is_some());
             (is_fqdn, literal_host_chars, path_len, has_explicit_port)
         })
-        .and_then(|rule| rule.relying_party.as_deref())
-        .map(str::trim)
-        .filter(|rp| !rp.is_empty())
 }
 
 impl NsalTable {
@@ -296,8 +317,13 @@ impl NsalTable {
 
     pub fn resolve_relying_party(&self, url: &str) -> Option<&str> {
         let parsed = parse_nsal_url(url)?;
-        best_match(&self.title_endpoints, &parsed)
-            .or_else(|| best_match(&self.default_endpoints, &parsed))
+        let winner = best_match(&self.title_endpoints, &parsed)
+            .or_else(|| best_match(&self.default_endpoints, &parsed))?;
+        winner
+            .relying_party
+            .as_deref()
+            .map(str::trim)
+            .filter(|rp| !rp.is_empty())
     }
 }
 
@@ -393,6 +419,38 @@ mod tests {
         assert_eq!(
             table.resolve_relying_party("https://api.example.org:8443/token"),
             Some("rp://service.example.org/")
+        );
+    }
+
+    #[test]
+    fn exclusion_rules_multi_wildcard_trailing_dot_and_wss() {
+        let doc = NsalTable::parse_json(
+            r#"{
+                "EndPoints": [
+                    {"Protocol":"https","Host":"*.xboxlive.com","HostType":"wildcard","RelyingParty":"http://xboxlive.com","TokenType":"JWT"},
+                    {"Protocol":"https","Host":"images.xboxlive.com","HostType":"fqdn","TokenType":"JWT"},
+                    {"Protocol":"https","Host":"*.*.multi.example.org","HostType":"wildcard","RelyingParty":"rp://multi.example.org/","TokenType":"JWT"},
+                    {"Protocol":"wss","Host":"rta.xboxlive.com","HostType":"fqdn","RelyingParty":"rp://rta.xboxlive.com/","TokenType":"JWT"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let table = NsalTable::from_endpoints(Vec::new(), doc.end_points);
+        assert_eq!(
+            table.resolve_relying_party("https://images.xboxlive.com/a.png"),
+            None
+        );
+        assert_eq!(
+            table.resolve_relying_party("https://a.b.multi.example.org/x"),
+            Some("rp://multi.example.org/")
+        );
+        assert_eq!(
+            table.resolve_relying_party("https://rta.xboxlive.com./"),
+            Some("http://xboxlive.com")
+        );
+        assert_eq!(
+            table.resolve_relying_party("wss://rta.xboxlive.com/connect"),
+            Some("rp://rta.xboxlive.com/")
         );
     }
 }

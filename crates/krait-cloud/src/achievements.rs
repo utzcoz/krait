@@ -419,6 +419,15 @@ impl XboxAchievementsClient {
         title_id: &str,
         scid: &str,
     ) -> Result<Vec<AchievementRecord>, String> {
+        if !crate::is_safe_path_segment(&self.auth.xuid) {
+            return Err(format!(
+                "unsafe xuid for Xbox Achievements: {}",
+                self.auth.xuid
+            ));
+        }
+        if !crate::is_safe_path_segment(scid) {
+            return Err(format!("unsafe scid for Xbox Achievements: {scid}"));
+        }
         let tid_dec = title_id_to_u32(title_id).unwrap_or(0);
         let mut results = Vec::new();
         let mut token: Option<String> = None;
@@ -476,6 +485,15 @@ impl XboxAchievementsClient {
         achievement_id: &str,
         percent_complete: u32,
     ) -> Result<(), String> {
+        if !crate::is_safe_path_segment(&self.auth.xuid) {
+            return Err(format!(
+                "unsafe xuid for Xbox Achievements: {}",
+                self.auth.xuid
+            ));
+        }
+        if !crate::is_safe_path_segment(scid) {
+            return Err(format!("unsafe scid for Xbox Achievements: {scid}"));
+        }
         let tid_dec = title_id_to_u32(title_id).unwrap_or(0);
         let path = format!(
             "/users/xuid({})/achievements/{}/update/{tid_dec}",
@@ -664,6 +682,13 @@ fn parse_xbl_achievement(
     })
 }
 
+fn is_missing_blob_error(err: &str) -> bool {
+    err.contains("HTTP 404")
+        || err.contains("No such file")
+        || err.contains("not found")
+        || err.contains("NotFound")
+}
+
 pub fn sync_achievements_with_backend(
     store: &mut AchievementStore,
     backend: &dyn CloudSaveBackend,
@@ -671,22 +696,26 @@ pub fn sync_achievements_with_backend(
     scid: &str,
 ) -> Result<AchievementSyncReport, String> {
     let mut report = AchievementSyncReport::default();
-    if let Ok(remote_bytes) = backend.download_blob(title_id, scid, ACHIEVEMENTS_SYNC_REL) {
-        if let Ok(remote_data) = serde_json::from_slice::<AchievementStoreData>(&remote_bytes) {
-            report.pulled_count = remote_data.achievements.len();
-            for rec in remote_data.achievements.into_values() {
-                let id = rec.id.clone();
-                if store.upsert_metadata(rec) {
-                    report.newly_unlocked.push(id);
+    match backend.download_blob(title_id, scid, ACHIEVEMENTS_SYNC_REL) {
+        Ok(remote_bytes) => {
+            if let Ok(remote_data) = serde_json::from_slice::<AchievementStoreData>(&remote_bytes) {
+                report.pulled_count = remote_data.achievements.len();
+                for rec in remote_data.achievements.into_values() {
+                    let id = rec.id.clone();
+                    if store.upsert_metadata(rec) {
+                        report.newly_unlocked.push(id);
+                    }
                 }
-            }
-            for (evt, cnt) in remote_data.event_counters {
-                let entry = store.data.event_counters.entry(evt).or_insert(0);
-                if cnt > *entry {
-                    *entry = cnt;
+                for (evt, cnt) in remote_data.event_counters {
+                    let entry = store.data.event_counters.entry(evt).or_insert(0);
+                    if cnt > *entry {
+                        *entry = cnt;
+                    }
                 }
             }
         }
+        Err(e) if is_missing_blob_error(&e) => {}
+        Err(e) => return Err(e),
     }
 
     let now = unix_now_secs();
@@ -701,7 +730,15 @@ pub fn sync_achievements_with_backend(
     }
     let payload = serde_json::to_vec_pretty(&staged)
         .map_err(|e| format!("failed to serialize synced achievements: {e}"))?;
-    backend.upload_blob(title_id, scid, ACHIEVEMENTS_SYNC_REL, &payload)?;
+    let uploaded = backend.upload_blob(title_id, scid, ACHIEVEMENTS_SYNC_REL, &payload)?;
+    let mut manifest = backend
+        .fetch_manifest(title_id, scid)?
+        .unwrap_or_else(|| crate::sync::SaveManifest::empty(title_id, scid));
+    manifest
+        .blobs
+        .insert(ACHIEVEMENTS_SYNC_REL.to_owned(), uploaded);
+    manifest.updated_at_epoch = now;
+    backend.commit_manifest(title_id, scid, &manifest)?;
     store.data = staged;
     report.pushed_count += pushed_count;
     store.save()?;
