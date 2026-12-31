@@ -20,7 +20,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let stamp = SystemTime::now()
@@ -1344,7 +1344,7 @@ fn http_redirect_strips_auth_cross_origin_and_keeps_same_origin() {
     let s1_rec = s1_seen.lock().unwrap();
     assert_eq!(s1_rec.len(), 1);
     assert_eq!(s1_rec[0].1.as_deref(), Some("XBL3.0 x=u;secret"));
-    assert_eq!(s1_rec[0].2.as_deref(), Some("sig-val"));
+    assert_eq!(s1_rec[0].2, None);
 
     stop_server(&s1_url, s1_handle);
     stop_server(&s2_url, s2_handle);
@@ -1915,5 +1915,105 @@ fn cloud_http_symlink_etag_and_root_save_regressions() {
     assert!(!xbl_save.join("default/root.sav").exists());
 
     stop_server(&xbl_url, xbl_srv);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn http_keep_alive_reuses_single_tcp_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut buf = [0u8; 2048];
+        for i in 0..2 {
+            let n = sock.read(&mut buf).unwrap();
+            assert!(n > 0);
+            let body = if i == 0 { "first" } else { "second" };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let r1 =
+        krait_cloud::send(&krait_cloud::HttpRequest::new("GET", format!("{base}/one"))).unwrap();
+    let r2 =
+        krait_cloud::send(&krait_cloud::HttpRequest::new("GET", format!("{base}/two"))).unwrap();
+    assert_eq!(r1.body, b"first");
+    assert_eq!(r2.body, b"second");
+    srv.join().unwrap();
+}
+
+#[test]
+fn xbox_connected_storage_partial_commit_persists_committed_etag() {
+    use krait_cloud::sync::SyncState;
+
+    let root = temp_dir("partial_commit");
+    let save_dir = root.join("saves");
+    fs::create_dir_all(save_dir.join("C1")).unwrap();
+    fs::create_dir_all(save_dir.join("C2")).unwrap();
+    fs::write(save_dir.join("C1/a.bin"), b"c1-data").unwrap();
+    fs::write(save_dir.join("C2/b.bin"), b"c2-data").unwrap();
+
+    let (url, srv) = spawn_mock_server(move |req| {
+        if req.method == "GET" && req.path.contains("/scids/scid-p?maxItems=100") {
+            return (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                br#"{"blobs":[],"pagingInfo":{"continuationToken":null}}"#.to_vec(),
+            );
+        }
+        if req.method == "PUT" && req.path.contains(",binary") {
+            return (201, vec![], Vec::new());
+        }
+        if req.method == "PUT" && req.path.contains("C1%2Csavedgame") {
+            return (
+                200,
+                vec![("ETag".into(), "\"etag-c1-new\"".into())],
+                Vec::new(),
+            );
+        }
+        if req.method == "PUT" && req.path.contains("C2%2Csavedgame") {
+            return (412, vec![], b"conflict".to_vec());
+        }
+        (404, vec![], Vec::new())
+    });
+
+    let auth = XboxAuthContext {
+        xuid: "10001".to_owned(),
+        gamertag: "Player".to_owned(),
+        authorization: "XBL3.0 x=u;t".to_owned(),
+        scid: "scid-p".to_owned(),
+        title_id: "00001234".to_owned(),
+        not_after_epoch: None,
+        pfn: Some("Pub.Title_abc".to_owned()),
+    };
+    let backend = XboxConnectedStorageBackend::new(auth, Some(url.clone())).with_retail_write(true);
+    let err = sync_saves(
+        &save_dir,
+        "00001234",
+        "scid-p",
+        &backend,
+        SyncDirection::PushOnly,
+        ConflictPolicy::KeepLocal,
+    )
+    .unwrap_err();
+    assert!(err.contains("412"));
+
+    let state = SyncState::load(&save_dir).expect("partial baseline should be persisted");
+    let c1_etag = state
+        .baseline
+        .get("C1/a.bin")
+        .and_then(|m| m.etag.as_deref())
+        .unwrap_or("");
+    assert!(c1_etag.starts_with("\"etag-c1-new\"#"));
+    assert!(!state.baseline.contains_key("C2/b.bin"));
+
+    stop_server(&url, srv);
     let _ = fs::remove_dir_all(&root);
 }

@@ -183,12 +183,15 @@ pub(crate) fn save_kv_json(subdir: &str, filename: &str, map: &HashMap<String, S
     let _ = fs::write(path, buf);
 }
 
-fn json_unescape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
+fn parse_json_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next() {
                 Some('"') => out.push('"'),
                 Some('\\') => out.push('\\'),
                 Some('/') => out.push('/'),
@@ -199,13 +202,66 @@ fn json_unescape(raw: &str) -> String {
                     out.push('\\');
                     out.push(other);
                 }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(ch);
+                None => return None,
+            },
+            other => out.push(other),
         }
     }
-    out
+    None
+}
+
+fn parse_kv_json_str(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut chars = text.chars().peekable();
+    let skip_ws = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while it.peek().is_some_and(|c| c.is_whitespace()) {
+            it.next();
+        }
+    };
+    skip_ws(&mut chars);
+    if chars.peek() == Some(&'{') {
+        chars.next();
+    }
+    loop {
+        skip_ws(&mut chars);
+        match chars.peek() {
+            None | Some('}') => break,
+            Some(',') => {
+                chars.next();
+                continue;
+            }
+            Some('"') => {}
+            Some(_) => break,
+        }
+        let Some(k) = parse_json_string(&mut chars) else {
+            break;
+        };
+        skip_ws(&mut chars);
+        if chars.next() != Some(':') {
+            break;
+        }
+        skip_ws(&mut chars);
+        let v = if chars.peek() == Some(&'"') {
+            match parse_json_string(&mut chars) {
+                Some(s) => s,
+                None => break,
+            }
+        } else {
+            let mut raw = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch == ',' || ch == '}' {
+                    break;
+                }
+                raw.push(ch);
+                chars.next();
+            }
+            raw.trim().to_owned()
+        };
+        if !k.is_empty() {
+            map.insert(k, v);
+        }
+    }
+    map
 }
 
 pub(crate) fn load_kv_json(subdir: &str, filename: &str) -> HashMap<String, String> {
@@ -213,18 +269,7 @@ pub(crate) fn load_kv_json(subdir: &str, filename: &str) -> HashMap<String, Stri
     let Ok(text) = fs::read_to_string(path) else {
         return HashMap::new();
     };
-    let mut map = HashMap::new();
-    for line in text.lines() {
-        let t = line.trim().trim_end_matches(',');
-        if let Some((k_raw, v_raw)) = t.split_once(':') {
-            let k = json_unescape(k_raw.trim().trim_matches('"'));
-            let v = json_unescape(v_raw.trim().trim_matches('"'));
-            if !k.is_empty() {
-                map.insert(k, v);
-            }
-        }
-    }
-    map
+    parse_kv_json_str(&text)
 }
 
 pub(crate) unsafe fn write_json_result(async_blk: *mut KraitAsyncBlock, json: &str) -> i32 {
@@ -281,4 +326,39 @@ pub(crate) unsafe fn read_json_result(
     };
     ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
     KRAIT_STATUS_SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_kv_json_str;
+
+    #[test]
+    fn parse_kv_json_handles_colons_escapes_and_single_line() {
+        let json = r#"{
+  "endpoint": "https://example.org:8443/api:v1",
+  "quote": "say \"hello: world\"",
+  "key:with:colon": "a\\b,c",
+  "flag": true,
+  "count": 42
+}"#;
+        let map = parse_kv_json_str(json);
+        assert_eq!(
+            map.get("endpoint").map(String::as_str),
+            Some("https://example.org:8443/api:v1")
+        );
+        assert_eq!(
+            map.get("quote").map(String::as_str),
+            Some("say \"hello: world\"")
+        );
+        assert_eq!(
+            map.get("key:with:colon").map(String::as_str),
+            Some("a\\b,c")
+        );
+        assert_eq!(map.get("flag").map(String::as_str), Some("true"));
+        assert_eq!(map.get("count").map(String::as_str), Some("42"));
+
+        let compact = parse_kv_json_str(r#"{"a":"1:2","b":"x\"y"}"#);
+        assert_eq!(compact.get("a").map(String::as_str), Some("1:2"));
+        assert_eq!(compact.get("b").map(String::as_str), Some("x\"y"));
+    }
 }

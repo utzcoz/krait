@@ -47,7 +47,7 @@ pub struct MatchedMockResponse {
 
 pub fn try_match_mock(method: &str, uri: &str, req_body: &[u8]) -> Option<MatchedMockResponse> {
     let mock_arc = {
-        let reg = mock_registry().lock().unwrap();
+        let reg = mock_registry().lock().unwrap_or_else(|e| e.into_inner());
         reg.iter()
             .find(|m| {
                 let method_ok = m
@@ -62,7 +62,7 @@ pub fn try_match_mock(method: &str, uri: &str, req_body: &[u8]) -> Option<Matche
     }?;
 
     let (cb, ctx) = {
-        let m = mock_arc.lock().unwrap();
+        let m = mock_arc.lock().unwrap_or_else(|e| e.into_inner());
         (m.matched_cb, m.matched_ctx)
     };
     if let Some(f) = cb {
@@ -82,7 +82,7 @@ pub fn try_match_mock(method: &str, uri: &str, req_body: &[u8]) -> Option<Matche
             ctx as *mut c_void,
         );
     }
-    let m = mock_arc.lock().unwrap();
+    let m = mock_arc.lock().unwrap_or_else(|e| e.into_inner());
     Some(MatchedMockResponse {
         status_code: m.status_code,
         headers: m.headers.clone(),
@@ -161,7 +161,7 @@ pub unsafe extern "win64" fn HCMockAddMock(
     } else {
         Vec::new()
     };
-    let mut reg = mock_registry().lock().unwrap();
+    let mut reg = mock_registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.push(RegisteredMock {
         method: method_opt,
         uri: uri_str,
@@ -177,14 +177,17 @@ pub unsafe extern "win64" fn HCMockRemoveMock(call: *mut c_void) -> i32 {
         return E_INVALIDARG;
     }
     let ptr = call.cast::<Mutex<HcMockCallObj>>();
-    let mut reg = mock_registry().lock().unwrap();
+    let mut reg = mock_registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.retain(|m| !std::ptr::eq(Arc::as_ptr(&m.mock), ptr));
     S_OK
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn HCMockClearMocks() -> i32 {
-    mock_registry().lock().unwrap().clear();
+    mock_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     S_OK
 }
 
@@ -197,7 +200,9 @@ pub unsafe extern "win64" fn HCMockSetMockMatchedCallback(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let mut obj = (*call.cast::<Mutex<HcMockCallObj>>()).lock().unwrap();
+    let mut obj = (*call.cast::<Mutex<HcMockCallObj>>())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     obj.matched_cb = callback;
     obj.matched_ctx = context as usize;
     S_OK
@@ -229,7 +234,9 @@ pub unsafe extern "win64" fn HCMockResponseSetHeader(
     }
     let name = CStr::from_ptr(header_name).to_string_lossy().into_owned();
     let val = CStr::from_ptr(header_value).to_string_lossy().into_owned();
-    let mut obj = (*call.cast::<Mutex<HcMockCallObj>>()).lock().unwrap();
+    let mut obj = (*call.cast::<Mutex<HcMockCallObj>>())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = obj
         .headers
         .iter_mut()
@@ -260,7 +267,10 @@ pub unsafe extern "win64" fn HCMockResponseSetResponseBodyBytes(
     } else {
         Vec::new()
     };
-    (*call.cast::<Mutex<HcMockCallObj>>()).lock().unwrap().body = bytes;
+    (*call.cast::<Mutex<HcMockCallObj>>())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .body = bytes;
     S_OK
 }
 
@@ -273,7 +283,9 @@ pub unsafe extern "win64" fn HCMockResponseSetNetworkErrorCode(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let mut obj = (*call.cast::<Mutex<HcMockCallObj>>()).lock().unwrap();
+    let mut obj = (*call.cast::<Mutex<HcMockCallObj>>())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     obj.network_error_code = network_error_code;
     obj.platform_network_error_code = platform_network_error_code;
     S_OK

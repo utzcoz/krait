@@ -27,7 +27,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub type XblContextHandle = *mut c_void;
 pub type XblFunctionContext = i32;
@@ -266,7 +270,11 @@ pub(crate) fn load_achievements_json() -> HashMap<String, (u32, String)> {
     let _io = achievement_io_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let scid = xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scid
+        .clone();
     if let Ok(store) = load_achievement_store(&scid) {
         if !store.data.achievements.is_empty() {
             return store
@@ -320,14 +328,14 @@ pub unsafe extern "win64" fn XblInitialize(args: *const XblInitArgs) -> i32 {
             s
         }
     };
-    let mut st = xsapi_state().lock().unwrap();
+    let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
     st.initialized = true;
     st.queue = a.queue;
     st.scid = scid.clone();
     drop(st);
     let loaded_ach = load_achievements_json();
     let loaded_stats = load_stats_json();
-    let mut st = xsapi_state().lock().unwrap();
+    let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
     st.achievements = loaded_ach;
     st.stats = loaded_stats;
     KRAIT_STATUS_SUCCESS
@@ -348,12 +356,13 @@ pub unsafe extern "win64" fn XblCleanupAsync(async_blk: *mut KraitAsyncBlock) ->
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     {
-        let mut st = xsapi_state().lock().unwrap();
+        let mut st = lock_unpoisoned(xsapi_state());
         st.initialized = false;
         st.queue = ptr::null_mut();
         st.rta_active = false;
         st.service_call_handlers.clear();
     }
+    multiplayer::clear_session_ref_cache();
     complete_ok(async_blk, 0)
 }
 
@@ -363,9 +372,13 @@ pub unsafe extern "win64" fn XblGetScid(out_scid: *mut *const c_char) -> i32 {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     static SCID_CACHE: OnceLock<Mutex<HashMap<String, &'static CStr>>> = OnceLock::new();
-    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let scid = xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scid
+        .clone();
     let cache = SCID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let interned = *guard
         .entry(scid.clone())
         .or_insert_with(|| Box::leak(make_c_string(&scid).into_boxed_c_str()));
@@ -375,7 +388,10 @@ pub unsafe extern "win64" fn XblGetScid(out_scid: *mut *const c_char) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblGetAsyncQueue() -> KraitTaskQueueHandle {
-    xsapi_state().lock().unwrap().queue
+    xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue
 }
 
 #[no_mangle]
@@ -403,7 +419,7 @@ pub unsafe extern "win64" fn XblMemSetFunctions(
     alloc_fn: Option<XblMemAllocFunction>,
     free_fn: Option<XblMemFreeFunction>,
 ) -> i32 {
-    let mut st = xsapi_state().lock().unwrap();
+    let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
     st.mem_alloc = alloc_fn;
     st.mem_free = free_fn;
     KRAIT_STATUS_SUCCESS
@@ -417,7 +433,7 @@ pub unsafe extern "win64" fn XblMemGetFunctions(
     if out_alloc.is_null() || out_free.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = xsapi_state().lock().unwrap();
+    let st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
     *out_alloc = st.mem_alloc;
     *out_free = st.mem_free;
     KRAIT_STATUS_SUCCESS
@@ -441,7 +457,10 @@ pub unsafe extern "win64" fn XblFormatSecureDeviceAddress(
 #[no_mangle]
 pub unsafe extern "win64" fn XblSetOverrideConfiguration(config: *const c_char) -> i32 {
     let cfg = cstr_to_string(config);
-    xsapi_state().lock().unwrap().override_config = if cfg.is_empty() { None } else { Some(cfg) };
+    xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .override_config = if cfg.is_empty() { None } else { Some(cfg) };
     KRAIT_STATUS_SUCCESS
 }
 
@@ -459,11 +478,11 @@ pub unsafe extern "win64" fn XblAddServiceCallRoutedHandler(
         return 0;
     }
     let tok = alloc_fn_ctx();
-    xsapi_state().lock().unwrap().service_call_handlers.push((
-        tok,
-        handler as usize,
-        context as usize,
-    ));
+    xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .service_call_handlers
+        .push((tok, handler as usize, context as usize));
     tok
 }
 
@@ -488,7 +507,7 @@ pub unsafe extern "win64" fn XblEventsWriteInGameEvent(
     }
     let ev_name = cstr_to_string(event_name);
     let scid = {
-        let mut st = xsapi_state().lock().unwrap();
+        let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
         st.events.push((
             ev_name.clone(),
             cstr_to_string(dimensions_json),
@@ -517,7 +536,7 @@ pub unsafe extern "win64" fn XblEventsWriteInGameEvent(
         let notify_cfg = krait_cloud::NotificationConfig::from_env();
         let mut to_notify = Vec::new();
         {
-            let mut st = xsapi_state().lock().unwrap();
+            let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
             for outcome in outcomes {
                 let state_str = match outcome.record.state {
                     krait_cloud::AchievementState::Achieved => "Achieved",
@@ -600,7 +619,7 @@ pub unsafe extern "win64" fn XblContextGetUser(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let ctx = &*context.cast::<XblContextObj>();
-    let u = ctx.inner.lock().unwrap().user;
+    let u = ctx.inner.lock().unwrap_or_else(|e| e.into_inner()).user;
     if u.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -616,7 +635,7 @@ pub unsafe extern "win64" fn XblContextGetXboxUserId(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let ctx = &*context.cast::<XblContextObj>();
-    *out_xuid = ctx.inner.lock().unwrap().xuid;
+    *out_xuid = ctx.inner.lock().unwrap_or_else(|e| e.into_inner()).xuid;
     KRAIT_STATUS_SUCCESS
 }
 

@@ -35,7 +35,7 @@ pub struct HcHttpCallObj {
     pub method: Box<CString>,
     pub url: Box<CString>,
     pub req_headers: Vec<(Box<CString>, Box<CString>)>,
-    pub req_body: Vec<u8>,
+    pub req_body: Box<[u8]>,
     pub req_body_cstr: Box<CString>,
     pub req_read_fn: Option<HCHttpCallRequestBodyReadFunction>,
     pub req_read_ctx: usize,
@@ -57,6 +57,8 @@ pub struct HcHttpCallObj {
     pub resp_write_fn: Option<HCHttpCallResponseBodyWriteFunction>,
     pub resp_write_ctx: usize,
     pub resp_gzip_compressed: bool,
+    retired_cstrings: Vec<CString>,
+    retired_bytes: Vec<Box<[u8]>>,
 }
 
 impl Default for HcHttpCallObj {
@@ -68,7 +70,7 @@ impl Default for HcHttpCallObj {
             method: Box::new(CString::new("GET").unwrap()),
             url: Box::new(CString::default()),
             req_headers: Vec::new(),
-            req_body: Vec::new(),
+            req_body: Box::new([]),
             req_body_cstr: Box::new(CString::default()),
             req_read_fn: None,
             req_read_ctx: 0,
@@ -90,6 +92,59 @@ impl Default for HcHttpCallObj {
             resp_write_fn: None,
             resp_write_ctx: 0,
             resp_gzip_compressed: false,
+            retired_cstrings: Vec::new(),
+            retired_bytes: Vec::new(),
+        }
+    }
+}
+
+impl HcHttpCallObj {
+    fn replace_cstr(slot: &mut Box<CString>, retired: &mut Vec<CString>, next: Box<CString>) {
+        let old = std::mem::replace(slot, next);
+        retired.push(*old);
+    }
+
+    fn set_platform_error_msg(&mut self, next: Box<CString>) {
+        Self::replace_cstr(
+            &mut self.platform_error_msg,
+            &mut self.retired_cstrings,
+            next,
+        );
+    }
+
+    fn set_resp_body_cstr(&mut self, next: Box<CString>) {
+        Self::replace_cstr(&mut self.resp_body_cstr, &mut self.retired_cstrings, next);
+    }
+
+    fn set_req_body_cstr(&mut self, next: Box<CString>) {
+        Self::replace_cstr(&mut self.req_body_cstr, &mut self.retired_cstrings, next);
+    }
+
+    fn set_method_url(&mut self, method: Box<CString>, url: Box<CString>) {
+        Self::replace_cstr(&mut self.method, &mut self.retired_cstrings, method);
+        Self::replace_cstr(&mut self.url, &mut self.retired_cstrings, url);
+    }
+
+    fn set_resp_header(&mut self, name: &[u8], value: &[u8]) {
+        set_header_pair(
+            &mut self.resp_headers,
+            &mut self.retired_cstrings,
+            name,
+            value,
+        );
+    }
+
+    fn set_req_body(&mut self, next: Box<[u8]>) {
+        let old = std::mem::replace(&mut self.req_body, next);
+        if !old.is_empty() {
+            self.retired_bytes.push(old);
+        }
+    }
+
+    fn clear_resp_headers(&mut self) {
+        for (k, v) in self.resp_headers.drain(..) {
+            self.retired_cstrings.push(*k);
+            self.retired_cstrings.push(*v);
         }
     }
 }
@@ -162,14 +217,20 @@ fn cstring_lossy(bytes: &[u8]) -> Box<CString> {
     Box::new(CString::new(&bytes[..nul_pos]).unwrap_or_default())
 }
 
-fn set_header_pair(list: &mut Vec<(Box<CString>, Box<CString>)>, name: &[u8], value: &[u8]) {
+fn set_header_pair(
+    list: &mut Vec<(Box<CString>, Box<CString>)>,
+    retired: &mut Vec<CString>,
+    name: &[u8],
+    value: &[u8],
+) {
     let name_str = String::from_utf8_lossy(name).into_owned();
     let val_c = cstring_lossy(value);
     if let Some((_, existing)) = list
         .iter_mut()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(&name_str))
     {
-        *existing = val_c;
+        let old = std::mem::replace(existing, val_c);
+        retired.push(*old);
     } else {
         list.push((cstring_lossy(name), val_c));
     }
@@ -213,7 +274,11 @@ pub unsafe extern "win64" fn HCHttpCallGetId(call: *mut c_void) -> u64 {
     if call.is_null() {
         return 0;
     }
-    (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap().id
+    (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .id
 }
 
 #[no_mangle]
@@ -253,7 +318,10 @@ pub unsafe extern "win64" fn HCHttpCallGetRequestUrl(
     if call.is_null() || url.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *url = obj.url.as_ptr();
     S_OK
 }
@@ -281,10 +349,13 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
     }
     if is_suspended() {
         {
-            let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+            let mut obj = (*call.cast::<HcHttpCallHandle>())
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             obj.network_error_code = E_FAIL;
             obj.platform_network_error_code = 1;
-            *obj.platform_error_msg = CString::new("WinHttp suspended").unwrap();
+            obj.set_platform_error_msg(Box::new(CString::new("WinHttp suspended").unwrap()));
         }
         complete_async_block(async_block, E_FAIL);
         return S_OK;
@@ -302,7 +373,10 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
         timeout_secs,
         enable_trace,
     ) = {
-        let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+        let obj = (*call.cast::<HcHttpCallHandle>())
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let hdrs: Vec<String> = obj
             .req_headers
             .iter()
@@ -312,7 +386,7 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
             obj.method.to_string_lossy().into_owned(),
             obj.url.to_string_lossy().into_owned(),
             hdrs,
-            obj.req_body.clone(),
+            obj.req_body.to_vec(),
             obj.req_read_fn,
             obj.req_read_ctx,
             obj.req_body_size as usize,
@@ -354,10 +428,13 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
             offset += take;
         }
         if let Some(hr) = read_err {
-            let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+            let mut obj = (*call.cast::<HcHttpCallHandle>())
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             obj.network_error_code = hr;
             obj.platform_network_error_code = 1;
-            *obj.platform_error_msg = CString::new("request body read failed").unwrap();
+            obj.set_platform_error_msg(Box::new(CString::new("request body read failed").unwrap()));
             drop(obj);
             complete_async_block(async_block, hr);
             return S_OK;
@@ -368,16 +445,20 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
     // Check mocks first.
     if let Some(mock_resp) = try_match_mock(&method, &url, &req_body) {
         let write_fn_info = {
-            let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+            let mut obj = (*call.cast::<HcHttpCallHandle>())
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             obj.status_code = mock_resp.status_code;
             obj.network_error_code = mock_resp.network_error_code;
             obj.platform_network_error_code = mock_resp.platform_network_error_code;
-            obj.resp_headers.clear();
+            obj.clear_resp_headers();
             for (k, v) in &mock_resp.headers {
-                set_header_pair(&mut obj.resp_headers, k.as_bytes(), v.as_bytes());
+                obj.set_resp_header(k.as_bytes(), v.as_bytes());
             }
             obj.resp_body = mock_resp.body.clone();
-            obj.resp_body_cstr = cstring_lossy(&mock_resp.body);
+            let next_cstr = cstring_lossy(&mock_resp.body);
+            obj.set_resp_body_cstr(next_cstr);
             (obj.resp_write_fn, obj.resp_write_ctx)
         };
         let mut final_hr = S_OK;
@@ -391,7 +472,10 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
                 );
                 if w_hr != S_OK {
                     final_hr = w_hr;
-                    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+                    let mut obj = (*call.cast::<HcHttpCallHandle>())
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     obj.network_error_code = w_hr;
                 }
             }
@@ -485,24 +569,29 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
     krait_xcurl::curl_easy_cleanup(easy);
 
     let write_fn_info = {
-        let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+        let mut obj = (*call.cast::<HcHttpCallHandle>())
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if rc == krait_xcurl::CURLE_OK {
             obj.status_code = http_code as u32;
             obj.network_error_code = S_OK;
             obj.platform_network_error_code = 0;
-            *obj.platform_error_msg = CString::default();
+            obj.set_platform_error_msg(Box::new(CString::default()));
         } else {
             obj.network_error_code = E_FAIL;
             obj.platform_network_error_code = rc as u32;
-            obj.platform_error_msg =
+            let err_c =
                 cstring_lossy(CStr::from_ptr(krait_xcurl::curl_easy_strerror(rc)).to_bytes());
+            obj.set_platform_error_msg(err_c);
         }
-        obj.resp_headers.clear();
+        obj.clear_resp_headers();
         for (k, v) in &ctx.headers {
-            set_header_pair(&mut obj.resp_headers, k.as_bytes(), v.as_bytes());
+            obj.set_resp_header(k.as_bytes(), v.as_bytes());
         }
         obj.resp_body = ctx.body.clone();
-        obj.resp_body_cstr = cstring_lossy(&ctx.body);
+        let next_cstr = cstring_lossy(&ctx.body);
+        obj.set_resp_body_cstr(next_cstr);
         (obj.resp_write_fn, obj.resp_write_ctx)
     };
     let mut final_hr = S_OK;
@@ -516,7 +605,10 @@ pub unsafe extern "win64" fn HCHttpCallPerformAsync(
             );
             if w_hr != S_OK {
                 final_hr = w_hr;
-                let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+                let mut obj = (*call.cast::<HcHttpCallHandle>())
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 obj.network_error_code = w_hr;
             }
         }
@@ -537,9 +629,13 @@ pub unsafe extern "win64" fn HCHttpCallRequestSetUrl(
     if call.is_null() || method.is_null() || url.is_null() {
         return E_INVALIDARG;
     }
-    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
-    obj.method = cstring_lossy(CStr::from_ptr(method).to_bytes());
-    obj.url = cstring_lossy(CStr::from_ptr(url).to_bytes());
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let next_method = cstring_lossy(CStr::from_ptr(method).to_bytes());
+    let next_url = cstring_lossy(CStr::from_ptr(url).to_bytes());
+    obj.set_method_url(next_method, next_url);
     S_OK
 }
 
@@ -552,7 +648,10 @@ pub unsafe extern "win64" fn HCHttpCallRequestGetUrl(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if !method.is_null() {
         *method = obj.method.as_ptr();
     }
@@ -572,9 +671,14 @@ pub unsafe extern "win64" fn HCHttpCallRequestSetHeader(
     if call.is_null() || header_name.is_null() || header_value.is_null() {
         return E_INVALIDARG;
     }
-    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let obj_ref = &mut *obj;
     set_header_pair(
-        &mut obj.req_headers,
+        &mut obj_ref.req_headers,
+        &mut obj_ref.retired_cstrings,
         CStr::from_ptr(header_name).to_bytes(),
         CStr::from_ptr(header_value).to_bytes(),
     );
@@ -591,7 +695,10 @@ pub unsafe extern "win64" fn HCHttpCallRequestGetHeader(
         return E_INVALIDARG;
     }
     let name = CStr::from_ptr(header_name).to_string_lossy();
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *header_value = obj
         .req_headers
         .iter()
@@ -610,7 +717,10 @@ pub unsafe extern "win64" fn HCHttpCallRequestGetHeaderAtIndex(
     if call.is_null() || header_name.is_null() || header_value.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some((k, v)) = obj.req_headers.get(header_index as usize) else {
         *header_name = ptr::null();
         *header_value = ptr::null();
@@ -648,16 +758,22 @@ pub unsafe extern "win64" fn HCHttpCallRequestSetRequestBodyBytes(
         return E_INVALIDARG;
     }
     let bytes = if request_body_size > 0 {
-        core::slice::from_raw_parts(request_body_bytes, request_body_size as usize).to_vec()
+        core::slice::from_raw_parts(request_body_bytes, request_body_size as usize)
+            .to_vec()
+            .into_boxed_slice()
     } else {
-        Vec::new()
+        Box::new([])
     };
-    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     obj.req_read_fn = None;
     obj.req_read_ctx = 0;
     obj.req_body_size = bytes.len() as u64;
-    obj.req_body_cstr = cstring_lossy(&bytes);
-    obj.req_body = bytes;
+    let next_cstr = cstring_lossy(&bytes);
+    obj.set_req_body_cstr(next_cstr);
+    obj.set_req_body(bytes);
     S_OK
 }
 
@@ -682,7 +798,10 @@ pub unsafe extern "win64" fn HCHttpCallRequestGetRequestBodyBytes(
     if call.is_null() || request_body_bytes.is_null() || request_body_size.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *request_body_bytes = if obj.req_body.is_empty() {
         ptr::null()
     } else {
@@ -700,7 +819,10 @@ pub unsafe extern "win64" fn HCHttpCallRequestGetRequestBodyString(
     if call.is_null() || request_body.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *request_body = obj.req_body_cstr.as_ptr();
     S_OK
 }
@@ -715,13 +837,16 @@ pub unsafe extern "win64" fn HCHttpCallRequestSetRequestBodyReadFunction(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     obj.req_read_fn = read_function;
     obj.req_body_size = body_size;
     obj.req_read_ctx = context as usize;
     if read_function.is_some() {
-        obj.req_body.clear();
-        *obj.req_body_cstr = CString::default();
+        obj.set_req_body(Box::new([]));
+        obj.set_req_body_cstr(Box::new(CString::default()));
     }
     S_OK
 }
@@ -736,7 +861,10 @@ pub unsafe extern "win64" fn HCHttpCallRequestGetRequestBodyReadFunction(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if !read_function.is_null() {
         *read_function = obj.req_read_fn;
     }
@@ -984,7 +1112,10 @@ pub unsafe extern "win64" fn HCHttpCallResponseSetNetworkErrorCode(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     obj.network_error_code = network_error_code;
     obj.platform_network_error_code = platform_network_error_code;
     S_OK
@@ -999,7 +1130,10 @@ pub unsafe extern "win64" fn HCHttpCallResponseGetNetworkErrorCode(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if !network_error_code.is_null() {
         *network_error_code = obj.network_error_code;
     }
@@ -1017,12 +1151,12 @@ pub unsafe extern "win64" fn HCHttpCallResponseSetPlatformNetworkErrorMessage(
     if call.is_null() || platform_network_error_message.is_null() {
         return E_INVALIDARG;
     }
-    (*call.cast::<HcHttpCallHandle>())
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
         .inner
         .lock()
-        .unwrap()
-        .platform_error_msg =
-        cstring_lossy(CStr::from_ptr(platform_network_error_message).to_bytes());
+        .unwrap_or_else(|e| e.into_inner());
+    let msg_c = cstring_lossy(CStr::from_ptr(platform_network_error_message).to_bytes());
+    obj.set_platform_error_msg(msg_c);
     S_OK
 }
 
@@ -1034,7 +1168,10 @@ pub unsafe extern "win64" fn HCHttpCallResponseGetPlatformNetworkErrorMessage(
     if call.is_null() || platform_network_error_message.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *platform_network_error_message = obj.platform_error_msg.as_ptr();
     S_OK
 }
@@ -1048,9 +1185,14 @@ pub unsafe extern "win64" fn HCHttpCallResponseSetHeader(
     if call.is_null() || header_name.is_null() || header_value.is_null() {
         return E_INVALIDARG;
     }
-    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let obj_ref = &mut *obj;
     set_header_pair(
-        &mut obj.resp_headers,
+        &mut obj_ref.resp_headers,
+        &mut obj_ref.retired_cstrings,
         CStr::from_ptr(header_name).to_bytes(),
         CStr::from_ptr(header_value).to_bytes(),
     );
@@ -1075,8 +1217,17 @@ pub unsafe extern "win64" fn HCHttpCallResponseSetHeaderWithLength(
     }
     let name = core::slice::from_raw_parts(header_name.cast::<u8>(), name_size);
     let val = core::slice::from_raw_parts(header_value.cast::<u8>(), value_size);
-    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
-    set_header_pair(&mut obj.resp_headers, name, val);
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let obj_ref = &mut *obj;
+    set_header_pair(
+        &mut obj_ref.resp_headers,
+        &mut obj_ref.retired_cstrings,
+        name,
+        val,
+    );
     S_OK
 }
 
@@ -1090,7 +1241,10 @@ pub unsafe extern "win64" fn HCHttpCallResponseGetHeader(
         return E_INVALIDARG;
     }
     let name = CStr::from_ptr(header_name).to_string_lossy();
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *header_value = obj
         .resp_headers
         .iter()
@@ -1109,7 +1263,10 @@ pub unsafe extern "win64" fn HCHttpCallResponseGetHeaderAtIndex(
     if call.is_null() || header_name.is_null() || header_value.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some((k, v)) = obj.resp_headers.get(header_index as usize) else {
         *header_name = ptr::null();
         *header_value = ptr::null();
@@ -1152,8 +1309,12 @@ pub unsafe extern "win64" fn HCHttpCallResponseSetResponseBodyBytes(
     } else {
         Vec::new()
     };
-    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
-    obj.resp_body_cstr = cstring_lossy(&bytes);
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let next_cstr = cstring_lossy(&bytes);
+    obj.set_resp_body_cstr(next_cstr);
     obj.resp_body = bytes;
     S_OK
 }
@@ -1168,11 +1329,15 @@ pub unsafe extern "win64" fn HCHttpCallResponseAppendResponseBodyBytes(
     {
         return E_INVALIDARG;
     }
-    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if body_size > 0 {
         let slice = core::slice::from_raw_parts(body_bytes, body_size);
         obj.resp_body.extend_from_slice(slice);
-        obj.resp_body_cstr = cstring_lossy(&obj.resp_body);
+        let next_cstr = cstring_lossy(&obj.resp_body);
+        obj.set_resp_body_cstr(next_cstr);
     }
     S_OK
 }
@@ -1204,7 +1369,10 @@ pub unsafe extern "win64" fn HCHttpCallResponseGetResponseBodyBytes(
     if call.is_null() || (buffer_size > 0 && buffer.is_null()) {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if buffer_size < obj.resp_body.len() {
         if !buffer_used.is_null() {
             *buffer_used = obj.resp_body.len();
@@ -1229,7 +1397,10 @@ pub unsafe extern "win64" fn HCHttpCallResponseGetResponseString(
     if call.is_null() || response_string.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *response_string = obj.resp_body_cstr.as_ptr();
     S_OK
 }
@@ -1243,7 +1414,10 @@ pub unsafe extern "win64" fn HCHttpCallResponseSetResponseBodyWriteFunction(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let mut obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let mut obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     obj.resp_write_fn = write_function;
     obj.resp_write_ctx = context as usize;
     S_OK
@@ -1258,7 +1432,10 @@ pub unsafe extern "win64" fn HCHttpCallResponseGetResponseBodyWriteFunction(
     if call.is_null() {
         return E_INVALIDARG;
     }
-    let obj = (*call.cast::<HcHttpCallHandle>()).inner.lock().unwrap();
+    let obj = (*call.cast::<HcHttpCallHandle>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if !write_function.is_null() {
         *write_function = obj.resp_write_fn;
     }

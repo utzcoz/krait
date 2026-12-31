@@ -57,7 +57,10 @@ struct LoggerInner {
     log_file: Option<File>,
 }
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 pub struct KraitLogger {
+    levels_atomic: [AtomicU8; LOG_CHANNEL_COUNT],
     inner: Mutex<LoggerInner>,
 }
 
@@ -65,6 +68,7 @@ impl KraitLogger {
     pub fn instance() -> &'static Self {
         static INSTANCE: OnceLock<KraitLogger> = OnceLock::new();
         INSTANCE.get_or_init(|| Self {
+            levels_atomic: core::array::from_fn(|_| AtomicU8::new(LogLevel::Warn as u8)),
             inner: Mutex::new(LoggerInner {
                 levels: [LogLevel::Warn; LOG_CHANNEL_COUNT],
                 json_format: false,
@@ -128,7 +132,7 @@ impl KraitLogger {
     }
 
     pub fn configure(&self, spec: &str, json_format: bool) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.json_format = json_format;
         inner.levels = [LogLevel::Warn; LOG_CHANNEL_COUNT];
 
@@ -152,6 +156,9 @@ impl KraitLogger {
                 inner.levels = [global_level; LOG_CHANNEL_COUNT];
             }
         }
+        for (i, &lv) in inner.levels.iter().enumerate() {
+            self.levels_atomic[i].store(lv as u8, Ordering::Release);
+        }
     }
 
     pub fn configure_from_env(&self) {
@@ -168,7 +175,7 @@ impl KraitLogger {
     }
 
     pub fn set_log_file(&self, path: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.log_file = None;
         if path.is_empty() {
             return true;
@@ -183,13 +190,20 @@ impl KraitLogger {
     }
 
     pub fn set_channel_level(&self, channel: LogChannel, level: LogLevel) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.levels[channel as usize] = level;
+        self.levels_atomic[channel as usize].store(level as u8, Ordering::Release);
     }
 
     pub fn get_channel_level(&self, channel: LogChannel) -> LogLevel {
-        let inner = self.inner.lock().unwrap();
-        inner.levels[channel as usize]
+        match self.levels_atomic[channel as usize].load(Ordering::Acquire) {
+            0 => LogLevel::Off,
+            1 => LogLevel::Error,
+            2 => LogLevel::Warn,
+            3 => LogLevel::Info,
+            4 => LogLevel::Debug,
+            _ => LogLevel::Trace,
+        }
     }
 
     pub fn should_log(&self, channel: LogChannel, level: LogLevel) -> bool {
@@ -221,16 +235,15 @@ impl KraitLogger {
     }
 
     pub fn format_line(&self, channel: LogChannel, level: LogLevel, message: &str) -> String {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::format_line_inner(inner.json_format, channel, level, message)
     }
 
     pub fn log(&self, channel: LogChannel, level: LogLevel, message: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        let configured = inner.levels[channel as usize];
-        if level == LogLevel::Off || level > configured {
+        if !self.should_log(channel, level) {
             return;
         }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let line = Self::format_line_inner(inner.json_format, channel, level, message);
         let mut stderr = std::io::stderr();
         let _ = stderr.write_all(line.as_bytes());

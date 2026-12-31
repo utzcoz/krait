@@ -221,6 +221,11 @@ pub unsafe extern "win64" fn curl_multi_perform(
         t.started = true;
         active += 1;
         let ptr_wrap = EasyPtr(t.handle);
+        unsafe {
+            (*(ptr_wrap.0 as *mut CurlEasyObj))
+                .in_flight
+                .store(true, Ordering::Release);
+        }
         let notify = Arc::clone(&m.notify);
         let cancel = Arc::clone(&t.cancel);
         let done_flag = Arc::clone(&t.done_flag);
@@ -228,6 +233,9 @@ pub unsafe extern "win64" fn curl_multi_perform(
             let ep = ptr_wrap;
             let raw = ep.0 as *mut CurlEasyObj;
             let result = perform_easy_ptr_cancellable(raw, Some(&cancel));
+            unsafe {
+                (*raw).in_flight.store(false, Ordering::Release);
+            }
             let (lock, cvar) = &*notify;
             let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
             st.done_queue.push_back(CurlMsg {

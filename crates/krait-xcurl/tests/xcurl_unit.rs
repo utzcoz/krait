@@ -1553,3 +1553,55 @@ fn xcurl_win64_long_deferred_postfields_mime_and_http_regressions() {
     }
     slow_srv.join().unwrap();
 }
+
+#[test]
+fn accept_encoding_gzip_decompresses_response_body() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use krait_xcurl::CURLOPT_ACCEPT_ENCODING;
+
+    let _guard = global_lifecycle_lock().lock().unwrap();
+    let payload = b"hello compressed world! ".repeat(8);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&payload).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let req = read_http_request(&mut sock);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            compressed.len()
+        );
+        sock.write_all(head.as_bytes()).unwrap();
+        sock.write_all(&compressed).unwrap();
+        req
+    });
+
+    let mut body = Vec::<u8>::new();
+    unsafe {
+        let h = curl_easy_init();
+        let url = CString::new(format!("http://127.0.0.1:{port}/gz")).unwrap();
+        assert_eq!(curl_easy_setopt(h, CURLOPT_URL, url.as_ptr() as usize), 0);
+        assert_eq!(
+            curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, c"gzip".as_ptr() as usize),
+            0
+        );
+        assert_eq!(
+            curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, write_vec_cb as *const () as usize),
+            0
+        );
+        assert_eq!(
+            curl_easy_setopt(h, CURLOPT_WRITEDATA, (&mut body as *mut Vec<u8>) as usize),
+            0
+        );
+        assert_eq!(curl_easy_perform(h), CURLE_OK);
+        curl_easy_cleanup(h);
+    }
+
+    let req = String::from_utf8_lossy(&srv.join().unwrap()).into_owned();
+    assert!(req.to_ascii_lowercase().contains("accept-encoding: gzip"));
+    assert_eq!(body, payload);
+}

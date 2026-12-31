@@ -12,3 +12,4 @@ publish = false
 krait-cloud = { path = "../krait-cloud" }
 krait-xgameruntime = { path = "../krait-xgameruntime" }
 krait-xcurl = { path = "../krait-xcurl" }
+libc = "0.2"

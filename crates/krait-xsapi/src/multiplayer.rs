@@ -157,21 +157,34 @@ fn new_session_ptr(
     Box::into_raw(Box::new(obj)).cast()
 }
 
+// Box each entry so returned pointers stay valid even when the Vec reallocates.
+#[allow(clippy::vec_box)]
+fn game_ref_pool() -> &'static Mutex<Vec<Box<XblMultiplayerSessionReference>>> {
+    static GAME_REFS: OnceLock<Mutex<Vec<Box<XblMultiplayerSessionReference>>>> = OnceLock::new();
+    GAME_REFS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[allow(clippy::vec_box)]
+fn lobby_ref_pool() -> &'static Mutex<Vec<Box<XblMultiplayerSessionReference>>> {
+    static LOBBY_REFS: OnceLock<Mutex<Vec<Box<XblMultiplayerSessionReference>>>> = OnceLock::new();
+    LOBBY_REFS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(crate) fn clear_session_ref_cache() {
+    crate::lock_unpoisoned(game_ref_pool()).clear();
+    crate::lock_unpoisoned(lobby_ref_pool()).clear();
+}
+
 fn stable_session_ref_ptr(
     sref: XblMultiplayerSessionReference,
     is_game: bool,
 ) -> *const XblMultiplayerSessionReference {
-    // Box each entry so returned pointers stay valid even when the Vec reallocates.
-    #[allow(clippy::vec_box)]
-    static GAME_REFS: OnceLock<Mutex<Vec<Box<XblMultiplayerSessionReference>>>> = OnceLock::new();
-    #[allow(clippy::vec_box)]
-    static LOBBY_REFS: OnceLock<Mutex<Vec<Box<XblMultiplayerSessionReference>>>> = OnceLock::new();
     let pool = if is_game {
-        GAME_REFS.get_or_init(|| Mutex::new(Vec::new()))
+        game_ref_pool()
     } else {
-        LOBBY_REFS.get_or_init(|| Mutex::new(Vec::new()))
+        lobby_ref_pool()
     };
-    let mut guard = pool.lock().unwrap();
+    let mut guard = crate::lock_unpoisoned(pool);
     if let Some(existing) = guard.iter().find(|r| ***r == sref) {
         return existing.as_ref();
     }
@@ -338,7 +351,11 @@ pub unsafe extern "win64" fn XblMultiplayerActivityDeleteActivityAsync(
     _context: XblContextHandle,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
-    manager_state().lock().unwrap().activity_json.clear();
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .activity_json
+        .clear();
     complete_ok(async_blk, 0)
 }
 
@@ -415,7 +432,10 @@ pub unsafe extern "win64" fn XblMultiplayerActivitySetActivityAsync(
     _allow_cross_platform: u8,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
-    manager_state().lock().unwrap().activity_json = "{}".to_owned();
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .activity_json = "{}".to_owned();
     complete_ok(async_blk, 0)
 }
 
@@ -947,13 +967,21 @@ pub unsafe extern "win64" fn XblMultiplayerSetSubscriptionsEnabled(
     _context: XblContextHandle,
     enabled: u8,
 ) -> i32 {
-    manager_state().lock().unwrap().subscriptions_enabled = enabled != 0;
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .subscriptions_enabled = enabled != 0;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerSubscriptionsEnabled(_context: XblContextHandle) -> u8 {
-    u8::from(manager_state().lock().unwrap().subscriptions_enabled)
+    u8::from(
+        manager_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscriptions_enabled,
+    )
 }
 
 #[no_mangle]
@@ -989,7 +1017,10 @@ pub unsafe extern "win64" fn XblMultiplayerWriteSessionAsync(
     }
     if !session.is_null() {
         let s = &*session.cast::<SessionObj>();
-        s.inner.lock().unwrap().write_status = 0;
+        s.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_status = 0;
         (*async_blk).result_ptr = Box::into_raw(Box::new(SessionObj {
             session_ref: s.session_ref,
             inner: Arc::clone(&s.inner),
@@ -1223,7 +1254,10 @@ pub unsafe extern "win64" fn XblMultiplayerManagerInitialize(
     _lobby_session_template_name: *const c_char,
     _queue: *mut c_void,
 ) -> i32 {
-    manager_state().lock().unwrap().initialized = true;
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .initialized = true;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1243,19 +1277,30 @@ pub unsafe extern "win64" fn XblMultiplayerManagerDoWork(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerAutoFillMembersDuringMatchmaking() -> u8 {
-    u8::from(manager_state().lock().unwrap().auto_fill)
+    u8::from(
+        manager_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .auto_fill,
+    )
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerSetAutoFillMembersDuringMatchmaking(
     auto_fill: u8,
 ) {
-    manager_state().lock().unwrap().auto_fill = auto_fill != 0;
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .auto_fill = auto_fill != 0;
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerCancelMatch() {
-    manager_state().lock().unwrap().match_status = 0;
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .match_status = 0;
 }
 
 #[no_mangle]
@@ -1269,18 +1314,27 @@ pub unsafe extern "win64" fn XblMultiplayerManagerFindMatch(
     _attrs_json: *const c_char,
     _timeout_secs: u32,
 ) -> i32 {
-    manager_state().lock().unwrap().match_status = 1;
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .match_status = 1;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerMatchStatus() -> u32 {
-    manager_state().lock().unwrap().match_status
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .match_status
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerJoinability() -> u32 {
-    manager_state().lock().unwrap().joinability
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .joinability
 }
 
 #[no_mangle]
@@ -1288,7 +1342,10 @@ pub unsafe extern "win64" fn XblMultiplayerManagerSetJoinability(
     joinability: u32,
     _context: *mut c_void,
 ) -> i32 {
-    manager_state().lock().unwrap().joinability = joinability;
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .joinability = joinability;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1305,7 +1362,7 @@ pub unsafe extern "win64" fn XblMultiplayerManagerJoinGame(
     _template_name: *const c_char,
     _scid: *const c_char,
 ) -> i32 {
-    let mut st = manager_state().lock().unwrap();
+    let mut st = manager_state().lock().unwrap_or_else(|e| e.into_inner());
     st.game_active = true;
     st.game_member_xuids = if st.lobby_member_xuids.is_empty() {
         vec![crate::XBL_DEFAULT_XUID]
@@ -1319,7 +1376,7 @@ pub unsafe extern "win64" fn XblMultiplayerManagerJoinGame(
 pub unsafe extern "win64" fn XblMultiplayerManagerJoinGameFromLobby(
     _template_name: *const c_char,
 ) -> i32 {
-    let mut st = manager_state().lock().unwrap();
+    let mut st = manager_state().lock().unwrap_or_else(|e| e.into_inner());
     st.game_active = true;
     st.game_member_xuids = if st.lobby_member_xuids.is_empty() {
         vec![crate::XBL_DEFAULT_XUID]
@@ -1338,7 +1395,7 @@ pub unsafe extern "win64" fn XblMultiplayerManagerJoinLobby(
     if !user.is_null() {
         let _ = XUserGetId(user, &mut xuid);
     }
-    let mut st = manager_state().lock().unwrap();
+    let mut st = manager_state().lock().unwrap_or_else(|e| e.into_inner());
     st.lobby_active = true;
     if st.lobby_member_xuids.is_empty() {
         st.lobby_member_xuids.push(xuid);
@@ -1348,7 +1405,7 @@ pub unsafe extern "win64" fn XblMultiplayerManagerJoinLobby(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLeaveGame() -> i32 {
-    let mut st = manager_state().lock().unwrap();
+    let mut st = manager_state().lock().unwrap_or_else(|e| e.into_inner());
     st.game_active = false;
     st.game_member_xuids.clear();
     KRAIT_STATUS_SUCCESS
@@ -1356,7 +1413,12 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLeaveGame() -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionActive() -> u8 {
-    u8::from(manager_state().lock().unwrap().game_active)
+    u8::from(
+        manager_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .game_active,
+    )
 }
 
 #[no_mangle]
@@ -1366,7 +1428,11 @@ pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionConstants() -> *con
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionCorrelationId() -> *const c_char {
-    manager_state().lock().unwrap().correlation_id.as_ptr()
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .correlation_id
+        .as_ptr()
 }
 
 #[no_mangle]
@@ -1423,7 +1489,11 @@ unsafe fn write_manager_members(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionMembersCount() -> usize {
-    manager_state().lock().unwrap().game_member_xuids.len()
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .game_member_xuids
+        .len()
 }
 
 #[no_mangle]
@@ -1431,19 +1501,26 @@ pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionMembers(
     count: usize,
     out: *mut c_void,
 ) -> i32 {
-    let st = manager_state().lock().unwrap();
+    let st = manager_state().lock().unwrap_or_else(|e| e.into_inner());
     write_manager_members(&st.game_member_xuids, st.lobby_active, true, count, out)
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionPropertiesJson() -> *const c_char {
-    manager_state().lock().unwrap().props_json.as_ptr()
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .props_json
+        .as_ptr()
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerGameSessionSessionReference(
 ) -> *const XblMultiplayerSessionReference {
-    let sref = manager_state().lock().unwrap().game_ref;
+    let sref = manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .game_ref;
     stable_session_ref_ptr(sref, true)
 }
 
@@ -1482,7 +1559,7 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionAddLocalUser(
     }
     let mut xuid = crate::XBL_DEFAULT_XUID;
     let _ = XUserGetId(user, &mut xuid);
-    let mut st = manager_state().lock().unwrap();
+    let mut st = manager_state().lock().unwrap_or_else(|e| e.into_inner());
     st.lobby_active = true;
     st.lobby_member_xuids.push(xuid);
     KRAIT_STATUS_SUCCESS
@@ -1497,7 +1574,7 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionRemoveLocalUser(
     }
     let mut xuid = crate::XBL_DEFAULT_XUID;
     let _ = XUserGetId(user, &mut xuid);
-    let mut st = manager_state().lock().unwrap();
+    let mut st = manager_state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pos) = st.lobby_member_xuids.iter().rposition(|&x| x == xuid) {
         st.lobby_member_xuids.remove(pos);
     } else {
@@ -1516,7 +1593,11 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionConstants() -> *co
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionCorrelationId() -> *const c_char {
-    manager_state().lock().unwrap().correlation_id.as_ptr()
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .correlation_id
+        .as_ptr()
 }
 
 #[no_mangle]
@@ -1566,7 +1647,11 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionLastTournamentTeam
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionLocalMembersCount() -> usize {
-    manager_state().lock().unwrap().lobby_member_xuids.len()
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lobby_member_xuids
+        .len()
 }
 
 #[no_mangle]
@@ -1574,13 +1659,17 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionLocalMembers(
     count: usize,
     out: *mut c_void,
 ) -> i32 {
-    let st = manager_state().lock().unwrap();
+    let st = manager_state().lock().unwrap_or_else(|e| e.into_inner());
     write_manager_members(&st.lobby_member_xuids, true, st.game_active, count, out)
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionMembersCount() -> usize {
-    manager_state().lock().unwrap().lobby_member_xuids.len()
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lobby_member_xuids
+        .len()
 }
 
 #[no_mangle]
@@ -1588,19 +1677,26 @@ pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionMembers(
     count: usize,
     out: *mut c_void,
 ) -> i32 {
-    let st = manager_state().lock().unwrap();
+    let st = manager_state().lock().unwrap_or_else(|e| e.into_inner());
     write_manager_members(&st.lobby_member_xuids, true, st.game_active, count, out)
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionPropertiesJson() -> *const c_char {
-    manager_state().lock().unwrap().props_json.as_ptr()
+    manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .props_json
+        .as_ptr()
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblMultiplayerManagerLobbySessionSessionReference(
 ) -> *const XblMultiplayerSessionReference {
-    let sref = manager_state().lock().unwrap().lobby_ref;
+    let sref = manager_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lobby_ref;
     stable_session_ref_ptr(sref, false)
 }
 
@@ -2376,7 +2472,10 @@ pub unsafe extern "win64" fn XblMultiplayerSessionSetRawServersJson(
     if session.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut guard = (&*session.cast::<SessionObj>()).inner.lock().unwrap();
+    let mut guard = (&*session.cast::<SessionObj>())
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let prev = std::mem::replace(
         &mut guard.raw_servers_json,
         make_c_string(&cstr_to_string(json)),

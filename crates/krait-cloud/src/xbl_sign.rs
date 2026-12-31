@@ -154,6 +154,18 @@ pub struct XblRequestSigner {
     pkcs8_bytes: Vec<u8>,
 }
 
+impl Drop for XblRequestSigner {
+    fn drop(&mut self) {
+        for b in &mut self.pkcs8_bytes {
+            // SAFETY: volatile write prevents the compiler from eliding key zeroization.
+            unsafe {
+                core::ptr::write_volatile(b, 0u8);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl XblRequestSigner {
     pub fn generate() -> Result<Self, String> {
         let rng = SystemRandom::new();

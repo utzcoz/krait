@@ -133,7 +133,7 @@ pub unsafe extern "win64" fn XblTitleManagedStatsWriteAsync(
         let Some(slice) = crate::checked_slice(statistics, statistics_count) else {
             return KRAIT_STATUS_INVALID_PARAMETER;
         };
-        let mut st = xsapi_state().lock().unwrap();
+        let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
         for stat in slice {
             if stat.statistic_name.is_null() {
                 continue;
@@ -178,7 +178,7 @@ pub unsafe extern "win64" fn XblTitleManagedStatsDeleteStatsAsync(
         let Some(names) = crate::checked_slice(statistic_names, statistic_names_count) else {
             return KRAIT_STATUS_INVALID_PARAMETER;
         };
-        let mut st = xsapi_state().lock().unwrap();
+        let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
         for &ptr_name in names {
             if !ptr_name.is_null() {
                 st.stats.remove(&cstr_to_string(ptr_name));
@@ -229,7 +229,7 @@ pub unsafe extern "win64" fn XblUserStatisticsGetSingleUserStatisticAsync(
         Some(cstr_to_string(statistic_name))
     };
     let (resolved_scid, val) = {
-        let st = xsapi_state().lock().unwrap();
+        let st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
         let sc = if scid.is_null() {
             st.scid.clone()
         } else {

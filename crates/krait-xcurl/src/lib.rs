@@ -187,8 +187,10 @@ pub struct CurlShareObj {
     pub share_mask: usize,
 }
 
-#[derive(Clone)]
+const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
 pub struct CurlEasyObj {
+    pub(crate) in_flight: AtomicBool,
     url: String,
     port_override: Option<u16>,
     custom_method: String,
@@ -280,6 +282,57 @@ impl Default for CurlEasyObj {
             effective_url: CString::default(),
             content_type: CString::default(),
             scheme: CString::default(),
+            in_flight: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Clone for CurlEasyObj {
+    fn clone(&self) -> Self {
+        Self {
+            in_flight: AtomicBool::new(false),
+            url: self.url.clone(),
+            port_override: self.port_override,
+            custom_method: self.custom_method.clone(),
+            post_fields_ptr: self.post_fields_ptr,
+            post_fields_owned: self.post_fields_owned.clone(),
+            post_field_size: self.post_field_size,
+            headers: self.headers.clone(),
+            user_agent: self.user_agent.clone(),
+            accept_encoding: self.accept_encoding.clone(),
+            is_post: self.is_post,
+            is_head: self.is_head,
+            is_upload: self.is_upload,
+            follow_location: self.follow_location,
+            max_redirs: self.max_redirs,
+            include_header: self.include_header,
+            verbose: self.verbose,
+            no_signal: self.no_signal,
+            write_fn: self.write_fn,
+            write_data: self.write_data,
+            header_fn: self.header_fn,
+            header_data: self.header_data,
+            read_fn: self.read_fn,
+            read_data: self.read_data,
+            error_buffer: self.error_buffer,
+            private_data: self.private_data,
+            share: self.share,
+            mime_post: self.mime_post,
+            http_post: self.http_post,
+            curlu: self.curlu,
+            timeout_ms: self.timeout_ms,
+            connect_timeout_ms: self.connect_timeout_ms,
+            ssl_verify_peer: self.ssl_verify_peer,
+            ssl_verify_host: self.ssl_verify_host,
+            response_code: self.response_code,
+            header_size: self.header_size,
+            redirect_count: self.redirect_count,
+            size_download: self.size_download,
+            content_length_download: self.content_length_download,
+            total_time_secs: self.total_time_secs,
+            effective_url: self.effective_url.clone(),
+            content_type: self.content_type.clone(),
+            scheme: self.scheme.clone(),
         }
     }
 }
@@ -485,36 +538,51 @@ impl ServerCertVerifier for ChainOnlyCertVerifier {
 
 #[allow(deprecated)]
 fn build_tls_config(verify_peer: bool, verify_host: bool) -> Arc<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .expect("default TLS protocol versions");
+    use std::sync::OnceLock;
+    static VERIFY_FULL: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    static VERIFY_CHAIN_ONLY: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    static VERIFY_NONE: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+    let make = || {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("default TLS protocol versions");
+        if !verify_peer {
+            return Arc::new(
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
+                    .with_no_client_auth(),
+            );
+        }
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if verify_host {
+            Arc::new(
+                builder
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth(),
+            )
+        } else {
+            let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), provider)
+                .build()
+                .expect("WebPkiServerVerifier");
+            Arc::new(
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(ChainOnlyCertVerifier { inner }))
+                    .with_no_client_auth(),
+            )
+        }
+    };
+
     if !verify_peer {
-        return Arc::new(
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
-                .with_no_client_auth(),
-        );
-    }
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if verify_host {
-        Arc::new(
-            builder
-                .with_root_certificates(root_store)
-                .with_no_client_auth(),
-        )
+        Arc::clone(VERIFY_NONE.get_or_init(make))
+    } else if verify_host {
+        Arc::clone(VERIFY_FULL.get_or_init(make))
     } else {
-        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), provider)
-            .build()
-            .expect("WebPkiServerVerifier");
-        Arc::new(
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(ChainOnlyCertVerifier { inner }))
-                .with_no_client_auth(),
-        )
+        Arc::clone(VERIFY_CHAIN_ONLY.get_or_init(make))
     }
 }
 
@@ -681,7 +749,7 @@ fn emit_header_lines(easy: &CurlEasyObj, resp_headers: &str) -> bool {
 
 fn read_response_cancellable<R: Read>(
     reader: &mut R,
-    deadline: Instant,
+    deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
     response: &mut Vec<u8>,
 ) -> std::io::Result<()> {
@@ -693,12 +761,20 @@ fn read_response_cancellable<R: Read>(
                 "canceled",
             ));
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
         }
         match reader.read(&mut tmp) {
             Ok(0) => return Ok(()),
-            Ok(n) => response.extend_from_slice(&tmp[..n]),
+            Ok(n) => {
+                if response.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "response exceeds maximum allowed size",
+                    ));
+                }
+                response.extend_from_slice(&tmp[..n]);
+            }
             Err(ref e)
                 if matches!(
                     e.kind(),
@@ -711,13 +787,47 @@ fn read_response_cancellable<R: Read>(
                         "canceled",
                     ));
                 }
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
+    }
+}
+
+fn decompress_content_encoding(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
+    use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+    let enc = encoding.trim().to_ascii_lowercase();
+    let limit = (MAX_RESPONSE_BYTES as u64).saturating_add(1);
+    let mut out = Vec::new();
+    let read_ok = if enc.contains("gzip") {
+        GzDecoder::new(data)
+            .take(limit)
+            .read_to_end(&mut out)
+            .is_ok()
+    } else if enc.contains("deflate") {
+        if ZlibDecoder::new(data)
+            .take(limit)
+            .read_to_end(&mut out)
+            .is_ok()
+        {
+            true
+        } else {
+            out.clear();
+            DeflateDecoder::new(data)
+                .take(limit)
+                .read_to_end(&mut out)
+                .is_ok()
+        }
+    } else {
+        return None;
+    };
+    if read_ok && out.len() <= MAX_RESPONSE_BYTES {
+        Some(out)
+    } else {
+        None
     }
 }
 
@@ -763,7 +873,11 @@ pub(crate) fn perform_easy_ptr(handle: *mut CurlEasyObj) -> c_int {
 
 fn perform_impl(easy: &mut CurlEasyObj, cancel: Option<&AtomicBool>) -> c_int {
     let start = Instant::now();
-    let deadline = start + Duration::from_millis(easy.timeout_ms.max(1));
+    let deadline = if easy.timeout_ms == 0 {
+        None
+    } else {
+        Some(start + Duration::from_millis(easy.timeout_ms))
+    };
     easy.response_code = 0;
     easy.header_size = 0;
     easy.redirect_count = 0;
@@ -825,11 +939,17 @@ fn perform_impl(easy: &mut CurlEasyObj, cancel: Option<&AtomicBool>) -> c_int {
         easy.effective_url = CString::new(current_url.as_str()).unwrap_or_default();
         easy.scheme = CString::new(if parsed.is_https { "https" } else { "http" }).unwrap();
 
-        let connect_ms = easy.connect_timeout_ms.min(easy.timeout_ms);
-        let io_slice_ms = if cancel.is_some() {
-            easy.timeout_ms.min(200)
-        } else {
-            easy.timeout_ms
+        let connect_ms = match (easy.connect_timeout_ms, easy.timeout_ms) {
+            (0, 0) => 300_000,
+            (0, t) => t,
+            (c, 0) => c,
+            (c, t) => c.min(t),
+        };
+        let io_slice_ms = match (cancel.is_some(), easy.timeout_ms) {
+            (true, 0) => 200,
+            (true, t) => t.min(200),
+            (false, 0) => 300_000,
+            (false, t) => t,
         };
         let Some(stream) = connect_tcp(&parsed.host, parsed.port, connect_ms, io_slice_ms) else {
             easy.write_error("Failed to connect to host");
@@ -992,11 +1112,18 @@ fn perform_impl(easy: &mut CurlEasyObj, cancel: Option<&AtomicBool>) -> c_int {
 
         let is_chunked = find_header_value(&resp_headers, "transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-        let decoded = if is_chunked {
+        let mut decoded = if is_chunked {
             decode_chunked_body(raw_body)
         } else {
             raw_body.to_vec()
         };
+        if method != "HEAD" && !easy.accept_encoding.is_empty() && !decoded.is_empty() {
+            if let Some(ce) = find_header_value(&resp_headers, "content-encoding") {
+                if let Some(inflated) = decompress_content_encoding(&ce, &decoded) {
+                    decoded = inflated;
+                }
+            }
+        }
         easy.size_download = decoded.len() as i64;
         if method != "HEAD" && !decoded.is_empty() {
             if let Some(wfn) = easy.write_fn {
@@ -1046,7 +1173,16 @@ unsafe fn set_easy_opt_raw(easy: &mut CurlEasyObj, opt: c_int, value: usize) -> 
             CURLE_OK
         }
         CURLOPT_ACCEPT_ENCODING => {
-            easy.accept_encoding = as_cstr();
+            if value == 0 {
+                easy.accept_encoding.clear();
+            } else {
+                let s = as_cstr();
+                easy.accept_encoding = if s.is_empty() {
+                    "gzip, deflate".to_owned()
+                } else {
+                    s
+                };
+            }
             CURLE_OK
         }
         CURLOPT_CUSTOMREQUEST => {
@@ -1207,13 +1343,13 @@ unsafe fn set_easy_opt_raw(easy: &mut CurlEasyObj, opt: c_int, value: usize) -> 
             easy.timeout_ms = if secs > 0 {
                 (secs as u64).saturating_mul(1000)
             } else {
-                10_000
+                0
             };
             CURLE_OK
         }
         CURLOPT_TIMEOUT_MS => {
             let ms = i64::from(value as i32);
-            easy.timeout_ms = if ms > 0 { ms as u64 } else { 10_000 };
+            easy.timeout_ms = if ms > 0 { ms as u64 } else { 0 };
             CURLE_OK
         }
         CURLOPT_CONNECTTIMEOUT => {
@@ -1221,13 +1357,13 @@ unsafe fn set_easy_opt_raw(easy: &mut CurlEasyObj, opt: c_int, value: usize) -> 
             easy.connect_timeout_ms = if secs > 0 {
                 (secs as u64).saturating_mul(1000)
             } else {
-                10_000
+                0
             };
             CURLE_OK
         }
         CURLOPT_CONNECTTIMEOUT_MS => {
             let ms = i64::from(value as i32);
-            easy.connect_timeout_ms = if ms > 0 { ms as u64 } else { 10_000 };
+            easy.connect_timeout_ms = if ms > 0 { ms as u64 } else { 0 };
             CURLE_OK
         }
         CURLOPT_SSL_VERIFYPEER => {
@@ -1365,7 +1501,11 @@ pub unsafe extern "win64" fn curl_easy_init() -> KraitCurlHandle {
 #[no_mangle]
 pub unsafe extern "win64" fn curl_easy_cleanup(handle: KraitCurlHandle) {
     if !handle.is_null() {
-        drop(Box::from_raw(handle.cast::<CurlEasyObj>()));
+        let obj = handle.cast::<CurlEasyObj>();
+        if (*obj).in_flight.load(Ordering::Acquire) {
+            return;
+        }
+        drop(Box::from_raw(obj));
     }
 }
 
@@ -1381,7 +1521,11 @@ pub unsafe extern "win64" fn curl_easy_duphandle(handle: KraitCurlHandle) -> Kra
 #[no_mangle]
 pub unsafe extern "win64" fn curl_easy_reset(handle: KraitCurlHandle) {
     if !handle.is_null() {
-        (*handle.cast::<CurlEasyObj>()).reset();
+        let obj = handle.cast::<CurlEasyObj>();
+        if (*obj).in_flight.load(Ordering::Acquire) {
+            return;
+        }
+        (*obj).reset();
     }
 }
 
@@ -1394,12 +1538,29 @@ pub unsafe extern "win64" fn curl_easy_setopt(
     if handle.is_null() {
         return CURLE_BAD_FUNCTION_ARGUMENT;
     }
-    set_easy_opt_raw(&mut *handle.cast::<CurlEasyObj>(), option, value)
+    let obj = handle.cast::<CurlEasyObj>();
+    if (*obj).in_flight.load(Ordering::Acquire) {
+        return CURLE_FAILED_INIT;
+    }
+    set_easy_opt_raw(&mut *obj, option, value)
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn curl_easy_perform(handle: KraitCurlHandle) -> c_int {
-    perform_easy_ptr(handle.cast::<CurlEasyObj>())
+    if handle.is_null() {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    let obj = handle.cast::<CurlEasyObj>();
+    if (*obj)
+        .in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return CURLE_FAILED_INIT;
+    }
+    let rc = perform_easy_ptr(obj);
+    (*obj).in_flight.store(false, Ordering::Release);
+    rc
 }
 
 #[no_mangle]

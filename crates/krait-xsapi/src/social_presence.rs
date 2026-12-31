@@ -139,7 +139,11 @@ pub unsafe extern "win64" fn XblPresenceGetPresenceAsync(
     if context.is_null() || async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let scid = xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scid
+        .clone();
     let tid = xsapi_title_id();
     let online_state = if xuid != 0 {
         xsapi_online_auth(&scid, &tid).and_then(|auth| {
@@ -217,13 +221,17 @@ pub unsafe extern "win64" fn XblPresenceGetPresenceForMultipleUsersAsync(
         let Some(xuid_list) = crate::checked_slice(xuids, xuids_count) else {
             return KRAIT_STATUS_INVALID_PARAMETER;
         };
-        let scid = xsapi_state().lock().unwrap().scid.clone();
+        let scid = xsapi_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scid
+            .clone();
         let tid = xsapi_title_id();
         let fetched = xsapi_online_auth(&scid, &tid).and_then(|auth| {
             krait_cloud::fetch_xbox_presence_batch(xuid_list, &auth.authorization).ok()
         });
         if let Some(batch) = fetched {
-            let mut st = xsapi_state().lock().unwrap();
+            let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
             for rec in batch {
                 let code = rec.user_state_code();
                 st.presence_state.insert(rec.xuid, code);
@@ -233,7 +241,7 @@ pub unsafe extern "win64" fn XblPresenceGetPresenceForMultipleUsersAsync(
                 }));
             }
         } else {
-            let st = xsapi_state().lock().unwrap();
+            let st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
             for &id in xuid_list {
                 let code = st.presence_state.get(&id).copied().unwrap_or(1);
                 records.push(Arc::new(PresenceRecordInner {
@@ -707,7 +715,11 @@ fn try_rta_ws_handshake() -> bool {
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let scid = xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scid
+        .clone();
     let tid = xsapi_title_id();
     let allow_auth = is_tls || is_loopback_host(&host);
     let auth_line = if allow_auth {
@@ -784,7 +796,7 @@ fn try_rta_ws_handshake() -> bool {
 pub unsafe extern "win64" fn XblRealTimeActivityActivate(_context: XblContextHandle) -> i32 {
     if !try_rta_ws_handshake() {
         let handlers: Vec<(usize, usize)> = {
-            let mut st = xsapi_state().lock().unwrap();
+            let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
             st.rta_active = false;
             st.rta_conn_handlers
                 .iter()
@@ -798,7 +810,7 @@ pub unsafe extern "win64" fn XblRealTimeActivityActivate(_context: XblContextHan
         return 0x8000_4005u32 as i32;
     }
     let handlers: Vec<(usize, usize)> = {
-        let mut st = xsapi_state().lock().unwrap();
+        let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
         st.rta_active = true;
         st.rta_conn_handlers
             .iter()
@@ -815,7 +827,7 @@ pub unsafe extern "win64" fn XblRealTimeActivityActivate(_context: XblContextHan
 #[no_mangle]
 pub unsafe extern "win64" fn XblRealTimeActivityDeactivate(_context: XblContextHandle) -> i32 {
     let handlers: Vec<(usize, usize)> = {
-        let mut st = xsapi_state().lock().unwrap();
+        let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
         st.rta_active = false;
         st.rta_conn_handlers
             .iter()
@@ -867,11 +879,11 @@ pub unsafe extern "win64" fn XblRealTimeActivityAddResyncHandler(
 ) -> XblFunctionContext {
     let tok = alloc_fn_ctx();
     if !handler.is_null() {
-        xsapi_state().lock().unwrap().rta_resync_handlers.push((
-            tok,
-            handler as usize,
-            ctx as usize,
-        ));
+        xsapi_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rta_resync_handlers
+            .push((tok, handler as usize, ctx as usize));
     }
     tok
 }
@@ -897,11 +909,11 @@ pub unsafe extern "win64" fn XblRealTimeActivityAddSubscriptionErrorHandler(
 ) -> XblFunctionContext {
     let tok = alloc_fn_ctx();
     if !handler.is_null() {
-        xsapi_state().lock().unwrap().rta_sub_err_handlers.push((
-            tok,
-            handler as usize,
-            ctx as usize,
-        ));
+        xsapi_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rta_sub_err_handlers
+            .push((tok, handler as usize, ctx as usize));
     }
     tok
 }
@@ -939,7 +951,7 @@ pub unsafe extern "win64" fn XblRealTimeActivityInjectEvent(
             .into_owned()
     };
     let handlers: Vec<(usize, usize)> = {
-        let mut st = xsapi_state().lock().unwrap();
+        let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
         st.rta_events.push((t, p));
         st.rta_resync_handlers
             .iter()
@@ -1009,7 +1021,11 @@ pub unsafe extern "win64" fn XblSocialGetSocialRelationshipsAsync(
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let scid = xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scid
+        .clone();
     let tid = xsapi_title_id();
     let inner = if let Some(auth) = xsapi_online_auth(&scid, &tid) {
         let target_xuid = if xuid != 0 {
@@ -1249,7 +1265,7 @@ pub unsafe extern "win64" fn XblSocialManagerAddLocalUser(
     }
     let mut xuid = XBL_DEFAULT_XUID;
     let _ = XUserGetId(user, &mut xuid);
-    let mut st = xsapi_state().lock().unwrap();
+    let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
     if !st.social_local_users.iter().any(|&(id, _)| id == xuid) {
         let mut dup: KraitUserHandle = ptr::null_mut();
         let hr = XUserDuplicateHandle(user, &mut dup);
@@ -1272,7 +1288,7 @@ pub unsafe extern "win64" fn XblSocialManagerRemoveLocalUser(
     let mut xuid = XBL_DEFAULT_XUID;
     let _ = XUserGetId(user, &mut xuid);
     let removed: Vec<usize> = {
-        let mut st = xsapi_state().lock().unwrap();
+        let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
         let mut to_close = Vec::new();
         st.social_local_users.retain(|&(id, ptr_val)| {
             if id == xuid {
@@ -1294,7 +1310,11 @@ pub unsafe extern "win64" fn XblSocialManagerRemoveLocalUser(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblSocialManagerGetLocalUserCount() -> usize {
-    xsapi_state().lock().unwrap().social_local_users.len()
+    xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .social_local_users
+        .len()
 }
 
 #[no_mangle]
@@ -1302,7 +1322,7 @@ pub unsafe extern "win64" fn XblSocialManagerGetLocalUsers(
     size: usize,
     out_users: *mut KraitUserHandle,
 ) -> i32 {
-    let st = xsapi_state().lock().unwrap();
+    let st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
     if st.social_local_users.is_empty() {
         return KRAIT_STATUS_SUCCESS;
     }

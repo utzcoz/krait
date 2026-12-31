@@ -2,9 +2,10 @@
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_REDIRECTS: usize = 5;
@@ -258,6 +259,115 @@ fn tls_config() -> Arc<ClientConfig> {
 
 pub type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 
+enum PooledStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream>),
+}
+
+impl PooledStream {
+    fn set_timeouts(&self, timeout: Option<Duration>) {
+        let tcp = match self {
+            Self::Plain(s) => s,
+            Self::Tls(t) => t.get_ref(),
+        };
+        let _ = tcp.set_read_timeout(timeout);
+        let _ = tcp.set_write_timeout(timeout);
+    }
+}
+
+impl Read for PooledStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for PooledStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(t) => t.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(t) => t.flush(),
+        }
+    }
+}
+
+type ConnPoolKey = (String, String, u16);
+
+struct PooledEntry {
+    stream: PooledStream,
+    idle_since: Instant,
+}
+
+const MAX_POOLED_CONNS: usize = 8;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+
+fn conn_pool() -> &'static Mutex<HashMap<ConnPoolKey, Vec<PooledEntry>>> {
+    static POOL: OnceLock<Mutex<HashMap<ConnPoolKey, Vec<PooledEntry>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn take_pooled_conn(key: &ConnPoolKey) -> Option<PooledStream> {
+    let mut pool = conn_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let list = pool.get_mut(key)?;
+    while let Some(entry) = list.pop() {
+        if now.duration_since(entry.idle_since) < POOL_IDLE_TTL {
+            return Some(entry.stream);
+        }
+    }
+    None
+}
+
+fn return_pooled_conn(key: ConnPoolKey, stream: PooledStream) {
+    let mut pool = conn_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    for entries in pool.values_mut() {
+        entries.retain(|e| now.duration_since(e.idle_since) < POOL_IDLE_TTL);
+    }
+    pool.retain(|_, entries| !entries.is_empty());
+    let total: usize = pool.values().map(Vec::len).sum();
+    if total >= MAX_POOLED_CONNS {
+        return;
+    }
+    pool.entry(key).or_default().push(PooledEntry {
+        stream,
+        idle_since: now,
+    });
+}
+
+fn header_has_close(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("close")
+    })
+}
+
+fn is_permanent_http_error(err: &str) -> bool {
+    err.starts_with("DNS resolve failed")
+        || err.starts_with("TLS ")
+        || err.starts_with("invalid ")
+        || err.starts_with("refusing HTTPS")
+        || err.starts_with("unsupported ")
+        || err.starts_with("HTTP Content-Length")
+        || err.starts_with("HTTP response headers exceeded")
+        || err.starts_with("HTTP response body exceeded")
+}
+
+fn is_stale_conn_error(err: &str) -> bool {
+    err.contains("connection closed before HTTP headers completed")
+        || err.contains("Broken pipe")
+        || err.contains("Connection reset")
+        || err.contains("unexpected end of file")
+}
+
 pub fn connect_tls(host: &str, tcp: TcpStream) -> Result<TlsStream, String> {
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|_| format!("invalid TLS server name: {host}"))?;
@@ -405,12 +515,12 @@ fn parse_status_and_headers(raw_head: &[u8]) -> Result<(u16, Vec<(String, String
     Ok((status, headers))
 }
 
-fn read_http_response<S: Read>(
-    stream: &mut S,
+fn read_http_response(
+    stream: &mut PooledStream,
     method: &str,
     deadline: Instant,
     max_body_bytes: usize,
-) -> Result<HttpResponse, String> {
+) -> Result<(HttpResponse, bool), String> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let mut interim_count = 0usize;
@@ -422,9 +532,13 @@ fn read_http_response<S: Read>(
             if buf.len() >= MAX_HEADER_BYTES {
                 return Err("HTTP response headers exceeded maximum size".to_owned());
             }
-            if Instant::now() >= deadline {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("HTTP request deadline exceeded".to_owned());
+            };
+            if rem.is_zero() {
                 return Err("HTTP request deadline exceeded".to_owned());
             }
+            stream.set_timeouts(Some(rem));
             match stream.read(&mut tmp) {
                 Ok(0) => return Err("connection closed before HTTP headers completed".to_owned()),
                 Ok(n) => {
@@ -455,16 +569,20 @@ fn read_http_response<S: Read>(
         break (status, headers, rest);
     };
 
+    let resp_wants_close = header_has_close(&headers);
     if method.eq_ignore_ascii_case("HEAD")
         || status == 204
         || status == 304
         || (100..200).contains(&status)
     {
-        return Ok(HttpResponse {
-            status,
-            headers,
-            body: Vec::new(),
-        });
+        return Ok((
+            HttpResponse {
+                status,
+                headers,
+                body: Vec::new(),
+            },
+            !resp_wants_close && status != 101,
+        ));
     }
 
     let is_chunked = headers.iter().any(|(k, v)| {
@@ -475,8 +593,11 @@ fn read_http_response<S: Read>(
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.trim().parse::<usize>().ok());
 
-    let body = if is_chunked {
-        read_chunked_body(stream, body_already, deadline, max_body_bytes)?
+    let (body, clean_framing) = if is_chunked {
+        (
+            read_chunked_body(stream, body_already, deadline, max_body_bytes)?,
+            true,
+        )
     } else if let Some(expected) = content_length {
         if expected > max_body_bytes {
             return Err(format!(
@@ -485,9 +606,13 @@ fn read_http_response<S: Read>(
         }
         let mut raw = body_already;
         while raw.len() < expected {
-            if Instant::now() >= deadline {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("HTTP request deadline exceeded".to_owned());
+            };
+            if rem.is_zero() {
                 return Err("HTTP request deadline exceeded".to_owned());
             }
+            stream.set_timeouts(Some(rem));
             match stream.read(&mut tmp) {
                 Ok(0) => {
                     return Err(format!(
@@ -504,7 +629,7 @@ fn read_http_response<S: Read>(
             }
         }
         raw.truncate(expected);
-        raw
+        (raw, true)
     } else {
         let mut raw = body_already;
         if raw.len() > max_body_bytes {
@@ -513,9 +638,13 @@ fn read_http_response<S: Read>(
             ));
         }
         loop {
-            if Instant::now() >= deadline {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("HTTP request deadline exceeded".to_owned());
+            };
+            if rem.is_zero() {
                 return Err("HTTP request deadline exceeded".to_owned());
             }
+            stream.set_timeouts(Some(rem));
             match stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -530,14 +659,17 @@ fn read_http_response<S: Read>(
                 Err(e) => return Err(format!("HTTP EOF read error: {e}")),
             }
         }
-        raw
+        (raw, false)
     };
 
-    Ok(HttpResponse {
-        status,
-        headers,
-        body,
-    })
+    Ok((
+        HttpResponse {
+            status,
+            headers,
+            body,
+        },
+        clean_framing && !resp_wants_close,
+    ))
 }
 
 fn write_http_request<S: Write>(
@@ -570,7 +702,7 @@ fn write_http_request<S: Write>(
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
     if !has_conn {
-        head.push_str("Connection: close\r\n");
+        head.push_str("Connection: keep-alive\r\n");
     }
     let has_ua = headers
         .iter()
@@ -603,16 +735,7 @@ fn write_http_request<S: Write>(
     Ok(())
 }
 
-fn send_once(
-    parsed: &ParsedUrl,
-    method: &str,
-    headers: &[(String, String)],
-    body: &[u8],
-    timeout_ms: u64,
-    max_response_bytes: usize,
-) -> Result<HttpResponse, String> {
-    let timeout = Duration::from_millis(timeout_ms.max(1));
-    let deadline = Instant::now() + timeout;
+fn connect_fresh_stream(parsed: &ParsedUrl, deadline: Instant) -> Result<PooledStream, String> {
     let addrs = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
         .map_err(|e| {
@@ -653,14 +776,70 @@ fn send_once(
     let _ = tcp.set_write_timeout(Some(rem));
 
     if parsed.scheme == "https" {
-        let mut tls = connect_tls(&parsed.host, tcp)?;
-        write_http_request(&mut tls, parsed, method, headers, body)?;
-        read_http_response(&mut tls, method, deadline, max_response_bytes)
+        let tls = connect_tls(&parsed.host, tcp)?;
+        Ok(PooledStream::Tls(Box::new(tls)))
     } else {
-        let mut stream = tcp;
-        write_http_request(&mut stream, parsed, method, headers, body)?;
-        read_http_response(&mut stream, method, deadline, max_response_bytes)
+        Ok(PooledStream::Plain(tcp))
     }
+}
+
+fn send_once(
+    parsed: &ParsedUrl,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout_ms: u64,
+    max_response_bytes: usize,
+) -> Result<HttpResponse, String> {
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let deadline = Instant::now() + timeout;
+    let req_wants_close = header_has_close(headers);
+    let key = (
+        parsed.scheme.clone(),
+        parsed.host.to_ascii_lowercase(),
+        parsed.port,
+    );
+
+    for attempt in 0..2 {
+        let (mut stream, reused) = if attempt == 0 && !req_wants_close {
+            if let Some(s) = take_pooled_conn(&key) {
+                if let Some(rem) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                {
+                    s.set_timeouts(Some(rem));
+                }
+                (s, true)
+            } else {
+                (connect_fresh_stream(parsed, deadline)?, false)
+            }
+        } else {
+            (connect_fresh_stream(parsed, deadline)?, false)
+        };
+
+        let write_res = write_http_request(&mut stream, parsed, method, headers, body);
+        if let Err(e) = write_res {
+            if reused && attempt == 0 && is_stale_conn_error(&e) {
+                continue;
+            }
+            return Err(e);
+        }
+        match read_http_response(&mut stream, method, deadline, max_response_bytes) {
+            Ok((resp, reusable)) => {
+                if reusable && !req_wants_close {
+                    return_pooled_conn(key, stream);
+                }
+                return Ok(resp);
+            }
+            Err(e) => {
+                if reused && attempt == 0 && is_stale_conn_error(&e) {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err("HTTP request failed".to_owned())
 }
 
 fn same_origin(a: &ParsedUrl, b: &ParsedUrl) -> bool {
@@ -711,9 +890,12 @@ pub fn send(req: &HttpRequest) -> Result<HttpResponse, String> {
                     break;
                 }
                 Err(e) => {
+                    let permanent = is_permanent_http_error(&e);
                     last_err = Some(e);
-                    if attempt + 1 < max_attempts {
+                    if !permanent && attempt + 1 < max_attempts {
                         std::thread::sleep(Duration::from_millis(150 * u64::from(attempt + 1)));
+                    } else {
+                        break;
                     }
                 }
             }
@@ -730,15 +912,16 @@ pub fn send(req: &HttpRequest) -> Result<HttpResponse, String> {
                     return Err("refusing HTTPS to HTTP redirect downgrade".to_owned());
                 }
                 let cross_origin = !same_origin(&parsed, &next_parsed);
+                let target_changed = next_parsed.target != parsed.target;
                 active_headers.retain(|(k, _)| {
+                    let lk = k.to_ascii_lowercase();
+                    if (cross_origin || target_changed) && lk == "signature" {
+                        return false;
+                    }
                     !(cross_origin
                         && matches!(
-                            k.to_ascii_lowercase().as_str(),
-                            "authorization"
-                                | "cookie"
-                                | "proxy-authorization"
-                                | "signature"
-                                | "host"
+                            lk.as_str(),
+                            "authorization" | "cookie" | "proxy-authorization" | "host"
                         ))
                 });
                 url = next_url;

@@ -1255,3 +1255,106 @@ fn libhttpclient_abi_handle_identity_errors_and_ws_close_dedup() {
         HCCleanup();
     }
 }
+
+#[test]
+fn returned_pointers_remain_stable_across_mutations() {
+    let _g = global_lock().lock().unwrap();
+    unsafe {
+        assert_eq!(HCInitialize(ptr::null()), S_OK);
+        let mut call = ptr::null_mut();
+        assert_eq!(HCHttpCallCreate(&mut call), S_OK);
+
+        assert_eq!(
+            HCHttpCallRequestSetUrl(call, c"GET".as_ptr(), c"https://first.example/a".as_ptr()),
+            S_OK
+        );
+        let mut url_v1: *const c_char = ptr::null();
+        assert_eq!(HCHttpCallGetRequestUrl(call, &mut url_v1), S_OK);
+
+        assert_eq!(
+            HCHttpCallRequestSetHeader(call, c"X-Key".as_ptr(), c"val-one".as_ptr(), false),
+            S_OK
+        );
+        let mut hdr_v1: *const c_char = ptr::null();
+        assert_eq!(
+            HCHttpCallRequestGetHeader(call, c"X-Key".as_ptr(), &mut hdr_v1),
+            S_OK
+        );
+
+        let body1 = b"first-body";
+        assert_eq!(
+            HCHttpCallRequestSetRequestBodyBytes(call, body1.as_ptr(), body1.len() as u32),
+            S_OK
+        );
+        let mut body_v1: *const u8 = ptr::null();
+        let mut body_v1_len = 0u32;
+        assert_eq!(
+            HCHttpCallRequestGetRequestBodyBytes(call, &mut body_v1, &mut body_v1_len),
+            S_OK
+        );
+
+        // Overwrite URL, header, and request body; previously returned pointers must stay valid.
+        assert_eq!(
+            HCHttpCallRequestSetUrl(call, c"POST".as_ptr(), c"https://second.example/b".as_ptr()),
+            S_OK
+        );
+        assert_eq!(
+            HCHttpCallRequestSetHeader(call, c"X-Key".as_ptr(), c"val-two".as_ptr(), false),
+            S_OK
+        );
+        let body2 = b"second-much-longer-body";
+        assert_eq!(
+            HCHttpCallRequestSetRequestBodyBytes(call, body2.as_ptr(), body2.len() as u32),
+            S_OK
+        );
+
+        assert_eq!(
+            CStr::from_ptr(url_v1).to_str().unwrap(),
+            "https://first.example/a"
+        );
+        assert_eq!(CStr::from_ptr(hdr_v1).to_str().unwrap(), "val-one");
+        assert_eq!(
+            std::slice::from_raw_parts(body_v1, body_v1_len as usize),
+            body1
+        );
+        assert_eq!(HCHttpCallCloseHandle(call), S_OK);
+
+        let mut ws = ptr::null_mut();
+        assert_eq!(
+            HCWebSocketCreate(&mut ws, None, None, None, ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(
+            HCWebSocketSetHeader(ws, c"X-Ws".as_ptr(), c"old".as_ptr()),
+            S_OK
+        );
+        let mut ws_hdr_v1: *const c_char = ptr::null();
+        assert_eq!(
+            HCWebSocketGetHeader(ws, c"X-Ws".as_ptr(), &mut ws_hdr_v1),
+            S_OK
+        );
+        assert_eq!(
+            HCWebSocketSetProxyUri(ws, c"http://old-proxy".as_ptr()),
+            S_OK
+        );
+        let mut ws_proxy_v1: *const c_char = ptr::null();
+        assert_eq!(HCWebSocketGetProxyUri(ws, &mut ws_proxy_v1), S_OK);
+
+        assert_eq!(
+            HCWebSocketSetHeader(ws, c"X-Ws".as_ptr(), c"new".as_ptr()),
+            S_OK
+        );
+        assert_eq!(
+            HCWebSocketSetProxyUri(ws, c"http://new-proxy".as_ptr()),
+            S_OK
+        );
+
+        assert_eq!(CStr::from_ptr(ws_hdr_v1).to_str().unwrap(), "old");
+        assert_eq!(
+            CStr::from_ptr(ws_proxy_v1).to_str().unwrap(),
+            "http://old-proxy"
+        );
+        assert_eq!(HCWebSocketCloseHandle(ws), S_OK);
+        HCCleanup();
+    }
+}

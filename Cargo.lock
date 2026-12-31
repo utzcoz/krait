@@ -2830,6 +2830,7 @@ dependencies = [
  "krait-cloud",
  "krait-xcurl",
  "krait-xgameruntime",
+ "libc",
 ]
 
 [[package]]
@@ -2918,6 +2919,7 @@ dependencies = [
 name = "krait-xcurl"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "libc",
  "rustls",
  "webpki-roots 0.26.11",

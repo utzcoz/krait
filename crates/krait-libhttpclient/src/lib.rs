@@ -60,12 +60,16 @@ pub(crate) fn is_suspended() -> bool {
 }
 
 pub(crate) fn custom_perform_function() -> Option<(HCHttpPerformFn, usize)> {
-    let st = global_state().lock().unwrap();
+    let st = global_state().lock().unwrap_or_else(|e| e.into_inner());
     st.perform_fn.map(|f| (f, st.perform_ctx))
 }
 
 pub(crate) fn invoke_call_routed_handlers(call: *mut c_void) {
-    let handlers: Vec<RoutedCallEntry> = global_state().lock().unwrap().routed_handlers.clone();
+    let handlers: Vec<RoutedCallEntry> = global_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .routed_handlers
+        .clone();
     for entry in handlers {
         (entry.handler)(call, entry.context as *mut c_void);
     }
@@ -80,7 +84,7 @@ pub(crate) unsafe fn complete_async_block(async_block: *mut KraitAsyncBlock, sta
 
 #[no_mangle]
 pub unsafe extern "win64" fn HCInitialize(_args: *const c_void) -> i32 {
-    let mut st = global_state().lock().unwrap();
+    let mut st = global_state().lock().unwrap_or_else(|e| e.into_inner());
     st.initialized = true;
     drop(st);
     trace::HCTraceInit();
@@ -89,7 +93,7 @@ pub unsafe extern "win64" fn HCInitialize(_args: *const c_void) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn HCCleanup() {
-    let mut st = global_state().lock().unwrap();
+    let mut st = global_state().lock().unwrap_or_else(|e| e.into_inner());
     st.initialized = false;
     st.routed_handlers.clear();
     st.perform_fn = None;
@@ -108,7 +112,10 @@ pub unsafe extern "win64" fn HCCleanupAsync(async_block: *mut KraitAsyncBlock) -
 
 #[no_mangle]
 pub unsafe extern "win64" fn HCIsInitialized() -> bool {
-    global_state().lock().unwrap().initialized
+    global_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .initialized
 }
 
 #[no_mangle]
@@ -122,7 +129,7 @@ pub unsafe extern "win64" fn HCGetLibVersion(version: *mut *const c_char) -> i32
 
 #[no_mangle]
 pub unsafe extern "win64" fn HCSetGlobalProxy(proxy_uri: *const c_char) -> i32 {
-    let mut st = global_state().lock().unwrap();
+    let mut st = global_state().lock().unwrap_or_else(|e| e.into_inner());
     st.global_proxy = if proxy_uri.is_null() {
         String::new()
     } else {
@@ -145,7 +152,10 @@ pub unsafe extern "win64" fn HCWinHttpResume() {
 pub unsafe extern "win64" fn HCHttpDisableAssertsForSSLValidationInDevSandboxes(
     disable: bool,
 ) -> i32 {
-    global_state().lock().unwrap().disable_ssl_asserts = disable;
+    global_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .disable_ssl_asserts = disable;
     S_OK
 }
 
@@ -154,7 +164,7 @@ pub unsafe extern "win64" fn HCMemSetFunctions(
     mem_alloc_func: Option<HCMemAllocFunction>,
     mem_free_func: Option<HCMemFreeFunction>,
 ) -> i32 {
-    let mut st = global_state().lock().unwrap();
+    let mut st = global_state().lock().unwrap_or_else(|e| e.into_inner());
     st.mem_alloc = mem_alloc_func;
     st.mem_free = mem_free_func;
     S_OK
@@ -168,7 +178,7 @@ pub unsafe extern "win64" fn HCMemGetFunctions(
     if mem_alloc_func.is_null() || mem_free_func.is_null() {
         return E_INVALIDARG;
     }
-    let st = global_state().lock().unwrap();
+    let st = global_state().lock().unwrap_or_else(|e| e.into_inner());
     *mem_alloc_func = st.mem_alloc;
     *mem_free_func = st.mem_free;
     S_OK
@@ -209,7 +219,7 @@ pub unsafe extern "win64" fn HCSetHttpCallPerformFunction(
     perform_func: Option<HCHttpPerformFn>,
     perform_func_context: *mut c_void,
 ) -> i32 {
-    let mut st = global_state().lock().unwrap();
+    let mut st = global_state().lock().unwrap_or_else(|e| e.into_inner());
     st.perform_fn = perform_func;
     st.perform_ctx = perform_func_context as usize;
     S_OK
@@ -223,7 +233,7 @@ pub unsafe extern "win64" fn HCGetHttpCallPerformFunction(
     if perform_func.is_null() || perform_func_context.is_null() {
         return E_INVALIDARG;
     }
-    let st = global_state().lock().unwrap();
+    let st = global_state().lock().unwrap_or_else(|e| e.into_inner());
     *perform_func = st.perform_fn;
     *perform_func_context = st.perform_ctx as *mut c_void;
     S_OK

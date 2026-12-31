@@ -46,7 +46,7 @@ pub fn emit_trace(area: &str, level: u32, msg: &str) {
         return;
     }
     let (client_cb, time_cb, tid_cb) = {
-        let st = trace_state().lock().unwrap();
+        let st = trace_state().lock().unwrap_or_else(|e| e.into_inner());
         (st.client_cb, st.time_cb, st.tid_cb)
     };
     if let Some(cb) = client_cb {
@@ -75,12 +75,15 @@ pub unsafe extern "win64" fn HCSettingsSetTraceLevel(trace_level: u32) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn HCTraceInit() {
-    trace_state().lock().unwrap().initialized = true;
+    trace_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .initialized = true;
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn HCTraceCleanup() {
-    let mut st = trace_state().lock().unwrap();
+    let mut st = trace_state().lock().unwrap_or_else(|e| e.into_inner());
     st.initialized = false;
     st.client_cb = None;
 }
@@ -123,7 +126,10 @@ pub unsafe extern "win64" fn HCTraceImplScopeId() -> u64 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn HCTraceSetClientCallback(callback: Option<HCTraceCallback>) {
-    trace_state().lock().unwrap().client_cb = callback;
+    trace_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .client_cb = callback;
 }
 
 #[no_mangle]
@@ -136,7 +142,7 @@ pub unsafe extern "win64" fn HCTraceSetPlatformCallbacks(
     get_time_cb: Option<HCTraceGetTimeCb>,
     get_tid_cb: Option<HCTraceGetThreadIdCb>,
 ) {
-    let mut st = trace_state().lock().unwrap();
+    let mut st = trace_state().lock().unwrap_or_else(|e| e.into_inner());
     st.time_cb = get_time_cb;
     st.tid_cb = get_tid_cb;
 }

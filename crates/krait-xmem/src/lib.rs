@@ -20,8 +20,16 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::Bound;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
+
+fn read_unpoisoned<T>(rw: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_unpoisoned<T>(rw: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|e| e.into_inner())
+}
 
 pub type XMemAllocHookFn = unsafe extern "win64" fn(size: u64, attributes: u64) -> *mut c_void;
 pub type XMemFreeHookFn = unsafe extern "win64" fn(ptr_val: *mut c_void, attributes: u64);
@@ -35,7 +43,7 @@ pub struct PageRange {
     pub size: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct UmaRegion {
     pub base_va: u64,
     pub size: u64,
@@ -47,7 +55,7 @@ pub struct UmaRegion {
     pub dmabuf_fd: i32,
     pub pre_io_writable_count: u64,
     pub owned_mapping: bool,
-    pub dirty_bitmap: Vec<u64>,
+    pub dirty_bitmap: Vec<AtomicU64>,
 }
 
 impl Default for UmaRegion {
@@ -169,7 +177,7 @@ impl UmaRegionRegistry {
         size.div_ceil(ps) as usize
     }
 
-    fn set_dirty_bits(region: &mut UmaRegion, start_va: u64, end_va: u64) {
+    fn set_dirty_bits(region: &UmaRegion, start_va: u64, end_va: u64) {
         let region_end = region.base_va.saturating_add(region.size);
         let lo = start_va.max(region.base_va);
         let hi = end_va.min(region_end);
@@ -182,8 +190,8 @@ impl UmaRegionRegistry {
         for page in first_page..=last_page {
             let word = page / 64;
             let bit = page % 64;
-            if let Some(slot) = region.dirty_bitmap.get_mut(word) {
-                *slot |= 1u64 << bit;
+            if let Some(slot) = region.dirty_bitmap.get(word) {
+                slot.fetch_or(1u64 << bit, Ordering::Release);
             }
         }
     }
@@ -221,10 +229,10 @@ impl UmaRegionRegistry {
         if bitmap.try_reserve_exact(words).is_err() {
             return false;
         }
-        bitmap.resize(words, 0u64);
+        bitmap.resize_with(words, || AtomicU64::new(0));
         region.dirty_bitmap = bitmap;
 
-        let mut map = self.regions.write().unwrap();
+        let mut map = write_unpoisoned(&self.regions);
         if let Some((&next_base, _)) = map.range(region.base_va..).next() {
             if next_base < end_va {
                 return false;
@@ -240,11 +248,11 @@ impl UmaRegionRegistry {
     }
 
     pub fn unregister(&self, base_va: u64) -> bool {
-        self.regions.write().unwrap().remove(&base_va).is_some()
+        write_unpoisoned(&self.regions).remove(&base_va).is_some()
     }
 
     fn free_exact_owned(&self, base_va: u64) -> i32 {
-        let mut map = self.regions.write().unwrap();
+        let mut map = write_unpoisoned(&self.regions);
         let Some(region) = map.remove(&base_va) else {
             return 0;
         };
@@ -257,7 +265,15 @@ impl UmaRegionRegistry {
     }
 
     pub fn lookup(&self, va: u64) -> Option<UmaRegionSnapshot> {
-        let map = self.regions.read().unwrap();
+        let map = read_unpoisoned(&self.regions);
+        let base = Self::find_containing(&map, va)?;
+        map.get(&base).map(UmaRegionSnapshot::from_region)
+    }
+
+    /// Lock-free-attempt lookup safe to call from crash-reporting paths where blocking on
+    /// a held write lock could deadlock.
+    pub fn try_lookup(&self, va: u64) -> Option<UmaRegionSnapshot> {
+        let map = self.regions.try_read().ok()?;
         let base = Self::find_containing(&map, va)?;
         map.get(&base).map(UmaRegionSnapshot::from_region)
     }
@@ -269,7 +285,7 @@ impl UmaRegionRegistry {
         let Some(end_va) = va.checked_add(size) else {
             return false;
         };
-        let mut map = self.regions.write().unwrap();
+        let mut map = write_unpoisoned(&self.regions);
         let Some(base) = Self::find_containing(&map, va) else {
             return false;
         };
@@ -289,9 +305,9 @@ impl UmaRegionRegistry {
             return;
         }
         let end = va.saturating_add(size);
-        let mut map = self.regions.write().unwrap();
+        let map = read_unpoisoned(&self.regions);
         let start = map.range(..=va).next_back().map(|(&k, _)| k).unwrap_or(va);
-        for (&base, region) in map.range_mut(start..end) {
+        for (&base, region) in map.range(start..end) {
             if base >= end {
                 break;
             }
@@ -343,38 +359,57 @@ impl UmaRegionRegistry {
     }
 
     pub fn drain_dirty_ranges(&self, base_va: u64, out: &mut Vec<PageRange>) {
-        let mut map = self.regions.write().unwrap();
-        let Some(r) = map.get_mut(&base_va) else {
+        let map = read_unpoisoned(&self.regions);
+        let Some(r) = map.get(&base_va) else {
             return;
         };
         let total_pages = Self::page_count_for(r.size, r.page_size);
         let ps = u64::from(r.page_size);
         let mut in_run = false;
         let mut run_start = 0u64;
+        let mut run_end = 0u64;
 
-        for page in 0..total_pages {
-            let word = page / 64;
-            let mask = 1u64 << (page % 64);
-            let dirty = (r.dirty_bitmap[word] & mask) != 0;
-            if dirty {
-                r.dirty_bitmap[word] &= !mask;
-                if !in_run {
-                    in_run = true;
-                    run_start = (page as u64) * ps;
+        for (wi, word) in r.dirty_bitmap.iter().enumerate() {
+            let mut bits = word.swap(0, Ordering::AcqRel);
+            if bits == 0 {
+                if in_run {
+                    out.push(PageRange {
+                        offset: run_start,
+                        size: run_end - run_start,
+                    });
+                    in_run = false;
                 }
-            } else if in_run {
-                let run_end = ((page as u64) * ps).min(r.size);
-                out.push(PageRange {
-                    offset: run_start,
-                    size: run_end - run_start,
-                });
-                in_run = false;
+                continue;
+            }
+            let base_page = wi * 64;
+            while bits != 0 {
+                let bi = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let page = base_page + bi;
+                if page >= total_pages {
+                    break;
+                }
+                let p_start = (page as u64) * ps;
+                let p_end = p_start.saturating_add(ps).min(r.size);
+                if in_run && p_start == run_end {
+                    run_end = p_end;
+                } else {
+                    if in_run {
+                        out.push(PageRange {
+                            offset: run_start,
+                            size: run_end - run_start,
+                        });
+                    }
+                    in_run = true;
+                    run_start = p_start;
+                    run_end = p_end;
+                }
             }
         }
-        if in_run {
+        if in_run && run_start < run_end {
             out.push(PageRange {
                 offset: run_start,
-                size: r.size - run_start,
+                size: run_end - run_start,
             });
         }
     }
@@ -390,24 +425,25 @@ impl UmaRegionRegistry {
     }
 
     pub fn snapshot_all(&self) -> Vec<UmaRegionSnapshot> {
-        self.regions
-            .read()
-            .unwrap()
+        read_unpoisoned(&self.regions)
             .values()
             .map(UmaRegionSnapshot::from_region)
             .collect()
     }
 
     pub fn region_count(&self) -> usize {
-        self.regions.read().unwrap().len()
+        read_unpoisoned(&self.regions).len()
     }
 
     pub fn total_allocated_bytes(&self) -> u64 {
-        self.regions.read().unwrap().values().map(|r| r.size).sum()
+        read_unpoisoned(&self.regions)
+            .values()
+            .map(|r| r.size)
+            .sum()
     }
 
     pub fn clear(&self) {
-        self.regions.write().unwrap().clear();
+        write_unpoisoned(&self.regions).clear();
     }
 }
 
@@ -421,7 +457,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
     if size == 0 {
         return ptr::null_mut();
     }
-    let Some(posix_prot) = win_protect_to_posix_checked(protect) else {
+    let Some(mut posix_prot) = win_protect_to_posix_checked(protect) else {
         return ptr::null_mut();
     };
     let host_ps = host_page_size();
@@ -439,7 +475,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         let Some(m_hi) = align_up(raw_end, host_ps) else {
             return ptr::null_mut();
         };
-        let mut map = UmaRegionRegistry::instance().regions.write().unwrap();
+        let mut map = write_unpoisoned(&UmaRegionRegistry::instance().regions);
         let Some(reg_base) = UmaRegionRegistry::find_containing(&map, va) else {
             return ptr::null_mut();
         };
@@ -460,6 +496,11 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         }
         region.win_protect = protect;
         return base;
+    }
+
+    // Reserve-only allocations must stay inaccessible (PROT_NONE) until committed.
+    if (alloc_type & KRAIT_MEM_RESERVE) != 0 && (alloc_type & KRAIT_MEM_COMMIT) == 0 {
+        posix_prot = libc::PROT_NONE;
     }
 
     let logical_page = if (alloc_type & KRAIT_MEM_LARGE_PAGES) != 0 {

@@ -293,7 +293,7 @@ pub fn format_crash_report(ctx: &CrashContext) -> String {
         ctx.rsp, ctx.rbp, ctx.rax, ctx.rcx, ctx.rdx
     );
 
-    if let Some(region) = UmaRegionRegistry::instance().lookup(ctx.fault_va) {
+    if let Some(region) = UmaRegionRegistry::instance().try_lookup(ctx.fault_va) {
         let _ = writeln!(
             out,
             "uma_region=base:0x{:x} size:0x{:x} protect:0x{:x} flags:0x{:x}",

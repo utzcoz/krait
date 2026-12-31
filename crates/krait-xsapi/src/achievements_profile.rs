@@ -138,7 +138,11 @@ fn build_profile(xuid: u64) -> XblUserProfile {
         xbox_user_id: resolved_xuid,
         ..Default::default()
     };
-    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let scid = xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scid
+        .clone();
     let earned_gs = load_achievement_store(&scid)
         .map(|s| s.summary().earned_gamerscore)
         .unwrap_or(0);
@@ -157,7 +161,7 @@ fn build_profile(xuid: u64) -> XblUserProfile {
 
 fn snapshot_achievements(filter_id: Option<&str>) -> *mut c_void {
     let (scid_str, items): (String, Vec<(String, u32, bool)>) = {
-        let st = xsapi_state().lock().unwrap();
+        let st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
         let list = st
             .achievements
             .iter()
@@ -380,7 +384,11 @@ pub unsafe extern "win64" fn XblAchievementsUpdateAchievementAsync(
     }
     let id = cstr_to_string(achievement_id);
     let pct = percent_complete.min(100);
-    let scid = xsapi_state().lock().unwrap().scid.clone();
+    let scid = xsapi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scid
+        .clone();
     let tid = xsapi_title_id();
 
     let (final_pct, final_state, notify_rec, title_name, need_push) = {
@@ -437,7 +445,7 @@ pub unsafe extern "win64" fn XblAchievementsUpdateAchievementAsync(
     }
 
     {
-        let mut st = xsapi_state().lock().unwrap();
+        let mut st = xsapi_state().lock().unwrap_or_else(|e| e.into_inner());
         let entry = st
             .achievements
             .entry(id)

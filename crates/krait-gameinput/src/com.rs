@@ -348,7 +348,7 @@ impl Drop for IGameInputDeviceObj {
 pub struct IGameInputReadingObj {
     pub lp_vtbl: *const IGameInputReadingVtbl,
     ref_count: AtomicU32,
-    snapshot: ReadingSnapshot,
+    snapshot: Arc<ReadingSnapshot>,
 }
 
 #[repr(C)]
@@ -489,7 +489,7 @@ pub(crate) unsafe fn release_game_input_ptr(this: *mut IGameInputObj) -> u32 {
 
 fn create_device_ptr(device_id: u32) -> *mut IGameInputDeviceObj {
     let (is_aggregate, version, backing) = {
-        let st = input_state().lock().unwrap();
+        let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = st.devices.get(&device_id) {
             (
                 rec.is_aggregate,
@@ -528,7 +528,7 @@ unsafe fn release_device_ptr(this: *mut IGameInputDeviceObj) -> u32 {
         let dev_id = (*this).device_id;
         let is_agg = (*this).is_aggregate;
         {
-            let mut st = input_state().lock().unwrap();
+            let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
             st.live_device_objects.remove(&(this as usize));
             if is_agg && !st.live_device_objects.values().any(|&id| id == dev_id) {
                 st.devices.remove(&dev_id);
@@ -540,7 +540,7 @@ unsafe fn release_device_ptr(this: *mut IGameInputDeviceObj) -> u32 {
     prev - 1
 }
 
-fn create_reading_ptr(snapshot: ReadingSnapshot) -> *mut IGameInputReadingObj {
+fn create_reading_ptr(snapshot: Arc<ReadingSnapshot>) -> *mut IGameInputReadingObj {
     Box::into_raw(Box::new(IGameInputReadingObj {
         lp_vtbl: &GAME_INPUT_READING_VTBL,
         ref_count: AtomicU32::new(1),
@@ -677,7 +677,7 @@ unsafe fn release_effect_ptr(this: *mut IGameInputForceFeedbackEffectObj) -> u32
 
 pub(crate) fn invoke_com_reading_callback(
     entry: ComReadingCallbackEntry,
-    snapshot: ReadingSnapshot,
+    snapshot: Arc<ReadingSnapshot>,
     has_overrun: bool,
 ) {
     let Some(_guard) = entry.state.enter() else {
@@ -797,7 +797,7 @@ pub(crate) unsafe fn dispatch_events_inner(
                 snapshot,
                 has_overrun,
             } => {
-                invoke_com_reading_callback(entry, *snapshot, has_overrun);
+                invoke_com_reading_callback(entry, snapshot, has_overrun);
             }
             QueuedEvent::ComDevice {
                 entry,
@@ -946,7 +946,7 @@ unsafe extern "win64" fn gi_get_current_reading(
     *out_reading = std::ptr::null_mut();
     let (filter_dev, agg_mask) = device_filter_from_ptr(device);
     let effective_kind = input_kind & agg_mask;
-    let st = input_state().lock().unwrap();
+    let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     let best = if let Some(dev_id) = filter_dev {
         let Some(rec) = st.devices.get(&dev_id) else {
             return GAMEINPUT_E_DEVICE_NOT_FOUND;
@@ -993,11 +993,11 @@ unsafe extern "win64" fn gi_get_next_reading(
     if reference_reading.is_null() {
         return E_INVALIDARG;
     }
-    let ref_seq = (*reference_reading).snapshot.sequence;
-    let ref_dev = (*reference_reading).snapshot.device_id;
+    let ref_seq = (&*reference_reading).snapshot.sequence;
+    let ref_dev = (&*reference_reading).snapshot.device_id;
     let (filter_dev, agg_mask) = device_filter_from_ptr(device);
     let effective_kind = input_kind & agg_mask;
-    let st = input_state().lock().unwrap();
+    let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dev_id) = filter_dev {
         let Some(rec) = st.devices.get(&dev_id) else {
             return GAMEINPUT_E_DEVICE_NOT_FOUND;
@@ -1050,11 +1050,11 @@ unsafe extern "win64" fn gi_get_previous_reading(
     if reference_reading.is_null() {
         return E_INVALIDARG;
     }
-    let ref_seq = (*reference_reading).snapshot.sequence;
-    let ref_dev = (*reference_reading).snapshot.device_id;
+    let ref_seq = (&*reference_reading).snapshot.sequence;
+    let ref_dev = (&*reference_reading).snapshot.device_id;
     let (filter_dev, agg_mask) = device_filter_from_ptr(device);
     let effective_kind = input_kind & agg_mask;
-    let st = input_state().lock().unwrap();
+    let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dev_id) = filter_dev {
         let Some(rec) = st.devices.get(&dev_id) else {
             return GAMEINPUT_E_DEVICE_NOT_FOUND;
@@ -1105,7 +1105,7 @@ unsafe extern "win64" fn gi_get_temporal_reading(
     }
     *out_reading = std::ptr::null_mut();
     let (filter_dev, agg_mask) = device_filter_from_ptr(device);
-    let st = input_state().lock().unwrap();
+    let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     let candidate = if let Some(dev_id) = filter_dev {
         let Some(rec) = st.devices.get(&dev_id) else {
             return GAMEINPUT_E_DEVICE_NOT_FOUND;
@@ -1151,7 +1151,7 @@ unsafe extern "win64" fn gi_register_reading_callback(
     if kind_mask == 0 {
         return E_INVALIDARG;
     }
-    let mut st = input_state().lock().unwrap();
+    let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     let token = st.next_token;
     st.next_token += 1;
     st.com_reading_callbacks.push(ComReadingCallbackEntry {
@@ -1192,7 +1192,7 @@ unsafe extern "win64" fn gi_register_device_callback(
     };
     let kind_mask = base_kind & agg_mask;
     let (entry, initial_devices, dispatchers) = {
-        let mut st = input_state().lock().unwrap();
+        let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
         let token = st.next_token;
         st.next_token += 1;
         let entry = ComDeviceCallbackEntry {
@@ -1268,7 +1268,7 @@ unsafe extern "win64" fn gi_register_system_button_callback(
         return E_INVALIDARG;
     }
     let (device_filter, _agg_mask) = device_filter_from_ptr(device);
-    let mut st = input_state().lock().unwrap();
+    let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     let token = st.next_token;
     st.next_token += 1;
     st.com_system_button_callbacks
@@ -1300,7 +1300,7 @@ unsafe extern "win64" fn gi_register_keyboard_layout_callback(
         return E_INVALIDARG;
     }
     let (device_filter, _agg_mask) = device_filter_from_ptr(device);
-    let mut st = input_state().lock().unwrap();
+    let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     let token = st.next_token;
     st.next_token += 1;
     st.com_keyboard_layout_callbacks
@@ -1319,7 +1319,7 @@ unsafe extern "win64" fn gi_register_keyboard_layout_callback(
 
 unsafe extern "win64" fn gi_stop_callback(_this: *mut IGameInputObj, token: u64) {
     let dispatchers = {
-        let st = input_state().lock().unwrap();
+        let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
         for e in &st.com_reading_callbacks {
             if e.token == token {
                 e.state.stop();
@@ -1353,7 +1353,7 @@ unsafe extern "win64" fn gi_unregister_callback(
     timeout_us: u64,
 ) -> u8 {
     let (removed, states, dispatchers) = {
-        let mut st = input_state().lock().unwrap();
+        let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = false;
         let mut states: Vec<Arc<CallbackState>> = Vec::new();
         let before = st.callbacks.len();
@@ -1442,7 +1442,7 @@ unsafe extern "win64" fn gi_create_aggregate_device(
         return E_INVALIDARG;
     }
     let id = {
-        let mut st = input_state().lock().unwrap();
+        let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
         let id = st.next_device_id;
         st.next_device_id += 1;
         let mut info = KraitGameInputDeviceInfo {
@@ -1507,7 +1507,7 @@ unsafe extern "win64" fn gi_find_device_from_id(
     *out_device = std::ptr::null_mut();
     let target = *value;
     let found = {
-        let st = input_state().lock().unwrap();
+        let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
         st.devices
             .values()
             .find(|r| r.connected && r.app_local_id == target)
@@ -1533,7 +1533,7 @@ unsafe extern "win64" fn gi_find_device_from_object(
         return GAMEINPUT_E_DEVICE_NOT_FOUND;
     }
     let dev_id = {
-        let st = input_state().lock().unwrap();
+        let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(&id) = st.live_device_objects.get(&(value as usize)) else {
             return GAMEINPUT_E_DEVICE_NOT_FOUND;
         };
@@ -1586,7 +1586,7 @@ unsafe extern "win64" fn gi_find_device_from_platform_string(
         return GAMEINPUT_E_DEVICE_NOT_FOUND;
     }
     let found = {
-        let st = input_state().lock().unwrap();
+        let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
         st.devices
             .values()
             .find(|r| {
@@ -1616,7 +1616,7 @@ unsafe extern "win64" fn gi_enable_oem_device_support(
     if this.is_null() {
         return E_POINTER;
     }
-    let mut st = input_state().lock().unwrap();
+    let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     let entry = (vendor_id, product_id, interface_number, collection_number);
     if !st.oem_devices.contains(&entry) {
         st.oem_devices.push(entry);
@@ -1625,7 +1625,10 @@ unsafe extern "win64" fn gi_enable_oem_device_support(
 }
 
 unsafe extern "win64" fn gi_set_focus_policy(_this: *mut IGameInputObj, policy: u32) {
-    input_state().lock().unwrap().focus_policy = policy;
+    input_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .focus_policy = policy;
 }
 
 static GAME_INPUT_VTBL: IGameInputVtbl = IGameInputVtbl {
@@ -1695,7 +1698,10 @@ unsafe extern "win64" fn dev_get_device_info(
     if this.is_null() {
         return std::ptr::null();
     }
-    let mut cache = (*this).backing_cache.lock().unwrap();
+    let mut cache = (*this)
+        .backing_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(rec) = input_state()
         .lock()
         .unwrap()
@@ -1828,7 +1834,7 @@ unsafe extern "win64" fn dev_set_haptic_motor_state(
     if motor_index as usize >= GAMEINPUT_FEEDBACK_MOTOR_COUNT {
         return GAMEINPUT_E_HAPTIC_INFO_NOT_FOUND;
     }
-    let mut st = input_state().lock().unwrap();
+    let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(rec) = st.devices.get_mut(&(*this).device_id) else {
         return GAMEINPUT_E_DEVICE_NOT_FOUND;
     };
@@ -1847,7 +1853,7 @@ unsafe extern "win64" fn dev_set_rumble_state(
     if this.is_null() || (*this).is_aggregate {
         return;
     }
-    let mut st = input_state().lock().unwrap();
+    let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(rec) = st.devices.get_mut(&(*this).device_id) else {
         return;
     };
@@ -1903,7 +1909,7 @@ unsafe extern "win64" fn dev_power_off(this: *mut IGameInputDeviceObj) {
     }
     let dev_id = (*this).device_id;
     let prev = {
-        let mut st = input_state().lock().unwrap();
+        let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = st.devices.get_mut(&dev_id) else {
             return;
         };
@@ -1958,7 +1964,7 @@ unsafe extern "win64" fn dev_get_raw_device_feature(
         return GAMEINPUT_E_AGGREGATE_OPERATION_NOT_SUPPORTED;
     }
     let data = {
-        let st = input_state().lock().unwrap();
+        let st = input_state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = st.devices.get(&(*this).device_id) else {
             return GAMEINPUT_E_DEVICE_NOT_FOUND;
         };
@@ -1986,9 +1992,14 @@ unsafe extern "win64" fn dev_set_raw_device_feature(
     if (*this).is_aggregate {
         return GAMEINPUT_E_AGGREGATE_OPERATION_NOT_SUPPORTED;
     }
-    let data = (*report).state.lock().unwrap().data.clone();
+    let data = (*report)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .data
+        .clone();
     let report_id = (*report).info.id;
-    let mut st = input_state().lock().unwrap();
+    let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(rec) = st.devices.get_mut(&(*this).device_id) else {
         return GAMEINPUT_E_DEVICE_NOT_FOUND;
     };
@@ -2006,9 +2017,14 @@ unsafe extern "win64" fn dev_send_raw_device_output(
     if (*this).is_aggregate {
         return GAMEINPUT_E_AGGREGATE_OPERATION_NOT_SUPPORTED;
     }
-    let data = (*report).state.lock().unwrap().data.clone();
+    let data = (*report)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .data
+        .clone();
     let report_id = (*report).info.id;
-    let mut st = input_state().lock().unwrap();
+    let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(rec) = st.devices.get_mut(&(*this).device_id) else {
         return GAMEINPUT_E_DEVICE_NOT_FOUND;
     };
@@ -2077,24 +2093,24 @@ unsafe extern "win64" fn rd_get_input_kind(this: *mut IGameInputReadingObj) -> u
     if this.is_null() {
         return GAMEINPUT_KIND_UNKNOWN;
     }
-    (*this).snapshot.kind
+    (&*this).snapshot.kind
 }
 
 unsafe extern "win64" fn rd_get_sequence_number(
     this: *mut IGameInputReadingObj,
     input_kind: u32,
 ) -> u64 {
-    if this.is_null() || ((*this).snapshot.kind & input_kind) == 0 {
+    if this.is_null() || ((&*this).snapshot.kind & input_kind) == 0 {
         return 0;
     }
-    (*this).snapshot.sequence
+    (&*this).snapshot.sequence
 }
 
 unsafe extern "win64" fn rd_get_timestamp(this: *mut IGameInputReadingObj) -> u64 {
     if this.is_null() {
         return 0;
     }
-    (*this).snapshot.timestamp_us
+    (&*this).snapshot.timestamp_us
 }
 
 unsafe extern "win64" fn rd_get_device(
@@ -2104,7 +2120,7 @@ unsafe extern "win64" fn rd_get_device(
     if this.is_null() || out_device.is_null() {
         return;
     }
-    *out_device = create_device_ptr((*this).snapshot.device_id);
+    *out_device = create_device_ptr((&*this).snapshot.device_id);
 }
 
 unsafe extern "win64" fn rd_get_raw_report(
@@ -2115,11 +2131,11 @@ unsafe extern "win64" fn rd_get_raw_report(
         return 0;
     }
     *out_report = std::ptr::null_mut();
-    let Some(ref rep) = (*this).snapshot.raw_report else {
+    let Some(ref rep) = (&*this).snapshot.raw_report else {
         return 0;
     };
     *out_report = create_report_ptr(
-        (*this).snapshot.device_id,
+        (&*this).snapshot.device_id,
         rep.id,
         rep.kind,
         rep.data.clone(),
@@ -2131,7 +2147,7 @@ unsafe extern "win64" fn rd_get_controller_axis_count(this: *mut IGameInputReadi
     if this.is_null() {
         return 0;
     }
-    (*this).snapshot.controller_axes.len() as u32
+    (&*this).snapshot.controller_axes.len() as u32
 }
 
 unsafe extern "win64" fn rd_get_controller_axis_state(
@@ -2142,7 +2158,7 @@ unsafe extern "win64" fn rd_get_controller_axis_state(
     if this.is_null() || state_array.is_null() || state_array_count == 0 {
         return 0;
     }
-    let src = &(*this).snapshot.controller_axes;
+    let src = &(&*this).snapshot.controller_axes;
     let n = src.len().min(state_array_count as usize);
     std::ptr::copy_nonoverlapping(src.as_ptr(), state_array, n);
     n as u32
@@ -2152,7 +2168,7 @@ unsafe extern "win64" fn rd_get_controller_button_count(this: *mut IGameInputRea
     if this.is_null() {
         return 0;
     }
-    (*this).snapshot.controller_buttons.len() as u32
+    (&*this).snapshot.controller_buttons.len() as u32
 }
 
 unsafe extern "win64" fn rd_get_controller_button_state(
@@ -2163,7 +2179,7 @@ unsafe extern "win64" fn rd_get_controller_button_state(
     if this.is_null() || state_array.is_null() || state_array_count == 0 {
         return 0;
     }
-    let src = &(*this).snapshot.controller_buttons;
+    let src = &(&*this).snapshot.controller_buttons;
     let n = src.len().min(state_array_count as usize);
     std::ptr::copy_nonoverlapping(src.as_ptr(), state_array, n);
     n as u32
@@ -2173,7 +2189,7 @@ unsafe extern "win64" fn rd_get_controller_switch_count(this: *mut IGameInputRea
     if this.is_null() {
         return 0;
     }
-    (*this).snapshot.controller_switches.len() as u32
+    (&*this).snapshot.controller_switches.len() as u32
 }
 
 unsafe extern "win64" fn rd_get_controller_switch_state(
@@ -2184,7 +2200,7 @@ unsafe extern "win64" fn rd_get_controller_switch_state(
     if this.is_null() || state_array.is_null() || state_array_count == 0 {
         return 0;
     }
-    let src = &(*this).snapshot.controller_switches;
+    let src = &(&*this).snapshot.controller_switches;
     let n = src.len().min(state_array_count as usize);
     std::ptr::copy_nonoverlapping(src.as_ptr(), state_array, n);
     n as u32
@@ -2194,7 +2210,7 @@ unsafe extern "win64" fn rd_get_key_count(this: *mut IGameInputReadingObj) -> u3
     if this.is_null() {
         return 0;
     }
-    (*this).snapshot.keys.len() as u32
+    (&*this).snapshot.keys.len() as u32
 }
 
 unsafe extern "win64" fn rd_get_key_state(
@@ -2205,7 +2221,7 @@ unsafe extern "win64" fn rd_get_key_state(
     if this.is_null() || state_array.is_null() || state_array_count == 0 {
         return 0;
     }
-    let src = &(*this).snapshot.keys;
+    let src = &(&*this).snapshot.keys;
     let n = src.len().min(state_array_count as usize);
     std::ptr::copy_nonoverlapping(src.as_ptr(), state_array, n);
     n as u32
@@ -2218,7 +2234,7 @@ unsafe extern "win64" fn rd_get_mouse_state(
     if this.is_null() || out_state.is_null() {
         return 0;
     }
-    let Some(state) = (*this).snapshot.mouse else {
+    let Some(state) = (&*this).snapshot.mouse else {
         return 0;
     };
     *out_state = state;
@@ -2229,7 +2245,7 @@ unsafe extern "win64" fn rd_get_touch_count(this: *mut IGameInputReadingObj) -> 
     if this.is_null() {
         return 0;
     }
-    (*this).snapshot.touches.len() as u32
+    (&*this).snapshot.touches.len() as u32
 }
 
 unsafe extern "win64" fn rd_get_touch_state(
@@ -2240,7 +2256,7 @@ unsafe extern "win64" fn rd_get_touch_state(
     if this.is_null() || state_array.is_null() || state_array_count == 0 {
         return 0;
     }
-    let src = &(*this).snapshot.touches;
+    let src = &(&*this).snapshot.touches;
     let n = src.len().min(state_array_count as usize);
     std::ptr::copy_nonoverlapping(src.as_ptr(), state_array, n);
     n as u32
@@ -2253,7 +2269,7 @@ unsafe extern "win64" fn rd_get_motion_state(
     if this.is_null() || out_state.is_null() {
         return 0;
     }
-    let Some(state) = (*this).snapshot.motion else {
+    let Some(state) = (&*this).snapshot.motion else {
         return 0;
     };
     *out_state = state;
@@ -2267,7 +2283,7 @@ unsafe extern "win64" fn rd_get_arcade_stick_state(
     if this.is_null() || out_state.is_null() {
         return 0;
     }
-    let Some(state) = (*this).snapshot.arcade_stick else {
+    let Some(state) = (&*this).snapshot.arcade_stick else {
         return 0;
     };
     *out_state = state;
@@ -2281,7 +2297,7 @@ unsafe extern "win64" fn rd_get_flight_stick_state(
     if this.is_null() || out_state.is_null() {
         return 0;
     }
-    let Some(state) = (*this).snapshot.flight_stick else {
+    let Some(state) = (&*this).snapshot.flight_stick else {
         return 0;
     };
     *out_state = state;
@@ -2295,7 +2311,7 @@ unsafe extern "win64" fn rd_get_gamepad_state(
     if this.is_null() || out_state.is_null() {
         return 0;
     }
-    let Some(state) = (*this).snapshot.gamepad else {
+    let Some(state) = (&*this).snapshot.gamepad else {
         return 0;
     };
     *out_state = state;
@@ -2309,7 +2325,7 @@ unsafe extern "win64" fn rd_get_racing_wheel_state(
     if this.is_null() || out_state.is_null() {
         return 0;
     }
-    let Some(state) = (*this).snapshot.racing_wheel else {
+    let Some(state) = (&*this).snapshot.racing_wheel else {
         return 0;
     };
     *out_state = state;
@@ -2323,7 +2339,7 @@ unsafe extern "win64" fn rd_get_ui_navigation_state(
     if this.is_null() || out_state.is_null() {
         return 0;
     }
-    let Some(state) = (*this).snapshot.ui_navigation else {
+    let Some(state) = (&*this).snapshot.ui_navigation else {
         return 0;
     };
     *out_state = state;
@@ -2337,7 +2353,7 @@ unsafe extern "win64" fn rd_get_sensors_state(
     if this.is_null() || out_state.is_null() {
         return 0;
     }
-    let Some(state) = (*this).snapshot.sensors else {
+    let Some(state) = (&*this).snapshot.sensors else {
         return 0;
     };
     *out_state = state;
@@ -2524,14 +2540,14 @@ unsafe extern "win64" fn ff_get_gain(this: *mut IGameInputForceFeedbackEffectObj
     if this.is_null() {
         return 0.0;
     }
-    (*this).state.lock().unwrap().gain
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).gain
 }
 
 unsafe extern "win64" fn ff_set_gain(this: *mut IGameInputForceFeedbackEffectObj, gain: f32) {
     if this.is_null() {
         return;
     }
-    (*this).state.lock().unwrap().gain = clamp_unit(gain);
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).gain = clamp_unit(gain);
 }
 
 unsafe extern "win64" fn ff_get_params(
@@ -2541,7 +2557,11 @@ unsafe extern "win64" fn ff_get_params(
     if this.is_null() || out_params.is_null() {
         return;
     }
-    *out_params = (*this).state.lock().unwrap().params;
+    *out_params = (*this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .params;
 }
 
 unsafe extern "win64" fn ff_set_params(
@@ -2551,7 +2571,11 @@ unsafe extern "win64" fn ff_set_params(
     if this.is_null() || params.is_null() {
         return 0;
     }
-    (*this).state.lock().unwrap().params = *params;
+    (*this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .params = *params;
     1
 }
 
@@ -2559,14 +2583,22 @@ unsafe extern "win64" fn ff_get_state(this: *mut IGameInputForceFeedbackEffectOb
     if this.is_null() {
         return GAMEINPUT_FEEDBACK_EFFECT_STOPPED;
     }
-    (*this).state.lock().unwrap().state
+    (*this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .state
 }
 
 unsafe extern "win64" fn ff_set_state(this: *mut IGameInputForceFeedbackEffectObj, state: u32) {
     if this.is_null() {
         return;
     }
-    (*this).state.lock().unwrap().state = state;
+    (*this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .state = state;
 }
 
 static GAME_INPUT_FORCE_FEEDBACK_EFFECT_VTBL: IGameInputForceFeedbackEffectVtbl =
@@ -2644,7 +2676,12 @@ unsafe extern "win64" fn rep_get_raw_data_size(this: *mut IGameInputRawDeviceRep
     if this.is_null() {
         return 0;
     }
-    (*this).state.lock().unwrap().data.len()
+    (*this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .data
+        .len()
 }
 
 unsafe extern "win64" fn rep_get_raw_data(
@@ -2655,7 +2692,7 @@ unsafe extern "win64" fn rep_get_raw_data(
     if this.is_null() || buffer.is_null() || buffer_size == 0 {
         return 0;
     }
-    let st = (*this).state.lock().unwrap();
+    let st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
     let n = st.data.len().min(buffer_size);
     std::ptr::copy_nonoverlapping(st.data.as_ptr(), buffer.cast::<u8>(), n);
     n
@@ -2673,7 +2710,7 @@ unsafe extern "win64" fn rep_set_raw_data(
     {
         return 0;
     }
-    let mut st = (*this).state.lock().unwrap();
+    let mut st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
     if buffer_size != st.data.len() {
         return 0;
     }
@@ -2692,7 +2729,7 @@ unsafe extern "win64" fn rep_get_item_value(
     if this.is_null() || out_value.is_null() || item_index >= (*this).info.item_count {
         return 0;
     }
-    let st = (*this).state.lock().unwrap();
+    let st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
     *out_value = st.item_values.get(&item_index).copied().unwrap_or(0);
     1
 }
@@ -2734,7 +2771,12 @@ unsafe extern "win64" fn rep_reset_all_items(this: *mut IGameInputRawDeviceRepor
     if this.is_null() {
         return 0;
     }
-    (*this).state.lock().unwrap().item_values.clear();
+    (*this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .item_values
+        .clear();
     1
 }
 

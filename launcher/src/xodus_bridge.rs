@@ -8,6 +8,7 @@ use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::FromRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const BRIDGE_ACTIVE_ENV: &str = "KRAIT_XODUS_BRIDGE_ACTIVE";
@@ -316,11 +317,16 @@ impl EphemeralRamOverlay {
         } else {
             safe_tid.as_str()
         };
+        static OVERLAY_SEQ: AtomicU64 = AtomicU64::new(0);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let root_dir = base.join(format!("krait-mem-{tid}-{}-{stamp}", std::process::id()));
+        let seq = OVERLAY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root_dir = base.join(format!(
+            "krait-mem-{tid}-{}-{stamp}-{seq}",
+            std::process::id()
+        ));
         DirBuilder::new().mode(0o700).create(&root_dir)?;
 
         let overlay = Self { root_dir };

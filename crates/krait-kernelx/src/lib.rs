@@ -13,16 +13,19 @@ use krait_abi::{
 };
 use krait_xmem::{UmaRegion, UmaRegionRegistry, XMemVirtualQuery};
 use log::{KraitLogger, LogChannel, LogLevel};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub const KRAIT_WAIT_OBJECT_0: u32 = 0x0000_0000;
 pub const KRAIT_WAIT_TIMEOUT: u32 = 0x0000_0102;
@@ -127,11 +130,10 @@ unsafe extern "C" fn fiber_thread_exit_dtor(ptr_val: *mut c_void) {
     if !ptr_val.is_null() {
         let fiber = ptr_val.cast::<FiberObj>();
         if (*fiber).is_thread_fiber {
-            fiber_state()
-                .lock()
-                .unwrap()
-                .remove(&std::thread::current().id());
-            drop(Box::from_raw(fiber));
+            let _ = FIBER_SLOT.try_with(|c| c.set(ThreadFiberSlot::default()));
+            if take_live_fiber(fiber) {
+                drop(Box::from_raw(fiber));
+            }
         }
     }
 }
@@ -215,35 +217,43 @@ struct ThreadFiberSlot {
     current: *mut FiberObj,
     thread_fiber: *mut FiberObj,
 }
-unsafe impl Send for ThreadFiberSlot {}
 
-fn fiber_state() -> &'static Mutex<HashMap<ThreadId, ThreadFiberSlot>> {
-    static STATE: OnceLock<Mutex<HashMap<ThreadId, ThreadFiberSlot>>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+impl Default for ThreadFiberSlot {
+    fn default() -> Self {
+        Self {
+            current: ptr::null_mut(),
+            thread_fiber: ptr::null_mut(),
+        }
+    }
+}
+
+thread_local! {
+    static FIBER_SLOT: Cell<ThreadFiberSlot> = Cell::new(ThreadFiberSlot::default());
+}
+
+fn live_fibers() -> &'static Mutex<HashSet<usize>> {
+    static LIVE: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_live_fiber(fiber: *mut FiberObj) {
+    lock_unpoisoned(live_fibers()).insert(fiber as usize);
+}
+
+fn take_live_fiber(fiber: *mut FiberObj) -> bool {
+    lock_unpoisoned(live_fibers()).remove(&(fiber as usize))
 }
 
 fn get_current_fiber() -> *mut FiberObj {
-    let map = fiber_state().lock().unwrap();
-    map.get(&std::thread::current().id())
-        .map_or(ptr::null_mut(), |s| s.current)
+    FIBER_SLOT.with(|c| c.get().current)
 }
 
 fn set_current_fiber(fiber: *mut FiberObj) {
-    let mut map = fiber_state().lock().unwrap();
-    let tid = std::thread::current().id();
-    if fiber.is_null() {
-        map.remove(&tid);
-    } else if let Some(slot) = map.get_mut(&tid) {
-        slot.current = fiber;
-    } else {
-        map.insert(
-            tid,
-            ThreadFiberSlot {
-                current: fiber,
-                thread_fiber: ptr::null_mut(),
-            },
-        );
-    }
+    FIBER_SLOT.with(|c| {
+        let mut s = c.get();
+        s.current = fiber;
+        c.set(s);
+    });
 }
 
 extern "C-unwind" {
@@ -255,7 +265,7 @@ extern "C-unwind" fn fiber_os_stack_exit_trampoline(lo: u32, hi: u32) {
     let ptr_val = (u64::from(lo) | (u64::from(hi) << 32)) as usize;
     let fiber = ptr_val as *mut FiberObj;
     unsafe {
-        if !fiber.is_null() {
+        if !fiber.is_null() && take_live_fiber(fiber) {
             drop(Box::from_raw(fiber));
         }
         pthread_exit_unwind(ptr::null_mut());
@@ -263,26 +273,27 @@ extern "C-unwind" fn fiber_os_stack_exit_trampoline(lo: u32, hi: u32) {
 }
 
 unsafe fn exit_current_created_fiber(fiber: *mut FiberObj) -> ! {
-    let slot = fiber_state()
-        .lock()
-        .unwrap()
-        .remove(&std::thread::current().id());
+    let slot = FIBER_SLOT.with(|c| {
+        let prev = c.get();
+        c.set(ThreadFiberSlot::default());
+        prev
+    });
     if let Some(key) = fiber_thread_cleanup_key() {
         libc::pthread_setspecific(key, ptr::null());
     }
 
     #[allow(unused_mut)]
     let mut os_rsp: Option<usize> = None;
-    if let Some(s) = slot {
-        if !s.thread_fiber.is_null() && s.thread_fiber != fiber {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            {
-                let rsp = (*s.thread_fiber).ctx.uc_mcontext.gregs[libc::REG_RSP as usize] as usize;
-                if rsp != 0 {
-                    os_rsp = Some(rsp);
-                }
+    if !slot.thread_fiber.is_null() && slot.thread_fiber != fiber {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let rsp = (*slot.thread_fiber).ctx.uc_mcontext.gregs[libc::REG_RSP as usize] as usize;
+            if rsp != 0 {
+                os_rsp = Some(rsp);
             }
-            drop(Box::from_raw(s.thread_fiber));
+        }
+        if take_live_fiber(slot.thread_fiber) {
+            drop(Box::from_raw(slot.thread_fiber));
         }
     }
 
@@ -806,13 +817,13 @@ pub unsafe extern "win64" fn KraitConvertThreadToFiber(param: *mut c_void) -> *m
         param,
         is_thread_fiber: true,
     }));
-    fiber_state().lock().unwrap().insert(
-        std::thread::current().id(),
-        ThreadFiberSlot {
+    register_live_fiber(fiber);
+    FIBER_SLOT.with(|c| {
+        c.set(ThreadFiberSlot {
             current: fiber,
             thread_fiber: fiber,
-        },
-    );
+        });
+    });
     if let Some(key) = fiber_thread_cleanup_key() {
         libc::pthread_setspecific(key, fiber.cast());
     }
@@ -856,6 +867,7 @@ pub unsafe extern "win64" fn KraitCreateFiber(
         extern "C" fn(),
     >(fiber_entry_trampoline);
     libc::makecontext((*fiber).ctx.as_mut(), entry, 2, lo, hi);
+    register_live_fiber(fiber);
     fiber.cast()
 }
 
@@ -881,25 +893,28 @@ pub unsafe extern "win64" fn KraitDeleteFiber(fiber_raw: *mut c_void) {
             if let Some(key) = fiber_thread_cleanup_key() {
                 libc::pthread_setspecific(key, ptr::null());
             }
-            fiber_state()
-                .lock()
-                .unwrap()
-                .remove(&std::thread::current().id());
-            drop(Box::from_raw(fiber));
+            FIBER_SLOT.with(|c| c.set(ThreadFiberSlot::default()));
+            if take_live_fiber(fiber) {
+                drop(Box::from_raw(fiber));
+            }
             return;
         }
         // Switch onto the OS thread stack before freeing the active fiber stack.
         exit_current_created_fiber(fiber);
     }
+    if !take_live_fiber(fiber) {
+        return;
+    }
     if (*fiber).is_thread_fiber {
         if let Some(key) = fiber_thread_cleanup_key() {
-            let mut map = fiber_state().lock().unwrap();
-            if let Some(slot) = map.get_mut(&std::thread::current().id()) {
+            FIBER_SLOT.with(|c| {
+                let mut slot = c.get();
                 if slot.thread_fiber == fiber {
                     slot.thread_fiber = ptr::null_mut();
+                    c.set(slot);
                     libc::pthread_setspecific(key, ptr::null());
                 }
-            }
+            });
         }
     }
     drop(Box::from_raw(fiber));
@@ -980,6 +995,12 @@ struct TlsAllocator {
     free_list: Vec<u32>,
 }
 
+const MAX_TLS_SLOTS: usize = 1088;
+
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO_GEN: AtomicU64 = AtomicU64::new(0);
+static TLS_SLOT_GEN: [AtomicU64; MAX_TLS_SLOTS] = [ZERO_GEN; MAX_TLS_SLOTS];
+
 fn tls_allocator() -> &'static Mutex<TlsAllocator> {
     static ALLOC: OnceLock<Mutex<TlsAllocator>> = OnceLock::new();
     ALLOC.get_or_init(|| {
@@ -993,7 +1014,7 @@ fn tls_allocator() -> &'static Mutex<TlsAllocator> {
 }
 
 thread_local! {
-    static TLS_SLOTS: RefCell<HashMap<u32, (u64, usize)>> = RefCell::new(HashMap::new());
+    static TLS_VALUES: RefCell<[(u64, usize); MAX_TLS_SLOTS]> = const { RefCell::new([(0u64, 0usize); MAX_TLS_SLOTS]) };
 }
 
 #[no_mangle]
@@ -1002,7 +1023,7 @@ pub unsafe extern "win64" fn KraitCreateEvent(
     initial_state: i32,
 ) -> *mut c_void {
     let h = NEXT_EVENT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    event_table().lock().unwrap().insert(
+    lock_unpoisoned(event_table()).insert(
         h,
         Arc::new(EventObj {
             manual_reset: manual_reset != 0,
@@ -1016,11 +1037,11 @@ pub unsafe extern "win64" fn KraitCreateEvent(
 #[no_mangle]
 pub unsafe extern "win64" fn KraitSetEvent(handle: *mut c_void) -> i32 {
     let h = handle as usize as u64;
-    let ev = event_table().lock().unwrap().get(&h).cloned();
+    let ev = lock_unpoisoned(event_table()).get(&h).cloned();
     let Some(ev) = ev else {
         return 0;
     };
-    *ev.state.lock().unwrap() = true;
+    *lock_unpoisoned(&ev.state) = true;
     if ev.manual_reset {
         ev.cv.notify_all();
     } else {
@@ -1032,22 +1053,22 @@ pub unsafe extern "win64" fn KraitSetEvent(handle: *mut c_void) -> i32 {
 #[no_mangle]
 pub unsafe extern "win64" fn KraitResetEvent(handle: *mut c_void) -> i32 {
     let h = handle as usize as u64;
-    let ev = event_table().lock().unwrap().get(&h).cloned();
+    let ev = lock_unpoisoned(event_table()).get(&h).cloned();
     let Some(ev) = ev else {
         return 0;
     };
-    *ev.state.lock().unwrap() = false;
+    *lock_unpoisoned(&ev.state) = false;
     1
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitWaitForSingleObject(handle: *mut c_void, timeout_ms: u32) -> u32 {
     let h = handle as usize as u64;
-    let ev = event_table().lock().unwrap().get(&h).cloned();
+    let ev = lock_unpoisoned(event_table()).get(&h).cloned();
     let Some(ev) = ev else {
         return KRAIT_WAIT_FAILED;
     };
-    let mut signaled = ev.state.lock().unwrap();
+    let mut signaled = lock_unpoisoned(&ev.state);
     if *signaled {
         if !ev.manual_reset {
             *signaled = false;
@@ -1059,7 +1080,7 @@ pub unsafe extern "win64" fn KraitWaitForSingleObject(handle: *mut c_void, timeo
     }
     if timeout_ms == u32::MAX {
         while !*signaled {
-            signaled = ev.cv.wait(signaled).unwrap();
+            signaled = ev.cv.wait(signaled).unwrap_or_else(|e| e.into_inner());
         }
         if !ev.manual_reset {
             *signaled = false;
@@ -1072,7 +1093,10 @@ pub unsafe extern "win64" fn KraitWaitForSingleObject(handle: *mut c_void, timeo
         if now >= deadline {
             return KRAIT_WAIT_TIMEOUT;
         }
-        let (guard, result) = ev.cv.wait_timeout(signaled, deadline - now).unwrap();
+        let (guard, result) = ev
+            .cv
+            .wait_timeout(signaled, deadline - now)
+            .unwrap_or_else(|e| e.into_inner());
         signaled = guard;
         if result.timed_out() && !*signaled {
             return KRAIT_WAIT_TIMEOUT;
@@ -1087,15 +1111,15 @@ pub unsafe extern "win64" fn KraitWaitForSingleObject(handle: *mut c_void, timeo
 #[no_mangle]
 pub unsafe extern "win64" fn KraitCloseHandle(handle: *mut c_void) -> i32 {
     let h = handle as usize as u64;
-    i32::from(event_table().lock().unwrap().remove(&h).is_some())
+    i32::from(lock_unpoisoned(event_table()).remove(&h).is_some())
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitTlsAlloc() -> u32 {
-    let mut alloc = tls_allocator().lock().unwrap();
+    let mut alloc = lock_unpoisoned(tls_allocator());
     let slot = if let Some(reused) = alloc.free_list.pop() {
         reused
-    } else if alloc.next_slot < 1088 {
+    } else if (alloc.next_slot as usize) < MAX_TLS_SLOTS {
         let s = alloc.next_slot;
         alloc.next_slot += 1;
         s
@@ -1105,20 +1129,24 @@ pub unsafe extern "win64" fn KraitTlsAlloc() -> u32 {
     let next_gen = alloc.generations.get(&slot).copied().unwrap_or(0) + 1;
     alloc.generations.insert(slot, next_gen);
     alloc.allocated.insert(slot, next_gen);
-    TLS_SLOTS.with(|map| {
-        map.borrow_mut().insert(slot, (next_gen, 0));
+    TLS_SLOT_GEN[slot as usize].store(next_gen, Ordering::Release);
+    TLS_VALUES.with(|vals| {
+        vals.borrow_mut()[slot as usize] = (next_gen, 0);
     });
     slot
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitTlsFree(slot: u32) -> i32 {
-    let mut alloc = tls_allocator().lock().unwrap();
+    let mut alloc = lock_unpoisoned(tls_allocator());
     if alloc.allocated.remove(&slot).is_some() {
+        if (slot as usize) < MAX_TLS_SLOTS {
+            TLS_SLOT_GEN[slot as usize].store(0, Ordering::Release);
+            TLS_VALUES.with(|vals| {
+                vals.borrow_mut()[slot as usize] = (0, 0);
+            });
+        }
         alloc.free_list.push(slot);
-        TLS_SLOTS.with(|map| {
-            map.borrow_mut().remove(&slot);
-        });
         1
     } else {
         0
@@ -1127,34 +1155,36 @@ pub unsafe extern "win64" fn KraitTlsFree(slot: u32) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitTlsGetValue(slot: u32) -> *mut c_void {
-    let Some(cur_gen) = tls_allocator()
-        .lock()
-        .unwrap()
-        .allocated
-        .get(&slot)
-        .copied()
-    else {
+    let idx = slot as usize;
+    if idx >= MAX_TLS_SLOTS {
         return ptr::null_mut();
-    };
-    TLS_SLOTS.with(|map| match map.borrow().get(&slot).copied() {
-        Some((gen, val)) if gen == cur_gen => val as *mut c_void,
-        _ => ptr::null_mut(),
+    }
+    let cur_gen = TLS_SLOT_GEN[idx].load(Ordering::Acquire);
+    if cur_gen == 0 {
+        return ptr::null_mut();
+    }
+    TLS_VALUES.with(|vals| {
+        let (gen, val) = vals.borrow()[idx];
+        if gen == cur_gen {
+            val as *mut c_void
+        } else {
+            ptr::null_mut()
+        }
     })
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitTlsSetValue(slot: u32, val: *mut c_void) -> i32 {
-    let Some(cur_gen) = tls_allocator()
-        .lock()
-        .unwrap()
-        .allocated
-        .get(&slot)
-        .copied()
-    else {
+    let idx = slot as usize;
+    if idx >= MAX_TLS_SLOTS {
         return 0;
-    };
-    TLS_SLOTS.with(|map| {
-        map.borrow_mut().insert(slot, (cur_gen, val as usize));
+    }
+    let cur_gen = TLS_SLOT_GEN[idx].load(Ordering::Acquire);
+    if cur_gen == 0 {
+        return 0;
+    }
+    TLS_VALUES.with(|vals| {
+        vals.borrow_mut()[idx] = (cur_gen, val as usize);
     });
     1
 }
