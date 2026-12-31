@@ -133,6 +133,20 @@ if [[ "$MODE" == "commit-msg" ]]; then
         fi
     fi
 
+    PREV_BLANK=0
+    for idx in "${!LINES[@]}"; do
+        line="${LINES[$idx]%$'\r'}"
+        if [[ -z "${line//[[:space:]]/}" ]]; then
+            if (( PREV_BLANK == 1 )); then
+                echo "error: commit message contains consecutive blank lines at line $((idx + 1))" >&2
+                FAIL=1
+            fi
+            PREV_BLANK=1
+        else
+            PREV_BLANK=0
+        fi
+    done
+
     scan_privacy_text_file "$CLEAN_MSG"
     STAGE_HITS=$(grep -niIE "$STAGE_WORD_RE" "$CLEAN_MSG" || true)
     if [[ -n "$STAGE_HITS" ]]; then
