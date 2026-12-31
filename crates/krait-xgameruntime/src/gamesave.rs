@@ -3,7 +3,7 @@
 
 use crate::{
     complete_async, copy_c_string, copy_cstr_out, dir_size_recursive, is_safe_container_name,
-    is_safe_name, runtime_state, KraitAsyncBlock, KraitGameSaveBlobInfo,
+    is_safe_name, lock_or_recover, runtime_state, KraitAsyncBlock, KraitGameSaveBlobInfo,
     KraitGameSaveContainerHandle, KraitGameSaveContainerInfo, KraitGameSaveProviderHandle,
     KraitGameSaveUpdateHandle, KraitUserHandle, SaveProviderObj, DEFAULT_SAVE_QUOTA,
 };
@@ -19,7 +19,7 @@ fn pls_root_dir() -> PathBuf {
     let dir = std::env::var_os("KRAIT_PLS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let sr = runtime_state().lock().unwrap().save_root.clone();
+            let sr = lock_or_recover(runtime_state()).save_root.clone();
             if sr.as_os_str().is_empty() {
                 std::env::temp_dir().join("krait_pls")
             } else {
@@ -271,9 +271,7 @@ pub unsafe extern "win64" fn XGameSaveFilesGetFolderWithUiAsync(
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let dir = runtime_state()
-        .lock()
-        .unwrap()
+    let dir = lock_or_recover(runtime_state())
         .save_root
         .join("gamesave_files");
     let _ = fs::create_dir_all(&dir);
@@ -290,9 +288,7 @@ pub unsafe extern "win64" fn XGameSaveFilesGetFolderWithUiResult(
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let dir = runtime_state()
-        .lock()
-        .unwrap()
+    let dir = lock_or_recover(runtime_state())
         .save_root
         .join("gamesave_files");
     let _ = fs::create_dir_all(&dir);
@@ -308,9 +304,7 @@ pub unsafe extern "win64" fn XGameSaveFilesGetRemainingQuota(
     if out_remaining.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let dir = runtime_state()
-        .lock()
-        .unwrap()
+    let dir = lock_or_recover(runtime_state())
         .save_root
         .join("gamesave_files");
     let used = dir_size_recursive(&dir) as i64;

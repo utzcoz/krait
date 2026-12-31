@@ -23,6 +23,87 @@ use std::fs;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+pub(crate) fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Heap-allocated slice owned via raw pointer so moving it never invalidates
+/// previously derived raw pointers under aliasing rules.
+pub(crate) struct RawSlice<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+unsafe impl<T: Send> Send for RawSlice<T> {}
+
+impl<T> RawSlice<T> {
+    pub(crate) fn from_vec(v: Vec<T>) -> Self {
+        let boxed = v.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = Box::into_raw(boxed).cast::<T>();
+        Self { ptr, len }
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const T {
+        if self.len == 0 {
+            ptr::null()
+        } else {
+            self.ptr.cast_const()
+        }
+    }
+
+    pub(crate) fn as_mut_ptr(&self) -> *mut T {
+        self.ptr
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl<T> Drop for RawSlice<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                    self.ptr, self.len,
+                )));
+            }
+        }
+    }
+}
+
+/// Heap-allocated NUL-terminated C string owned via raw pointer so moving it
+/// never invalidates previously derived `*const c_char` pointers.
+pub(crate) struct RawCString(*mut c_char);
+
+unsafe impl Send for RawCString {}
+
+impl RawCString {
+    pub(crate) fn from_str_lossy(s: &str) -> Self {
+        Self(make_c_string(s).into_raw())
+    }
+
+    pub(crate) fn from_cstring(s: CString) -> Self {
+        Self(s.into_raw())
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const c_char {
+        self.0.cast_const()
+    }
+}
+
+impl Drop for RawCString {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                drop(CString::from_raw(self.0));
+            }
+        }
+    }
+}
 
 pub(crate) fn alloc_token() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0x7000);

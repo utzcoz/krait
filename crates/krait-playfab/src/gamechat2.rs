@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+use crate::{lock_or_recover, RawCString, RawSlice};
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
+
+const MAX_PRE_ENCODE_BUFFERS: usize = 256;
+const MAX_POST_DECODE_SINK_BUFFERS: usize = 16;
 
 pub const GAMECHAT2_STATE_CHANGE_TEXT_RECEIVED: u32 = 1;
 
@@ -26,15 +30,15 @@ pub struct GameChat2DataFrame {
 }
 
 struct ActiveChatBatch {
-    _ptrs: Box<[*const c_void]>,
-    changes: Box<[GameChat2TextMessageStateChange]>,
-    _texts: Vec<CString>,
+    _ptrs: RawSlice<*const c_void>,
+    changes: RawSlice<GameChat2TextMessageStateChange>,
+    _texts: Vec<RawCString>,
 }
 
 struct ActiveFrameBatch {
-    _ptrs: Box<[*const c_void]>,
-    frames: Box<[GameChat2DataFrame]>,
-    _payloads: Vec<Vec<u8>>,
+    _ptrs: RawSlice<*const c_void>,
+    frames: RawSlice<GameChat2DataFrame>,
+    _payloads: Vec<RawSlice<u8>>,
 }
 
 unsafe impl Send for ActiveChatBatch {}
@@ -75,23 +79,27 @@ fn chat2_state() -> &'static Mutex<Chat2State> {
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2Initialize(_max_users: u32) -> i32 {
-    chat2_state().lock().unwrap().initialized = true;
+    lock_or_recover(chat2_state()).initialized = true;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2Cleanup() -> i32 {
-    let mut st = chat2_state().lock().unwrap();
+    let mut st = lock_or_recover(chat2_state());
     st.initialized = false;
     st.users.clear();
     st.remote_muted.clear();
     st.relationships.clear();
+    st.pending_texts.clear();
+    st.active_chat_batches.clear();
+    st.pending_frames.clear();
+    st.active_frame_batches.clear();
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2AddLocalUser(xuid: u64) -> i32 {
-    let mut st = chat2_state().lock().unwrap();
+    let mut st = lock_or_recover(chat2_state());
     if !st.users.contains(&xuid) {
         st.users.push(xuid);
     }
@@ -105,7 +113,7 @@ pub unsafe extern "win64" fn GameChat2AddRemoteUser(xuid: u64, _endpoint_id: u64
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2RemoveUser(xuid: u64) -> i32 {
-    let mut st = chat2_state().lock().unwrap();
+    let mut st = lock_or_recover(chat2_state());
     st.users.retain(|&u| u != xuid);
     st.remote_muted.remove(&xuid);
     st.relationships.remove(&xuid);
@@ -117,7 +125,7 @@ pub unsafe extern "win64" fn GameChat2GetUsers(out_count: *mut u32, out_xuids: *
     if out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat2_state().lock().unwrap();
+    let st = lock_or_recover(chat2_state());
     let cap = *out_count as usize;
     *out_count = st.users.len() as u32;
     if !out_xuids.is_null() && cap > 0 {
@@ -132,13 +140,12 @@ pub unsafe extern "win64" fn GameChat2StartProcessingStateChanges(
     out_count: *mut u32,
     out_changes: *mut *const *const c_void,
 ) -> i32 {
-    if !out_count.is_null() {
-        *out_count = 0;
+    if out_count.is_null() || out_changes.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    if !out_changes.is_null() {
-        *out_changes = ptr::null();
-    }
-    let mut st = chat2_state().lock().unwrap();
+    *out_count = 0;
+    *out_changes = ptr::null();
+    let mut st = lock_or_recover(chat2_state());
     if st.pending_texts.is_empty() {
         return KRAIT_STATUS_SUCCESS;
     }
@@ -146,19 +153,20 @@ pub unsafe extern "win64" fn GameChat2StartProcessingStateChanges(
     let mut texts = Vec::with_capacity(items.len());
     let mut raw_changes = Vec::with_capacity(items.len());
     for (xuid, cstr) in items {
+        let raw = RawCString::from_cstring(cstr);
         raw_changes.push(GameChat2TextMessageStateChange {
             state_change_type: GAMECHAT2_STATE_CHANGE_TEXT_RECEIVED,
             sender_xuid: xuid,
-            message: cstr.as_ptr(),
+            message: raw.as_ptr(),
         });
-        texts.push(cstr);
+        texts.push(raw);
     }
-    let changes = raw_changes.into_boxed_slice();
-    let ptrs: Box<[*const c_void]> = changes
-        .iter()
-        .map(|sc| (sc as *const GameChat2TextMessageStateChange).cast::<c_void>())
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+    let changes = RawSlice::from_vec(raw_changes);
+    let changes_base = changes.as_mut_ptr();
+    let ptrs_vec: Vec<*const c_void> = (0..changes.len())
+        .map(|i| changes_base.add(i).cast::<c_void>().cast_const())
+        .collect();
+    let ptrs = RawSlice::from_vec(ptrs_vec);
     let count = ptrs.len() as u32;
     let array_ptr = ptrs.as_ptr();
     st.active_chat_batches.insert(
@@ -169,12 +177,8 @@ pub unsafe extern "win64" fn GameChat2StartProcessingStateChanges(
             _texts: texts,
         },
     );
-    if !out_count.is_null() {
-        *out_count = count;
-    }
-    if !out_changes.is_null() {
-        *out_changes = array_ptr;
-    }
+    *out_count = count;
+    *out_changes = array_ptr;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -184,7 +188,7 @@ pub unsafe extern "win64" fn GameChat2FinishProcessingStateChanges(
     changes: *const *const c_void,
 ) -> i32 {
     if !changes.is_null() {
-        let mut st = chat2_state().lock().unwrap();
+        let mut st = lock_or_recover(chat2_state());
         if let Some(b) = st.active_chat_batches.remove(&(changes as usize)) {
             let _ = b.changes.len();
             drop(b);
@@ -198,13 +202,12 @@ pub unsafe extern "win64" fn GameChat2StartProcessingDataFrames(
     out_count: *mut u32,
     out_frames: *mut *const *const c_void,
 ) -> i32 {
-    if !out_count.is_null() {
-        *out_count = 0;
+    if out_count.is_null() || out_frames.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    if !out_frames.is_null() {
-        *out_frames = ptr::null();
-    }
-    let mut st = chat2_state().lock().unwrap();
+    *out_count = 0;
+    *out_frames = ptr::null();
+    let mut st = lock_or_recover(chat2_state());
     if st.pending_frames.is_empty() {
         return KRAIT_STATUS_SUCCESS;
     }
@@ -212,23 +215,20 @@ pub unsafe extern "win64" fn GameChat2StartProcessingDataFrames(
     let mut payloads = Vec::with_capacity(items.len());
     let mut raw_frames = Vec::with_capacity(items.len());
     for (ep, bytes) in items {
+        let payload = RawSlice::from_vec(bytes);
         raw_frames.push(GameChat2DataFrame {
             endpoint_id: ep,
-            data_size: bytes.len() as u32,
-            data: if bytes.is_empty() {
-                ptr::null()
-            } else {
-                bytes.as_ptr()
-            },
+            data_size: payload.len() as u32,
+            data: payload.as_ptr(),
         });
-        payloads.push(bytes);
+        payloads.push(payload);
     }
-    let frames = raw_frames.into_boxed_slice();
-    let ptrs: Box<[*const c_void]> = frames
-        .iter()
-        .map(|fr| (fr as *const GameChat2DataFrame).cast::<c_void>())
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+    let frames = RawSlice::from_vec(raw_frames);
+    let frames_base = frames.as_mut_ptr();
+    let ptrs_vec: Vec<*const c_void> = (0..frames.len())
+        .map(|i| frames_base.add(i).cast::<c_void>().cast_const())
+        .collect();
+    let ptrs = RawSlice::from_vec(ptrs_vec);
     let count = ptrs.len() as u32;
     let array_ptr = ptrs.as_ptr();
     st.active_frame_batches.insert(
@@ -239,12 +239,8 @@ pub unsafe extern "win64" fn GameChat2StartProcessingDataFrames(
             _payloads: payloads,
         },
     );
-    if !out_count.is_null() {
-        *out_count = count;
-    }
-    if !out_frames.is_null() {
-        *out_frames = array_ptr;
-    }
+    *out_count = count;
+    *out_frames = array_ptr;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -254,7 +250,7 @@ pub unsafe extern "win64" fn GameChat2FinishProcessingDataFrames(
     frames: *const *const c_void,
 ) -> i32 {
     if !frames.is_null() {
-        let mut st = chat2_state().lock().unwrap();
+        let mut st = lock_or_recover(chat2_state());
         if let Some(b) = st.active_frame_batches.remove(&(frames as usize)) {
             let _ = b.frames.len();
             drop(b);
@@ -271,9 +267,7 @@ pub unsafe extern "win64" fn GameChat2ProcessIncomingData(
 ) -> i32 {
     if data_size > 0 && !data.is_null() {
         let bytes = std::slice::from_raw_parts(data, data_size as usize).to_vec();
-        chat2_state()
-            .lock()
-            .unwrap()
+        lock_or_recover(chat2_state())
             .pending_frames
             .push((source_endpoint_id, bytes));
     }
@@ -295,7 +289,7 @@ pub unsafe extern "win64" fn GameChat2SetThreadProcessor(_ty: u32, _processor: u
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2SetAudioEncodingBitrate(bitrate: u32) -> i32 {
-    chat2_state().lock().unwrap().bitrate = bitrate;
+    lock_or_recover(chat2_state()).bitrate = bitrate;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -304,9 +298,7 @@ pub unsafe extern "win64" fn GameChat2SetCommunicationRelationship(
     target_xuid: u64,
     relationship: u32,
 ) -> i32 {
-    chat2_state()
-        .lock()
-        .unwrap()
+    lock_or_recover(chat2_state())
         .relationships
         .insert(target_xuid, relationship);
     KRAIT_STATUS_SUCCESS
@@ -320,9 +312,7 @@ pub unsafe extern "win64" fn GameChat2GetCommunicationRelationship(
     if out_relationship.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_relationship = chat2_state()
-        .lock()
-        .unwrap()
+    *out_relationship = lock_or_recover(chat2_state())
         .relationships
         .get(&target_xuid)
         .copied()
@@ -332,7 +322,7 @@ pub unsafe extern "win64" fn GameChat2GetCommunicationRelationship(
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2SetMicrophoneMuted(muted: u8) -> i32 {
-    chat2_state().lock().unwrap().mic_muted = muted != 0;
+    lock_or_recover(chat2_state()).mic_muted = muted != 0;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -341,15 +331,13 @@ pub unsafe extern "win64" fn GameChat2GetMicrophoneMuted(out_muted: *mut u8) -> 
     if out_muted.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_muted = u8::from(chat2_state().lock().unwrap().mic_muted);
+    *out_muted = u8::from(lock_or_recover(chat2_state()).mic_muted);
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2SetRemoteUserMuted(target_xuid: u64, muted: u8) -> i32 {
-    chat2_state()
-        .lock()
-        .unwrap()
+    lock_or_recover(chat2_state())
         .remote_muted
         .insert(target_xuid, muted != 0);
     KRAIT_STATUS_SUCCESS
@@ -364,9 +352,7 @@ pub unsafe extern "win64" fn GameChat2GetRemoteUserMuted(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     *out_muted = u8::from(
-        chat2_state()
-            .lock()
-            .unwrap()
+        lock_or_recover(chat2_state())
             .remote_muted
             .get(&target_xuid)
             .copied()
@@ -379,7 +365,7 @@ pub unsafe extern "win64" fn GameChat2GetRemoteUserMuted(
 pub unsafe extern "win64" fn GameChat2SendChatText(text: *const c_char) -> i32 {
     if !text.is_null() {
         let msg = CStr::from_ptr(text).to_owned();
-        let mut st = chat2_state().lock().unwrap();
+        let mut st = lock_or_recover(chat2_state());
         let sender = st.users.first().copied().unwrap_or(0);
         st.pending_texts.push((sender, msg));
     }
@@ -388,7 +374,7 @@ pub unsafe extern "win64" fn GameChat2SendChatText(text: *const c_char) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn GameChat2SetSpeechToTextConversionPreference(enabled: u8) -> i32 {
-    chat2_state().lock().unwrap().stt_enabled = enabled != 0;
+    lock_or_recover(chat2_state()).stt_enabled = enabled != 0;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -486,26 +472,26 @@ struct ChatStreamEntry {
     users: Vec<usize>,
     preprocessed_format: GameChatAudioFormat,
     processed_format: GameChatAudioFormat,
-    queued_buffers: Vec<Vec<u8>>,
-    checked_out_buffers: HashMap<usize, Vec<u8>>,
+    queued_buffers: VecDeque<Vec<u8>>,
+    checked_out_buffers: HashMap<usize, RawSlice<u8>>,
 }
 
 struct ChatMgrActiveStateBatch {
-    _ptrs: Box<[*const c_void]>,
-    _changes: Box<[GameChatStateChange]>,
-    _texts: Vec<Vec<u16>>,
+    _ptrs: RawSlice<*const c_void>,
+    _changes: RawSlice<GameChatStateChange>,
+    _texts: Vec<RawSlice<u16>>,
 }
 
 struct ChatMgrActiveFrameBatch {
-    _ptrs: Box<[*const c_void]>,
-    _frames: Box<[GameChatDataFrame]>,
-    _payloads: Vec<Vec<u8>>,
-    _endpoints: Vec<Vec<*mut c_void>>,
+    _ptrs: RawSlice<*const c_void>,
+    _frames: RawSlice<GameChatDataFrame>,
+    _payloads: Vec<RawSlice<u8>>,
+    _endpoints: Vec<RawSlice<*mut c_void>>,
 }
 
 struct ChatMgrActiveStreamBatch {
-    _ptrs: Box<[*const c_void]>,
-    _changes: Box<[GameChatStreamStateChange]>,
+    _ptrs: RawSlice<*const c_void>,
+    _changes: RawSlice<GameChatStreamStateChange>,
 }
 
 unsafe impl Send for ChatMgrActiveStateBatch {}
@@ -667,7 +653,7 @@ fn add_user_internal(
             users: vec![handle],
             preprocessed_format: default_pcm_format(),
             processed_format: default_pcm_format(),
-            queued_buffers: Vec::new(),
+            queued_buffers: VecDeque::new(),
             checked_out_buffers: HashMap::new(),
         });
         st.pending_stream_changes
@@ -682,7 +668,7 @@ fn add_user_internal(
             users: vec![handle],
             preprocessed_format: default_pcm_format(),
             processed_format: default_pcm_format(),
-            queued_buffers: Vec::new(),
+            queued_buffers: VecDeque::new(),
             checked_out_buffers: HashMap::new(),
         });
         st.pending_stream_changes.push((
@@ -700,7 +686,7 @@ fn add_user_internal(
             users: vec![handle],
             preprocessed_format: default_pcm_format(),
             processed_format: default_pcm_format(),
-            queued_buffers: Vec::new(),
+            queued_buffers: VecDeque::new(),
             checked_out_buffers: HashMap::new(),
         });
         st.pending_stream_changes.push((
@@ -747,7 +733,7 @@ pub unsafe extern "win64" fn ChatManagerInitialize(
     _use_bluetooth_hf_profile: u8,
     audio_manipulation_mode: u32,
 ) -> i32 {
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     st.initialized = true;
     st.audio_manipulation_mode = audio_manipulation_mode;
     KRAIT_STATUS_SUCCESS
@@ -755,7 +741,7 @@ pub unsafe extern "win64" fn ChatManagerInitialize(
 
 #[no_mangle]
 pub unsafe extern "win64" fn ChatManagerCleanup() -> i32 {
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     *st = ChatManagerState::default();
     KRAIT_STATUS_SUCCESS
 }
@@ -769,7 +755,7 @@ pub unsafe extern "win64" fn ChatManagerAddLocalUser(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let xuid = utf16_ptr_to_vec(xbox_user_id);
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     *out_chat_user = add_user_internal(&mut st, xuid, true, 0);
     KRAIT_STATUS_SUCCESS
 }
@@ -784,7 +770,7 @@ pub unsafe extern "win64" fn ChatManagerAddRemoteUser(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let xuid = utf16_ptr_to_vec(xbox_user_id);
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     *out_chat_user = add_user_internal(&mut st, xuid, false, endpoint_identifier as usize);
     KRAIT_STATUS_SUCCESS
 }
@@ -795,7 +781,7 @@ pub unsafe extern "win64" fn ChatManagerRemoveUser(chat_user: *mut c_void) -> i3
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let key = chat_user as usize;
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     st.users.retain(|u| u.handle != key);
     for u in &mut st.users {
         u.relationships.remove(&key);
@@ -830,7 +816,7 @@ pub unsafe extern "win64" fn ChatManagerGetChatUsers(
     if out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let cap = *out_count as usize;
     *out_count = st.users.len() as u32;
     if !out_users.is_null() && cap > 0 {
@@ -846,13 +832,13 @@ pub unsafe extern "win64" fn ChatManagerGetAudioEncodingBitrate(out_bitrate: *mu
     if out_bitrate.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_bitrate = chat_mgr_state().lock().unwrap().audio_bitrate;
+    *out_bitrate = lock_or_recover(chat_mgr_state()).audio_bitrate;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn ChatManagerSetAudioEncodingBitrate(bitrate: u32) -> i32 {
-    chat_mgr_state().lock().unwrap().audio_bitrate = bitrate;
+    lock_or_recover(chat_mgr_state()).audio_bitrate = bitrate;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -861,7 +847,7 @@ pub unsafe extern "win64" fn ChatManagerGetAudioManipulationMode(out_mode: *mut 
     if out_mode.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_mode = chat_mgr_state().lock().unwrap().audio_manipulation_mode;
+    *out_mode = lock_or_recover(chat_mgr_state()).audio_manipulation_mode;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -870,19 +856,19 @@ pub unsafe extern "win64" fn ChatManagerGetDebugMemoryMode(out_mode: *mut u32) -
     if out_mode.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_mode = chat_mgr_state().lock().unwrap().debug_memory_mode;
+    *out_mode = lock_or_recover(chat_mgr_state()).debug_memory_mode;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn ChatManagerSetDebugMemoryMode(mode: u32) -> i32 {
-    chat_mgr_state().lock().unwrap().debug_memory_mode = mode;
+    lock_or_recover(chat_mgr_state()).debug_memory_mode = mode;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn ChatManagerSetLegacyUwpEraCompatModeEnabled(enabled: u8) -> i32 {
-    chat_mgr_state().lock().unwrap().legacy_uwp_era_compat = enabled != 0;
+    lock_or_recover(chat_mgr_state()).legacy_uwp_era_compat = enabled != 0;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -891,7 +877,7 @@ pub unsafe extern "win64" fn ChatManagerSetMemFunctions(
     alloc_fn: Option<GameChatMemAllocFunc>,
     free_fn: Option<GameChatMemFreeFunc>,
 ) -> i32 {
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     st.mem_alloc = alloc_fn.map(|f| f as usize).unwrap_or(0);
     st.mem_free = free_fn.map(|f| f as usize).unwrap_or(0);
     KRAIT_STATUS_SUCCESS
@@ -905,7 +891,7 @@ pub unsafe extern "win64" fn ChatManagerGetMemFunctions(
     if out_alloc.is_null() || out_free.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     *out_alloc = if st.mem_alloc != 0 {
         Some(std::mem::transmute::<usize, GameChatMemAllocFunc>(
             st.mem_alloc,
@@ -928,9 +914,7 @@ pub unsafe extern "win64" fn ChatManagerSetThreadProcessor(
     thread_type: u32,
     processor_number: u32,
 ) -> i32 {
-    chat_mgr_state()
-        .lock()
-        .unwrap()
+    lock_or_recover(chat_mgr_state())
         .thread_processors
         .insert(thread_type, processor_number);
     KRAIT_STATUS_SUCCESS
@@ -944,9 +928,7 @@ pub unsafe extern "win64" fn ChatManagerGetThreadProcessor(
     if out_processor.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_processor = chat_mgr_state()
-        .lock()
-        .unwrap()
+    *out_processor = lock_or_recover(chat_mgr_state())
         .thread_processors
         .get(&thread_type)
         .copied()
@@ -959,9 +941,7 @@ pub unsafe extern "win64" fn ChatManagerSetThreadAffinityMask(
     thread_type: u32,
     affinity_mask: u64,
 ) -> i32 {
-    chat_mgr_state()
-        .lock()
-        .unwrap()
+    lock_or_recover(chat_mgr_state())
         .thread_affinities
         .insert(thread_type, affinity_mask);
     KRAIT_STATUS_SUCCESS
@@ -975,9 +955,7 @@ pub unsafe extern "win64" fn ChatManagerGetThreadAffinityMask(
     if out_affinity_mask.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_affinity_mask = chat_mgr_state()
-        .lock()
-        .unwrap()
+    *out_affinity_mask = lock_or_recover(chat_mgr_state())
         .thread_affinities
         .get(&thread_type)
         .copied()
@@ -993,7 +971,7 @@ pub unsafe extern "win64" fn ChatManagerGetPreEncodeAudioStreams(
     if out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let cap = *out_count;
     write_stream_list(
         &st,
@@ -1013,7 +991,7 @@ pub unsafe extern "win64" fn ChatManagerGetPostDecodeAudioSourceStreams(
     if out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let cap = *out_count;
     write_stream_list(
         &st,
@@ -1033,7 +1011,7 @@ pub unsafe extern "win64" fn ChatManagerGetPostDecodeAudioSinkStreams(
     if out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let cap = *out_count;
     write_stream_list(
         &st,
@@ -1056,9 +1034,7 @@ pub unsafe extern "win64" fn ChatManagerProcessIncomingPacket(
     }
     if packet_byte_count > 0 {
         let bytes = std::slice::from_raw_parts(packet_buffer, packet_byte_count as usize).to_vec();
-        chat_mgr_state()
-            .lock()
-            .unwrap()
+        lock_or_recover(chat_mgr_state())
             .pending_data_frames
             .push((source_endpoint_identifier as usize, bytes));
     }
@@ -1070,50 +1046,45 @@ pub unsafe extern "win64" fn ChatManagerStartProcessingStateChanges(
     out_count: *mut u32,
     out_changes: *mut *const *const c_void,
 ) -> i32 {
-    if !out_count.is_null() {
-        *out_count = 0;
+    if out_count.is_null() || out_changes.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    if !out_changes.is_null() {
-        *out_changes = ptr::null();
-    }
-    let mut st = chat_mgr_state().lock().unwrap();
+    *out_count = 0;
+    *out_changes = ptr::null();
+    let mut st = lock_or_recover(chat_mgr_state());
     if st.pending_state_changes.is_empty() {
         return KRAIT_STATUS_SUCCESS;
     }
     let items = std::mem::take(&mut st.pending_state_changes);
     let mut texts = Vec::with_capacity(items.len());
-    let mut changes = Vec::with_capacity(items.len());
+    let mut raw_changes = Vec::with_capacity(items.len());
     for (ty, sender, utf16) in items {
-        let ptr = utf16.as_ptr();
-        texts.push(utf16);
-        changes.push(GameChatStateChange {
+        let text = RawSlice::from_vec(utf16);
+        raw_changes.push(GameChatStateChange {
             state_change_type: ty,
             sender: sender as *mut c_void,
-            message_utf16: ptr,
+            message_utf16: text.as_ptr(),
         });
+        texts.push(text);
     }
-    let boxed = changes.into_boxed_slice();
-    let ptrs: Box<[*const c_void]> = boxed
-        .iter()
-        .map(|sc| (sc as *const GameChatStateChange).cast::<c_void>())
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+    let changes = RawSlice::from_vec(raw_changes);
+    let changes_base = changes.as_mut_ptr();
+    let ptrs_vec: Vec<*const c_void> = (0..changes.len())
+        .map(|i| changes_base.add(i).cast::<c_void>().cast_const())
+        .collect();
+    let ptrs = RawSlice::from_vec(ptrs_vec);
     let count = ptrs.len() as u32;
     let array_ptr = ptrs.as_ptr();
     st.active_state_batches.insert(
         array_ptr as usize,
         ChatMgrActiveStateBatch {
             _ptrs: ptrs,
-            _changes: boxed,
+            _changes: changes,
             _texts: texts,
         },
     );
-    if !out_count.is_null() {
-        *out_count = count;
-    }
-    if !out_changes.is_null() {
-        *out_changes = array_ptr;
-    }
+    *out_count = count;
+    *out_changes = array_ptr;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1123,9 +1094,7 @@ pub unsafe extern "win64" fn ChatManagerFinishProcessingStateChanges(
     changes: *const *const c_void,
 ) -> i32 {
     if !changes.is_null() {
-        chat_mgr_state()
-            .lock()
-            .unwrap()
+        lock_or_recover(chat_mgr_state())
             .active_state_batches
             .remove(&(changes as usize));
     }
@@ -1137,62 +1106,51 @@ pub unsafe extern "win64" fn ChatManagerStartProcessingDataFrames(
     out_count: *mut u32,
     out_frames: *mut *const *const c_void,
 ) -> i32 {
-    if !out_count.is_null() {
-        *out_count = 0;
+    if out_count.is_null() || out_frames.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    if !out_frames.is_null() {
-        *out_frames = ptr::null();
-    }
-    let mut st = chat_mgr_state().lock().unwrap();
+    *out_count = 0;
+    *out_frames = ptr::null();
+    let mut st = lock_or_recover(chat_mgr_state());
     if st.pending_data_frames.is_empty() {
         return KRAIT_STATUS_SUCCESS;
     }
     let items = std::mem::take(&mut st.pending_data_frames);
     let mut payloads = Vec::with_capacity(items.len());
     let mut endpoints = Vec::with_capacity(items.len());
-    let mut frames = Vec::with_capacity(items.len());
+    let mut raw_frames = Vec::with_capacity(items.len());
     for (ep, bytes) in items {
-        let ep_vec = vec![ep as *mut c_void];
-        let ep_ptr = ep_vec.as_ptr();
-        let data_ptr = if bytes.is_empty() {
-            ptr::null()
-        } else {
-            bytes.as_ptr()
-        };
-        let len = bytes.len() as u32;
-        endpoints.push(ep_vec);
-        payloads.push(bytes);
-        frames.push(GameChatDataFrame {
+        let ep_slice = RawSlice::from_vec(vec![ep as *mut c_void]);
+        let payload = RawSlice::from_vec(bytes);
+        raw_frames.push(GameChatDataFrame {
             target_endpoint_count: 1,
-            target_endpoint_identifiers: ep_ptr,
+            target_endpoint_identifiers: ep_slice.as_ptr(),
             transport_requirement: 0,
-            packet_byte_count: len,
-            packet_buffer: data_ptr,
+            packet_byte_count: payload.len() as u32,
+            packet_buffer: payload.as_ptr(),
         });
+        endpoints.push(ep_slice);
+        payloads.push(payload);
     }
-    let boxed = frames.into_boxed_slice();
-    let ptrs: Box<[*const c_void]> = boxed
-        .iter()
-        .map(|fr| (fr as *const GameChatDataFrame).cast::<c_void>())
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+    let frames = RawSlice::from_vec(raw_frames);
+    let frames_base = frames.as_mut_ptr();
+    let ptrs_vec: Vec<*const c_void> = (0..frames.len())
+        .map(|i| frames_base.add(i).cast::<c_void>().cast_const())
+        .collect();
+    let ptrs = RawSlice::from_vec(ptrs_vec);
     let count = ptrs.len() as u32;
     let array_ptr = ptrs.as_ptr();
     st.active_frame_batches.insert(
         array_ptr as usize,
         ChatMgrActiveFrameBatch {
             _ptrs: ptrs,
-            _frames: boxed,
+            _frames: frames,
             _payloads: payloads,
             _endpoints: endpoints,
         },
     );
-    if !out_count.is_null() {
-        *out_count = count;
-    }
-    if !out_frames.is_null() {
-        *out_frames = array_ptr;
-    }
+    *out_count = count;
+    *out_frames = array_ptr;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1202,9 +1160,7 @@ pub unsafe extern "win64" fn ChatManagerFinishProcessingDataFrames(
     frames: *const *const c_void,
 ) -> i32 {
     if !frames.is_null() {
-        chat_mgr_state()
-            .lock()
-            .unwrap()
+        lock_or_recover(chat_mgr_state())
             .active_frame_batches
             .remove(&(frames as usize));
     }
@@ -1216,30 +1172,29 @@ pub unsafe extern "win64" fn ChatManagerStartProcessingStreamStateChanges(
     out_count: *mut u32,
     out_changes: *mut *const *const c_void,
 ) -> i32 {
-    if !out_count.is_null() {
-        *out_count = 0;
+    if out_count.is_null() || out_changes.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    if !out_changes.is_null() {
-        *out_changes = ptr::null();
-    }
-    let mut st = chat_mgr_state().lock().unwrap();
+    *out_count = 0;
+    *out_changes = ptr::null();
+    let mut st = lock_or_recover(chat_mgr_state());
     if st.pending_stream_changes.is_empty() {
         return KRAIT_STATUS_SUCCESS;
     }
     let items = std::mem::take(&mut st.pending_stream_changes);
-    let changes: Box<[GameChatStreamStateChange]> = items
+    let raw_changes: Vec<GameChatStreamStateChange> = items
         .into_iter()
         .map(|(ty, h)| GameChatStreamStateChange {
             state_change_type: ty,
             stream_handle: h as *mut c_void,
         })
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
-    let ptrs: Box<[*const c_void]> = changes
-        .iter()
-        .map(|sc| (sc as *const GameChatStreamStateChange).cast::<c_void>())
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+        .collect();
+    let changes = RawSlice::from_vec(raw_changes);
+    let changes_base = changes.as_mut_ptr();
+    let ptrs_vec: Vec<*const c_void> = (0..changes.len())
+        .map(|i| changes_base.add(i).cast::<c_void>().cast_const())
+        .collect();
+    let ptrs = RawSlice::from_vec(ptrs_vec);
     let count = ptrs.len() as u32;
     let array_ptr = ptrs.as_ptr();
     st.active_stream_batches.insert(
@@ -1249,12 +1204,8 @@ pub unsafe extern "win64" fn ChatManagerStartProcessingStreamStateChanges(
             _changes: changes,
         },
     );
-    if !out_count.is_null() {
-        *out_count = count;
-    }
-    if !out_changes.is_null() {
-        *out_changes = array_ptr;
-    }
+    *out_count = count;
+    *out_changes = array_ptr;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -1264,9 +1215,7 @@ pub unsafe extern "win64" fn ChatManagerFinishProcessingStreamStateChanges(
     changes: *const *const c_void,
 ) -> i32 {
     if !changes.is_null() {
-        chat_mgr_state()
-            .lock()
-            .unwrap()
+        lock_or_recover(chat_mgr_state())
             .active_stream_batches
             .remove(&(changes as usize));
     }
@@ -1281,7 +1230,7 @@ pub unsafe extern "win64" fn ChatUserGetXboxUserId(
     if chat_user.is_null() || out_xbox_user_id.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user(&st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1297,7 +1246,7 @@ pub unsafe extern "win64" fn ChatUserGetIsLocal(
     if chat_user.is_null() || out_is_local.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user(&st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1313,7 +1262,7 @@ pub unsafe extern "win64" fn ChatUserGetCustomUserContext(
     if chat_user.is_null() || out_context.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user(&st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1329,7 +1278,7 @@ pub unsafe extern "win64" fn ChatUserSetCustomUserContext(
     if chat_user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user_mut(&mut st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1345,7 +1294,7 @@ pub unsafe extern "win64" fn ChatUserGetChatIndicator(
     if chat_user.is_null() || out_indicator.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user(&st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1367,7 +1316,7 @@ pub unsafe extern "win64" fn ChatUserGetAudioRenderVolume(
     if chat_user.is_null() || out_volume.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user(&st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1385,7 +1334,7 @@ pub unsafe extern "win64" fn ChatUserSetAudioRenderVolume(
     if chat_user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user_mut(&mut st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1401,7 +1350,7 @@ pub unsafe extern "win64" fn ChatUserGetMicrophoneMuted(
     if chat_user.is_null() || out_muted.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user(&st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1414,7 +1363,7 @@ pub unsafe extern "win64" fn ChatUserSetMicrophoneMuted(chat_user: *mut c_void, 
     if chat_user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user_mut(&mut st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1432,7 +1381,7 @@ pub unsafe extern "win64" fn ChatUserGetRemoteUserMuted(
     if target_user.is_null() || out_muted.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user(&st, target_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1450,7 +1399,7 @@ pub unsafe extern "win64" fn ChatUserSetRemoteUserMuted(
     if target_user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user_mut(&mut st, target_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1467,7 +1416,7 @@ pub unsafe extern "win64" fn ChatUserSetCommunicationRelationship(
     if chat_user.is_null() || target_user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user_mut(&mut st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1485,7 +1434,7 @@ pub unsafe extern "win64" fn ChatUserGetEffectiveCommunicationRelationship(
     if chat_user.is_null() || target_user.is_null() || out_relationship.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user(&st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1508,7 +1457,7 @@ pub unsafe extern "win64" fn ChatUserGetSpeechToTextConversionPreferenceEnabled(
     if chat_user.is_null() || out_enabled.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user(&st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1524,7 +1473,7 @@ pub unsafe extern "win64" fn ChatUserGetTextToSpeechConversionPreferenceEnabled(
     if chat_user.is_null() || out_enabled.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(u) = find_user(&st, chat_user) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1541,7 +1490,7 @@ pub unsafe extern "win64" fn ChatUserSendChatText(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let text = utf16_ptr_to_vec(message);
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     st.pending_state_changes.push((
         GAME_CHAT_STATE_CHANGE_TEXT_CHAT_RECEIVED,
         chat_user as usize,
@@ -1559,7 +1508,7 @@ pub unsafe extern "win64" fn ChatUserSynthesizeTextToSpeech(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let text = utf16_ptr_to_vec(message);
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     st.pending_state_changes.push((
         GAME_CHAT_STATE_CHANGE_TRANSCRIBED_CHAT_RECEIVED,
         chat_user as usize,
@@ -1575,7 +1524,7 @@ pub unsafe extern "win64" fn GameChatFailFastWithInform(message: *const c_char, 
     } else {
         CStr::from_ptr(message).to_string_lossy().into_owned()
     };
-    chat_mgr_state().lock().unwrap().last_fail_fast = Some(format!("{code:#x}: {msg}"));
+    lock_or_recover(chat_mgr_state()).last_fail_fast = Some(format!("{code:#x}: {msg}"));
 }
 
 unsafe fn stream_get_users(
@@ -1587,7 +1536,7 @@ unsafe fn stream_get_users(
     if stream.is_null() || out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, kind) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1610,19 +1559,19 @@ unsafe fn stream_get_next_buffer(
     if stream.is_null() || out_byte_count.is_null() || out_buffer.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream_mut(&mut st, stream, kind) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
-    if s.queued_buffers.is_empty() {
+    let Some(buf) = s.queued_buffers.pop_front() else {
         *out_byte_count = 0;
         *out_buffer = ptr::null();
         return KRAIT_STATUS_SUCCESS;
-    }
-    let buf = s.queued_buffers.remove(0);
+    };
     let len = buf.len() as u32;
-    let p = buf.as_ptr();
-    s.checked_out_buffers.insert(p as usize, buf);
+    let raw = RawSlice::from_vec(buf);
+    let p = raw.as_ptr();
+    s.checked_out_buffers.insert(p as usize, raw);
     *out_byte_count = len;
     *out_buffer = p;
     KRAIT_STATUS_SUCCESS
@@ -1636,7 +1585,7 @@ unsafe fn stream_return_buffer(
     if stream.is_null() || buffer.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream_mut(&mut st, stream, kind) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1653,7 +1602,7 @@ pub unsafe extern "win64" fn PreEncodeAudioStreamGetAvailableBufferCount(
     if stream.is_null() || out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PreEncode) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1669,7 +1618,7 @@ pub unsafe extern "win64" fn PreEncodeAudioStreamGetCustomStreamContext(
     if stream.is_null() || out_context.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PreEncode) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1685,7 +1634,7 @@ pub unsafe extern "win64" fn PreEncodeAudioStreamSetCustomStreamContext(
     if stream.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream_mut(&mut st, stream, ChatStreamKind::PreEncode) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1723,7 +1672,7 @@ pub unsafe extern "win64" fn PreEncodeAudioStreamGetPreprocessedFormat(
     if stream.is_null() || out_format.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PreEncode) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1739,7 +1688,7 @@ pub unsafe extern "win64" fn PreEncodeAudioStreamSetProcessedFormat(
     if stream.is_null() || format.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream_mut(&mut st, stream, ChatStreamKind::PreEncode) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1764,7 +1713,7 @@ pub unsafe extern "win64" fn PreEncodeAudioStreamIsOpen(
     if stream.is_null() || out_is_open.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PreEncode) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1781,13 +1730,16 @@ pub unsafe extern "win64" fn PreEncodeAudioStreamSubmitBuffer(
     if stream.is_null() || (byte_count > 0 && buffer.is_null()) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream_mut(&mut st, stream, ChatStreamKind::PreEncode) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     if byte_count > 0 {
         let bytes = std::slice::from_raw_parts(buffer, byte_count as usize).to_vec();
-        s.queued_buffers.push(bytes);
+        while s.queued_buffers.len() >= MAX_PRE_ENCODE_BUFFERS {
+            s.queued_buffers.pop_front();
+        }
+        s.queued_buffers.push_back(bytes);
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -1801,7 +1753,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSourceStreamGetAvailableBufferCount(
     if stream.is_null() || out_count.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PostDecodeSource) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1817,7 +1769,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSourceStreamGetCustomStreamContext(
     if stream.is_null() || out_context.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PostDecodeSource) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1833,7 +1785,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSourceStreamSetCustomStreamContext(
     if stream.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream_mut(&mut st, stream, ChatStreamKind::PostDecodeSource) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1871,7 +1823,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSourceStreamGetPreprocessedFormat(
     if stream.is_null() || out_format.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PostDecodeSource) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1901,7 +1853,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSourceStreamIsOpen(
     if stream.is_null() || out_is_open.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PostDecodeSource) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1920,7 +1872,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSinkStreamCanReceiveAudioFromSourceS
     if sink_stream.is_null() || source_stream.is_null() || out_can_receive.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let valid = find_stream(&st, sink_stream, ChatStreamKind::PostDecodeSink).is_some()
         && find_stream(&st, source_stream, ChatStreamKind::PostDecodeSource).is_some();
     *out_can_receive = u8::from(valid);
@@ -1938,7 +1890,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSinkStreamGetCustomStreamContext(
     if stream.is_null() || out_context.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PostDecodeSink) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1954,7 +1906,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSinkStreamSetCustomStreamContext(
     if stream.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream_mut(&mut st, stream, ChatStreamKind::PostDecodeSink) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1970,7 +1922,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSinkStreamGetDeviceId(
     if stream.is_null() || out_device_id.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PostDecodeSink) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -1995,7 +1947,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSinkStreamIsOpen(
     if stream.is_null() || out_is_open.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = chat_mgr_state().lock().unwrap();
+    let st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream(&st, stream, ChatStreamKind::PostDecodeSink) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -2011,7 +1963,7 @@ pub unsafe extern "win64" fn PostDecodeAudioSinkStreamSetProcessedFormat(
     if stream.is_null() || format.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream_mut(&mut st, stream, ChatStreamKind::PostDecodeSink) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
@@ -2028,13 +1980,16 @@ pub unsafe extern "win64" fn PostDecodeAudioSinkStreamSubmitMixedBuffer(
     if stream.is_null() || (byte_count > 0 && buffer.is_null()) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut st = chat_mgr_state().lock().unwrap();
+    let mut st = lock_or_recover(chat_mgr_state());
     let Some(s) = find_stream_mut(&mut st, stream, ChatStreamKind::PostDecodeSink) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     if byte_count > 0 {
         let bytes = std::slice::from_raw_parts(buffer, byte_count as usize).to_vec();
-        s.queued_buffers.push(bytes);
+        while s.queued_buffers.len() >= MAX_POST_DECODE_SINK_BUFFERS {
+            s.queued_buffers.pop_front();
+        }
+        s.queued_buffers.push_back(bytes);
     }
     KRAIT_STATUS_SUCCESS
 }

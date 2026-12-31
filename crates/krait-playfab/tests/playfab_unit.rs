@@ -1200,3 +1200,191 @@ fn gamechat2_full_72_export_surface_and_edge_cases() {
         assert_eq!(ChatManagerCleanup(), 0);
     }
 }
+
+#[test]
+fn test_playfab_handle_registry_arena_and_cleanup_regressions() {
+    let _g = lock_global();
+    unsafe {
+        // Party double-destroy, entity-id after local user destruction, XBL cleanup, and null out checks.
+        let mut ph: *mut c_void = ptr::null_mut();
+        assert_eq!(PartyInitialize(ptr::null(), &mut ph), KRAIT_STATUS_SUCCESS);
+        let mut lu: *mut c_void = ptr::null_mut();
+        let eid = CString::new("ep-owner").unwrap();
+        assert_eq!(
+            PartyCreateLocalUser(ph, eid.as_ptr(), ptr::null(), &mut lu),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut net: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            PartyCreateNewNetwork(
+                ph,
+                lu,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut net
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut ep: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            PartyNetworkCreateEndpoint(
+                net,
+                lu,
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                &mut ep
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(PartyDestroyLocalUser(ph, lu), KRAIT_STATUS_SUCCESS);
+        assert_eq!(
+            PartyDestroyLocalUser(ph, lu),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        let mut eid_out: *const c_char = ptr::dangling();
+        assert_eq!(
+            PartyEndpointGetEntityId(ep, &mut eid_out),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert!(eid_out.is_null());
+        let mut sc_cnt = 0u32;
+        assert_eq!(
+            PartyStartProcessingStateChanges(ph, &mut sc_cnt, ptr::null_mut()),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            PartyNetworkDestroyEndpoint(net, ep, ptr::null_mut()),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PartyNetworkDestroyEndpoint(net, ep, ptr::null_mut()),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(PartyCleanup(ph), KRAIT_STATUS_SUCCESS);
+        assert_eq!(
+            PartyNetworkLeaveNetwork(net, ptr::null_mut()),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        let mut xh: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            PartyXblInitialize(ptr::null_mut(), 1, &mut xh),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut xu: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            PartyXblCreateLocalChatUser(xh, 7, ptr::null_mut(), &mut xu),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(PartyXblCleanup(xh), KRAIT_STATUS_SUCCESS);
+        let mut xcnt = 9u32;
+        let mut xptr: *const *mut c_void = ptr::dangling();
+        assert_eq!(
+            PartyXblGetChatUsers(xh, &mut xcnt, &mut xptr),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(xcnt, 0);
+        assert!(xptr.is_null());
+        assert_eq!(
+            PartyXblDestroyChatUser(xh, xu),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+
+        // Multiplayer: repeated leave/delete stays valid until disconnect batch finishes,
+        // and property pointers stay valid after overwriting the same key.
+        let mut mp: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            PFMultiplayerInitialize(ptr::null(), &mut mp),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut lobby: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            PFMultiplayerCreateAndJoinLobby(
+                mp,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                &mut lobby
+            ),
+            KRAIT_STATUS_SUCCESS
+        );
+        let k = CString::new("mode").unwrap();
+        let v1 = CString::new("first").unwrap();
+        let v2 = CString::new("second").unwrap();
+        assert_eq!(
+            PFLobbyPostUpdate(lobby, k.as_ptr(), v1.as_ptr(), ptr::null_mut()),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut p1: *const c_char = ptr::null();
+        assert_eq!(
+            PFLobbyGetLobbyProperty(lobby, k.as_ptr(), &mut p1),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFLobbyPostUpdate(lobby, k.as_ptr(), v2.as_ptr(), ptr::null_mut()),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(CStr::from_ptr(p1).to_str().unwrap(), "first");
+        assert_eq!(
+            PFLobbyLeave(lobby, ptr::null(), ptr::null_mut()),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFLobbyLeave(lobby, ptr::null(), ptr::null_mut()),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut max_m = 0u32;
+        assert_eq!(
+            PFLobbyGetMaxMemberCount(lobby, &mut max_m),
+            KRAIT_STATUS_SUCCESS
+        );
+        let mut lcnt = 0u32;
+        let mut larr: *const *const c_void = ptr::null();
+        assert_eq!(
+            PFMultiplayerStartProcessingLobbyStateChanges(mp, &mut lcnt, &mut larr),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFMultiplayerFinishProcessingLobbyStateChanges(mp, lcnt, larr),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            PFLobbyGetMaxMemberCount(lobby, &mut max_m),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(PFMultiplayerUninitialize(mp), KRAIT_STATUS_SUCCESS);
+
+        // GameChat2Cleanup clears pending texts/frames and null out pointers are rejected.
+        assert_eq!(GameChat2Initialize(4), KRAIT_STATUS_SUCCESS);
+        let txt = CString::new("queued").unwrap();
+        assert_eq!(GameChat2SendChatText(txt.as_ptr()), KRAIT_STATUS_SUCCESS);
+        let raw = [1u8, 2, 3];
+        assert_eq!(
+            GameChat2ProcessIncomingData(1, raw.len() as u32, raw.as_ptr()),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(
+            GameChat2StartProcessingStateChanges(&mut lcnt, ptr::null_mut()),
+            KRAIT_STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(GameChat2Cleanup(), KRAIT_STATUS_SUCCESS);
+        assert_eq!(GameChat2Initialize(4), KRAIT_STATUS_SUCCESS);
+        assert_eq!(
+            GameChat2StartProcessingStateChanges(&mut lcnt, &mut larr),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(lcnt, 0);
+        assert_eq!(
+            GameChat2StartProcessingDataFrames(&mut lcnt, &mut larr),
+            KRAIT_STATUS_SUCCESS
+        );
+        assert_eq!(lcnt, 0);
+        assert_eq!(GameChat2Cleanup(), KRAIT_STATUS_SUCCESS);
+    }
+}

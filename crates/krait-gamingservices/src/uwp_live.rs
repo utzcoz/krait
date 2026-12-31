@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{copy_cstr_to_buf, cstr_to_string, E_FAIL, E_INVALIDARG, E_NOT_FOUND, E_POINTER, S_OK};
+use crate::{
+    copy_cstr_to_buf, cstr_to_string, lock_or_recover, E_FAIL, E_INVALIDARG, E_NOT_FOUND,
+    E_POINTER, S_OK,
+};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::fs;
@@ -94,7 +97,7 @@ pub unsafe extern "win64" fn XblStorageCreateProvider(
         return E_FAIL;
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    state().lock().unwrap().storage.insert(
+    lock_or_recover(state()).storage.insert(
         id,
         StorageProvider {
             root,
@@ -108,7 +111,7 @@ pub unsafe extern "win64" fn XblStorageCreateProvider(
 #[no_mangle]
 pub unsafe extern "win64" fn XblStorageCloseProvider(provider: *mut c_void) -> i32 {
     let id = provider as usize as u64;
-    if state().lock().unwrap().storage.remove(&id).is_some() {
+    if lock_or_recover(state()).storage.remove(&id).is_some() {
         S_OK
     } else {
         E_INVALIDARG
@@ -126,7 +129,7 @@ pub unsafe extern "win64" fn XblStorageGetContainer(
     }
     let pid = provider as usize as u64;
     let cname = safe_segment(&cstr_to_string(container_name));
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     let Some(prov) = st.storage.get_mut(&pid) else {
         return E_INVALIDARG;
     };
@@ -158,7 +161,7 @@ pub unsafe extern "win64" fn XblStorageWriteBlob(
     }
     let cid = container as usize as u64;
     let dir = {
-        let st = state().lock().unwrap();
+        let st = lock_or_recover(state());
         find_container_path(&st, cid)
     };
     let Some(dir) = dir else {
@@ -190,7 +193,7 @@ pub unsafe extern "win64" fn XblStorageReadBlob(
     }
     let cid = container as usize as u64;
     let dir = {
-        let st = state().lock().unwrap();
+        let st = lock_or_recover(state());
         find_container_path(&st, cid)
     };
     let Some(dir) = dir else {
@@ -218,7 +221,7 @@ pub unsafe extern "win64" fn XblStorageDeleteBlob(
     }
     let cid = container as usize as u64;
     let dir = {
-        let st = state().lock().unwrap();
+        let st = lock_or_recover(state());
         find_container_path(&st, cid)
     };
     let Some(dir) = dir else {
@@ -241,7 +244,7 @@ pub unsafe extern "win64" fn XblStorageGetRemainingQuota(
         return E_POINTER;
     }
     let pid = provider as usize as u64;
-    if !state().lock().unwrap().storage.contains_key(&pid) {
+    if !lock_or_recover(state()).storage.contains_key(&pid) {
         return E_INVALIDARG;
     }
     *out_bytes = 256 * 1024 * 1024;
@@ -254,13 +257,13 @@ pub unsafe extern "win64" fn XblStorageGetRemainingQuota(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblInProcInitialize() -> i32 {
-    state().lock().unwrap().inproc.initialized = true;
+    lock_or_recover(state()).inproc.initialized = true;
     S_OK
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblInProcCleanup() -> i32 {
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     st.inproc.initialized = false;
     st.inproc.signed_in = false;
     st.inproc.achievements.clear();
@@ -279,7 +282,7 @@ pub unsafe extern "win64" fn XblInProcGetDefaultUser(out_user: *mut u64) -> i32 
 
 #[no_mangle]
 pub unsafe extern "win64" fn XblInProcSignInSilently(out_user: *mut u64) -> i32 {
-    state().lock().unwrap().inproc.signed_in = true;
+    lock_or_recover(state()).inproc.signed_in = true;
     XblInProcGetDefaultUser(out_user)
 }
 
@@ -312,9 +315,7 @@ pub unsafe extern "win64" fn XblInProcUnlockAchievement(
     percent_complete: u32,
 ) -> i32 {
     let pct = percent_complete.min(100);
-    state()
-        .lock()
-        .unwrap()
+    lock_or_recover(state())
         .inproc
         .achievements
         .insert(achievement_id, pct);
@@ -329,9 +330,7 @@ pub unsafe extern "win64" fn XblInProcGetAchievementProgress(
     if out_percent.is_null() {
         return E_POINTER;
     }
-    *out_percent = state()
-        .lock()
-        .unwrap()
+    *out_percent = lock_or_recover(state())
         .inproc
         .achievements
         .get(&achievement_id)
@@ -346,7 +345,7 @@ pub unsafe extern "win64" fn XblInProcWriteStat(name: *const c_char, value: f64)
         return E_INVALIDARG;
     }
     let key = cstr_to_string(name);
-    state().lock().unwrap().inproc.stats.insert(key, value);
+    lock_or_recover(state()).inproc.stats.insert(key, value);
     S_OK
 }
 
@@ -356,9 +355,7 @@ pub unsafe extern "win64" fn XblInProcGetStat(name: *const c_char, out_value: *m
         return E_INVALIDARG;
     }
     let key = cstr_to_string(name);
-    *out_value = state()
-        .lock()
-        .unwrap()
+    *out_value = lock_or_recover(state())
         .inproc
         .stats
         .get(&key)
@@ -486,12 +483,12 @@ pub unsafe extern "win64" fn XboxGameBarGetVersion(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XboxGameBarIsVisible() -> u8 {
-    u8::from(state().lock().unwrap().gamebar.visible)
+    u8::from(lock_or_recover(state()).gamebar.visible)
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XboxGameBarSetVisible(visible: u8) -> i32 {
-    state().lock().unwrap().gamebar.visible = visible != 0;
+    lock_or_recover(state()).gamebar.visible = visible != 0;
     S_OK
 }
 
@@ -507,7 +504,7 @@ pub unsafe extern "win64" fn XboxGameBarCenterWindow() -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn XboxGameBarPinWidget(widget_handle: u64, pinned: u8) -> i32 {
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     if let Some(slot) = st.gamebar.widgets.get_mut(&widget_handle) {
         *slot = pinned != 0;
         S_OK
@@ -526,7 +523,7 @@ pub unsafe extern "win64" fn XboxGameBarGetDisplayMode(out_mode: *mut u32) -> i3
     if out_mode.is_null() {
         return E_POINTER;
     }
-    *out_mode = state().lock().unwrap().gamebar.display_mode;
+    *out_mode = lock_or_recover(state()).gamebar.display_mode;
     S_OK
 }
 
@@ -536,16 +533,14 @@ pub unsafe extern "win64" fn XboxGameBarCreateWidget(out_widget: *mut u64) -> i3
         return E_POINTER;
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    state().lock().unwrap().gamebar.widgets.insert(id, false);
+    lock_or_recover(state()).gamebar.widgets.insert(id, false);
     *out_widget = id;
     S_OK
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn XboxGameBarDestroyWidget(widget_handle: u64) -> i32 {
-    if state()
-        .lock()
-        .unwrap()
+    if lock_or_recover(state())
         .gamebar
         .widgets
         .remove(&widget_handle)

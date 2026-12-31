@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use crate::{alloc_token, complete_ok, copy_cstr, cstr_to_string};
+use crate::{alloc_token, complete_ok, copy_cstr, cstr_to_string, lock_or_recover};
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use krait_xgameruntime::{KraitAsyncBlock, KraitUserHandle};
 use std::ffi::{c_char, c_void};
@@ -69,13 +69,13 @@ fn new_entity_obj(endpoint: &str, key: &str) -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "win64" fn PFInitialize(_queue: *mut c_void) -> i32 {
-    core_state().lock().unwrap().initialized = true;
+    lock_or_recover(core_state()).initialized = true;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn PFUninitializeAsync(async_blk: *mut KraitAsyncBlock) -> i32 {
-    core_state().lock().unwrap().initialized = false;
+    lock_or_recover(core_state()).initialized = false;
     complete_ok(async_blk, 0)
 }
 
@@ -92,7 +92,7 @@ pub unsafe extern "win64" fn PFMemSetFunctions(
     alloc_fn: Option<PFMemAllocFunction>,
     free_fn: Option<PFMemFreeFunction>,
 ) -> i32 {
-    let mut st = core_state().lock().unwrap();
+    let mut st = lock_or_recover(core_state());
     st.mem_alloc = alloc_fn;
     st.mem_free = free_fn;
     USING_CUSTOM_MEM.store(alloc_fn.is_some() || free_fn.is_some(), Ordering::Relaxed);
@@ -107,7 +107,7 @@ pub unsafe extern "win64" fn PFMemGetFunctions(
     if out_alloc.is_null() || out_free.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let st = core_state().lock().unwrap();
+    let st = lock_or_recover(core_state());
     *out_alloc = st.mem_alloc;
     *out_free = st.mem_free;
     KRAIT_STATUS_SUCCESS
@@ -398,7 +398,7 @@ pub unsafe extern "win64" fn PFLocalUserGetEntityHandle(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let u = &*local_user.cast::<LocalUserObj>();
-    let ent = Arc::clone(&u.inner.lock().unwrap().1);
+    let ent = Arc::clone(&lock_or_recover(&u.inner).1);
     *out_entity = Box::into_raw(Box::new(EntityObj { inner: ent })).cast();
     KRAIT_STATUS_SUCCESS
 }
@@ -598,7 +598,7 @@ pub unsafe extern "win64" fn PFEventPipelineEmitEvent(
 
 #[no_mangle]
 pub unsafe extern "win64" fn PFTraceEnableTraceToFile(path: *const c_char) -> i32 {
-    core_state().lock().unwrap().trace_file = cstr_to_string(path);
+    lock_or_recover(core_state()).trace_file = cstr_to_string(path);
     KRAIT_STATUS_SUCCESS
 }
 

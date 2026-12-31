@@ -1,34 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use crate::{cstr_to_string, make_c_string};
+use crate::{cstr_to_string, lock_or_recover, make_c_string, RawCString, RawSlice};
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
+const MAX_RETIRED_LOBBIES: usize = 256;
+
 struct LobbyObj {
-    id: CString,
-    conn_str: CString,
+    id: RawCString,
+    conn_str: RawCString,
     max_members: u32,
     access_policy: u32,
-    owner: CString,
+    owner: RawCString,
     membership_lock: u32,
-    members: Vec<CString>,
+    leaving: bool,
+    str_arena: HashMap<String, RawCString>,
+    members: Vec<String>,
     member_ptrs: Vec<*const c_char>,
-    lobby_props: HashMap<String, CString>,
-    lobby_key_cache: Vec<CString>,
+    lobby_props: HashMap<String, *const c_char>,
     lobby_key_ptrs: Vec<*const c_char>,
-    search_props: HashMap<String, CString>,
-    search_key_cache: Vec<CString>,
+    search_props: HashMap<String, *const c_char>,
     search_key_ptrs: Vec<*const c_char>,
-    member_props: HashMap<String, CString>,
-    member_key_cache: Vec<CString>,
+    member_props: HashMap<String, *const c_char>,
     member_key_ptrs: Vec<*const c_char>,
 }
 
 unsafe impl Send for LobbyObj {}
+
+impl LobbyObj {
+    fn intern(&mut self, s: &str) -> *const c_char {
+        self.str_arena
+            .entry(s.to_owned())
+            .or_insert_with(|| RawCString::from_str_lossy(s))
+            .as_ptr()
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -37,26 +47,39 @@ struct PfStateChange {
 }
 
 struct ActiveBatch {
-    ptrs: Box<[*const c_void]>,
-    _changes: Box<[PfStateChange]>,
+    ptrs: RawSlice<*const c_void>,
+    _changes: RawSlice<PfStateChange>,
+    retired_lobbies: Vec<usize>,
 }
 
 unsafe impl Send for ActiveBatch {}
 
 struct TicketObj {
-    id: CString,
+    id: RawCString,
     status: u32,
     context: usize,
 }
 
 struct MultiplayerState {
     initialized: bool,
+    next_handle_id: usize,
     entity_token: String,
     affinity_mask: u64,
+    lobbies: HashMap<usize, Arc<Mutex<LobbyObj>>>,
+    leaving_lobbies: Vec<usize>,
+    tickets: HashMap<usize, Arc<Mutex<TicketObj>>>,
     lobby_state_changes: Vec<u32>,
     active_lobby_batches: HashMap<usize, ActiveBatch>,
     mm_state_changes: Vec<u32>,
     active_mm_batches: HashMap<usize, ActiveBatch>,
+}
+
+impl MultiplayerState {
+    fn alloc_id(&mut self) -> usize {
+        let id = self.next_handle_id;
+        self.next_handle_id = self.next_handle_id.wrapping_add(1).max(0x4C4F_4201);
+        id
+    }
 }
 
 fn mp_state() -> &'static Mutex<MultiplayerState> {
@@ -64,8 +87,12 @@ fn mp_state() -> &'static Mutex<MultiplayerState> {
     ST.get_or_init(|| {
         Mutex::new(MultiplayerState {
             initialized: false,
+            next_handle_id: 0x4C4F_4201,
             entity_token: String::new(),
             affinity_mask: 0,
+            lobbies: HashMap::new(),
+            leaving_lobbies: Vec::new(),
+            tickets: HashMap::new(),
             lobby_state_changes: Vec::new(),
             active_lobby_batches: HashMap::new(),
             mm_state_changes: Vec::new(),
@@ -74,15 +101,20 @@ fn mp_state() -> &'static Mutex<MultiplayerState> {
     })
 }
 
-fn build_active_batch(types: Vec<u32>) -> (u32, *const *const c_void, ActiveBatch) {
-    let mut changes: Box<[PfStateChange]> = types
+fn build_active_batch(
+    types: Vec<u32>,
+    retired_lobbies: Vec<usize>,
+) -> (u32, *const *const c_void, ActiveBatch) {
+    let raw_changes: Vec<PfStateChange> = types
         .into_iter()
         .map(|state_change_type| PfStateChange { state_change_type })
         .collect();
-    let ptrs: Box<[*const c_void]> = changes
-        .iter_mut()
-        .map(|c| (c as *mut PfStateChange).cast::<c_void>().cast_const())
+    let changes = RawSlice::from_vec(raw_changes);
+    let changes_base = changes.as_mut_ptr();
+    let ptrs_vec: Vec<*const c_void> = (0..changes.len())
+        .map(|i| unsafe { changes_base.add(i).cast::<c_void>().cast_const() })
         .collect();
+    let ptrs = RawSlice::from_vec(ptrs_vec);
     let count = ptrs.len() as u32;
     let base = ptrs.as_ptr();
     (
@@ -91,40 +123,71 @@ fn build_active_batch(types: Vec<u32>) -> (u32, *const *const c_void, ActiveBatc
         ActiveBatch {
             ptrs,
             _changes: changes,
+            retired_lobbies,
         },
     )
 }
 
-fn new_lobby_ptr(max_members: u32, access_policy: u32) -> *mut c_void {
-    let lobby = LobbyObj {
-        id: make_c_string("krait-lobby-0001"),
-        conn_str: make_c_string("krait://lobby/0001"),
+fn insert_lobby(max_members: u32, access_policy: u32, push_state_change: bool) -> *mut c_void {
+    let mut lobby = LobbyObj {
+        id: RawCString::from_str_lossy("krait-lobby-0001"),
+        conn_str: RawCString::from_str_lossy("krait://lobby/0001"),
         max_members: max_members.max(1),
         access_policy,
-        owner: make_c_string("krait-entity-local"),
+        owner: RawCString::from_str_lossy("krait-entity-local"),
         membership_lock: 0,
-        members: vec![make_c_string("krait-entity-local")],
+        leaving: false,
+        str_arena: HashMap::new(),
+        members: vec!["krait-entity-local".to_owned()],
         member_ptrs: Vec::new(),
         lobby_props: HashMap::new(),
-        lobby_key_cache: Vec::new(),
         lobby_key_ptrs: Vec::new(),
         search_props: HashMap::new(),
-        search_key_cache: Vec::new(),
         search_key_ptrs: Vec::new(),
         member_props: HashMap::new(),
-        member_key_cache: Vec::new(),
         member_key_ptrs: Vec::new(),
     };
-    Box::into_raw(Box::new(Arc::new(Mutex::new(lobby)))).cast()
+    let _ = lobby.intern("krait-entity-local");
+    let mut st = lock_or_recover(mp_state());
+    let id = st.alloc_id();
+    st.lobbies.insert(id, Arc::new(Mutex::new(lobby)));
+    if push_state_change {
+        st.lobby_state_changes.push(1);
+    }
+    id as *mut c_void
 }
 
-fn new_ticket_ptr(ctx: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(Mutex::new(TicketObj {
-        id: make_c_string("krait-mm-ticket-0001"),
+fn get_lobby(lobby: *mut c_void) -> Option<Arc<Mutex<LobbyObj>>> {
+    if lobby.is_null() {
+        return None;
+    }
+    lock_or_recover(mp_state())
+        .lobbies
+        .get(&(lobby as usize))
+        .cloned()
+}
+
+fn get_ticket(ticket: *mut c_void) -> Option<Arc<Mutex<TicketObj>>> {
+    if ticket.is_null() {
+        return None;
+    }
+    lock_or_recover(mp_state())
+        .tickets
+        .get(&(ticket as usize))
+        .cloned()
+}
+
+fn insert_ticket(ctx: *mut c_void) -> *mut c_void {
+    let ticket = Arc::new(Mutex::new(TicketObj {
+        id: RawCString::from_str_lossy("krait-mm-ticket-0001"),
         status: 3, // WaitingForMatch
         context: ctx as usize,
-    })))
-    .cast()
+    }));
+    let mut st = lock_or_recover(mp_state());
+    let id = st.alloc_id();
+    st.tickets.insert(id, ticket);
+    st.mm_state_changes.push(1);
+    id as *mut c_void
 }
 
 #[no_mangle]
@@ -135,15 +198,18 @@ pub unsafe extern "win64" fn PFMultiplayerInitialize(
     if out_handle.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    mp_state().lock().unwrap().initialized = true;
+    lock_or_recover(mp_state()).initialized = true;
     *out_handle = 0x5046_4D50_usize as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn PFMultiplayerUninitialize(_handle: *mut c_void) -> i32 {
-    let mut st = mp_state().lock().unwrap();
+    let mut st = lock_or_recover(mp_state());
     st.initialized = false;
+    st.lobbies.clear();
+    st.leaving_lobbies.clear();
+    st.tickets.clear();
     st.lobby_state_changes.clear();
     st.active_lobby_batches.clear();
     st.mm_state_changes.clear();
@@ -157,7 +223,7 @@ pub unsafe extern "win64" fn PFMultiplayerSetEntityToken(
     _entity_key: *const c_void,
     entity_token: *const c_char,
 ) -> i32 {
-    mp_state().lock().unwrap().entity_token = cstr_to_string(entity_token);
+    lock_or_recover(mp_state()).entity_token = cstr_to_string(entity_token);
     KRAIT_STATUS_SUCCESS
 }
 
@@ -166,7 +232,7 @@ pub unsafe extern "win64" fn PFMultiplayerSetThreadAffinityMask(
     _thread_type: u32,
     affinity_mask: u64,
 ) -> i32 {
-    mp_state().lock().unwrap().affinity_mask = affinity_mask;
+    lock_or_recover(mp_state()).affinity_mask = affinity_mask;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -197,26 +263,22 @@ pub unsafe extern "win64" fn PFMultiplayerStartProcessingLobbyStateChanges(
     out_count: *mut u32,
     out_changes: *mut *const *const c_void,
 ) -> i32 {
-    let mut st = mp_state().lock().unwrap();
+    if out_count.is_null() || out_changes.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_count = 0;
+    *out_changes = ptr::null();
+    let mut st = lock_or_recover(mp_state());
     let drained = std::mem::take(&mut st.lobby_state_changes);
     if drained.is_empty() {
-        if !out_count.is_null() {
-            *out_count = 0;
-        }
-        if !out_changes.is_null() {
-            *out_changes = ptr::null();
-        }
         return KRAIT_STATUS_SUCCESS;
     }
-    let (count, base, batch) = build_active_batch(drained);
+    let retired = std::mem::take(&mut st.leaving_lobbies);
+    let (count, base, batch) = build_active_batch(drained, retired);
     let key = batch.ptrs.as_ptr() as usize;
     st.active_lobby_batches.insert(key, batch);
-    if !out_count.is_null() {
-        *out_count = count;
-    }
-    if !out_changes.is_null() {
-        *out_changes = base;
-    }
+    *out_count = count;
+    *out_changes = base;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -227,11 +289,12 @@ pub unsafe extern "win64" fn PFMultiplayerFinishProcessingLobbyStateChanges(
     changes: *const *const c_void,
 ) -> i32 {
     if !changes.is_null() {
-        mp_state()
-            .lock()
-            .unwrap()
-            .active_lobby_batches
-            .remove(&(changes as usize));
+        let mut st = lock_or_recover(mp_state());
+        if let Some(batch) = st.active_lobby_batches.remove(&(changes as usize)) {
+            for lobby_id in batch.retired_lobbies {
+                st.lobbies.remove(&lobby_id);
+            }
+        }
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -242,26 +305,21 @@ pub unsafe extern "win64" fn PFMultiplayerStartProcessingMatchmakingStateChanges
     out_count: *mut u32,
     out_changes: *mut *const *const c_void,
 ) -> i32 {
-    let mut st = mp_state().lock().unwrap();
+    if out_count.is_null() || out_changes.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    *out_count = 0;
+    *out_changes = ptr::null();
+    let mut st = lock_or_recover(mp_state());
     let drained = std::mem::take(&mut st.mm_state_changes);
     if drained.is_empty() {
-        if !out_count.is_null() {
-            *out_count = 0;
-        }
-        if !out_changes.is_null() {
-            *out_changes = ptr::null();
-        }
         return KRAIT_STATUS_SUCCESS;
     }
-    let (count, base, batch) = build_active_batch(drained);
+    let (count, base, batch) = build_active_batch(drained, Vec::new());
     let key = batch.ptrs.as_ptr() as usize;
     st.active_mm_batches.insert(key, batch);
-    if !out_count.is_null() {
-        *out_count = count;
-    }
-    if !out_changes.is_null() {
-        *out_changes = base;
-    }
+    *out_count = count;
+    *out_changes = base;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -272,9 +330,7 @@ pub unsafe extern "win64" fn PFMultiplayerFinishProcessingMatchmakingStateChange
     changes: *const *const c_void,
 ) -> i32 {
     if !changes.is_null() {
-        mp_state()
-            .lock()
-            .unwrap()
+        lock_or_recover(mp_state())
             .active_mm_batches
             .remove(&(changes as usize));
     }
@@ -293,21 +349,20 @@ pub unsafe extern "win64" fn PFMultiplayerCreateAndJoinLobby(
     if out_lobby.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_lobby = new_lobby_ptr(16, 0);
-    mp_state().lock().unwrap().lobby_state_changes.push(1);
+    *out_lobby = insert_lobby(16, 0, true);
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn PFMultiplayerCreateAndClaimServerLobby(
-    _handle: *mut c_void,
+    handle: *mut c_void,
     _server: *const c_void,
     _create_cfg: *const c_void,
     _async_ctx: *mut c_void,
     out_lobby: *mut *mut c_void,
 ) -> i32 {
     PFMultiplayerCreateAndJoinLobby(
-        _handle,
+        handle,
         ptr::null(),
         ptr::null(),
         ptr::null(),
@@ -361,7 +416,7 @@ pub unsafe extern "win64" fn PFMultiplayerFindLobbies(
     _config: *const c_void,
     _async_ctx: *mut c_void,
 ) -> i32 {
-    mp_state().lock().unwrap().lobby_state_changes.push(2);
+    lock_or_recover(mp_state()).lobby_state_changes.push(2);
     KRAIT_STATUS_SUCCESS
 }
 
@@ -378,8 +433,7 @@ pub unsafe extern "win64" fn PFMultiplayerCreateMatchmakingTicket(
     if out_ticket.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_ticket = new_ticket_ptr(async_ctx);
-    mp_state().lock().unwrap().mm_state_changes.push(1);
+    *out_ticket = insert_ticket(async_ctx);
     KRAIT_STATUS_SUCCESS
 }
 
@@ -429,14 +483,10 @@ pub unsafe extern "win64" fn PFLobbyGetLobbyId(
     lobby: *mut c_void,
     out_id: *mut *const c_char,
 ) -> i32 {
-    if lobby.is_null() || out_id.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_id.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    *out_id = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .id
-        .as_ptr();
+    };
+    *out_id = lock_or_recover(&obj).id.as_ptr();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -445,14 +495,10 @@ pub unsafe extern "win64" fn PFLobbyGetConnectionString(
     lobby: *mut c_void,
     out_str: *mut *const c_char,
 ) -> i32 {
-    if lobby.is_null() || out_str.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_str.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    *out_str = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .conn_str
-        .as_ptr();
+    };
+    *out_str = lock_or_recover(&obj).conn_str.as_ptr();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -461,13 +507,10 @@ pub unsafe extern "win64" fn PFLobbyGetMaxMemberCount(
     lobby: *mut c_void,
     out_count: *mut u32,
 ) -> i32 {
-    if lobby.is_null() || out_count.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_count.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    *out_count = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .max_members;
+    };
+    *out_count = lock_or_recover(&obj).max_members;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -476,13 +519,10 @@ pub unsafe extern "win64" fn PFLobbyGetAccessPolicy(
     lobby: *mut c_void,
     out_policy: *mut u32,
 ) -> i32 {
-    if lobby.is_null() || out_policy.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_policy.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    *out_policy = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .access_policy;
+    };
+    *out_policy = lock_or_recover(&obj).access_policy;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -491,14 +531,10 @@ pub unsafe extern "win64" fn PFLobbyGetOwner(
     lobby: *mut c_void,
     out_owner: *mut *const c_char,
 ) -> i32 {
-    if lobby.is_null() || out_owner.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_owner.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    *out_owner = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .owner
-        .as_ptr();
+    };
+    *out_owner = lock_or_recover(&obj).owner.as_ptr();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -508,11 +544,13 @@ pub unsafe extern "win64" fn PFLobbyGetMembers(
     out_count: *mut u32,
     out_members: *mut *const c_void,
 ) -> i32 {
-    if lobby.is_null() || out_count.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_count.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    let mut g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
-    g.member_ptrs = g.members.iter().map(|s| s.as_ptr()).collect();
+    };
+    let mut g = lock_or_recover(&obj);
+    let members = g.members.clone();
+    let ptrs: Vec<*const c_char> = members.iter().map(|m| g.intern(m)).collect();
+    g.member_ptrs = ptrs;
     *out_count = g.member_ptrs.len() as u32;
     if !out_members.is_null() {
         *out_members = if g.member_ptrs.is_empty() {
@@ -541,13 +579,10 @@ pub unsafe extern "win64" fn PFLobbyGetMembershipLock(
     lobby: *mut c_void,
     out_lock: *mut u32,
 ) -> i32 {
-    if lobby.is_null() || out_lock.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_lock.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    *out_lock = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .membership_lock;
+    };
+    *out_lock = lock_or_recover(&obj).membership_lock;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -557,14 +592,15 @@ pub unsafe extern "win64" fn PFLobbyGetLobbyProperty(
     key: *const c_char,
     out_val: *mut *const c_char,
 ) -> i32 {
-    if lobby.is_null() || out_val.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_val.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    let g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
+    };
+    let g = lock_or_recover(&obj);
     *out_val = g
         .lobby_props
         .get(&cstr_to_string(key))
-        .map_or(ptr::null(), |v| v.as_ptr());
+        .copied()
+        .unwrap_or(ptr::null());
     KRAIT_STATUS_SUCCESS
 }
 
@@ -574,14 +610,13 @@ pub unsafe extern "win64" fn PFLobbyGetLobbyPropertyKeys(
     out_count: *mut u32,
     out_keys: *mut *const *const c_char,
 ) -> i32 {
-    if lobby.is_null() || out_count.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_count.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    let mut g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
+    };
+    let mut g = lock_or_recover(&obj);
     let mut keys: Vec<String> = g.lobby_props.keys().cloned().collect();
     keys.sort();
-    g.lobby_key_cache = keys.into_iter().map(|k| make_c_string(&k)).collect();
-    g.lobby_key_ptrs = g.lobby_key_cache.iter().map(|s| s.as_ptr()).collect();
+    g.lobby_key_ptrs = keys.iter().map(|k| g.intern(k)).collect();
     *out_count = g.lobby_key_ptrs.len() as u32;
     if !out_keys.is_null() {
         *out_keys = if g.lobby_key_ptrs.is_empty() {
@@ -600,14 +635,15 @@ pub unsafe extern "win64" fn PFLobbyGetMemberProperty(
     key: *const c_char,
     out_val: *mut *const c_char,
 ) -> i32 {
-    if lobby.is_null() || out_val.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_val.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    let g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
+    };
+    let g = lock_or_recover(&obj);
     *out_val = g
         .member_props
         .get(&cstr_to_string(key))
-        .map_or(ptr::null(), |v| v.as_ptr());
+        .copied()
+        .unwrap_or(ptr::null());
     KRAIT_STATUS_SUCCESS
 }
 
@@ -618,14 +654,13 @@ pub unsafe extern "win64" fn PFLobbyGetMemberPropertyKeys(
     out_count: *mut u32,
     out_keys: *mut *const *const c_char,
 ) -> i32 {
-    if lobby.is_null() || out_count.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_count.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    let mut g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
+    };
+    let mut g = lock_or_recover(&obj);
     let mut keys: Vec<String> = g.member_props.keys().cloned().collect();
     keys.sort();
-    g.member_key_cache = keys.into_iter().map(|k| make_c_string(&k)).collect();
-    g.member_key_ptrs = g.member_key_cache.iter().map(|s| s.as_ptr()).collect();
+    g.member_key_ptrs = keys.iter().map(|k| g.intern(k)).collect();
     *out_count = g.member_key_ptrs.len() as u32;
     if !out_keys.is_null() {
         *out_keys = if g.member_key_ptrs.is_empty() {
@@ -643,14 +678,15 @@ pub unsafe extern "win64" fn PFLobbyGetSearchProperty(
     key: *const c_char,
     out_val: *mut *const c_char,
 ) -> i32 {
-    if lobby.is_null() || out_val.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_val.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    let g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
+    };
+    let g = lock_or_recover(&obj);
     *out_val = g
         .search_props
         .get(&cstr_to_string(key))
-        .map_or(ptr::null(), |v| v.as_ptr());
+        .copied()
+        .unwrap_or(ptr::null());
     KRAIT_STATUS_SUCCESS
 }
 
@@ -660,14 +696,13 @@ pub unsafe extern "win64" fn PFLobbyGetSearchPropertyKeys(
     out_count: *mut u32,
     out_keys: *mut *const *const c_char,
 ) -> i32 {
-    if lobby.is_null() || out_count.is_null() {
+    let (Some(obj), false) = (get_lobby(lobby), out_count.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    let mut g = (&*lobby.cast::<Arc<Mutex<LobbyObj>>>()).lock().unwrap();
+    };
+    let mut g = lock_or_recover(&obj);
     let mut keys: Vec<String> = g.search_props.keys().cloned().collect();
     keys.sort();
-    g.search_key_cache = keys.into_iter().map(|k| make_c_string(&k)).collect();
-    g.search_key_ptrs = g.search_key_cache.iter().map(|s| s.as_ptr()).collect();
+    g.search_key_ptrs = keys.iter().map(|k| g.intern(k)).collect();
     *out_count = g.search_key_ptrs.len() as u32;
     if !out_keys.is_null() {
         *out_keys = if g.search_key_ptrs.is_empty() {
@@ -686,15 +721,15 @@ pub unsafe extern "win64" fn PFLobbyPostUpdate(
     val: *const c_char,
     _async_ctx: *mut c_void,
 ) -> i32 {
-    if lobby.is_null() {
+    let Some(obj) = get_lobby(lobby) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
+    };
     if !key.is_null() {
-        (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-            .lock()
-            .unwrap()
-            .lobby_props
-            .insert(cstr_to_string(key), make_c_string(&cstr_to_string(val)));
+        let k = cstr_to_string(key);
+        let v = cstr_to_string(val);
+        let mut g = lock_or_recover(&obj);
+        let vptr = g.intern(&v);
+        g.lobby_props.insert(k, vptr);
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -715,14 +750,13 @@ pub unsafe extern "win64" fn PFLobbyAddMember(
     member: *const c_char,
     _async_ctx: *mut c_void,
 ) -> i32 {
-    if lobby.is_null() {
+    let Some(obj) = get_lobby(lobby) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .members
-        .push(make_c_string(&cstr_to_string(member)));
+    };
+    let name = cstr_to_string(member);
+    let mut g = lock_or_recover(&obj);
+    let _ = g.intern(&name);
+    g.members.push(name);
     KRAIT_STATUS_SUCCESS
 }
 
@@ -733,15 +767,11 @@ pub unsafe extern "win64" fn PFLobbyForceRemoveMember(
     _prevent_rejoin: u8,
     _async_ctx: *mut c_void,
 ) -> i32 {
-    if lobby.is_null() {
+    let Some(obj) = get_lobby(lobby) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    let name = make_c_string(&cstr_to_string(member));
-    (&*lobby.cast::<Arc<Mutex<LobbyObj>>>())
-        .lock()
-        .unwrap()
-        .members
-        .retain(|m| m != &name);
+    };
+    let name = cstr_to_string(member);
+    lock_or_recover(&obj).members.retain(|m| m != &name);
     KRAIT_STATUS_SUCCESS
 }
 
@@ -751,8 +781,30 @@ pub unsafe extern "win64" fn PFLobbyLeave(
     _local_user: *const c_void,
     _async_ctx: *mut c_void,
 ) -> i32 {
-    if !lobby.is_null() {
-        drop(Box::from_raw(lobby.cast::<Arc<Mutex<LobbyObj>>>()));
+    if lobby.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let lobby_id = lobby as usize;
+    let mut st = lock_or_recover(mp_state());
+    let Some(obj) = st.lobbies.get(&lobby_id).cloned() else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    let first_leave = {
+        let mut g = lock_or_recover(&obj);
+        if g.leaving {
+            false
+        } else {
+            g.leaving = true;
+            true
+        }
+    };
+    if first_leave {
+        if st.leaving_lobbies.len() >= MAX_RETIRED_LOBBIES {
+            let old = st.leaving_lobbies.remove(0);
+            st.lobbies.remove(&old);
+        }
+        st.leaving_lobbies.push(lobby_id);
+        st.lobby_state_changes.push(3);
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -786,7 +838,7 @@ pub unsafe extern "win64" fn PFLobbyArrangeJoinById(
     if out_lobby.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_lobby = new_lobby_ptr(16, 0);
+    *out_lobby = insert_lobby(16, 0, false);
     KRAIT_STATUS_SUCCESS
 }
 
@@ -814,14 +866,10 @@ pub unsafe extern "win64" fn PFMatchmakingTicketGetTicketId(
     ticket: *mut c_void,
     out_id: *mut *const c_char,
 ) -> i32 {
-    if ticket.is_null() || out_id.is_null() {
+    let (Some(obj), false) = (get_ticket(ticket), out_id.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    *out_id = (&*ticket.cast::<Mutex<TicketObj>>())
-        .lock()
-        .unwrap()
-        .id
-        .as_ptr();
+    };
+    *out_id = lock_or_recover(&obj).id.as_ptr();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -830,10 +878,10 @@ pub unsafe extern "win64" fn PFMatchmakingTicketGetStatus(
     ticket: *mut c_void,
     out_status: *mut u32,
 ) -> i32 {
-    if ticket.is_null() || out_status.is_null() {
+    let (Some(obj), false) = (get_ticket(ticket), out_status.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    *out_status = (&*ticket.cast::<Mutex<TicketObj>>()).lock().unwrap().status;
+    };
+    *out_status = lock_or_recover(&obj).status;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -850,10 +898,10 @@ pub unsafe extern "win64" fn PFMatchmakingTicketGetMatch(
 
 #[no_mangle]
 pub unsafe extern "win64" fn PFMatchmakingTicketCancel(ticket: *mut c_void) -> i32 {
-    if ticket.is_null() {
+    let Some(obj) = get_ticket(ticket) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    (&*ticket.cast::<Mutex<TicketObj>>()).lock().unwrap().status = 4; // Canceled
+    };
+    lock_or_recover(&obj).status = 4; // Canceled
     KRAIT_STATUS_SUCCESS
 }
 
@@ -862,13 +910,10 @@ pub unsafe extern "win64" fn PFMatchmakingTicketSetCustomContext(
     ticket: *mut c_void,
     ctx: *mut c_void,
 ) -> i32 {
-    if ticket.is_null() {
+    let Some(obj) = get_ticket(ticket) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    (&*ticket.cast::<Mutex<TicketObj>>())
-        .lock()
-        .unwrap()
-        .context = ctx as usize;
+    };
+    lock_or_recover(&obj).context = ctx as usize;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -877,19 +922,18 @@ pub unsafe extern "win64" fn PFMatchmakingTicketGetCustomContext(
     ticket: *mut c_void,
     out_ctx: *mut *mut c_void,
 ) -> i32 {
-    if ticket.is_null() || out_ctx.is_null() {
+    let (Some(obj), false) = (get_ticket(ticket), out_ctx.is_null()) else {
         return KRAIT_STATUS_INVALID_PARAMETER;
-    }
-    *out_ctx = (&*ticket.cast::<Mutex<TicketObj>>())
-        .lock()
-        .unwrap()
-        .context as *mut c_void;
+    };
+    *out_ctx = lock_or_recover(&obj).context as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn PFMatchmakingTicketCloseHandle(ticket: *mut c_void) {
     if !ticket.is_null() {
-        drop(Box::from_raw(ticket.cast::<Mutex<TicketObj>>()));
+        lock_or_recover(mp_state())
+            .tickets
+            .remove(&(ticket as usize));
     }
 }

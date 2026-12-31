@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{perform_easy_ptr, CurlEasyObj};
+use crate::{perform_easy_ptr_cancellable, CurlEasyObj};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -43,6 +43,7 @@ struct MultiNotify {
 struct ActiveTransfer {
     handle: usize,
     join: Option<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
     done_flag: Arc<AtomicBool>,
     started: bool,
     finished: bool,
@@ -116,6 +117,7 @@ impl CurlMultiObj {
 impl Drop for CurlMultiObj {
     fn drop(&mut self) {
         for t in &mut self.transfers {
+            t.cancel.store(true, Ordering::Release);
             if let Some(j) = t.join.take() {
                 let _ = j.join();
             }
@@ -156,6 +158,7 @@ pub unsafe extern "win64" fn curl_multi_add_handle(
     m.transfers.push(ActiveTransfer {
         handle: addr,
         join: None,
+        cancel: Arc::new(AtomicBool::new(false)),
         done_flag: Arc::new(AtomicBool::new(false)),
         started: false,
         finished: false,
@@ -178,13 +181,14 @@ pub unsafe extern "win64" fn curl_multi_remove_handle(
     let addr = easy as usize;
     if let Some(pos) = m.transfers.iter().position(|t| t.handle == addr) {
         let mut t = m.transfers.remove(pos);
+        t.cancel.store(true, Ordering::Release);
         if let Some(j) = t.join.take() {
             let _ = j.join();
         }
     }
     let (lock, _) = &*m.notify;
     lock.lock()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
         .done_queue
         .retain(|msg| msg.easy_handle as usize != addr);
     CURLM_OK
@@ -218,13 +222,14 @@ pub unsafe extern "win64" fn curl_multi_perform(
         active += 1;
         let ptr_wrap = EasyPtr(t.handle);
         let notify = Arc::clone(&m.notify);
+        let cancel = Arc::clone(&t.cancel);
         let done_flag = Arc::clone(&t.done_flag);
         t.join = Some(thread::spawn(move || {
             let ep = ptr_wrap;
             let raw = ep.0 as *mut CurlEasyObj;
-            let result = perform_easy_ptr(raw);
+            let result = perform_easy_ptr_cancellable(raw, Some(&cancel));
             let (lock, cvar) = &*notify;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
             st.done_queue.push_back(CurlMsg {
                 msg: CURLMSG_DONE,
                 easy_handle: ep.0 as *mut c_void,
@@ -257,7 +262,7 @@ pub unsafe extern "win64" fn curl_multi_info_read(
     let m = &mut *multi;
     m.reap_finished();
     let (lock, _) = &*m.notify;
-    let mut st = lock.lock().unwrap();
+    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(msg) = st.done_queue.pop_front() else {
         if !msgs_in_queue.is_null() {
             *msgs_in_queue = 0;
@@ -276,14 +281,14 @@ fn wait_impl(multi: *mut CurlMultiObj, timeout_ms: c_int, numfds: *mut c_int) ->
     if multi.is_null() {
         return CURLM_BAD_HANDLE;
     }
-    let m = unsafe { &mut *multi };
+    let m = unsafe { &*multi };
     let (lock, cvar) = &*m.notify;
-    let mut st = lock.lock().unwrap();
+    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let wait_ms = timeout_ms.max(0) as u64;
     if !st.woke && st.done_queue.is_empty() && wait_ms > 0 {
         let (guard, _) = cvar
             .wait_timeout(st, Duration::from_millis(wait_ms))
-            .unwrap();
+            .unwrap_or_else(PoisonError::into_inner);
         st = guard;
     }
     let count = i32::from(st.woke || !st.done_queue.is_empty());
@@ -326,7 +331,7 @@ pub unsafe extern "win64" fn curl_multi_wakeup(multi: *mut CurlMultiObj) -> c_in
     }
     let m = &*multi;
     let (lock, cvar) = &*m.notify;
-    let mut st = lock.lock().unwrap();
+    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
     st.woke = true;
     cvar.notify_all();
     CURLM_OK
@@ -344,7 +349,8 @@ pub unsafe extern "win64" fn curl_multi_setopt(
     let m = &mut *multi;
     match option {
         CURLMOPT_MAXCONNECTS | CURLMOPT_MAX_TOTAL_CONNECTIONS | CURLMOPT_MAX_HOST_CONNECTIONS => {
-            m.max_connections = value;
+            let lim = value as i32;
+            m.max_connections = if lim > 0 { lim as usize } else { 0 };
             CURLM_OK
         }
         _ => CURLMOPT_OK_FALLBACK,

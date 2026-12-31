@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use crate::{alloc_token, complete_async, copy_cstr_out, runtime_state, KraitAsyncBlock};
+use crate::{
+    alloc_token, complete_async, copy_cstr_out, lock_or_recover, runtime_state, KraitAsyncBlock,
+};
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -64,9 +66,7 @@ struct MonitorObj {
 }
 
 fn current_mount_path() -> String {
-    runtime_state()
-        .lock()
-        .unwrap()
+    lock_or_recover(runtime_state())
         .game_dir
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
@@ -544,6 +544,14 @@ pub unsafe extern "win64" fn XDisplayAcquireTimeoutDeferral(out_handle: *mut *mu
 #[no_mangle]
 pub unsafe extern "win64" fn XDisplayCloseTimeoutDeferralHandle(_handle: *mut c_void) {}
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct XDisplayHdrModeInfo {
+    pub min_tone_map_luminance: f32,
+    pub max_tone_map_luminance: f32,
+    pub max_full_frame_tone_map_luminance: f32,
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn XDisplayTryEnableHdrMode(
     out_result: *mut u32,
@@ -553,7 +561,7 @@ pub unsafe extern "win64" fn XDisplayTryEnableHdrMode(
         *out_result = 0;
     }
     if !out_limits.is_null() {
-        ptr::write_bytes(out_limits, 0, 16);
+        ptr::write_bytes(out_limits, 0, std::mem::size_of::<XDisplayHdrModeInfo>());
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -597,9 +605,7 @@ pub unsafe extern "win64" fn KraitPlmRegisterStateCallback(
         return KRAIT_STATUS_INVALID_PARAMETER;
     };
     let tok = alloc_token();
-    plm_state()
-        .lock()
-        .unwrap()
+    lock_or_recover(plm_state())
         .callbacks
         .push((tok, cb as usize, ctx as usize));
     *out_token = tok;
@@ -608,7 +614,7 @@ pub unsafe extern "win64" fn KraitPlmRegisterStateCallback(
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitPlmUnregisterStateCallback(token: u64) -> i32 {
-    let mut st = plm_state().lock().unwrap();
+    let mut st = lock_or_recover(plm_state());
     let before = st.callbacks.len();
     st.callbacks.retain(|&(t, _, _)| t != token);
     if st.callbacks.len() < before {
@@ -624,7 +630,7 @@ pub unsafe extern "win64" fn KraitPlmTransitionState(new_state: u32) -> i32 {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let snapshot: Vec<(usize, usize)> = {
-        let mut st = plm_state().lock().unwrap();
+        let mut st = lock_or_recover(plm_state());
         st.current = new_state;
         st.callbacks.iter().map(|&(_, f, c)| (f, c)).collect()
     };
@@ -637,7 +643,7 @@ pub unsafe extern "win64" fn KraitPlmTransitionState(new_state: u32) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitPlmGetState() -> u32 {
-    plm_state().lock().unwrap().current
+    lock_or_recover(plm_state()).current
 }
 
 #[no_mangle]
@@ -646,14 +652,14 @@ pub unsafe extern "win64" fn KraitPlmAcquireDeferral(out_token: *mut u64) -> i32
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let tok = alloc_token();
-    plm_state().lock().unwrap().deferrals.insert(tok);
+    lock_or_recover(plm_state()).deferrals.insert(tok);
     *out_token = tok;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitPlmCompleteDeferral(token: u64) -> i32 {
-    if plm_state().lock().unwrap().deferrals.remove(&token) {
+    if lock_or_recover(plm_state()).deferrals.remove(&token) {
         KRAIT_STATUS_SUCCESS
     } else {
         KRAIT_STATUS_INVALID_PARAMETER
@@ -662,5 +668,5 @@ pub unsafe extern "win64" fn KraitPlmCompleteDeferral(token: u64) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitPlmActiveDeferralCount() -> u32 {
-    plm_state().lock().unwrap().deferrals.len() as u32
+    lock_or_recover(plm_state()).deferrals.len() as u32
 }

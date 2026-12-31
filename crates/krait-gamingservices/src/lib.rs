@@ -13,6 +13,11 @@ pub use uwp_live::*;
 
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+pub(crate) fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub const S_OK: i32 = 0;
 pub const S_FALSE: i32 = 1;
@@ -137,7 +142,6 @@ unsafe extern "win64" fn insp_qi(
     if id == IID_IUNKNOWN
         || id == IID_IINSPECTABLE
         || id == IID_IACTIVATION_FACTORY
-        || id == IID_ICLASS_FACTORY
         || id == obj.interface_iid
     {
         insp_add_ref(this);

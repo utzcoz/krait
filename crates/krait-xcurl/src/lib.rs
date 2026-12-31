@@ -11,10 +11,11 @@ pub use multi::{CurlMsg, CurlMultiObj};
 pub use url::CurlUrlObj;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, RootCertStore,
-    SignatureScheme, StreamOwned,
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError,
+    RootCertStore, SignatureScheme, StreamOwned,
 };
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::io::{Read, Write};
@@ -41,9 +42,12 @@ pub const CURLE_FAILED_INIT: c_int = 2;
 pub const CURLE_URL_MALFORMAT: c_int = 3;
 pub const CURLE_COULDNT_RESOLVE_HOST: c_int = 6;
 pub const CURLE_COULDNT_CONNECT: c_int = 7;
+pub const CURLE_WRITE_ERROR: c_int = 23;
+pub const CURLE_READ_ERROR: c_int = 26;
 pub const CURLE_OUT_OF_MEMORY: c_int = 27;
 pub const CURLE_OPERATION_TIMEDOUT: c_int = 28;
 pub const CURLE_SSL_CONNECT_ERROR: c_int = 35;
+pub const CURLE_ABORTED_BY_CALLBACK: c_int = 42;
 pub const CURLE_BAD_FUNCTION_ARGUMENT: c_int = 43;
 pub const CURLE_TOO_MANY_REDIRECTS: c_int = 47;
 pub const CURLE_UNKNOWN_OPTION: c_int = 48;
@@ -51,6 +55,8 @@ pub const CURLE_GOT_NOTHING: c_int = 52;
 pub const CURLE_SEND_ERROR: c_int = 55;
 pub const CURLE_RECV_ERROR: c_int = 56;
 pub const CURLE_NOT_BUILT_IN: c_int = 4;
+
+pub const CURL_READFUNC_ABORT: usize = 0x1000_0000;
 
 pub const CURLSHE_OK: c_int = 0;
 pub const CURLSHE_BAD_OPTION: c_int = 1;
@@ -158,6 +164,23 @@ pub struct CurlVersionInfoData {
     pub ssl_version_num: i32,
     pub libz_version: *const c_char,
     pub protocols: *const *const c_char,
+    pub ares: *const c_char,
+    pub ares_num: c_int,
+    pub libidn: *const c_char,
+    pub iconv_ver_num: c_int,
+    pub libssh_version: *const c_char,
+    pub brotli_ver_num: c_uint,
+    pub brotli_version: *const c_char,
+    pub nghttp2_ver_num: c_uint,
+    pub nghttp2_version: *const c_char,
+    pub quic_version: *const c_char,
+    pub cainfo: *const c_char,
+    pub capath: *const c_char,
+    pub zstd_ver_num: c_uint,
+    pub zstd_version: *const c_char,
+    pub hyper_version: *const c_char,
+    pub gsasl_version: *const c_char,
+    pub feature_names: *const *const c_char,
 }
 
 pub struct CurlShareObj {
@@ -169,7 +192,8 @@ pub struct CurlEasyObj {
     url: String,
     port_override: Option<u16>,
     custom_method: String,
-    post_fields: Vec<u8>,
+    post_fields_ptr: *const u8,
+    post_fields_owned: Option<Vec<u8>>,
     post_field_size: Option<usize>,
     headers: Vec<String>,
     user_agent: String,
@@ -217,7 +241,8 @@ impl Default for CurlEasyObj {
             url: String::new(),
             port_override: None,
             custom_method: String::new(),
-            post_fields: Vec::new(),
+            post_fields_ptr: ptr::null(),
+            post_fields_owned: None,
             post_field_size: None,
             headers: Vec::new(),
             user_agent: "Krait-XCurl/1.0".to_owned(),
@@ -286,10 +311,15 @@ struct ParsedUrl {
 }
 
 fn parse_http_url(url: &str, port_override: Option<u16>) -> Option<ParsedUrl> {
-    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
+    if url.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
+    let (is_https, rest) = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        (true, &url[8..])
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        (false, &url[7..])
     } else {
-        (false, url.strip_prefix("http://")?)
+        return None;
     };
     let (authority, raw_tail) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -401,25 +431,88 @@ impl ServerCertVerifier for NoCertVerifier {
     }
 }
 
+#[derive(Debug)]
+struct ChainOnlyCertVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+}
+
+impl ServerCertVerifier for ChainOnlyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(v) => Ok(v),
+            Err(TlsError::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 #[allow(deprecated)]
-fn build_tls_config(verify_peer: bool) -> Arc<ClientConfig> {
+fn build_tls_config(verify_peer: bool, verify_host: bool) -> Arc<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .expect("default TLS protocol versions");
-    if verify_peer {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if !verify_peer {
+        return Arc::new(
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
+                .with_no_client_auth(),
+        );
+    }
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if verify_host {
         Arc::new(
             builder
                 .with_root_certificates(root_store)
                 .with_no_client_auth(),
         )
     } else {
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), provider)
+            .build()
+            .expect("WebPkiServerVerifier");
         Arc::new(
             builder
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
+                .with_custom_certificate_verifier(Arc::new(ChainOnlyCertVerifier { inner }))
                 .with_no_client_auth(),
         )
     }
@@ -495,22 +588,28 @@ fn connect_tcp(host: &str, port: u16, connect_ms: u64, io_ms: u64) -> Option<Tcp
     None
 }
 
-fn collect_upload_body(easy: &CurlEasyObj) -> (Vec<u8>, Option<String>) {
+fn sanitize_header_value(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
+fn collect_upload_body(easy: &CurlEasyObj) -> Result<(Vec<u8>, Option<String>), c_int> {
     if !easy.mime_post.is_null() {
         let boundary = "----KraitMimeBoundary7d9e";
-        let body = unsafe { (*easy.mime_post).encode_multipart(boundary) };
-        return (
+        let body = unsafe { (*easy.mime_post).encode_multipart(boundary) }?;
+        return Ok((
             body,
             Some(format!("multipart/form-data; boundary={boundary}")),
-        );
+        ));
     }
     if !easy.http_post.is_null() {
         let boundary = "----KraitFormBoundary3a1f";
-        let body = unsafe { mime::encode_httppost(easy.http_post, boundary) };
-        return (
+        let body = unsafe { mime::encode_httppost(easy.http_post, boundary) }?;
+        return Ok((
             body,
             Some(format!("multipart/form-data; boundary={boundary}")),
-        );
+        ));
     }
     if let Some(read_fn) = easy.read_fn {
         let mut body = Vec::new();
@@ -522,19 +621,39 @@ fn collect_upload_body(easy: &CurlEasyObj) -> (Vec<u8>, Option<String>) {
                 tmp.len(),
                 easy.read_data,
             );
-            if n == 0 || n >= 0x1000_0000 {
+            if n == 0 {
                 break;
+            }
+            if n == CURL_READFUNC_ABORT {
+                return Err(CURLE_ABORTED_BY_CALLBACK);
+            }
+            if n >= 0x1000_0000 {
+                return Err(CURLE_READ_ERROR);
             }
             body.extend_from_slice(&tmp[..n.min(tmp.len())]);
         }
-        return (body, None);
+        return Ok((body, None));
     }
-    let slice_len = easy.post_field_size.unwrap_or(easy.post_fields.len());
-    let len = slice_len.min(easy.post_fields.len());
-    (easy.post_fields[..len].to_vec(), None)
+    if let Some(ref owned) = easy.post_fields_owned {
+        let len = easy.post_field_size.unwrap_or(owned.len()).min(owned.len());
+        return Ok((owned[..len].to_vec(), None));
+    }
+    if !easy.post_fields_ptr.is_null() {
+        let bytes = unsafe {
+            if let Some(sz) = easy.post_field_size {
+                core::slice::from_raw_parts(easy.post_fields_ptr, sz).to_vec()
+            } else {
+                CStr::from_ptr(easy.post_fields_ptr.cast::<c_char>())
+                    .to_bytes()
+                    .to_vec()
+            }
+        };
+        return Ok((bytes, None));
+    }
+    Ok((Vec::new(), None))
 }
 
-fn emit_header_lines(easy: &CurlEasyObj, resp_headers: &str) {
+fn emit_header_lines(easy: &CurlEasyObj, resp_headers: &str) -> bool {
     let cb = easy.header_fn.or(if easy.include_header {
         easy.write_fn
     } else {
@@ -546,31 +665,105 @@ fn emit_header_lines(easy: &CurlEasyObj, resp_headers: &str) {
         easy.write_data
     };
     let Some(hfn) = cb else {
-        return;
+        return true;
     };
     for line in resp_headers.split("\r\n") {
         let mut with_crlf = String::with_capacity(line.len() + 2);
         with_crlf.push_str(line);
         with_crlf.push_str("\r\n");
-        hfn(
-            with_crlf.as_ptr().cast::<c_char>(),
-            1,
-            with_crlf.len() as u64,
-            target_data,
-        );
+        let n = with_crlf.len() as u64;
+        if hfn(with_crlf.as_ptr().cast::<c_char>(), 1, n, target_data) != n {
+            return false;
+        }
     }
-    hfn(b"\r\n".as_ptr().cast::<c_char>(), 1, 2, target_data);
+    hfn(b"\r\n".as_ptr().cast::<c_char>(), 1, 2, target_data) == 2
 }
 
-pub(crate) fn perform_easy_ptr(handle: *mut CurlEasyObj) -> c_int {
+fn read_response_cancellable<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+    response: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let mut tmp = [0u8; 8192];
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "canceled",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
+        }
+        match reader.read(&mut tmp) {
+            Ok(0) => return Ok(()),
+            Ok(n) => response.extend_from_slice(&tmp[..n]),
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "canceled",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn split_final_response(response: &[u8]) -> Option<(usize, String, &[u8])> {
+    let mut offset = 0usize;
+    loop {
+        let rel = response[offset..]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")?;
+        let sep = offset + rel;
+        let headers = String::from_utf8_lossy(&response[offset..sep]).into_owned();
+        let code = parse_status_code(&headers);
+        let next_start = sep + 4;
+        if (100..200).contains(&code) && code != 101 {
+            if response[next_start..].windows(4).any(|w| w == b"\r\n\r\n") {
+                offset = next_start;
+                continue;
+            }
+            return None;
+        }
+        return Some((next_start, headers, &response[next_start..]));
+    }
+}
+
+fn is_sensitive_header(h: &str) -> bool {
+    let name = h.split_once(':').map_or("", |(k, _)| k.trim());
+    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
+}
+
+pub(crate) fn perform_easy_ptr_cancellable(
+    handle: *mut CurlEasyObj,
+    cancel: Option<&AtomicBool>,
+) -> c_int {
     if handle.is_null() {
         return CURLE_BAD_FUNCTION_ARGUMENT;
     }
-    unsafe { perform_impl(&mut *handle) }
+    unsafe { perform_impl(&mut *handle, cancel) }
 }
 
-fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
+pub(crate) fn perform_easy_ptr(handle: *mut CurlEasyObj) -> c_int {
+    perform_easy_ptr_cancellable(handle, None)
+}
+
+fn perform_impl(easy: &mut CurlEasyObj, cancel: Option<&AtomicBool>) -> c_int {
     let start = Instant::now();
+    let deadline = start + Duration::from_millis(easy.timeout_ms.max(1));
     easy.response_code = 0;
     easy.header_size = 0;
     easy.redirect_count = 0;
@@ -590,9 +783,15 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
         easy.url.clone()
     };
 
-    let (mut body_to_send, multipart_ct) = collect_upload_body(easy);
+    let (mut body_to_send, multipart_ct) = match collect_upload_body(easy) {
+        Ok(res) => res,
+        Err(code) => {
+            easy.write_error("Failed preparing request body");
+            return code;
+        }
+    };
     let mut method = if !easy.custom_method.is_empty() {
-        easy.custom_method.clone()
+        sanitize_header_value(&easy.custom_method)
     } else if easy.is_head {
         "HEAD".to_owned()
     } else if easy.is_upload {
@@ -608,6 +807,7 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
     };
 
     let mut current_url = initial_url;
+    let mut strip_sensitive = false;
     let max_hops = if easy.max_redirs < 0 {
         30
     } else {
@@ -615,6 +815,9 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
     };
 
     for hop in 0..=max_hops {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return CURLE_ABORTED_BY_CALLBACK;
+        }
         let Some(parsed) = parse_http_url(&current_url, easy.port_override) else {
             easy.write_error("Malformed URL");
             return CURLE_URL_MALFORMAT;
@@ -623,31 +826,46 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
         easy.scheme = CString::new(if parsed.is_https { "https" } else { "http" }).unwrap();
 
         let connect_ms = easy.connect_timeout_ms.min(easy.timeout_ms);
-        let Some(stream) = connect_tcp(&parsed.host, parsed.port, connect_ms, easy.timeout_ms)
-        else {
+        let io_slice_ms = if cancel.is_some() {
+            easy.timeout_ms.min(200)
+        } else {
+            easy.timeout_ms
+        };
+        let Some(stream) = connect_tcp(&parsed.host, parsed.port, connect_ms, io_slice_ms) else {
             easy.write_error("Failed to connect to host");
             return CURLE_COULDNT_CONNECT;
         };
 
         let mut req_head = format!(
             "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: {}\r\n",
-            parsed.path, parsed.host_header, easy.user_agent
+            parsed.path,
+            parsed.host_header,
+            sanitize_header_value(&easy.user_agent)
         );
         if !easy.accept_encoding.is_empty() {
-            req_head.push_str(&format!("Accept-Encoding: {}\r\n", easy.accept_encoding));
+            req_head.push_str(&format!(
+                "Accept-Encoding: {}\r\n",
+                sanitize_header_value(&easy.accept_encoding)
+            ));
         }
         let mut has_content_len = false;
         let mut has_content_type = false;
         for h in &easy.headers {
-            req_head.push_str(h);
+            if strip_sensitive && is_sensitive_header(h) {
+                continue;
+            }
+            let clean = sanitize_header_value(h);
+            req_head.push_str(&clean);
             req_head.push_str("\r\n");
-            if h.as_bytes()
+            if clean
+                .as_bytes()
                 .get(..15)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"content-length:"))
             {
                 has_content_len = true;
             }
-            if h.as_bytes()
+            if clean
+                .as_bytes()
                 .get(..13)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"content-type:"))
             {
@@ -675,7 +893,7 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
                 easy.write_error("Invalid TLS server name");
                 return CURLE_URL_MALFORMAT;
             };
-            let cfg = build_tls_config(easy.ssl_verify_peer && easy.ssl_verify_host);
+            let cfg = build_tls_config(easy.ssl_verify_peer, easy.ssl_verify_host);
             let Ok(conn) = ClientConnection::new(cfg, server_name) else {
                 easy.write_error("TLS handshake setup failed");
                 return CURLE_SSL_CONNECT_ERROR;
@@ -685,17 +903,21 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
                 easy.write_error("Failed sending TLS request");
                 return CURLE_SEND_ERROR;
             }
-            tls.read_to_end(&mut response)
+            read_response_cancellable(&mut tls, deadline, cancel, &mut response)
         } else {
             let mut sock = stream;
             if sock.write_all(&req_bytes).is_err() || sock.flush().is_err() {
                 easy.write_error("Failed sending HTTP request");
                 return CURLE_SEND_ERROR;
             }
-            sock.read_to_end(&mut response)
+            read_response_cancellable(&mut sock, deadline, cancel, &mut response)
         };
         if let Err(e) = read_res {
-            let has_headers = response.windows(4).any(|w| w == b"\r\n\r\n");
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                easy.write_error("Transfer canceled");
+                return CURLE_ABORTED_BY_CALLBACK;
+            }
+            let has_headers = split_final_response(&response).is_some();
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
@@ -709,12 +931,11 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
             }
         }
 
-        let Some(sep) = response.windows(4).position(|w| w == b"\r\n\r\n") else {
+        let Some((header_bytes, resp_headers, raw_body)) = split_final_response(&response) else {
             easy.write_error("Empty HTTP response");
             return CURLE_GOT_NOTHING;
         };
-        easy.header_size = (sep + 4) as i64;
-        let resp_headers = String::from_utf8_lossy(&response[..sep]).into_owned();
+        easy.header_size = header_bytes as i64;
         let code = parse_status_code(&resp_headers);
         easy.response_code = code;
         if let Some(ct) = find_header_value(&resp_headers, "content-type") {
@@ -725,7 +946,11 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
                 easy.content_length_download = n;
             }
         }
-        emit_header_lines(easy, &resp_headers);
+        if !emit_header_lines(easy, &resp_headers) {
+            easy.total_time_secs = start.elapsed().as_secs_f64();
+            easy.write_error("Header callback aborted transfer");
+            return CURLE_WRITE_ERROR;
+        }
 
         if easy.follow_location && matches!(code, 301 | 302 | 303 | 307 | 308) {
             if hop >= max_hops {
@@ -733,21 +958,29 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
                 easy.write_error("Maximum redirects followed");
                 return CURLE_TOO_MANY_REDIRECTS;
             }
-            if let Some(loc) = find_header_value(&resp_headers, "location") {
+            if let Some(loc_raw) = find_header_value(&resp_headers, "location") {
+                let loc = sanitize_header_value(&loc_raw);
                 if !loc.is_empty() {
                     easy.redirect_count += 1;
-                    if loc.starts_with("http://") || loc.starts_with("https://") {
-                        current_url = loc;
-                    } else {
-                        let scheme = if parsed.is_https {
-                            "https://"
-                        } else {
-                            "http://"
-                        };
-                        let slash = if loc.starts_with('/') { "" } else { "/" };
-                        current_url =
-                            format!("{scheme}{}:{}{slash}{loc}", parsed.host, parsed.port);
+                    let mut resolver = url::CurlUrlObj::default();
+                    let _ = resolver.parse_full(&current_url);
+                    if resolver.parse_full(&loc) != url::CURLUE_OK {
+                        easy.write_error("Malformed redirect URL");
+                        return CURLE_URL_MALFORMAT;
                     }
+                    let Ok(next_url) = resolver.render_url(0) else {
+                        easy.write_error("Malformed redirect URL");
+                        return CURLE_URL_MALFORMAT;
+                    };
+                    if let Some(next_parsed) = parse_http_url(&next_url, None) {
+                        let same_origin = next_parsed.is_https == parsed.is_https
+                            && next_parsed.host.eq_ignore_ascii_case(&parsed.host)
+                            && next_parsed.port == parsed.port;
+                        if !same_origin {
+                            strip_sensitive = true;
+                        }
+                    }
+                    current_url = next_url;
                     if matches!(code, 301..=303) {
                         method = "GET".to_owned();
                         body_to_send.clear();
@@ -757,7 +990,6 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
             }
         }
 
-        let raw_body = &response[sep + 4..];
         let is_chunked = find_header_value(&resp_headers, "transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
         let decoded = if is_chunked {
@@ -768,12 +1000,13 @@ fn perform_impl(easy: &mut CurlEasyObj) -> c_int {
         easy.size_download = decoded.len() as i64;
         if method != "HEAD" && !decoded.is_empty() {
             if let Some(wfn) = easy.write_fn {
-                wfn(
-                    decoded.as_ptr().cast::<c_char>(),
-                    1,
-                    decoded.len() as u64,
-                    easy.write_data,
-                );
+                let want = decoded.len() as u64;
+                let written = wfn(decoded.as_ptr().cast::<c_char>(), 1, want, easy.write_data);
+                if written != want {
+                    easy.total_time_secs = start.elapsed().as_secs_f64();
+                    easy.write_error("Write callback aborted transfer");
+                    return CURLE_WRITE_ERROR;
+                }
             }
         }
         easy.total_time_secs = start.elapsed().as_secs_f64();
@@ -800,7 +1033,12 @@ unsafe fn set_easy_opt_raw(easy: &mut CurlEasyObj, opt: c_int, value: usize) -> 
             CURLE_OK
         }
         CURLOPT_PORT => {
-            easy.port_override = if value == 0 { None } else { Some(value as u16) };
+            let p = value as i32;
+            easy.port_override = if (1..=65535).contains(&p) {
+                Some(p as u16)
+            } else {
+                None
+            };
             CURLE_OK
         }
         CURLOPT_USERAGENT => {
@@ -816,32 +1054,39 @@ unsafe fn set_easy_opt_raw(easy: &mut CurlEasyObj, opt: c_int, value: usize) -> 
             CURLE_OK
         }
         CURLOPT_POSTFIELDS => {
-            if value == 0 {
-                easy.post_fields.clear();
-            } else if let Some(sz) = easy.post_field_size {
-                easy.post_fields = core::slice::from_raw_parts(value as *const u8, sz).to_vec();
-            } else {
-                easy.post_fields = CStr::from_ptr(value as *const c_char).to_bytes().to_vec();
-            }
+            easy.post_fields_ptr = value as *const u8;
+            easy.post_fields_owned = None;
             CURLE_OK
         }
         CURLOPT_COPYPOSTFIELDS => {
+            easy.post_fields_ptr = ptr::null();
             if value == 0 {
-                easy.post_fields.clear();
+                easy.post_fields_owned = None;
             } else if let Some(sz) = easy.post_field_size {
-                easy.post_fields = core::slice::from_raw_parts(value as *const u8, sz).to_vec();
+                easy.post_fields_owned =
+                    Some(core::slice::from_raw_parts(value as *const u8, sz).to_vec());
             } else {
-                easy.post_fields = CStr::from_ptr(value as *const c_char).to_bytes().to_vec();
+                easy.post_fields_owned =
+                    Some(CStr::from_ptr(value as *const c_char).to_bytes().to_vec());
             }
             CURLE_OK
         }
-        CURLOPT_POSTFIELDSIZE | CURLOPT_POSTFIELDSIZE_LARGE => {
-            let signed = value as isize;
-            if signed < 0 {
-                easy.post_field_size = None;
+        CURLOPT_POSTFIELDSIZE => {
+            let signed = value as i32;
+            easy.post_field_size = if signed < 0 {
+                None
             } else {
-                easy.post_field_size = Some(signed as usize);
-            }
+                Some(signed as usize)
+            };
+            CURLE_OK
+        }
+        CURLOPT_POSTFIELDSIZE_LARGE => {
+            let signed = value as i64;
+            easy.post_field_size = if signed < 0 {
+                None
+            } else {
+                Some(signed as usize)
+            };
             CURLE_OK
         }
         CURLOPT_HTTPHEADER => {
@@ -917,11 +1162,11 @@ unsafe fn set_easy_opt_raw(easy: &mut CurlEasyObj, opt: c_int, value: usize) -> 
             CURLE_OK
         }
         CURLOPT_POST => {
-            easy.is_post = value != 0;
+            easy.is_post = (value as i32) != 0;
             CURLE_OK
         }
         CURLOPT_HTTPGET => {
-            if value != 0 {
+            if (value as i32) != 0 {
                 easy.is_post = false;
                 easy.is_head = false;
                 easy.is_upload = false;
@@ -930,35 +1175,35 @@ unsafe fn set_easy_opt_raw(easy: &mut CurlEasyObj, opt: c_int, value: usize) -> 
             CURLE_OK
         }
         CURLOPT_NOBODY => {
-            easy.is_head = value != 0;
+            easy.is_head = (value as i32) != 0;
             CURLE_OK
         }
         CURLOPT_PUT | CURLOPT_UPLOAD => {
-            easy.is_upload = value != 0;
+            easy.is_upload = (value as i32) != 0;
             CURLE_OK
         }
         CURLOPT_FOLLOWLOCATION => {
-            easy.follow_location = value != 0;
+            easy.follow_location = (value as i32) != 0;
             CURLE_OK
         }
         CURLOPT_MAXREDIRS => {
-            easy.max_redirs = value as isize as i64;
+            easy.max_redirs = i64::from(value as i32);
             CURLE_OK
         }
         CURLOPT_HEADER => {
-            easy.include_header = value != 0;
+            easy.include_header = (value as i32) != 0;
             CURLE_OK
         }
         CURLOPT_VERBOSE => {
-            easy.verbose = value != 0;
+            easy.verbose = (value as i32) != 0;
             CURLE_OK
         }
         CURLOPT_NOSIGNAL => {
-            easy.no_signal = value != 0;
+            easy.no_signal = (value as i32) != 0;
             CURLE_OK
         }
         CURLOPT_TIMEOUT => {
-            let secs = value as isize as i64;
+            let secs = i64::from(value as i32);
             easy.timeout_ms = if secs > 0 {
                 (secs as u64).saturating_mul(1000)
             } else {
@@ -967,12 +1212,12 @@ unsafe fn set_easy_opt_raw(easy: &mut CurlEasyObj, opt: c_int, value: usize) -> 
             CURLE_OK
         }
         CURLOPT_TIMEOUT_MS => {
-            let ms = value as isize as i64;
+            let ms = i64::from(value as i32);
             easy.timeout_ms = if ms > 0 { ms as u64 } else { 10_000 };
             CURLE_OK
         }
         CURLOPT_CONNECTTIMEOUT => {
-            let secs = value as isize as i64;
+            let secs = i64::from(value as i32);
             easy.connect_timeout_ms = if secs > 0 {
                 (secs as u64).saturating_mul(1000)
             } else {
@@ -981,16 +1226,16 @@ unsafe fn set_easy_opt_raw(easy: &mut CurlEasyObj, opt: c_int, value: usize) -> 
             CURLE_OK
         }
         CURLOPT_CONNECTTIMEOUT_MS => {
-            let ms = value as isize as i64;
+            let ms = i64::from(value as i32);
             easy.connect_timeout_ms = if ms > 0 { ms as u64 } else { 10_000 };
             CURLE_OK
         }
         CURLOPT_SSL_VERIFYPEER => {
-            easy.ssl_verify_peer = value != 0;
+            easy.ssl_verify_peer = (value as i32) != 0;
             CURLE_OK
         }
         CURLOPT_SSL_VERIFYHOST => {
-            easy.ssl_verify_host = value != 0;
+            easy.ssl_verify_host = (value as i32) != 0;
             CURLE_OK
         }
         _ => CURLE_UNKNOWN_OPTION,
@@ -1291,9 +1536,12 @@ pub unsafe extern "win64" fn curl_easy_strerror(code: c_int) -> *const c_char {
         CURLE_NOT_BUILT_IN => c"Feature not built in".as_ptr(),
         CURLE_COULDNT_RESOLVE_HOST => c"Could not resolve host name".as_ptr(),
         CURLE_COULDNT_CONNECT => c"Could not connect to server".as_ptr(),
+        CURLE_WRITE_ERROR => c"Failed writing received data to disk/application".as_ptr(),
+        CURLE_READ_ERROR => c"Failed reading local file/application data".as_ptr(),
         CURLE_OUT_OF_MEMORY => c"Out of memory".as_ptr(),
         CURLE_OPERATION_TIMEDOUT => c"Timeout was reached".as_ptr(),
         CURLE_SSL_CONNECT_ERROR => c"SSL connect error".as_ptr(),
+        CURLE_ABORTED_BY_CALLBACK => c"Operation was aborted by an application callback".as_ptr(),
         CURLE_BAD_FUNCTION_ARGUMENT => c"Bad function argument".as_ptr(),
         CURLE_TOO_MANY_REDIRECTS => c"Number of redirects hit maximum amount".as_ptr(),
         CURLE_UNKNOWN_OPTION => c"Unknown option".as_ptr(),
@@ -1384,6 +1632,13 @@ pub unsafe extern "win64" fn curl_version_info(_age: c_int) -> *const CurlVersio
     ];
     static PROTO_LIST: SyncProto = SyncProto(PROTOCOLS.as_ptr().cast());
 
+    static FEATURE_NAMES: [SyncPtr; 3] = [
+        SyncPtr(c"SSL".as_ptr()),
+        SyncPtr(c"AsynchDNS".as_ptr()),
+        SyncPtr(ptr::null()),
+    ];
+    static FEATURE_LIST: SyncProto = SyncProto(FEATURE_NAMES.as_ptr().cast());
+
     #[repr(transparent)]
     struct SyncInfo(CurlVersionInfoData);
     unsafe impl Sync for SyncInfo {}
@@ -1398,6 +1653,23 @@ pub unsafe extern "win64" fn curl_version_info(_age: c_int) -> *const CurlVersio
         ssl_version_num: 0,
         libz_version: ptr::null(),
         protocols: PROTO_LIST.0,
+        ares: ptr::null(),
+        ares_num: 0,
+        libidn: ptr::null(),
+        iconv_ver_num: 0,
+        libssh_version: ptr::null(),
+        brotli_ver_num: 0,
+        brotli_version: ptr::null(),
+        nghttp2_ver_num: 0,
+        nghttp2_version: ptr::null(),
+        quic_version: ptr::null(),
+        cainfo: ptr::null(),
+        capath: ptr::null(),
+        zstd_ver_num: 0,
+        zstd_version: ptr::null(),
+        hyper_version: ptr::null(),
+        gsasl_version: ptr::null(),
+        feature_names: FEATURE_LIST.0,
     });
     &VERSION_INFO.0
 }
@@ -1479,6 +1751,6 @@ pub unsafe extern "win64" fn KraitCurlEasyGetInfoLong(
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitCurlProbeTlsContext() -> i32 {
-    let _cfg = build_tls_config(true);
+    let _cfg = build_tls_config(true, true);
     1
 }

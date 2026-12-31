@@ -2,8 +2,9 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    alloc_token, complete_async, copy_wstr_out, extract_json_string, runtime_state,
-    KraitAsyncBlock, KraitUserHandle, UserInner, UserObj, KRAIT_USER_STATE_SIGNED_IN, MINI_PNG,
+    alloc_token, complete_async, copy_wstr_out, extract_json_string, lock_or_recover,
+    runtime_state, KraitAsyncBlock, KraitUserHandle, UserInner, UserObj,
+    KRAIT_USER_STATE_SIGNED_IN, MINI_PNG,
 };
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NO_MEMORY, KRAIT_STATUS_SUCCESS};
 use std::ffi::{c_char, c_void};
@@ -14,7 +15,7 @@ use std::sync::Arc;
 pub(crate) fn resolve_token_string() -> String {
     let mut token = "XBL3.0 x=offline;krait_local_token".to_owned();
     let (offline, profile_dir) = {
-        let st = runtime_state().lock().unwrap();
+        let st = lock_or_recover(runtime_state());
         (st.offline_mode, st.profile_dir.clone())
     };
     if !offline {
@@ -37,7 +38,7 @@ pub(crate) fn resolve_token_string() -> String {
 }
 
 fn make_default_user() -> *mut UserObj {
-    let profile = runtime_state().lock().unwrap().profile.clone();
+    let profile = lock_or_recover(runtime_state()).profile.clone();
     Box::into_raw(Box::new(UserObj {
         inner: Arc::new(UserInner {
             xuid: profile.xuid,

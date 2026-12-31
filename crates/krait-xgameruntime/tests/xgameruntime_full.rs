@@ -88,11 +88,12 @@ fn test_runtime_init_and_features() {
                 InitializeApiImplEx2(1, 1, 0, ptr::null()),
                 KRAIT_STATUS_SUCCESS
             );
-            let mut out: *mut c_void = ptr::null_mut();
+            let mut out: *mut c_void = ptr::dangling_mut();
             assert_eq!(
                 QueryApiImpl(ptr::null(), ptr::null(), &mut out),
-                KRAIT_STATUS_SUCCESS
+                0x8000_4002_u32 as i32
             );
+            assert!(out.is_null());
             assert_eq!(UninitializeApiImpl(), KRAIT_STATUS_SUCCESS);
             assert_eq!(UninitializeApiImpl(), KRAIT_STATUS_SUCCESS);
             assert_eq!(UninitializeApiImpl(), KRAIT_STATUS_SUCCESS);
@@ -2024,7 +2025,7 @@ fn test_app_broadcast_capture_streaming_and_accessibility() {
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(
-                XAppCaptureTakeDiagnosticScreenshot(0, 0, ptr::null_mut()),
+                XAppCaptureTakeDiagnosticScreenshot(0, 0, ptr::null(), ptr::null_mut()),
                 KRAIT_STATUS_SUCCESS
             );
             assert_eq!(
@@ -2146,13 +2147,18 @@ fn test_app_broadcast_capture_streaming_and_accessibility() {
             assert_eq!(XGameStreamingUnregisterConnectionStateChanged(tok, 1), 1);
             XGameStreamingUninitialize();
 
-            let mut cc = [0u8; 32];
+            let mut cc = [0xAAu8; 32];
             assert_eq!(XClosedCaptionSetEnabled(1), KRAIT_STATUS_SUCCESS);
             assert_eq!(
                 XClosedCaptionGetProperties(cc.as_mut_ptr()),
                 KRAIT_STATUS_SUCCESS
             );
-            assert_eq!(cc[20], 1);
+            assert_eq!(
+                u32::from_le_bytes([cc[20], cc[21], cc[22], cc[23]]),
+                0x3F80_0000
+            );
+            assert_eq!(cc[24], 1);
+            assert_eq!(&cc[28..], &[0xAA; 4]);
             assert_eq!(XClosedCaptionSetEnabled(0), KRAIT_STATUS_SUCCESS);
             let mut hc = 9u32;
             assert_eq!(XHighContrastGetMode(&mut hc), KRAIT_STATUS_SUCCESS);
@@ -2660,5 +2666,225 @@ fn test_networking_connectivity_hint_offline_and_online() {
         assert_eq!(hint.is_offline_mode, 0);
         XGameRuntimeUninitialize();
         std::env::set_var("KRAIT_OFFLINE", "1");
+    }
+}
+
+#[test]
+fn test_win64_output_struct_sizes_and_no_overwrites() {
+    unsafe {
+        with_init("abi_sizes", || {
+            assert_eq!(std::mem::size_of::<XAppCaptureLocalResult>(), 56);
+            assert_eq!(std::mem::size_of::<XClosedCaptionProperties>(), 28);
+            assert_eq!(std::mem::size_of::<XDisplayHdrModeInfo>(), 12);
+            assert_eq!(
+                std::mem::size_of::<XGameUiWebAuthenticationResultData>(),
+                24
+            );
+
+            let mut cap = [0xCDu8; 128];
+            assert_eq!(
+                XAppCaptureRecordTimespan(ptr::null(), 100, cap.as_mut_ptr()),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert!(cap[..56].iter().all(|&b| b == 0));
+            assert!(cap[56..].iter().all(|&b| b == 0xCD));
+
+            let prefix = CString::new("diag-prefix").unwrap();
+            let mut diag = [0xEEu8; 264];
+            assert_eq!(
+                XAppCaptureTakeDiagnosticScreenshot(0, 0, prefix.as_ptr(), diag.as_mut_ptr()),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert!(diag[..256].iter().all(|&b| b == 0));
+            assert!(diag[256..].iter().all(|&b| b == 0xEE));
+
+            let mut ver = [0x5Au8; 16];
+            let mut name = [0 as c_char; 8];
+            assert_eq!(
+                XGameStreamingGetTouchBundleVersion(0, ver.as_mut_ptr(), 8, name.as_mut_ptr()),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert!(ver[..8].iter().all(|&b| b == 0));
+            assert!(ver[8..].iter().all(|&b| b == 0x5A));
+
+            let mut hdr_res = 9u32;
+            let mut limits = [0x77u8; 16];
+            assert_eq!(
+                XDisplayTryEnableHdrMode(&mut hdr_res, limits.as_mut_ptr()),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert!(limits[..12].iter().all(|&b| b == 0));
+            assert!(limits[12..].iter().all(|&b| b == 0x77));
+
+            let mut ablk = KraitAsyncBlock::default();
+            let mut wsz = 0usize;
+            assert_eq!(
+                XGameUiShowWebAuthenticationResultSize(&mut ablk, &mut wsz),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(wsz, 24);
+            let mut wres: *mut c_void = ptr::dangling_mut();
+            let mut used = 0usize;
+            let mut small = [0u8; 16];
+            assert_eq!(
+                XGameUiShowWebAuthenticationResult(
+                    &mut ablk,
+                    small.len(),
+                    small.as_mut_ptr(),
+                    &mut wres,
+                    &mut used
+                ),
+                krait_abi::KRAIT_STATUS_NO_MEMORY
+            );
+            assert!(wres.is_null());
+            assert_eq!(used, 24);
+            let mut full = [0x99u8; 32];
+            assert_eq!(
+                XGameUiShowWebAuthenticationResult(
+                    &mut ablk,
+                    24,
+                    full.as_mut_ptr(),
+                    &mut wres,
+                    &mut used
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(wres, full.as_mut_ptr().cast());
+            assert!(full[..24].iter().all(|&b| b == 0));
+            assert!(full[24..].iter().all(|&b| b == 0x99));
+        });
+    }
+}
+
+#[test]
+fn test_async_self_free_in_callback_and_task_queue_terminate_cancels() {
+    extern "win64" fn free_async_on_complete(blk: *mut KraitAsyncBlock) {
+        if !blk.is_null() {
+            unsafe {
+                drop(Box::from_raw(blk));
+            }
+        }
+    }
+    unsafe extern "win64" fn complete_and_free_work(blk: *mut KraitAsyncBlock) -> i32 {
+        XAsyncComplete(blk, KRAIT_STATUS_SUCCESS, 0);
+        KRAIT_STATUS_SUCCESS
+    }
+    extern "win64" fn record_canceled(ctx: *mut c_void, canceled: u32) {
+        if !ctx.is_null() {
+            unsafe {
+                (*ctx.cast::<AtomicU32>()).store(canceled + 1, Ordering::SeqCst);
+            }
+        }
+    }
+    unsafe {
+        with_init("async_free_tq_cancel", || {
+            let blk = Box::into_raw(Box::new(KraitAsyncBlock {
+                callback: Some(free_async_on_complete),
+                ..Default::default()
+            }));
+            assert_eq!(
+                XAsyncRun(blk, Some(complete_and_free_work)),
+                KRAIT_STATUS_SUCCESS
+            );
+
+            let blk2 = Box::into_raw(Box::new(KraitAsyncBlock {
+                callback: Some(free_async_on_complete),
+                ..Default::default()
+            }));
+            assert_eq!(
+                XAsyncBegin(
+                    blk2,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                    complete_and_free_work as *const () as *mut c_void
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(XAsyncSchedule(blk2, 0), KRAIT_STATUS_SUCCESS);
+
+            // Manual queue terminate must invoke queued callbacks with canceled = 1.
+            let mut q: KraitTaskQueueHandle = ptr::null_mut();
+            assert_eq!(
+                XTaskQueueCreate(
+                    KRAIT_TASK_QUEUE_DISPATCH_MANUAL,
+                    KRAIT_TASK_QUEUE_DISPATCH_MANUAL,
+                    &mut q
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            let saw_cancel = AtomicU32::new(0);
+            assert_eq!(
+                XTaskQueueSubmitCallback(
+                    q,
+                    KRAIT_TASK_QUEUE_PORT_WORK,
+                    (&saw_cancel as *const AtomicU32).cast_mut().cast(),
+                    Some(record_canceled)
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(
+                XTaskQueueTerminate(q, 1, ptr::null_mut(), None),
+                KRAIT_STATUS_SUCCESS
+            );
+            assert_eq!(saw_cancel.load(Ordering::SeqCst), 2);
+            XTaskQueueCloseHandle(q);
+        });
+    }
+}
+
+#[test]
+fn test_networking_and_invite_unregister_wait_blocks_inflight() {
+    struct SyncCtx {
+        entered: std::sync::Barrier,
+        release: std::sync::Barrier,
+        done: AtomicU32,
+    }
+    unsafe extern "win64" fn blocking_hint_cb(
+        ctx: *mut c_void,
+        _hint: *const KraitConnectivityHint,
+    ) {
+        let sc = &*ctx.cast::<SyncCtx>();
+        sc.entered.wait();
+        sc.release.wait();
+        sc.done.store(1, Ordering::SeqCst);
+    }
+    unsafe {
+        with_init("net_unreg_wait", || {
+            let mut q: KraitTaskQueueHandle = ptr::null_mut();
+            assert_eq!(
+                XTaskQueueCreate(
+                    KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL,
+                    KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL,
+                    &mut q
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            let sc = std::sync::Arc::new(SyncCtx {
+                entered: std::sync::Barrier::new(2),
+                release: std::sync::Barrier::new(2),
+                done: AtomicU32::new(0),
+            });
+            let mut tok = 0u64;
+            assert_eq!(
+                XNetworkingRegisterConnectivityHintChanged(
+                    q,
+                    std::sync::Arc::as_ptr(&sc).cast_mut().cast(),
+                    blocking_hint_cb as *const () as *mut c_void,
+                    &mut tok
+                ),
+                KRAIT_STATUS_SUCCESS
+            );
+            sc.entered.wait();
+            let sc_rel = std::sync::Arc::clone(&sc);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                sc_rel.release.wait();
+            });
+            assert_eq!(XNetworkingUnregisterConnectivityHintChanged(tok, 1), 1);
+            assert_eq!(sc.done.load(Ordering::SeqCst), 1);
+            releaser.join().unwrap();
+            XTaskQueueCloseHandle(q);
+        });
     }
 }

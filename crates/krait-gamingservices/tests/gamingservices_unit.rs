@@ -277,11 +277,40 @@ fn test_platform_and_winrt_factories() {
             KraitGsDllGetActivationFactory(bad_cls.as_ptr(), &mut fac),
             CLASS_E_CLASSNOTAVAILABLE
         );
+        // Inspectable objects must reject IID_ICLASS_FACTORY to prevent vtable confusion.
+        let mut cf_bad: *mut c_void = ptr::dangling_mut();
+        assert_eq!(KraitGsDllGetActivationFactory(cls.as_ptr(), &mut fac), S_OK);
+        let i_chk = fac as *mut ComInspectableObj;
+        assert_eq!(
+            ((*(*i_chk).vtbl).QueryInterface)(i_chk, &IID_ICLASS_FACTORY, &mut cf_bad),
+            E_NOINTERFACE
+        );
+        assert!(cf_bad.is_null());
+        assert_eq!(((*(*i_chk).vtbl).Release)(i_chk), 0);
+
+        // DllGetClassObject with IID_ICLASS_FACTORY must return a real ComClassFactoryObj.
+        assert_eq!(
+            KraitGsDllGetClassObject(ptr::null(), &IID_ICLASS_FACTORY, &mut fac),
+            S_OK
+        );
+        let cf_obj = fac as *mut ComClassFactoryObj;
+        let cf_vt = &*(*cf_obj).vtbl;
+        assert_eq!((cf_vt.LockServer)(cf_obj, 1), S_OK);
+        let mut created: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            (cf_vt.CreateInstance)(cf_obj, ptr::null_mut(), &IID_IUNKNOWN, &mut created),
+            S_OK
+        );
+        assert!(!created.is_null());
+        let cr_obj = created as *mut ComInspectableObj;
+        assert_eq!(((*(*cr_obj).vtbl).Release)(cr_obj), 0);
+        assert_eq!((cf_vt.Release)(cf_obj), 0);
+
         assert_eq!(
             KraitGsDllGetClassObject(ptr::null(), &IID_IUNKNOWN, &mut fac),
             S_OK
         );
-        let cobj = fac as *mut ComInspectableObj;
+        let cobj = fac as *mut ComClassFactoryObj;
         assert_eq!(((*(*cobj).vtbl).Release)(cobj), 0);
         assert_eq!(KraitGsDllCanUnloadNow(), S_FALSE);
     }

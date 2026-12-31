@@ -167,10 +167,18 @@ impl CurlUrlObj {
         if trimmed.is_empty() {
             return CURLUE_MALFORMED_INPUT;
         }
-        if !trimmed.contains("://") {
-            return self.resolve_relative(trimmed);
+        if !trimmed.starts_with("//") {
+            if let Some(scheme_pos) = trimmed.find("://") {
+                let first_delim = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+                if scheme_pos < first_delim {
+                    return self.parse_absolute(trimmed);
+                }
+            }
         }
+        self.resolve_relative(trimmed)
+    }
 
+    fn parse_absolute(&mut self, trimmed: &str) -> c_int {
         let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
             return CURLUE_MALFORMED_INPUT;
         };
@@ -292,6 +300,10 @@ impl CurlUrlObj {
     pub fn resolve_relative(&mut self, rel: &str) -> c_int {
         if self.scheme.is_none() || self.host.is_none() {
             return CURLUE_NO_SCHEME;
+        }
+        if let Some(after_slashes) = rel.strip_prefix("//") {
+            let scheme = self.scheme.clone().unwrap_or_else(|| "http".to_owned());
+            return self.parse_absolute(&format!("{scheme}://{after_slashes}"));
         }
         let (no_frag, frag) = match rel.split_once('#') {
             Some((a, f)) => (a, Some(f.to_owned())),

@@ -2,7 +2,7 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    alloc_token, complete_async, copy_cstr_out, cstr_to_opt_str,
+    alloc_token, complete_async, copy_cstr_out, cstr_to_opt_str, lock_or_recover,
     task_async::XTaskQueueGetCurrentProcessTaskQueue, KraitAsyncBlock, KraitConnectivityHint,
     KraitTaskQueueHandle, XNetworkingGetConnectivityHint, XTaskQueueCloseHandle,
     XTaskQueueSubmitCallback, KRAIT_TASK_QUEUE_PORT_COMPLETION,
@@ -11,20 +11,23 @@ use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NO_MEMORY, KRAIT_ST
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 const KRAIT_STATUS_CANCELED: i32 = 0x8007_04C7_u32 as i32;
 
 type KraitConnectivityHintChangedCallback =
     unsafe extern "win64" fn(context: *mut c_void, hint: *const KraitConnectivityHint);
 
+#[derive(Default)]
+struct CallbackSyncState {
+    unregistered: bool,
+    in_flight: i32,
+    callback_tid: u64,
+}
+
 struct ConnHintReg {
-    unregistered: AtomicBool,
-    in_flight: AtomicI32,
-    callback_tid: AtomicU64,
+    sync: (Mutex<CallbackSyncState>, Condvar),
     ctx: usize,
     cb: usize,
 }
@@ -47,19 +50,30 @@ extern "win64" fn conn_hint_initial_thunk(context: *mut c_void, canceled: u32) {
         return;
     }
     let reg = unsafe { Arc::from_raw(context.cast::<ConnHintReg>()) };
-    if canceled == 0 && !reg.unregistered.load(Ordering::Acquire) {
-        reg.in_flight.fetch_add(1, Ordering::AcqRel);
-        if !reg.unregistered.load(Ordering::Acquire) && reg.cb != 0 {
-            let mut hint = KraitConnectivityHint::default();
-            if unsafe { XNetworkingGetConnectivityHint(&mut hint) } == KRAIT_STATUS_SUCCESS {
-                let cb: KraitConnectivityHintChangedCallback =
-                    unsafe { std::mem::transmute(reg.cb) };
-                reg.callback_tid.store(current_tid(), Ordering::Release);
-                unsafe { cb(reg.ctx as *mut c_void, &hint) };
-                reg.callback_tid.store(0, Ordering::Release);
-            }
+    if canceled != 0 || reg.cb == 0 {
+        return;
+    }
+    let tid = current_tid();
+    {
+        let (lock, _) = &reg.sync;
+        let mut st = lock_or_recover(lock);
+        if st.unregistered {
+            return;
         }
-        reg.in_flight.fetch_sub(1, Ordering::AcqRel);
+        st.in_flight += 1;
+        st.callback_tid = tid;
+    }
+    let mut hint = KraitConnectivityHint::default();
+    if unsafe { XNetworkingGetConnectivityHint(&mut hint) } == KRAIT_STATUS_SUCCESS {
+        let cb: KraitConnectivityHintChangedCallback = unsafe { std::mem::transmute(reg.cb) };
+        unsafe { cb(reg.ctx as *mut c_void, &hint) };
+    }
+    let (lock, cv) = &reg.sync;
+    let mut st = lock_or_recover(lock);
+    st.callback_tid = 0;
+    st.in_flight = st.in_flight.saturating_sub(1);
+    if st.in_flight == 0 {
+        cv.notify_all();
     }
 }
 
@@ -82,16 +96,11 @@ pub unsafe extern "win64" fn XNetworkingRegisterConnectivityHintChanged(
     }
     let token = alloc_token();
     let reg = Arc::new(ConnHintReg {
-        unregistered: AtomicBool::new(false),
-        in_flight: AtomicI32::new(0),
-        callback_tid: AtomicU64::new(0),
+        sync: (Mutex::new(CallbackSyncState::default()), Condvar::new()),
         ctx: ctx as usize,
         cb: cb as usize,
     });
-    conn_hint_regs()
-        .lock()
-        .unwrap()
-        .insert(token, Arc::clone(&reg));
+    lock_or_recover(conn_hint_regs()).insert(token, Arc::clone(&reg));
     *out_token = token;
 
     if !cb.is_null() {
@@ -117,8 +126,8 @@ pub unsafe extern "win64" fn XNetworkingRegisterConnectivityHintChanged(
             }
             if hr < 0 {
                 let _ = Arc::from_raw(raw.cast::<ConnHintReg>());
-                conn_hint_regs().lock().unwrap().remove(&token);
-                reg.unregistered.store(true, Ordering::Release);
+                lock_or_recover(conn_hint_regs()).remove(&token);
+                lock_or_recover(&reg.sync.0).unregistered = true;
                 *out_token = 0;
                 return hr;
             }
@@ -137,16 +146,15 @@ pub unsafe extern "win64" fn XNetworkingUnregisterConnectivityHintChanged(
     if token == 0 {
         return 0;
     }
-    let Some(reg) = conn_hint_regs().lock().unwrap().remove(&token) else {
+    let Some(reg) = lock_or_recover(conn_hint_regs()).remove(&token) else {
         return 0;
     };
-    reg.unregistered.store(true, Ordering::Release);
-    if wait != 0 && reg.callback_tid.load(Ordering::Acquire) != current_tid() {
-        for _ in 0..5000 {
-            if reg.in_flight.load(Ordering::Acquire) <= 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(1));
+    let (lock, cv) = &reg.sync;
+    let mut st = lock_or_recover(lock);
+    st.unregistered = true;
+    if wait != 0 && st.callback_tid != current_tid() {
+        while st.in_flight > 0 {
+            st = cv.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
     }
     1
@@ -344,9 +352,7 @@ pub unsafe extern "win64" fn XGameUiShowAchievementsAsync(
         let dir = std::env::var_os("KRAIT_ACHIEVEMENTS_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                crate::runtime_state()
-                    .lock()
-                    .unwrap()
+                lock_or_recover(crate::runtime_state())
                     .save_root
                     .join("xsapi")
             });
@@ -595,14 +601,24 @@ pub unsafe extern "win64" fn XGameUiShowWebAuthenticationWithOptionsAsync(
     XGameUiShowWebAuthenticationAsync(async_blk, user, request_uri, completion_uri)
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XGameUiWebAuthenticationResultData {
+    pub response_status: i32,
+    pub pad: u32,
+    pub completion_uri_size: usize,
+    pub completion_uri: *const c_char,
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn XGameUiShowWebAuthenticationResultSize(
     _async_blk: *mut KraitAsyncBlock,
     out_size: *mut usize,
 ) -> i32 {
-    if !out_size.is_null() {
-        *out_size = 16;
+    if out_size.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    *out_size = std::mem::size_of::<XGameUiWebAuthenticationResultData>();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -614,14 +630,19 @@ pub unsafe extern "win64" fn XGameUiShowWebAuthenticationResult(
     out_result: *mut *mut c_void,
     out_used: *mut usize,
 ) -> i32 {
-    if !buf.is_null() && buf_size >= 16 {
-        ptr::write_bytes(buf, 0, 16);
+    let needed = std::mem::size_of::<XGameUiWebAuthenticationResultData>();
+    if !out_used.is_null() {
+        *out_used = needed;
     }
+    if buf.is_null() || buf_size < needed {
+        if !out_result.is_null() {
+            *out_result = ptr::null_mut();
+        }
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    ptr::write_bytes(buf, 0, needed);
     if !out_result.is_null() {
         *out_result = buf.cast();
-    }
-    if !out_used.is_null() {
-        *out_used = 16;
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -715,8 +736,9 @@ pub unsafe extern "win64" fn XGameUiTextEntryUpdateVisibility(
     KRAIT_STATUS_SUCCESS
 }
 
-struct UriCbEntry {
+struct UriCbReg {
     token: u64,
+    sync: (Mutex<CallbackSyncState>, Condvar),
     ctx: usize,
     cb: usize,
     uri: CString,
@@ -724,9 +746,9 @@ struct UriCbEntry {
 
 #[derive(Default)]
 struct InviteProtocolState {
-    invite: Vec<UriCbEntry>,
-    invite_pending: Vec<UriCbEntry>,
-    protocol: Vec<UriCbEntry>,
+    invite: Vec<Arc<UriCbReg>>,
+    invite_pending: Vec<Arc<UriCbReg>>,
+    protocol: Vec<Arc<UriCbReg>>,
 }
 
 fn invite_protocol_state() -> &'static Mutex<InviteProtocolState> {
@@ -738,16 +760,29 @@ extern "win64" fn fire_uri_cb_trampoline(context: *mut c_void, canceled: u32) {
     if context.is_null() {
         return;
     }
-    unsafe {
-        let entry = Box::from_raw(context.cast::<UriCbEntry>());
-        if canceled != 0 {
+    let reg = unsafe { Arc::from_raw(context.cast::<UriCbReg>()) };
+    if canceled != 0 || reg.cb == 0 {
+        return;
+    }
+    let tid = current_tid();
+    {
+        let (lock, _) = &reg.sync;
+        let mut st = lock_or_recover(lock);
+        if st.unregistered {
             return;
         }
-        if entry.cb != 0 {
-            let cb: unsafe extern "win64" fn(*mut c_void, *const c_char) =
-                std::mem::transmute(entry.cb);
-            cb(entry.ctx as *mut c_void, entry.uri.as_ptr());
-        }
+        st.in_flight += 1;
+        st.callback_tid = tid;
+    }
+    let cb: unsafe extern "win64" fn(*mut c_void, *const c_char) =
+        unsafe { std::mem::transmute(reg.cb) };
+    unsafe { cb(reg.ctx as *mut c_void, reg.uri.as_ptr()) };
+    let (lock, cv) = &reg.sync;
+    let mut st = lock_or_recover(lock);
+    st.callback_tid = 0;
+    st.in_flight = st.in_flight.saturating_sub(1);
+    if st.in_flight == 0 {
+        cv.notify_all();
     }
 }
 
@@ -760,7 +795,7 @@ unsafe fn register_uri_cb_with<F>(
     out_token: *mut u64,
 ) -> i32
 where
-    F: FnOnce(&mut InviteProtocolState) -> &mut Vec<UriCbEntry>,
+    F: Fn(&mut InviteProtocolState) -> &mut Vec<Arc<UriCbReg>>,
 {
     if out_token.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
@@ -769,35 +804,68 @@ where
     let env_uri = std::env::var(env_name).ok().filter(|s| !s.is_empty());
     let uri = CString::new(env_uri.clone().unwrap_or_default())
         .unwrap_or_else(|_| CString::new("").unwrap());
+    let reg = Arc::new(UriCbReg {
+        token,
+        sync: (Mutex::new(CallbackSyncState::default()), Condvar::new()),
+        ctx: ctx as usize,
+        cb: cb as usize,
+        uri,
+    });
     {
-        let mut st = invite_protocol_state().lock().unwrap();
-        pick(&mut st).push(UriCbEntry {
-            token,
-            ctx: ctx as usize,
-            cb: cb as usize,
-            uri: uri.clone(),
-        });
+        let mut st = lock_or_recover(invite_protocol_state());
+        pick(&mut st).push(Arc::clone(&reg));
     }
     *out_token = token;
     if env_uri.is_some() && !cb.is_null() {
-        let payload = Box::into_raw(Box::new(UriCbEntry {
-            token,
-            ctx: ctx as usize,
-            cb: cb as usize,
-            uri,
-        }));
+        let raw = Arc::into_raw(Arc::clone(&reg)).cast_mut().cast();
         if !queue.is_null() {
-            let _ = crate::XTaskQueueSubmitCallback(
+            let hr = crate::XTaskQueueSubmitCallback(
                 queue,
                 crate::KRAIT_TASK_QUEUE_PORT_COMPLETION,
-                payload.cast(),
+                raw,
                 Some(fire_uri_cb_trampoline),
             );
+            if hr < 0 {
+                let _ = Arc::from_raw(raw.cast::<UriCbReg>());
+                let mut st = lock_or_recover(invite_protocol_state());
+                pick(&mut st).retain(|e| e.token != token);
+                lock_or_recover(&reg.sync.0).unregistered = true;
+                *out_token = 0;
+                return hr;
+            }
         } else {
-            fire_uri_cb_trampoline(payload.cast(), 0);
+            fire_uri_cb_trampoline(raw, 0);
         }
     }
     KRAIT_STATUS_SUCCESS
+}
+
+fn unregister_uri_cb_with<F>(pick: F, token: u64, wait: u8) -> u8
+where
+    F: FnOnce(&mut InviteProtocolState) -> &mut Vec<Arc<UriCbReg>>,
+{
+    if token == 0 {
+        return 0;
+    }
+    let removed = {
+        let mut st = lock_or_recover(invite_protocol_state());
+        let list = pick(&mut st);
+        list.iter()
+            .position(|e| e.token == token)
+            .map(|idx| list.remove(idx))
+    };
+    let Some(reg) = removed else {
+        return 0;
+    };
+    let (lock, cv) = &reg.sync;
+    let mut st = lock_or_recover(lock);
+    st.unregistered = true;
+    if wait != 0 && st.callback_tid != current_tid() {
+        while st.in_flight > 0 {
+            st = cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+    1
 }
 
 #[no_mangle]
@@ -818,11 +886,8 @@ pub unsafe extern "win64" fn XGameInviteRegisterForEvent(
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn XGameInviteUnregisterForEvent(token: u64, _wait: u8) -> u8 {
-    let mut st = invite_protocol_state().lock().unwrap();
-    let before = st.invite.len();
-    st.invite.retain(|e| e.token != token);
-    u8::from(st.invite.len() != before)
+pub unsafe extern "win64" fn XGameInviteUnregisterForEvent(token: u64, wait: u8) -> u8 {
+    unregister_uri_cb_with(|st| &mut st.invite, token, wait)
 }
 
 #[no_mangle]
@@ -843,11 +908,8 @@ pub unsafe extern "win64" fn XGameInviteRegisterForPendingEvent(
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn XGameInviteUnregisterForPendingEvent(token: u64, _wait: u8) -> u8 {
-    let mut st = invite_protocol_state().lock().unwrap();
-    let before = st.invite_pending.len();
-    st.invite_pending.retain(|e| e.token != token);
-    u8::from(st.invite_pending.len() != before)
+pub unsafe extern "win64" fn XGameInviteUnregisterForPendingEvent(token: u64, wait: u8) -> u8 {
+    unregister_uri_cb_with(|st| &mut st.invite_pending, token, wait)
 }
 
 #[no_mangle]
@@ -868,9 +930,6 @@ pub unsafe extern "win64" fn XGameProtocolRegisterForActivation(
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn XGameProtocolUnregisterForActivation(token: u64, _wait: u8) -> u8 {
-    let mut st = invite_protocol_state().lock().unwrap();
-    let before = st.protocol.len();
-    st.protocol.retain(|e| e.token != token);
-    u8::from(st.protocol.len() != before)
+pub unsafe extern "win64" fn XGameProtocolUnregisterForActivation(token: u64, wait: u8) -> u8 {
+    unregister_uri_cb_with(|st| &mut st.protocol, token, wait)
 }

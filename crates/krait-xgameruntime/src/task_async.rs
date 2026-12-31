@@ -2,18 +2,20 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    alloc_token, async_meta_table, complete_async, stop_port, KraitAsyncBlock,
-    KraitTaskQueueCallback, KraitTaskQueueHandle, TaskPort, TaskQueueObj,
-    KRAIT_TASK_QUEUE_PORT_COMPLETION,
+    alloc_token, async_meta_table, complete_async, lock_or_recover, AsyncMeta, KraitAsyncBlock,
+    KraitTaskQueueCallback, KraitTaskQueueHandle, TaskItem, TaskPort, TaskQueueObj,
+    KRAIT_TASK_QUEUE_DISPATCH_MANUAL, KRAIT_TASK_QUEUE_PORT_COMPLETION,
 };
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use std::cell::Cell;
 use std::ffi::{c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
+
+const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
 
 pub type KraitTaskQueuePortHandle = *mut c_void;
 pub type KraitTaskQueueMonitorCallback =
@@ -44,13 +46,8 @@ pub(crate) fn fire_queue_monitors(queue: KraitTaskQueueHandle, port: u32) {
     if queue.is_null() {
         return;
     }
-    let snapshot: Vec<(u64, usize, usize)> = unsafe {
-        (*queue.cast::<TaskQueueObj>())
-            .monitors
-            .lock()
-            .unwrap()
-            .clone()
-    };
+    let snapshot: Vec<(u64, usize, usize)> =
+        unsafe { lock_or_recover(&(*queue.cast::<TaskQueueObj>()).monitors).clone() };
     for (_tok, ctx, cb_addr) in snapshot {
         if cb_addr != 0 {
             let cb: KraitTaskQueueMonitorCallback = unsafe { std::mem::transmute(cb_addr) };
@@ -70,14 +67,14 @@ pub unsafe extern "win64" fn XTaskQueueCreateComposite(
     if work_port.is_null() || completion_port.is_null() || out_queue.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    Arc::increment_strong_count(work_port.cast::<Mutex<TaskPort>>());
     let wp = Arc::from_raw(work_port.cast::<Mutex<TaskPort>>());
+    Arc::increment_strong_count(completion_port.cast::<Mutex<TaskPort>>());
     let cp = Arc::from_raw(completion_port.cast::<Mutex<TaskPort>>());
     let q = Arc::new(TaskQueueObj {
-        ports: [Arc::clone(&wp), Arc::clone(&cp)],
+        ports: [wp, cp],
         monitors: Mutex::new(Vec::new()),
     });
-    let _ = Arc::into_raw(wp);
-    let _ = Arc::into_raw(cp);
     *out_queue = Arc::into_raw(q).cast_mut().cast();
     KRAIT_STATUS_SUCCESS
 }
@@ -92,8 +89,7 @@ pub unsafe extern "win64" fn XTaskQueueGetPort(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let q = &*queue.cast::<TaskQueueObj>();
-    let port = Arc::clone(&q.ports[port_idx as usize]);
-    *out_port = Arc::into_raw(port).cast_mut().cast();
+    *out_port = Arc::as_ptr(&q.ports[port_idx as usize]).cast_mut().cast();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -150,16 +146,37 @@ pub unsafe extern "win64" fn XTaskQueueTerminate(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let q = &*queue.cast::<TaskQueueObj>();
+    let mut port_infos = Vec::with_capacity(q.ports.len());
     for port in &q.ports {
-        let p = port.lock().unwrap();
-        let (lock, cv) = &*p.shared;
-        lock.lock().unwrap().terminated = true;
-        cv.notify_all();
+        let p = lock_or_recover(port);
+        port_infos.push((p.mode, Arc::clone(&p.shared)));
+    }
+    for (mode, shared) in &port_infos {
+        let drained: Vec<TaskItem> = {
+            let (lock, cv) = &**shared;
+            let mut inner = lock_or_recover(lock);
+            inner.terminated = true;
+            cv.notify_all();
+            if *mode == KRAIT_TASK_QUEUE_DISPATCH_MANUAL {
+                inner.items.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for it in drained {
+            (it.callback)(it.context, 1);
+        }
     }
     if wait != 0 {
-        for port in &q.ports {
-            if Arc::strong_count(port) == 1 {
-                stop_port(port);
+        let cur_tid = thread::current().id();
+        for (_mode, shared) in &port_infos {
+            let (lock, cv) = &**shared;
+            let mut inner = lock_or_recover(lock);
+            if inner.worker_tid == Some(cur_tid) {
+                continue;
+            }
+            while !inner.items.is_empty() || inner.in_flight > 0 {
+                inner = cv.wait(inner).unwrap_or_else(PoisonError::into_inner);
             }
         }
     }
@@ -208,11 +225,11 @@ pub unsafe extern "win64" fn XTaskQueueRegisterMonitor(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let tok = alloc_token();
-    (*queue.cast::<TaskQueueObj>())
-        .monitors
-        .lock()
-        .unwrap()
-        .push((tok, context as usize, cb as usize));
+    lock_or_recover(&(*queue.cast::<TaskQueueObj>()).monitors).push((
+        tok,
+        context as usize,
+        cb as usize,
+    ));
     *out_token = tok;
     KRAIT_STATUS_SUCCESS
 }
@@ -222,11 +239,7 @@ pub unsafe extern "win64" fn XTaskQueueUnregisterMonitor(queue: KraitTaskQueueHa
     if queue.is_null() {
         return;
     }
-    (*queue.cast::<TaskQueueObj>())
-        .monitors
-        .lock()
-        .unwrap()
-        .retain(|&(t, _, _)| t != token);
+    lock_or_recover(&(*queue.cast::<TaskQueueObj>()).monitors).retain(|&(t, _, _)| t != token);
 }
 
 #[no_mangle]
@@ -236,7 +249,7 @@ pub unsafe extern "win64" fn XTaskQueueGetCurrentProcessTaskQueue(
     if out_queue.is_null() {
         return 0;
     }
-    let slot = process_queue_slot().lock().unwrap();
+    let slot = lock_or_recover(process_queue_slot());
     let q_addr = *slot;
     if q_addr == 0 {
         *out_queue = ptr::null_mut();
@@ -254,7 +267,7 @@ pub unsafe extern "win64" fn XTaskQueueSetCurrentProcessTaskQueue(queue: KraitTa
         Arc::increment_strong_count(queue.cast::<TaskQueueObj>());
     }
     let old = {
-        let mut slot = process_queue_slot().lock().unwrap();
+        let mut slot = lock_or_recover(process_queue_slot());
         std::mem::replace(&mut *slot, queue as usize)
     };
     if old != 0 {
@@ -270,9 +283,7 @@ pub unsafe extern "win64" fn XAsyncGetResultSize(
     if async_blk.is_null() || out_size.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let size = async_meta_table()
-        .lock()
-        .unwrap()
+    let size = lock_or_recover(async_meta_table())
         .get(&(async_blk as usize))
         .map_or(0, |m| m.result_size);
     *out_size = size;
@@ -284,12 +295,9 @@ pub unsafe extern "win64" fn XAsyncCancel(async_blk: *mut KraitAsyncBlock) {
     if async_blk.is_null() {
         return;
     }
-    async_meta_table()
-        .lock()
-        .unwrap()
-        .entry(async_blk as usize)
-        .or_default()
-        .canceled = true;
+    if let Some(entry) = lock_or_recover(async_meta_table()).get_mut(&(async_blk as usize)) {
+        entry.canceled = true;
+    }
 }
 
 #[no_mangle]
@@ -303,13 +311,18 @@ pub unsafe extern "win64" fn XAsyncBegin(
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let mut tbl = async_meta_table().lock().unwrap();
-    let entry = tbl.entry(async_blk as usize).or_default();
-    entry.provider_ctx = context as usize;
-    entry.provider_fn = provider as usize;
-    entry.canceled = false;
-    entry.result_bytes.clear();
-    entry.result_size = 0;
+    let mut tbl = lock_or_recover(async_meta_table());
+    tbl.insert(
+        async_blk as usize,
+        AsyncMeta {
+            result_size: 0,
+            canceled: false,
+            completed_flag: Arc::new(AtomicBool::new(false)),
+            provider_ctx: context as usize,
+            provider_fn: provider as usize,
+            result_bytes: Vec::new(),
+        },
+    );
     (*async_blk).completed = 0;
     (*async_blk).status = 1;
     KRAIT_STATUS_SUCCESS
@@ -325,7 +338,7 @@ pub unsafe extern "win64" fn XAsyncBeginAlloc(
 ) -> i32 {
     let hr = XAsyncBegin(async_blk, ptr::null_mut(), identity, name, provider);
     if hr == KRAIT_STATUS_SUCCESS {
-        let mut tbl = async_meta_table().lock().unwrap();
+        let mut tbl = lock_or_recover(async_meta_table());
         let entry = tbl.entry(async_blk as usize).or_default();
         entry.result_bytes = vec![0u8; alloc_size];
         entry.result_size = alloc_size;
@@ -344,14 +357,21 @@ pub unsafe extern "win64" fn XAsyncComplete(
     }
     let effective_size = if result < 0 { 0 } else { result_size };
     {
-        let mut tbl = async_meta_table().lock().unwrap();
+        let mut tbl = lock_or_recover(async_meta_table());
         let entry = tbl.entry(async_blk as usize).or_default();
+        entry.completed_flag.store(true, Ordering::Release);
+        entry.provider_fn = 0;
+        entry.provider_ctx = 0;
         entry.result_size = effective_size;
         if result < 0 {
             entry.result_bytes.clear();
         }
+        if effective_size == 0 && entry.result_bytes.is_empty() {
+            tbl.remove(&(async_blk as usize));
+        }
     }
-    complete_async(async_blk, result, (*async_blk).result_ptr);
+    let result_ptr = (*async_blk).result_ptr;
+    complete_async(async_blk, result, result_ptr);
 }
 
 #[no_mangle]
@@ -362,15 +382,17 @@ pub unsafe extern "win64" fn XAsyncSchedule(async_blk: *mut KraitAsyncBlock, del
     if delay_ms > 0 {
         thread::sleep(Duration::from_millis(u64::from(delay_ms)));
     }
-    let (work_addr, _ctx) = {
-        let tbl = async_meta_table().lock().unwrap();
-        tbl.get(&(async_blk as usize))
-            .map_or((0, 0), |m| (m.provider_fn, m.provider_ctx))
+    let (work_addr, completed_flag) = {
+        let mut tbl = lock_or_recover(async_meta_table());
+        let entry = tbl.entry(async_blk as usize).or_default();
+        let addr = std::mem::take(&mut entry.provider_fn);
+        entry.completed_flag.store(false, Ordering::Release);
+        (addr, Arc::clone(&entry.completed_flag))
     };
     if work_addr != 0 {
         let work: KraitAsyncWorkCallback = std::mem::transmute(work_addr);
         let hr = work(async_blk);
-        if (*async_blk).completed == 0 {
+        if hr != 0x8000_000A_u32 as i32 && !completed_flag.load(Ordering::Acquire) {
             XAsyncComplete(async_blk, hr, 0);
         }
         return KRAIT_STATUS_SUCCESS;
@@ -390,8 +412,21 @@ pub unsafe extern "win64" fn XAsyncRun(
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    let completed_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut tbl = lock_or_recover(async_meta_table());
+        tbl.insert(
+            async_blk as usize,
+            AsyncMeta {
+                completed_flag: Arc::clone(&completed_flag),
+                ..AsyncMeta::default()
+            },
+        );
+    }
+    (*async_blk).completed = 0;
+    (*async_blk).status = 1;
     let hr = work_fn(async_blk);
-    if (*async_blk).completed == 0 {
+    if hr != 0x8000_000A_u32 as i32 && !completed_flag.load(Ordering::Acquire) {
         XAsyncComplete(async_blk, hr, 0);
     }
     KRAIT_STATUS_SUCCESS
@@ -409,7 +444,7 @@ pub unsafe extern "win64" fn XAsyncGetResult(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     let bytes = {
-        let mut tbl = async_meta_table().lock().unwrap();
+        let mut tbl = lock_or_recover(async_meta_table());
         let len = tbl
             .get(&(async_blk as usize))
             .map_or(0, |m| m.result_bytes.len());
@@ -456,7 +491,7 @@ pub unsafe extern "win64" fn XThreadSetTimeSensitive(is_time_sensitive: u8) -> i
 
 #[no_mangle]
 pub unsafe extern "win64" fn XErrorReport(hr: i32, message: *const c_char) -> i32 {
-    let (cb_addr, ctx_addr) = *error_callback_slot().lock().unwrap();
+    let (cb_addr, ctx_addr) = *lock_or_recover(error_callback_slot());
     if cb_addr != 0 {
         let cb: KraitErrorCallback = std::mem::transmute(cb_addr);
         cb(hr, message, ctx_addr as *mut c_void);
@@ -470,7 +505,7 @@ pub unsafe extern "win64" fn XErrorSetCallback(
     context: *mut c_void,
 ) {
     let addr = callback.map_or(0, |f| f as usize);
-    *error_callback_slot().lock().unwrap() = (addr, context as usize);
+    *lock_or_recover(error_callback_slot()) = (addr, context as usize);
 }
 
 #[no_mangle]
@@ -521,7 +556,5 @@ pub unsafe extern "win64" fn QueryApiImpl(
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     *out = ptr::null_mut();
-    static STUB_OBJ: AtomicUsize = AtomicUsize::new(0);
-    let _ = &STUB_OBJ;
-    KRAIT_STATUS_SUCCESS
+    E_NOINTERFACE
 }

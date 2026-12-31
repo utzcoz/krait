@@ -1264,3 +1264,292 @@ fn xcurl_hardening_abi_dates_urls_and_binary_formadd() {
         curl_formfree(head);
     }
 }
+
+#[test]
+fn xcurl_win64_long_deferred_postfields_mime_and_http_regressions() {
+    use krait_xcurl::mime::{
+        curl_formadd, curl_formfree, curl_formget, curl_mime_addpart, curl_mime_data,
+        curl_mime_data_cb, curl_mime_encoder, curl_mime_filedata, curl_mime_free, curl_mime_init,
+        curl_mime_subparts, CurlForms, CurlHttpPost, CURLFORM_ARRAY, CURLFORM_CONTENTSLENGTH,
+        CURLFORM_CONTENTTYPE, CURLFORM_COPYCONTENTS, CURLFORM_COPYNAME, CURLFORM_END,
+        CURLFORM_FILENAME,
+    };
+    use krait_xcurl::url::CurlUrlObj;
+    use krait_xcurl::{
+        CURLE_ABORTED_BY_CALLBACK, CURLE_READ_ERROR, CURLE_WRITE_ERROR, CURL_READFUNC_ABORT,
+    };
+    let _guard = global_lifecycle_lock().lock().unwrap();
+
+    // Win64 CurlHttpPost uses 32-bit long fields (namelength/contentslength/bufferlength/flags).
+    assert_eq!(std::mem::size_of::<CurlHttpPost>(), 112);
+
+    // URL query containing "://" must stay relative, and protocol-relative "//" switches host.
+    let mut u = CurlUrlObj::default();
+    assert_eq!(u.parse_full("https://a.example/start"), CURLUE_OK);
+    assert_eq!(
+        u.parse_full("/login?redirect_uri=https://b.example/cb"),
+        CURLUE_OK
+    );
+    assert_eq!(
+        u.render_url(0).unwrap(),
+        "https://a.example/login?redirect_uri=https://b.example/cb"
+    );
+    assert_eq!(u.parse_full("//cdn.example/asset.bin"), CURLUE_OK);
+    assert_eq!(u.render_url(0).unwrap(), "https://cdn.example/asset.bin");
+
+    // curl_version_info(CURLVERSION_NOW) exposes feature_names safely.
+    unsafe {
+        let info = &*curl_version_info(CURLVERSION_NOW);
+        assert!(!info.feature_names.is_null());
+        assert_eq!(CStr::from_ptr(*info.feature_names).to_str().unwrap(), "SSL");
+    }
+
+    // Win64 32-bit long truncation + deferred CURLOPT_POSTFIELDS before CURLOPT_POSTFIELDSIZE.
+    let (p1, s1) = spawn_one_shot_server(
+        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong",
+    );
+    unsafe {
+        let h = curl_easy_init();
+        let url = CString::new(format!("http://127.0.0.1:{p1}/win64")).unwrap();
+        let bin: [u8; 4] = [0x41, 0x00, 0x42, 0x43];
+        let mut body = Vec::<u8>::new();
+        assert_eq!(curl_easy_setopt(h, CURLOPT_URL, url.as_ptr() as usize), 0);
+        // Dirty upper 32 bits with low 32 bits == 0 must evaluate to false.
+        assert_eq!(
+            curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0x0000_0001_0000_0000_usize),
+            0
+        );
+        // Zero-extended -1L must clear post_field_size instead of setting 4 GiB.
+        assert_eq!(
+            curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, 0x0000_0000_FFFF_FFFF_usize),
+            0
+        );
+        // Set POSTFIELDS before POSTFIELDSIZE with non-NUL-terminated binary bytes.
+        assert_eq!(
+            curl_easy_setopt(h, CURLOPT_POSTFIELDS, bin.as_ptr() as usize),
+            0
+        );
+        assert_eq!(curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, bin.len()), 0);
+        assert_eq!(
+            curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, write_vec_cb as *const () as usize),
+            0
+        );
+        assert_eq!(
+            curl_easy_setopt(h, CURLOPT_WRITEDATA, (&mut body as *mut Vec<u8>) as usize),
+            0
+        );
+        assert_eq!(curl_easy_perform(h), CURLE_OK);
+        assert_eq!(body, b"pong");
+        curl_easy_cleanup(h);
+    }
+    let req1 = s1.join().unwrap();
+    assert!(req1.ends_with(&[0x41, 0x00, 0x42, 0x43]));
+
+    // Cross-origin redirect strips Authorization and Cookie headers.
+    let origin1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port1 = origin1.local_addr().unwrap().port();
+    let origin2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = origin2.local_addr().unwrap().port();
+    let t1 = thread::spawn(move || {
+        let (mut sock, _) = origin1.accept().unwrap();
+        let req = read_http_request(&mut sock);
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port2}/dest\r\nContent-Length: 0\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+        req
+    });
+    let t2 = thread::spawn(move || {
+        let (mut sock, _) = origin2.accept().unwrap();
+        let req = read_http_request(&mut sock);
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        req
+    });
+    unsafe {
+        let h = curl_easy_init();
+        let url = CString::new(format!("http://127.0.0.1:{port1}/src")).unwrap();
+        let hdrs = curl_slist_append(ptr::null_mut(), c"Authorization: Bearer secret".as_ptr());
+        let hdrs = curl_slist_append(hdrs, c"Cookie: sid=123".as_ptr());
+        assert_eq!(curl_easy_setopt(h, CURLOPT_URL, url.as_ptr() as usize), 0);
+        assert_eq!(curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1), 0);
+        assert_eq!(curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs as usize), 0);
+        assert_eq!(curl_easy_perform(h), CURLE_OK);
+        curl_slist_free_all(hdrs);
+        curl_easy_cleanup(h);
+    }
+    let r1 = String::from_utf8_lossy(&t1.join().unwrap()).into_owned();
+    let r2 = String::from_utf8_lossy(&t2.join().unwrap()).into_owned();
+    assert!(r1.contains("Authorization: Bearer secret"));
+    assert!(!r2.contains("Authorization:"));
+    assert!(!r2.contains("Cookie:"));
+
+    // write_fn short-write returns CURLE_WRITE_ERROR; read_fn abort returns CURLE_ABORTED_BY_CALLBACK.
+    extern "win64" fn short_write_cb(
+        _data: *const c_char,
+        _size: u64,
+        _nmemb: u64,
+        _userdata: *mut c_void,
+    ) -> u64 {
+        0
+    }
+    extern "win64" fn abort_read_cb(
+        _buf: *mut c_char,
+        _size: usize,
+        _nitems: usize,
+        _userdata: *mut c_void,
+    ) -> usize {
+        CURL_READFUNC_ABORT
+    }
+    let (p_sw, s_sw) = spawn_one_shot_server(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd");
+    unsafe {
+        let h = curl_easy_init();
+        let url = CString::new(format!("http://127.0.0.1:{p_sw}/sw")).unwrap();
+        assert_eq!(curl_easy_setopt(h, CURLOPT_URL, url.as_ptr() as usize), 0);
+        assert_eq!(
+            curl_easy_setopt(
+                h,
+                CURLOPT_WRITEFUNCTION,
+                short_write_cb as *const () as usize
+            ),
+            0
+        );
+        assert_eq!(curl_easy_perform(h), CURLE_WRITE_ERROR);
+        curl_easy_cleanup(h);
+    }
+    s_sw.join().unwrap();
+
+    unsafe {
+        let h = curl_easy_init();
+        assert_eq!(
+            curl_easy_setopt(h, CURLOPT_URL, c"http://127.0.0.1:9/ab".as_ptr() as usize),
+            0
+        );
+        assert_eq!(
+            curl_easy_setopt(h, CURLOPT_READFUNCTION, abort_read_cb as *const () as usize),
+            0
+        );
+        assert_eq!(curl_easy_perform(h), CURLE_ABORTED_BY_CALLBACK);
+        curl_easy_cleanup(h);
+    }
+
+    // MIME: cycle rejection, free_cb invoked on replacement, missing file error, quoted-printable.
+    static FREE_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    extern "win64" fn count_free(_arg: *mut c_void) {
+        FREE_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    unsafe {
+        let mime = curl_mime_init(ptr::null_mut());
+        let p = curl_mime_addpart(mime);
+        assert_eq!(curl_mime_subparts(p, mime), 43);
+        let sub = curl_mime_init(ptr::null_mut());
+        assert_eq!(curl_mime_subparts(p, sub), 0);
+        assert_eq!(curl_mime_subparts(p, sub), 0);
+
+        let p2 = curl_mime_addpart(mime);
+        FREE_HITS.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            curl_mime_data_cb(p2, 1, None, ptr::null(), Some(count_free), ptr::null_mut()),
+            0
+        );
+        assert_eq!(curl_mime_data(p2, c"a=b".as_ptr(), 3), 0);
+        assert_eq!(FREE_HITS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(curl_mime_encoder(p2, c"quoted-printable".as_ptr()), 0);
+        let enc = (*mime).encode_multipart("b").unwrap();
+        assert!(enc.windows(4).any(|w| w == b"a=3D"));
+
+        let p3 = curl_mime_addpart(mime);
+        assert_eq!(
+            curl_mime_filedata(p3, c"/nonexistent_krait_mime_file.bin".as_ptr()),
+            0
+        );
+        assert_eq!((*mime).encode_multipart("b"), Err(CURLE_READ_ERROR));
+        curl_mime_free(mime);
+
+        // CURLFORM_ARRAY with > 4 options.
+        let arr = [
+            CurlForms {
+                option: CURLFORM_COPYNAME,
+                _pad: 0,
+                value: c"file".as_ptr(),
+            },
+            CurlForms {
+                option: CURLFORM_COPYCONTENTS,
+                _pad: 0,
+                value: c"data!".as_ptr(),
+            },
+            CurlForms {
+                option: CURLFORM_CONTENTSLENGTH,
+                _pad: 0,
+                value: 5 as *const c_char,
+            },
+            CurlForms {
+                option: CURLFORM_CONTENTTYPE,
+                _pad: 0,
+                value: c"application/octet-stream".as_ptr(),
+            },
+            CurlForms {
+                option: CURLFORM_FILENAME,
+                _pad: 0,
+                value: c"a.bin".as_ptr(),
+            },
+            CurlForms {
+                option: CURLFORM_END,
+                _pad: 0,
+                value: ptr::null(),
+            },
+        ];
+        let mut head: *mut CurlHttpPost = ptr::null_mut();
+        let mut last: *mut CurlHttpPost = ptr::null_mut();
+        assert_eq!(
+            curl_formadd(
+                &mut head,
+                &mut last,
+                CURLFORM_ARRAY,
+                arr.as_ptr() as usize,
+                CURLFORM_END,
+                0,
+                CURLFORM_END,
+                0,
+                CURLFORM_END,
+                0
+            ),
+            0
+        );
+        let mut out = Vec::<u8>::new();
+        assert_eq!(
+            curl_formget(head, (&mut out as *mut Vec<u8>).cast(), Some(formget_cb)),
+            0
+        );
+        let out_s = String::from_utf8_lossy(&out);
+        assert!(out_s.contains("filename=\"a.bin\""));
+        assert!(out_s.contains("application/octet-stream"));
+        curl_formfree(head);
+    }
+
+    // curl_multi_remove_handle cancels a slow server promptly instead of blocking for full timeout.
+    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_port = slow.local_addr().unwrap().port();
+    let slow_srv = thread::spawn(move || {
+        if let Ok((_sock, _)) = slow.accept() {
+            thread::sleep(Duration::from_millis(1200));
+        }
+    });
+    unsafe {
+        let m = curl_multi_init();
+        let e = curl_easy_init();
+        let url = CString::new(format!("http://127.0.0.1:{slow_port}/slow")).unwrap();
+        assert_eq!(curl_easy_setopt(e, CURLOPT_URL, url.as_ptr() as usize), 0);
+        assert_eq!(curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, 5000), 0);
+        assert_eq!(curl_multi_add_handle(m, e), CURLM_OK);
+        let mut running = 0 as c_int;
+        assert_eq!(curl_multi_perform(m, &mut running), CURLM_OK);
+        thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        assert_eq!(curl_multi_remove_handle(m, e), CURLM_OK);
+        assert!(t0.elapsed() < Duration::from_millis(800));
+        curl_easy_cleanup(e);
+        curl_multi_cleanup(m);
+    }
+    slow_srv.join().unwrap();
+}

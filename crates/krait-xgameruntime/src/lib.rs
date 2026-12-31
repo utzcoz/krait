@@ -26,8 +26,8 @@ use std::ffi::{c_char, c_void, CStr};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -216,18 +216,35 @@ pub(crate) fn runtime_state() -> &'static Mutex<RuntimeState> {
     })
 }
 
+pub(crate) fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub(crate) fn alloc_token() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0x1000);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Default)]
 pub(crate) struct AsyncMeta {
     pub(crate) result_size: usize,
     pub(crate) canceled: bool,
+    pub(crate) completed_flag: Arc<AtomicBool>,
     pub(crate) provider_ctx: usize,
     pub(crate) provider_fn: usize,
     pub(crate) result_bytes: Vec<u8>,
+}
+
+impl Default for AsyncMeta {
+    fn default() -> Self {
+        Self {
+            result_size: 0,
+            canceled: false,
+            completed_flag: Arc::new(AtomicBool::new(false)),
+            provider_ctx: 0,
+            provider_fn: 0,
+            result_bytes: Vec::new(),
+        }
+    }
 }
 
 pub(crate) fn async_meta_table() -> &'static Mutex<HashMap<usize, AsyncMeta>> {
@@ -246,12 +263,39 @@ pub(crate) struct TaskPortInner {
     pub(crate) items: VecDeque<TaskItem>,
     pub(crate) stopping: bool,
     pub(crate) terminated: bool,
+    pub(crate) in_flight: usize,
+    pub(crate) worker_tid: Option<thread::ThreadId>,
 }
 
 pub(crate) struct TaskPort {
     pub(crate) mode: u32,
     pub(crate) shared: Arc<(Mutex<TaskPortInner>, Condvar)>,
     pub(crate) worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for TaskPort {
+    fn drop(&mut self) {
+        let worker = self.worker.take();
+        {
+            let (lock, cv) = &*self.shared;
+            let mut inner = lock_or_recover(lock);
+            inner.stopping = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = worker {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        let remaining: Vec<TaskItem> = {
+            let (lock, _) = &*self.shared;
+            let mut inner = lock_or_recover(lock);
+            inner.items.drain(..).collect()
+        };
+        for it in remaining {
+            (it.callback)(it.context, 1);
+        }
+    }
 }
 
 pub(crate) struct TaskQueueObj {
@@ -472,6 +516,8 @@ pub(crate) fn start_port(mode: u32) -> Arc<Mutex<TaskPort>> {
             items: VecDeque::new(),
             stopping: false,
             terminated: false,
+            in_flight: 0,
+            worker_tid: None,
         }),
         Condvar::new(),
     ));
@@ -479,20 +525,37 @@ pub(crate) fn start_port(mode: u32) -> Arc<Mutex<TaskPort>> {
         || mode == KRAIT_TASK_QUEUE_DISPATCH_SERIALIZED_THREADPOOL
     {
         let shared_w = Arc::clone(&shared);
-        Some(thread::spawn(move || loop {
-            let item = {
-                let (lock, cv) = &*shared_w;
-                let mut inner = lock.lock().unwrap();
-                while !inner.stopping && inner.items.is_empty() {
-                    inner = cv.wait(inner).unwrap();
+        Some(thread::spawn(move || {
+            {
+                let (lock, _) = &*shared_w;
+                lock_or_recover(lock).worker_tid = Some(thread::current().id());
+            }
+            loop {
+                let (item, canceled) = {
+                    let (lock, cv) = &*shared_w;
+                    let mut inner = lock_or_recover(lock);
+                    while !inner.stopping && !inner.terminated && inner.items.is_empty() {
+                        inner = cv.wait(inner).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if let Some(it) = inner.items.pop_front() {
+                        let c = u32::from(inner.terminated);
+                        inner.in_flight += 1;
+                        (Some(it), c)
+                    } else if inner.stopping || inner.terminated {
+                        return;
+                    } else {
+                        (None, 0)
+                    }
+                };
+                if let Some(it) = item {
+                    (it.callback)(it.context, canceled);
+                    let (lock, cv) = &*shared_w;
+                    let mut inner = lock_or_recover(lock);
+                    inner.in_flight = inner.in_flight.saturating_sub(1);
+                    if inner.in_flight == 0 {
+                        cv.notify_all();
+                    }
                 }
-                if inner.stopping && inner.items.is_empty() {
-                    return;
-                }
-                inner.items.pop_front()
-            };
-            if let Some(it) = item {
-                (it.callback)(it.context, 0);
             }
         }))
     } else {
@@ -503,30 +566,6 @@ pub(crate) fn start_port(mode: u32) -> Arc<Mutex<TaskPort>> {
         shared,
         worker,
     }))
-}
-
-pub(crate) fn stop_port(port: &Arc<Mutex<TaskPort>>) {
-    let (shared, worker) = {
-        let mut port = port.lock().unwrap();
-        (Arc::clone(&port.shared), port.worker.take())
-    };
-    {
-        let (lock, cv) = &*shared;
-        let mut inner = lock.lock().unwrap();
-        inner.stopping = true;
-        cv.notify_all();
-    }
-    if let Some(handle) = worker {
-        let _ = handle.join();
-    }
-    let remaining: Vec<TaskItem> = {
-        let (lock, _) = &*shared;
-        let mut inner = lock.lock().unwrap();
-        inner.items.drain(..).collect()
-    };
-    for it in remaining {
-        (it.callback)(it.context, 1);
-    }
 }
 
 extern "win64" fn async_completion_thunk(ctx: *mut c_void, _canceled: u32) {
@@ -585,7 +624,7 @@ pub(crate) fn dir_size_recursive(root: &Path) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn XGameRuntimeInitialize() -> i32 {
-    let mut state = runtime_state().lock().unwrap();
+    let mut state = lock_or_recover(runtime_state());
     if state.init_refcount == 0 {
         state.offline_mode = std::env::var("KRAIT_OFFLINE").map_or(true, |v| v != "0");
         state.save_root = std::env::var_os("KRAIT_SAVE_DIR")
@@ -618,7 +657,7 @@ pub unsafe extern "win64" fn XGameRuntimeInitialize() -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn XGameRuntimeUninitialize() {
-    let mut state = runtime_state().lock().unwrap();
+    let mut state = lock_or_recover(runtime_state());
     if state.init_refcount > 0 {
         state.init_refcount -= 1;
     }
@@ -649,14 +688,7 @@ pub unsafe extern "win64" fn XTaskQueueCloseHandle(queue: KraitTaskQueueHandle) 
     if queue.is_null() {
         return;
     }
-    let q = Arc::from_raw(queue.cast::<TaskQueueObj>());
-    if Arc::strong_count(&q) == 1 {
-        for port in &q.ports {
-            if Arc::strong_count(port) == 1 {
-                stop_port(port);
-            }
-        }
-    }
+    drop(Arc::from_raw(queue.cast::<TaskQueueObj>()));
 }
 
 #[no_mangle]
@@ -672,9 +704,10 @@ pub unsafe extern "win64" fn XTaskQueueSubmitCallback(
     if queue.is_null() || port_idx > KRAIT_TASK_QUEUE_PORT_COMPLETION {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let q = &*queue.cast::<TaskQueueObj>();
+    Arc::increment_strong_count(queue.cast::<TaskQueueObj>());
+    let q = Arc::from_raw(queue.cast::<TaskQueueObj>());
     let (mode, shared) = {
-        let port = q.ports[port_idx as usize].lock().unwrap();
+        let port = lock_or_recover(&q.ports[port_idx as usize]);
         (port.mode, Arc::clone(&port.shared))
     };
     if mode == KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE {
@@ -683,7 +716,7 @@ pub unsafe extern "win64" fn XTaskQueueSubmitCallback(
     }
     let (lock, cv) = &*shared;
     {
-        let mut inner = lock.lock().unwrap();
+        let mut inner = lock_or_recover(lock);
         if inner.terminated {
             drop(inner);
             cb(context, 1);
@@ -708,11 +741,12 @@ pub unsafe extern "win64" fn XTaskQueueDispatch(
     if queue.is_null() || port_idx > KRAIT_TASK_QUEUE_PORT_COMPLETION {
         return 0;
     }
-    let q = &*queue.cast::<TaskQueueObj>();
-    let shared = Arc::clone(&q.ports[port_idx as usize].lock().unwrap().shared);
-    let item = {
+    Arc::increment_strong_count(queue.cast::<TaskQueueObj>());
+    let q = Arc::from_raw(queue.cast::<TaskQueueObj>());
+    let shared = Arc::clone(&lock_or_recover(&q.ports[port_idx as usize]).shared);
+    let (item, canceled) = {
         let (lock, cv) = &*shared;
-        let mut inner = lock.lock().unwrap();
+        let mut inner = lock_or_recover(lock);
         if inner.items.is_empty() {
             if timeout_ms == 0 || inner.terminated {
                 return 0;
@@ -721,17 +755,18 @@ pub unsafe extern "win64" fn XTaskQueueDispatch(
                 .wait_timeout_while(inner, Duration::from_millis(u64::from(timeout_ms)), |st| {
                     !st.stopping && !st.terminated && st.items.is_empty()
                 })
-                .unwrap();
+                .unwrap_or_else(PoisonError::into_inner);
             inner = guard;
             if (timeout.timed_out() || inner.terminated) && inner.items.is_empty() {
                 return 0;
             }
         }
-        inner.items.pop_front()
+        let canceled = u32::from(inner.terminated);
+        (inner.items.pop_front(), canceled)
     };
     match item {
         Some(it) => {
-            (it.callback)(it.context, 0);
+            (it.callback)(it.context, canceled);
             1
         }
         None => 0,
@@ -755,7 +790,7 @@ pub unsafe extern "win64" fn XUserAddAsync(_options: u32, async_blk: *mut KraitA
     if async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let profile = runtime_state().lock().unwrap().profile.clone();
+    let profile = lock_or_recover(runtime_state()).profile.clone();
     let user = Box::into_raw(Box::new(UserObj {
         inner: Arc::new(UserInner {
             xuid: profile.xuid,
@@ -903,7 +938,7 @@ pub unsafe extern "win64" fn XGameSaveInitializeProvider(
     if out_provider.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let root = runtime_state().lock().unwrap().save_root.join("xgamesave");
+    let root = lock_or_recover(runtime_state()).save_root.join("xgamesave");
     if fs::create_dir_all(&root).is_err() {
         return KRAIT_STATUS_NO_MEMORY;
     }
@@ -1239,7 +1274,7 @@ pub unsafe extern "win64" fn XStoreQueryGameLicenseAsync(
     if context.is_null() || async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let gdir = runtime_state().lock().unwrap().game_dir.clone();
+    let gdir = lock_or_recover(runtime_state()).game_dir.clone();
     let license = Box::into_raw(Box::new(KraitStoreLicense {
         is_active: 1,
         is_trial: 0,
@@ -1286,7 +1321,7 @@ pub unsafe extern "win64" fn XStoreEnumerateProductsAsync(
     copy_c_string(&mut base.title, "Base Title");
     list.push(base);
 
-    let gdir = runtime_state().lock().unwrap().game_dir.clone();
+    let gdir = lock_or_recover(runtime_state()).game_dir.clone();
     if let Some(dir) = gdir {
         let dlc_dir = dir.join("DLC");
         if let Ok(entries) = fs::read_dir(dlc_dir) {
@@ -1339,7 +1374,7 @@ pub unsafe extern "win64" fn XNetworkingGetConnectivityHint(
     if out_hint.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let offline = runtime_state().lock().unwrap().offline_mode;
+    let offline = lock_or_recover(runtime_state()).offline_mode;
     *out_hint = KraitConnectivityHint {
         connectivity_level: if offline {
             KRAIT_CONNECTIVITY_NONE

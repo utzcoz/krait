@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use crate::{cstr_to_string, make_c_string};
+use crate::{cstr_to_string, lock_or_recover, make_c_string, RawCString, RawSlice};
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
@@ -9,17 +9,18 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 struct PartyLocalUserObj {
-    entity_id: CString,
+    entity_id: RawCString,
 }
 
 struct PartyEndpointObj {
     uid: u16,
-    local_user: usize,
+    network_id: usize,
+    local_user_id: usize,
     sent_count: u64,
 }
 
 struct PartyNetworkObj {
-    descriptor: CString,
+    descriptor: RawCString,
     endpoints: Vec<usize>,
 }
 
@@ -31,8 +32,8 @@ struct PartyChatControlObj {
 }
 
 struct PartyXblChatUserObj {
-    xuid: u64,
-    is_local: bool,
+    _xuid: u64,
+    _is_local: bool,
 }
 
 pub const PARTY_STATE_CHANGE_TYPE_ENDPOINT_MESSAGE_RECEIVED: u32 = 18;
@@ -63,10 +64,17 @@ struct QueuedPartyMessage {
     payload: Vec<u8>,
 }
 
+struct ActivePartyBacking {
+    _receivers: RawSlice<*mut c_void>,
+    _payload: RawSlice<u8>,
+}
+
+unsafe impl Send for ActivePartyBacking {}
+
 struct ActivePartyBatch {
-    _ptrs: Box<[*const c_void]>,
-    changes: Box<[PartyEndpointMessageReceivedStateChange]>,
-    _backing: Vec<QueuedPartyMessage>,
+    _ptrs: RawSlice<*const c_void>,
+    changes: RawSlice<PartyEndpointMessageReceivedStateChange>,
+    _backing: Vec<ActivePartyBacking>,
 }
 
 unsafe impl Send for QueuedPartyMessage {}
@@ -75,14 +83,16 @@ unsafe impl Send for ActivePartyBatch {}
 struct PartyGlobalState {
     initialized: bool,
     xbl_initialized: bool,
+    next_handle_id: usize,
     options: HashMap<u32, u64>,
-    local_users: Vec<usize>,
+    local_users: HashMap<usize, PartyLocalUserObj>,
     local_user_ptrs: Vec<*mut c_void>,
-    networks: Vec<usize>,
+    networks: HashMap<usize, PartyNetworkObj>,
     network_ptrs: Vec<*mut c_void>,
-    chat_controls: Vec<usize>,
+    endpoints: HashMap<usize, PartyEndpointObj>,
+    chat_controls: HashMap<usize, PartyChatControlObj>,
     chat_control_ptrs: Vec<*mut c_void>,
-    xbl_chat_users: Vec<usize>,
+    xbl_chat_users: HashMap<usize, PartyXblChatUserObj>,
     xbl_chat_user_ptrs: Vec<*mut c_void>,
     next_endpoint_uid: u16,
     pending_messages: Vec<QueuedPartyMessage>,
@@ -91,20 +101,30 @@ struct PartyGlobalState {
 
 unsafe impl Send for PartyGlobalState {}
 
+impl PartyGlobalState {
+    fn alloc_id(&mut self) -> usize {
+        let id = self.next_handle_id;
+        self.next_handle_id = self.next_handle_id.wrapping_add(1).max(0x5000_0001);
+        id
+    }
+}
+
 fn party_state() -> &'static Mutex<PartyGlobalState> {
     static ST: OnceLock<Mutex<PartyGlobalState>> = OnceLock::new();
     ST.get_or_init(|| {
         Mutex::new(PartyGlobalState {
             initialized: false,
             xbl_initialized: false,
+            next_handle_id: 0x5000_0001,
             options: HashMap::new(),
-            local_users: Vec::new(),
+            local_users: HashMap::new(),
             local_user_ptrs: Vec::new(),
-            networks: Vec::new(),
+            networks: HashMap::new(),
             network_ptrs: Vec::new(),
-            chat_controls: Vec::new(),
+            endpoints: HashMap::new(),
+            chat_controls: HashMap::new(),
             chat_control_ptrs: Vec::new(),
-            xbl_chat_users: Vec::new(),
+            xbl_chat_users: HashMap::new(),
             xbl_chat_user_ptrs: Vec::new(),
             next_endpoint_uid: 1,
             pending_messages: Vec::new(),
@@ -121,33 +141,23 @@ pub unsafe extern "win64" fn PartyInitialize(
     if out_handle.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    party_state().lock().unwrap().initialized = true;
+    lock_or_recover(party_state()).initialized = true;
     *out_handle = 0x5041_5254_usize as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn PartyCleanup(_handle: *mut c_void) -> i32 {
-    let mut st = party_state().lock().unwrap();
+    let mut st = lock_or_recover(party_state());
     st.initialized = false;
-    for u in st.local_users.drain(..) {
-        drop(Box::from_raw(u as *mut PartyLocalUserObj));
-    }
+    st.local_users.clear();
     st.local_user_ptrs.clear();
-    for n in st.networks.drain(..) {
-        let mut net = Box::from_raw(n as *mut PartyNetworkObj);
-        for ep in net.endpoints.drain(..) {
-            drop(Box::from_raw(ep as *mut PartyEndpointObj));
-        }
-    }
+    st.networks.clear();
     st.network_ptrs.clear();
-    for c in st.chat_controls.drain(..) {
-        drop(Box::from_raw(c as *mut PartyChatControlObj));
-    }
+    st.endpoints.clear();
+    st.chat_controls.clear();
     st.chat_control_ptrs.clear();
-    for x in st.xbl_chat_users.drain(..) {
-        drop(Box::from_raw(x as *mut PartyXblChatUserObj));
-    }
+    st.xbl_chat_users.clear();
     st.xbl_chat_user_ptrs.clear();
     st.pending_messages.clear();
     st.active_batches.clear();
@@ -188,7 +198,7 @@ pub unsafe extern "win64" fn PartySetThreadAffinityMask(_ty: u32, _mask: u64) ->
 
 #[no_mangle]
 pub unsafe extern "win64" fn PartySetOption(_obj: *const c_void, option: u32, val: u64) -> i32 {
-    party_state().lock().unwrap().options.insert(option, val);
+    lock_or_recover(party_state()).options.insert(option, val);
     KRAIT_STATUS_SUCCESS
 }
 
@@ -201,9 +211,7 @@ pub unsafe extern "win64" fn PartyGetOption(
     if out_val.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_val = party_state()
-        .lock()
-        .unwrap()
+    *out_val = lock_or_recover(party_state())
         .options
         .get(&option)
         .copied()
@@ -217,43 +225,41 @@ pub unsafe extern "win64" fn PartyStartProcessingStateChanges(
     out_count: *mut u32,
     out_changes: *mut *const *const c_void,
 ) -> i32 {
-    if !out_count.is_null() {
-        *out_count = 0;
+    if out_count.is_null() || out_changes.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    if !out_changes.is_null() {
-        *out_changes = ptr::null();
-    }
-    let mut st = party_state().lock().unwrap();
+    *out_count = 0;
+    *out_changes = ptr::null();
+    let mut st = lock_or_recover(party_state());
     if st.pending_messages.is_empty() {
         return KRAIT_STATUS_SUCCESS;
     }
-    let mut backing = std::mem::take(&mut st.pending_messages);
-    let changes: Box<[PartyEndpointMessageReceivedStateChange]> = backing
-        .iter_mut()
-        .map(|msg| PartyEndpointMessageReceivedStateChange {
+    let items = std::mem::take(&mut st.pending_messages);
+    let mut backing = Vec::with_capacity(items.len());
+    let mut raw_changes = Vec::with_capacity(items.len());
+    for msg in items {
+        let receivers = RawSlice::from_vec(msg.receivers);
+        let payload = RawSlice::from_vec(msg.payload);
+        raw_changes.push(PartyEndpointMessageReceivedStateChange {
             state_change_type: PARTY_STATE_CHANGE_TYPE_ENDPOINT_MESSAGE_RECEIVED,
             sender_endpoint: msg.sender as *mut c_void,
-            receiver_endpoint_count: msg.receivers.len() as u32,
-            receiver_endpoints: if msg.receivers.is_empty() {
-                ptr::null()
-            } else {
-                msg.receivers.as_ptr()
-            },
+            receiver_endpoint_count: receivers.len() as u32,
+            receiver_endpoints: receivers.as_ptr(),
             options: msg.options,
-            message_size: msg.payload.len() as u32,
-            message_buffer: if msg.payload.is_empty() {
-                ptr::null()
-            } else {
-                msg.payload.as_ptr().cast()
-            },
-        })
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
-    let ptrs: Box<[*const c_void]> = changes
-        .iter()
-        .map(|sc| (sc as *const PartyEndpointMessageReceivedStateChange).cast::<c_void>())
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+            message_size: payload.len() as u32,
+            message_buffer: payload.as_ptr().cast(),
+        });
+        backing.push(ActivePartyBacking {
+            _receivers: receivers,
+            _payload: payload,
+        });
+    }
+    let changes = RawSlice::from_vec(raw_changes);
+    let changes_base = changes.as_mut_ptr();
+    let ptrs_vec: Vec<*const c_void> = (0..changes.len())
+        .map(|i| changes_base.add(i).cast::<c_void>().cast_const())
+        .collect();
+    let ptrs = RawSlice::from_vec(ptrs_vec);
     let count = ptrs.len() as u32;
     let array_ptr = ptrs.as_ptr();
     st.active_batches.insert(
@@ -264,12 +270,8 @@ pub unsafe extern "win64" fn PartyStartProcessingStateChanges(
             _backing: backing,
         },
     );
-    if !out_count.is_null() {
-        *out_count = count;
-    }
-    if !out_changes.is_null() {
-        *out_changes = array_ptr;
-    }
+    *out_count = count;
+    *out_changes = array_ptr;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -280,9 +282,8 @@ pub unsafe extern "win64" fn PartyFinishProcessingStateChanges(
     changes: *const *const c_void,
 ) -> i32 {
     if !changes.is_null() {
-        let mut st = party_state().lock().unwrap();
-        let batch = st.active_batches.remove(&(changes as usize));
-        if let Some(b) = batch {
+        let mut st = lock_or_recover(party_state());
+        if let Some(b) = st.active_batches.remove(&(changes as usize)) {
             let _ = b.changes.len();
             drop(b);
         }
@@ -300,12 +301,12 @@ pub unsafe extern "win64" fn PartyCreateLocalUser(
     if out_user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let ptr = Box::into_raw(Box::new(PartyLocalUserObj {
-        entity_id: make_c_string(&cstr_to_string(entity_id)),
-    }))
-    .cast();
-    party_state().lock().unwrap().local_users.push(ptr as usize);
-    *out_user = ptr;
+    let eid = RawCString::from_str_lossy(&cstr_to_string(entity_id));
+    let mut st = lock_or_recover(party_state());
+    let id = st.alloc_id();
+    st.local_users
+        .insert(id, PartyLocalUserObj { entity_id: eid });
+    *out_user = id as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -322,15 +323,18 @@ pub unsafe extern "win64" fn PartyCreateLocalUserWithEntityType(
 
 #[no_mangle]
 pub unsafe extern "win64" fn PartyDestroyLocalUser(_handle: *mut c_void, user: *mut c_void) -> i32 {
-    if !user.is_null() {
-        party_state()
-            .lock()
-            .unwrap()
-            .local_users
-            .retain(|&u| u != user as usize);
-        drop(Box::from_raw(user.cast::<PartyLocalUserObj>()));
+    if user.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    KRAIT_STATUS_SUCCESS
+    let removed = lock_or_recover(party_state())
+        .local_users
+        .remove(&(user as usize))
+        .is_some();
+    if removed {
+        KRAIT_STATUS_SUCCESS
+    } else {
+        KRAIT_STATUS_INVALID_PARAMETER
+    }
 }
 
 #[no_mangle]
@@ -339,8 +343,8 @@ pub unsafe extern "win64" fn PartyGetLocalUsers(
     out_count: *mut u32,
     out_users: *mut *const *mut c_void,
 ) -> i32 {
-    let mut st = party_state().lock().unwrap();
-    st.local_user_ptrs = st.local_users.iter().map(|&p| p as *mut c_void).collect();
+    let mut st = lock_or_recover(party_state());
+    st.local_user_ptrs = st.local_users.keys().map(|&id| id as *mut c_void).collect();
     if !out_count.is_null() {
         *out_count = st.local_user_ptrs.len() as u32;
     }
@@ -379,18 +383,21 @@ pub unsafe extern "win64" fn PartyCreateNewNetwork(
     if out_network.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let desc = make_c_string("krait://party/net-0001");
-    let dptr = desc.as_ptr();
-    let net = Box::into_raw(Box::new(PartyNetworkObj {
-        descriptor: desc,
-        endpoints: Vec::new(),
-    }))
-    .cast();
-    party_state().lock().unwrap().networks.push(net as usize);
+    let descriptor = RawCString::from_str_lossy("krait://party/net-0001");
+    let dptr = descriptor.as_ptr();
+    let mut st = lock_or_recover(party_state());
+    let id = st.alloc_id();
+    st.networks.insert(
+        id,
+        PartyNetworkObj {
+            descriptor,
+            endpoints: Vec::new(),
+        },
+    );
     if !out_descriptor.is_null() {
         *out_descriptor = dptr;
     }
-    *out_network = net;
+    *out_network = id as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -419,8 +426,8 @@ pub unsafe extern "win64" fn PartyGetNetworks(
     out_count: *mut u32,
     out_networks: *mut *const *mut c_void,
 ) -> i32 {
-    let mut st = party_state().lock().unwrap();
-    st.network_ptrs = st.networks.iter().map(|&p| p as *mut c_void).collect();
+    let mut st = lock_or_recover(party_state());
+    st.network_ptrs = st.networks.keys().map(|&id| id as *mut c_void).collect();
     if !out_count.is_null() {
         *out_count = st.network_ptrs.len() as u32;
     }
@@ -439,16 +446,15 @@ pub unsafe extern "win64" fn PartyNetworkLeaveNetwork(
     network: *mut c_void,
     _async_ctx: *mut c_void,
 ) -> i32 {
-    if !network.is_null() {
-        party_state()
-            .lock()
-            .unwrap()
-            .networks
-            .retain(|&n| n != network as usize);
-        let mut net = Box::from_raw(network.cast::<PartyNetworkObj>());
-        for ep in net.endpoints.drain(..) {
-            drop(Box::from_raw(ep as *mut PartyEndpointObj));
-        }
+    if network.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let mut st = lock_or_recover(party_state());
+    let Some(net) = st.networks.remove(&(network as usize)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    for ep_id in net.endpoints {
+        st.endpoints.remove(&ep_id);
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -480,7 +486,11 @@ pub unsafe extern "win64" fn PartyNetworkGetNetworkDescriptor(
     if network.is_null() || out_desc.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_desc = (&*network.cast::<PartyNetworkObj>()).descriptor.as_ptr();
+    let st = lock_or_recover(party_state());
+    let Some(net) = st.networks.get(&(network as usize)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    *out_desc = net.descriptor.as_ptr();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -515,22 +525,27 @@ pub unsafe extern "win64" fn PartyNetworkCreateEndpoint(
     if network.is_null() || out_endpoint.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let uid = {
-        let mut st = party_state().lock().unwrap();
-        let u = st.next_endpoint_uid;
-        st.next_endpoint_uid = st.next_endpoint_uid.wrapping_add(1).max(1);
-        u
-    };
-    let ep = Box::into_raw(Box::new(PartyEndpointObj {
-        uid,
-        local_user: local_user as usize,
-        sent_count: 0,
-    }))
-    .cast();
-    (&mut *network.cast::<PartyNetworkObj>())
-        .endpoints
-        .push(ep as usize);
-    *out_endpoint = ep;
+    let net_id = network as usize;
+    let mut st = lock_or_recover(party_state());
+    if !st.networks.contains_key(&net_id) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let uid = st.next_endpoint_uid;
+    st.next_endpoint_uid = st.next_endpoint_uid.wrapping_add(1).max(1);
+    let ep_id = st.alloc_id();
+    st.endpoints.insert(
+        ep_id,
+        PartyEndpointObj {
+            uid,
+            network_id: net_id,
+            local_user_id: local_user as usize,
+            sent_count: 0,
+        },
+    );
+    if let Some(net) = st.networks.get_mut(&net_id) {
+        net.endpoints.push(ep_id);
+    }
+    *out_endpoint = ep_id as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -540,11 +555,21 @@ pub unsafe extern "win64" fn PartyNetworkDestroyEndpoint(
     endpoint: *mut c_void,
     _async_ctx: *mut c_void,
 ) -> i32 {
-    if !network.is_null() && !endpoint.is_null() {
-        (&mut *network.cast::<PartyNetworkObj>())
-            .endpoints
-            .retain(|&e| e != endpoint as usize);
-        drop(Box::from_raw(endpoint.cast::<PartyEndpointObj>()));
+    if network.is_null() || endpoint.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let net_id = network as usize;
+    let ep_id = endpoint as usize;
+    let mut st = lock_or_recover(party_state());
+    let Some(ep) = st.endpoints.get(&ep_id) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    if ep.network_id != net_id {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    st.endpoints.remove(&ep_id);
+    if let Some(net) = st.networks.get_mut(&net_id) {
+        net.endpoints.retain(|&id| id != ep_id);
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -557,7 +582,11 @@ pub unsafe extern "win64" fn PartyEndpointGetUniqueIdentifier(
     if endpoint.is_null() || out_uid.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_uid = (&*endpoint.cast::<PartyEndpointObj>()).uid;
+    let st = lock_or_recover(party_state());
+    let Some(ep) = st.endpoints.get(&(endpoint as usize)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    *out_uid = ep.uid;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -569,7 +598,11 @@ pub unsafe extern "win64" fn PartyEndpointGetLocalUser(
     if endpoint.is_null() || out_user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_user = (&*endpoint.cast::<PartyEndpointObj>()).local_user as *mut c_void;
+    let st = lock_or_recover(party_state());
+    let Some(ep) = st.endpoints.get(&(endpoint as usize)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    *out_user = ep.local_user_id as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -581,12 +614,14 @@ pub unsafe extern "win64" fn PartyEndpointGetEntityId(
     if endpoint.is_null() || out_id.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let u = (&*endpoint.cast::<PartyEndpointObj>()).local_user as *mut PartyLocalUserObj;
-    *out_id = if u.is_null() {
-        ptr::null()
-    } else {
-        (&*u).entity_id.as_ptr()
+    let st = lock_or_recover(party_state());
+    let Some(ep) = st.endpoints.get(&(endpoint as usize)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     };
+    *out_id = st
+        .local_users
+        .get(&ep.local_user_id)
+        .map_or(ptr::null(), |u| u.entity_id.as_ptr());
     KRAIT_STATUS_SUCCESS
 }
 
@@ -603,42 +638,45 @@ pub unsafe extern "win64" fn PartyEndpointSendMessage(
     if endpoint.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    (&mut *endpoint.cast::<PartyEndpointObj>()).sent_count += 1;
-    if buffer_count > 0 && !buffers.is_null() {
+    let payload = if buffer_count > 0 && !buffers.is_null() {
         let bufs =
             std::slice::from_raw_parts(buffers.cast::<PartyDataBuffer>(), buffer_count as usize);
-        let mut payload = Vec::new();
+        let mut out = Vec::new();
         for b in bufs {
             if !b.buffer.is_null() && b.buffer_byte_count > 0 {
-                payload.extend_from_slice(std::slice::from_raw_parts(
+                out.extend_from_slice(std::slice::from_raw_parts(
                     b.buffer.cast::<u8>(),
                     b.buffer_byte_count as usize,
                 ));
             }
         }
-        let receivers = if target_count > 0 && !targets.is_null() {
-            std::slice::from_raw_parts(targets, target_count as usize).to_vec()
-        } else {
-            let st = party_state().lock().unwrap();
-            let mut all = Vec::new();
-            for &net_addr in &st.networks {
-                let net = &*(net_addr as *const PartyNetworkObj);
-                for &ep_addr in &net.endpoints {
-                    all.push(ep_addr as *mut c_void);
-                }
-            }
-            all
-        };
-        party_state()
-            .lock()
-            .unwrap()
-            .pending_messages
-            .push(QueuedPartyMessage {
-                sender: endpoint as usize,
-                receivers,
-                options,
-                payload,
-            });
+        Some(out)
+    } else {
+        None
+    };
+    let explicit_targets = if target_count > 0 && !targets.is_null() {
+        Some(std::slice::from_raw_parts(targets, target_count as usize).to_vec())
+    } else {
+        None
+    };
+    let mut st = lock_or_recover(party_state());
+    let Some(ep) = st.endpoints.get_mut(&(endpoint as usize)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    ep.sent_count = ep.sent_count.saturating_add(1);
+    if let Some(payload) = payload {
+        let receivers = explicit_targets.unwrap_or_else(|| {
+            st.networks
+                .values()
+                .flat_map(|net| net.endpoints.iter().map(|&id| id as *mut c_void))
+                .collect()
+        });
+        st.pending_messages.push(QueuedPartyMessage {
+            sender: endpoint as usize,
+            receivers,
+            options,
+            payload,
+        });
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -670,19 +708,18 @@ pub unsafe extern "win64" fn PartyDeviceCreateChatControl(
     if out_control.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let cc = Box::into_raw(Box::new(PartyChatControlObj {
-        volume: 1.0,
-        permissions: 0xFF,
-        text_options: 0,
-        muted: false,
-    }))
-    .cast();
-    party_state()
-        .lock()
-        .unwrap()
-        .chat_controls
-        .push(cc as usize);
-    *out_control = cc;
+    let mut st = lock_or_recover(party_state());
+    let id = st.alloc_id();
+    st.chat_controls.insert(
+        id,
+        PartyChatControlObj {
+            volume: 1.0,
+            permissions: 0xFF,
+            text_options: 0,
+            muted: false,
+        },
+    );
+    *out_control = id as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -692,15 +729,18 @@ pub unsafe extern "win64" fn PartyDeviceDestroyChatControl(
     control: *mut c_void,
     _async_ctx: *mut c_void,
 ) -> i32 {
-    if !control.is_null() {
-        party_state()
-            .lock()
-            .unwrap()
-            .chat_controls
-            .retain(|&c| c != control as usize);
-        drop(Box::from_raw(control.cast::<PartyChatControlObj>()));
+    if control.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    KRAIT_STATUS_SUCCESS
+    let removed = lock_or_recover(party_state())
+        .chat_controls
+        .remove(&(control as usize))
+        .is_some();
+    if removed {
+        KRAIT_STATUS_SUCCESS
+    } else {
+        KRAIT_STATUS_INVALID_PARAMETER
+    }
 }
 
 #[no_mangle]
@@ -709,8 +749,12 @@ pub unsafe extern "win64" fn PartyGetChatControls(
     out_count: *mut u32,
     out_controls: *mut *const *mut c_void,
 ) -> i32 {
-    let mut st = party_state().lock().unwrap();
-    st.chat_control_ptrs = st.chat_controls.iter().map(|&p| p as *mut c_void).collect();
+    let mut st = lock_or_recover(party_state());
+    st.chat_control_ptrs = st
+        .chat_controls
+        .keys()
+        .map(|&id| id as *mut c_void)
+        .collect();
     if !out_count.is_null() {
         *out_count = st.chat_control_ptrs.len() as u32;
     }
@@ -733,7 +777,11 @@ pub unsafe extern "win64" fn PartyLocalChatControlSetAudioRenderVolume(
     if control.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    (&mut *control.cast::<PartyChatControlObj>()).volume = volume.clamp(0.0, 1.0);
+    let mut st = lock_or_recover(party_state());
+    let Some(cc) = st.chat_controls.get_mut(&(control as usize)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    cc.volume = volume.clamp(0.0, 1.0);
     KRAIT_STATUS_SUCCESS
 }
 
@@ -746,7 +794,11 @@ pub unsafe extern "win64" fn PartyLocalChatControlSetPermissions(
     if control.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    (&mut *control.cast::<PartyChatControlObj>()).permissions = permissions;
+    let mut st = lock_or_recover(party_state());
+    let Some(cc) = st.chat_controls.get_mut(&(control as usize)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    cc.permissions = permissions;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -758,7 +810,11 @@ pub unsafe extern "win64" fn PartyLocalChatControlSetTextChatOptions(
     if control.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    (&mut *control.cast::<PartyChatControlObj>()).text_options = options;
+    let mut st = lock_or_recover(party_state());
+    let Some(cc) = st.chat_controls.get_mut(&(control as usize)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    cc.text_options = options;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -770,7 +826,11 @@ pub unsafe extern "win64" fn PartyLocalChatControlSetAudioInputMuted(
     if control.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    (&mut *control.cast::<PartyChatControlObj>()).muted = muted != 0;
+    let mut st = lock_or_recover(party_state());
+    let Some(cc) = st.chat_controls.get_mut(&(control as usize)) else {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    };
+    cc.muted = muted != 0;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -839,16 +899,17 @@ pub unsafe extern "win64" fn PartyXblInitialize(
     if out_handle.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    party_state().lock().unwrap().xbl_initialized = true;
+    lock_or_recover(party_state()).xbl_initialized = true;
     *out_handle = 0x5058_424C_usize as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn PartyXblCleanup(_handle: *mut c_void) -> i32 {
-    let mut st = party_state().lock().unwrap();
+    let mut st = lock_or_recover(party_state());
     st.xbl_initialized = false;
     st.xbl_chat_users.clear();
+    st.xbl_chat_user_ptrs.clear();
     KRAIT_STATUS_SUCCESS
 }
 
@@ -908,17 +969,16 @@ pub unsafe extern "win64" fn PartyXblCreateLocalChatUser(
     if out_user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let u = Box::into_raw(Box::new(PartyXblChatUserObj {
-        xuid,
-        is_local: true,
-    }))
-    .cast();
-    party_state()
-        .lock()
-        .unwrap()
-        .xbl_chat_users
-        .push(u as usize);
-    *out_user = u;
+    let mut st = lock_or_recover(party_state());
+    let id = st.alloc_id();
+    st.xbl_chat_users.insert(
+        id,
+        PartyXblChatUserObj {
+            _xuid: xuid,
+            _is_local: true,
+        },
+    );
+    *out_user = id as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -931,17 +991,16 @@ pub unsafe extern "win64" fn PartyXblCreateRemoteChatUser(
     if out_user.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let u = Box::into_raw(Box::new(PartyXblChatUserObj {
-        xuid,
-        is_local: false,
-    }))
-    .cast();
-    party_state()
-        .lock()
-        .unwrap()
-        .xbl_chat_users
-        .push(u as usize);
-    *out_user = u;
+    let mut st = lock_or_recover(party_state());
+    let id = st.alloc_id();
+    st.xbl_chat_users.insert(
+        id,
+        PartyXblChatUserObj {
+            _xuid: xuid,
+            _is_local: false,
+        },
+    );
+    *out_user = id as *mut c_void;
     KRAIT_STATUS_SUCCESS
 }
 
@@ -950,17 +1009,18 @@ pub unsafe extern "win64" fn PartyXblDestroyChatUser(
     _handle: *mut c_void,
     user: *mut c_void,
 ) -> i32 {
-    if !user.is_null() {
-        let u = &*user.cast::<PartyXblChatUserObj>();
-        let _ = (u.xuid, u.is_local);
-        party_state()
-            .lock()
-            .unwrap()
-            .xbl_chat_users
-            .retain(|&x| x != user as usize);
-        drop(Box::from_raw(user.cast::<PartyXblChatUserObj>()));
+    if user.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    KRAIT_STATUS_SUCCESS
+    let removed = lock_or_recover(party_state())
+        .xbl_chat_users
+        .remove(&(user as usize))
+        .is_some();
+    if removed {
+        KRAIT_STATUS_SUCCESS
+    } else {
+        KRAIT_STATUS_INVALID_PARAMETER
+    }
 }
 
 #[no_mangle]
@@ -969,11 +1029,11 @@ pub unsafe extern "win64" fn PartyXblGetChatUsers(
     out_count: *mut u32,
     out_users: *mut *const *mut c_void,
 ) -> i32 {
-    let mut st = party_state().lock().unwrap();
+    let mut st = lock_or_recover(party_state());
     st.xbl_chat_user_ptrs = st
         .xbl_chat_users
-        .iter()
-        .map(|&p| p as *mut c_void)
+        .keys()
+        .map(|&id| id as *mut c_void)
         .collect();
     if !out_count.is_null() {
         *out_count = st.xbl_chat_user_ptrs.len() as u32;

@@ -415,6 +415,32 @@ pub unsafe extern "win64" fn XAppCaptureRecordDiagnosticClip(
     KRAIT_STATUS_SUCCESS
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XAppCaptureLocalResult {
+    pub clip_handle: *mut c_void,
+    pub file_size_in_bytes: usize,
+    pub clip_start_timestamp: [u16; 8],
+    pub duration_in_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub encoding: u32,
+    pub color_format: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XClosedCaptionProperties {
+    pub background_color: u32,
+    pub font_color: u32,
+    pub window_color: u32,
+    pub font_edge_attribute: u32,
+    pub font_style: u32,
+    pub font_scale_bits: u32,
+    pub enabled: u8,
+    pub pad: [u8; 3],
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn XAppCaptureRecordTimespan(
     _start: *const i64,
@@ -422,7 +448,7 @@ pub unsafe extern "win64" fn XAppCaptureRecordTimespan(
     result: *mut u8,
 ) -> i32 {
     if !result.is_null() {
-        ptr::write_bytes(result, 0, 128);
+        ptr::write_bytes(result, 0, std::mem::size_of::<XAppCaptureLocalResult>());
     }
     KRAIT_STATUS_SUCCESS
 }
@@ -443,8 +469,9 @@ pub unsafe extern "win64" fn XAppCaptureRegisterMetadataPurged(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XAppCaptureTakeDiagnosticScreenshot(
-    _steal_focus: u8,
-    _options: u32,
+    _gamescreen_only: u8,
+    _capture_flags: u32,
+    _filename_prefix: *const c_char,
     result: *mut u8,
 ) -> i32 {
     if !result.is_null() {
@@ -595,7 +622,11 @@ pub unsafe extern "win64" fn XGameStreamingGetTouchBundleVersion(
     name: *mut c_char,
 ) -> i32 {
     if !version.is_null() {
-        ptr::write_bytes(version, 0, 16);
+        ptr::write_bytes(
+            version,
+            0,
+            std::mem::size_of::<crate::package_system::XVersion>(),
+        );
     }
     if !name.is_null() && name_size > 0 {
         *name = 0;
@@ -739,8 +770,12 @@ pub unsafe extern "win64" fn XClosedCaptionGetProperties(out_props: *mut u8) -> 
     if out_props.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    ptr::write_bytes(out_props, 0, 32);
-    *out_props.add(20) = u8::from(CLOSED_CAPTION_ENABLED.load(Ordering::Relaxed));
+    let props = XClosedCaptionProperties {
+        font_scale_bits: 0x3F80_0000,
+        enabled: u8::from(CLOSED_CAPTION_ENABLED.load(Ordering::Relaxed)),
+        ..Default::default()
+    };
+    ptr::write_unaligned(out_props.cast::<XClosedCaptionProperties>(), props);
     KRAIT_STATUS_SUCCESS
 }
 

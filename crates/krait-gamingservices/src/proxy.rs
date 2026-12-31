@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{
-    copy_cstr_to_buf, create_inspectable, cstr_to_string, E_INVALIDARG, E_POINTER,
+    copy_cstr_to_buf, create_inspectable, cstr_to_string, lock_or_recover, E_INVALIDARG, E_POINTER,
     IID_IGAMING_SERVICES_PROXY, S_OK,
 };
 use std::collections::HashMap;
@@ -51,7 +51,7 @@ pub unsafe extern "win64" fn GSProxyInitialize() -> i32 {
 #[no_mangle]
 pub unsafe extern "win64" fn GSProxyUninitialize() -> i32 {
     GS_PROXY_INIT.store(false, Ordering::Release);
-    state().lock().unwrap().callbacks.clear();
+    lock_or_recover(state()).callbacks.clear();
     S_OK
 }
 
@@ -107,9 +107,7 @@ pub unsafe extern "win64" fn GSProxyRegisterPackageChangeCallback(
         return E_INVALIDARG;
     };
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    state()
-        .lock()
-        .unwrap()
+    lock_or_recover(state())
         .callbacks
         .insert(token, (context as usize, cb as usize));
     *out_token = token;
@@ -118,7 +116,7 @@ pub unsafe extern "win64" fn GSProxyRegisterPackageChangeCallback(
 
 #[no_mangle]
 pub unsafe extern "win64" fn GSProxyUnregisterPackageChangeCallback(token: u64) -> i32 {
-    let removed = state().lock().unwrap().callbacks.remove(&token).is_some();
+    let removed = lock_or_recover(state()).callbacks.remove(&token).is_some();
     if removed {
         S_OK
     } else {
@@ -189,7 +187,7 @@ pub unsafe extern "win64" fn GamingServicesNetInitialize() -> i32 {
 #[no_mangle]
 pub unsafe extern "win64" fn GamingServicesNetUninitialize() -> i32 {
     GS_NET_INIT.store(false, Ordering::Release);
-    state().lock().unwrap().sockets.clear();
+    lock_or_recover(state()).sockets.clear();
     S_OK
 }
 
@@ -208,14 +206,14 @@ pub unsafe extern "win64" fn GamingServicesNetCreateSocket(out_socket: *mut u64)
         return E_POINTER;
     }
     let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
-    state().lock().unwrap().sockets.insert(id, true);
+    lock_or_recover(state()).sockets.insert(id, true);
     *out_socket = id;
     S_OK
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn GamingServicesNetCloseSocket(socket: u64) -> i32 {
-    if state().lock().unwrap().sockets.remove(&socket).is_some() {
+    if lock_or_recover(state()).sockets.remove(&socket).is_some() {
         S_OK
     } else {
         E_INVALIDARG

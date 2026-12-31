@@ -2,8 +2,8 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    alloc_token, complete_async, copy_cstr_out, count_local_dlc, runtime_state, KraitAsyncBlock,
-    KraitStoreContextHandle, KraitStoreLicense,
+    alloc_token, complete_async, copy_cstr_out, count_local_dlc, lock_or_recover, runtime_state,
+    KraitAsyncBlock, KraitStoreContextHandle, KraitStoreLicense,
 };
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use std::ffi::{c_char, c_void};
@@ -33,7 +33,7 @@ pub unsafe extern "win64" fn XStoreQueryAddOnLicensesAsync(
     if context.is_null() || async_blk.is_null() {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    let gdir = runtime_state().lock().unwrap().game_dir.clone();
+    let gdir = lock_or_recover(runtime_state()).game_dir.clone();
     let count = count_local_dlc(gdir.as_deref());
     complete_async(
         async_blk,

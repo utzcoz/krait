@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{copy_cstr_to_buf, E_INVALIDARG, E_POINTER, S_OK};
+use crate::{copy_cstr_to_buf, lock_or_recover, E_INVALIDARG, E_POINTER, S_OK};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,7 +59,7 @@ pub unsafe extern "win64" fn XGamePlatformInitialize() -> i32 {
 #[no_mangle]
 pub unsafe extern "win64" fn XGamePlatformUninitialize() -> i32 {
     PLATFORM_INIT.store(false, Ordering::Release);
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     st.suspend_handlers.clear();
     st.constrained_handlers.clear();
     S_OK
@@ -147,9 +147,7 @@ pub unsafe extern "win64" fn XGamePlatformRegisterSuspendHandler(
         return E_INVALIDARG;
     };
     let tok = NEXT_HANDLER.fetch_add(1, Ordering::Relaxed);
-    state()
-        .lock()
-        .unwrap()
+    lock_or_recover(state())
         .suspend_handlers
         .insert(tok, (context as usize, cb as usize));
     *out_token = tok;
@@ -158,9 +156,7 @@ pub unsafe extern "win64" fn XGamePlatformRegisterSuspendHandler(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XGamePlatformUnregisterSuspendHandler(token: u64) -> i32 {
-    if state()
-        .lock()
-        .unwrap()
+    if lock_or_recover(state())
         .suspend_handlers
         .remove(&token)
         .is_some()
@@ -181,9 +177,7 @@ pub unsafe extern "win64" fn XGamePlatformRegisterConstrainedHandler(
         return E_INVALIDARG;
     };
     let tok = NEXT_HANDLER.fetch_add(1, Ordering::Relaxed);
-    state()
-        .lock()
-        .unwrap()
+    lock_or_recover(state())
         .constrained_handlers
         .insert(tok, (context as usize, cb as usize));
     *out_token = tok;
@@ -192,9 +186,7 @@ pub unsafe extern "win64" fn XGamePlatformRegisterConstrainedHandler(
 
 #[no_mangle]
 pub unsafe extern "win64" fn XGamePlatformUnregisterConstrainedHandler(token: u64) -> i32 {
-    if state()
-        .lock()
-        .unwrap()
+    if lock_or_recover(state())
         .constrained_handlers
         .remove(&token)
         .is_some()

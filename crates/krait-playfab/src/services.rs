@@ -2,8 +2,8 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::{
-    complete_ok, cstr_to_string, load_kv_json, read_json_result, read_json_result_size,
-    save_kv_json, write_json_result,
+    complete_ok, cstr_to_string, load_kv_json, lock_or_recover, read_json_result,
+    read_json_result_size, save_kv_json, write_json_result,
 };
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_SUCCESS};
 use krait_xgameruntime::KraitAsyncBlock;
@@ -48,7 +48,7 @@ fn map_to_json(map: &HashMap<String, String>) -> String {
 
 #[no_mangle]
 pub unsafe extern "win64" fn PFServicesInitialize(_queue: *mut c_void) -> i32 {
-    let mut st = services_state().lock().unwrap();
+    let mut st = lock_or_recover(services_state());
     st.initialized = true;
     st.player_data = load_kv_json("playfab", "player_data.json");
     KRAIT_STATUS_SUCCESS
@@ -56,7 +56,7 @@ pub unsafe extern "win64" fn PFServicesInitialize(_queue: *mut c_void) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "win64" fn PFServicesUninitializeAsync(async_blk: *mut KraitAsyncBlock) -> i32 {
-    services_state().lock().unwrap().initialized = false;
+    lock_or_recover(services_state()).initialized = false;
     complete_ok(async_blk, 0)
 }
 
@@ -101,7 +101,7 @@ pub unsafe extern "win64" fn PFPlayerDataManagementClientGetUserDataAsync(
     _request: *const c_void,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
-    let json = map_to_json(&services_state().lock().unwrap().player_data);
+    let json = map_to_json(&lock_or_recover(services_state()).player_data);
     write_json_result(async_blk, &json)
 }
 
@@ -131,7 +131,7 @@ pub unsafe extern "win64" fn PFPlayerDataManagementClientUpdateUserDataAsync(
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
     if !key.is_null() {
-        let mut st = services_state().lock().unwrap();
+        let mut st = lock_or_recover(services_state());
         st.player_data
             .insert(cstr_to_string(key), cstr_to_string(value));
         save_kv_json("playfab", "player_data.json", &st.player_data);
@@ -155,7 +155,7 @@ pub unsafe extern "win64" fn PFDataGetObjectsAsync(
     _request: *const c_void,
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
-    let json = map_to_json(&services_state().lock().unwrap().entity_objects);
+    let json = map_to_json(&lock_or_recover(services_state()).entity_objects);
     write_json_result(async_blk, &json)
 }
 
@@ -185,9 +185,7 @@ pub unsafe extern "win64" fn PFDataSetObjectsAsync(
     async_blk: *mut KraitAsyncBlock,
 ) -> i32 {
     if !name.is_null() {
-        services_state()
-            .lock()
-            .unwrap()
+        lock_or_recover(services_state())
             .entity_objects
             .insert(cstr_to_string(name), cstr_to_string(json_value));
     }
