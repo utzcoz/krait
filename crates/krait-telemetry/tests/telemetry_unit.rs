@@ -17,10 +17,10 @@ use krait_telemetry::{
     PIXGetCaptureState, PIXGetThreadInfo, PIXGpuCaptureNextFrames,
     PIXLoadLatestWinPixGpuCapturerLibrary, PIXLoadLatestWinPixTimingCapturerLibrary,
     PIXNotifyWakeFromFenceSignal, PIXReportCounter, PIXSetMarker, PIXSetMarkerOnCommandList,
-    PIXSetMarkerOnCommandQueue, PIXSetTargetWindow, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_SUCCESS, EVENT_ACTIVITY_CTRL_CREATE_ID, EVENT_ACTIVITY_CTRL_CREATE_SET_ID,
-    EVENT_ACTIVITY_CTRL_GET_ID, EVENT_ACTIVITY_CTRL_GET_SET_ID, EVENT_ACTIVITY_CTRL_SET_ID,
-    PIX_CAPTURE_GPU, PIX_CAPTURE_TIMING,
+    PIXSetMarkerOnCommandQueue, PIXSetTargetWindow, PixEventsThreadInfo, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, EVENT_ACTIVITY_CTRL_CREATE_ID,
+    EVENT_ACTIVITY_CTRL_CREATE_SET_ID, EVENT_ACTIVITY_CTRL_GET_ID, EVENT_ACTIVITY_CTRL_GET_SET_ID,
+    EVENT_ACTIVITY_CTRL_SET_ID, PIX_CAPTURE_GPU, PIX_CAPTURE_TIMING,
 };
 
 fn test_lock() -> &'static Mutex<()> {
@@ -528,5 +528,55 @@ fn telemetry_hardening_regressions() {
             ERROR_INVALID_HANDLE
         );
         assert_eq!(EtwEventUnregister(prov), ERROR_SUCCESS);
+
+        // 3. Cross-thread PIXEventsReplaceBlock never hands out the caller thread's TLS buffer.
+        let mut ext_info = PixEventsThreadInfo {
+            block: std::ptr::null_mut(),
+            end: std::ptr::null_mut(),
+            biased_event_memory: std::ptr::null_mut(),
+            reserved: 0,
+        };
+        let ext_addr = (&raw mut ext_info) as usize;
+        let thread_b_block = std::thread::spawn(move || {
+            let local_b = PIXGetThreadInfo();
+            let b_block = (*local_b).block as usize;
+            PIXEventsReplaceBlock(ext_addr as *mut PixEventsThreadInfo, 0);
+            b_block
+        })
+        .join()
+        .unwrap();
+        assert!(!ext_info.block.is_null());
+        assert_ne!(ext_info.block as usize, thread_b_block);
+        assert_eq!(ext_info.end.offset_from(ext_info.block), 1024);
+
+        // 4. Unaligned UTF-16 string and ETW struct pointers are handled safely.
+        let mut raw = [0u8; 64];
+        let name = utf16_null("UnalignedCtr");
+        let byte_len = name.len() * 2;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr().cast::<u8>(),
+            raw.as_mut_ptr().add(1),
+            byte_len,
+        );
+        PIXReportCounter(raw.as_ptr().add(1) as *const u16, 42.0);
+        assert_eq!(pix_get_counter("UnalignedCtr"), Some(42.0));
+
+        let mut h_unaligned = [0u8; 16];
+        assert_eq!(
+            EtwEventRegister(
+                raw.as_ptr().add(1).cast(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                h_unaligned.as_mut_ptr().add(1) as *mut u64
+            ),
+            ERROR_SUCCESS
+        );
+        let reg_h = std::ptr::read_unaligned(h_unaligned.as_ptr().add(1) as *const u64);
+        assert_eq!(
+            EtwEventWriteString(reg_h, 0, 0, raw.as_ptr().add(1) as *const u16),
+            ERROR_SUCCESS
+        );
+        let _ = EtwEventEnabled(reg_h, raw.as_ptr().add(1).cast());
+        assert_eq!(EtwEventUnregister(reg_h), ERROR_SUCCESS);
     }
 }

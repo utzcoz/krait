@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(crate) struct CallbackState {
     pub(crate) stopped: AtomicBool,
-    pub(crate) in_flight: Mutex<usize>,
+    pub(crate) in_flight: Mutex<Vec<std::thread::ThreadId>>,
     pub(crate) cv: Condvar,
 }
 
@@ -24,7 +24,7 @@ impl CallbackState {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             stopped: AtomicBool::new(false),
-            in_flight: Mutex::new(0),
+            in_flight: Mutex::new(Vec::new()),
             cv: Condvar::new(),
         })
     }
@@ -37,8 +37,9 @@ impl CallbackState {
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
-        *g += 1;
-        Some(CallbackGuard(self))
+        let tid = std::thread::current().id();
+        g.push(tid);
+        Some(CallbackGuard { state: self, tid })
     }
 
     pub(crate) fn stop(&self) {
@@ -46,15 +47,16 @@ impl CallbackState {
     }
 
     pub(crate) fn wait_idle(&self, timeout_us: u64) -> bool {
+        let self_tid = std::thread::current().id();
         let mut g = self.in_flight.lock().unwrap();
-        if *g == 0 {
+        if g.is_empty() {
             return true;
         }
-        if timeout_us == 0 {
+        if g.contains(&self_tid) || timeout_us == 0 {
             return false;
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_micros(timeout_us);
-        while *g > 0 {
+        while !g.is_empty() {
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
@@ -66,14 +68,19 @@ impl CallbackState {
     }
 }
 
-pub(crate) struct CallbackGuard<'a>(&'a CallbackState);
+pub(crate) struct CallbackGuard<'a> {
+    state: &'a CallbackState,
+    tid: std::thread::ThreadId,
+}
 
 impl Drop for CallbackGuard<'_> {
     fn drop(&mut self) {
-        let mut g = self.0.in_flight.lock().unwrap();
-        *g = g.saturating_sub(1);
-        if *g == 0 {
-            self.0.cv.notify_all();
+        let mut g = self.state.in_flight.lock().unwrap();
+        if let Some(pos) = g.iter().rposition(|&t| t == self.tid) {
+            g.swap_remove(pos);
+        }
+        if g.is_empty() {
+            self.state.cv.notify_all();
         }
     }
 }
@@ -229,6 +236,7 @@ unsafe impl Send for ComDeviceCallbackEntry {}
 pub(crate) struct ComSystemButtonCallbackEntry {
     pub(crate) token: u64,
     pub(crate) device_filter: Option<u32>,
+    pub(crate) button_filter: u32,
     pub(crate) context: *mut c_void,
     pub(crate) cb: GameInputSystemButtonCallback,
     pub(crate) state: Arc<CallbackState>,
@@ -309,27 +317,66 @@ pub(crate) enum QueuedEvent {
     },
 }
 
+pub(crate) struct OwnedEventFd {
+    pub(crate) fd: i32,
+}
+
+impl Drop for OwnedEventFd {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+struct DispatcherState {
+    queue: VecDeque<QueuedEvent>,
+    wait_fds: Vec<Arc<OwnedEventFd>>,
+}
+
+impl DispatcherState {
+    fn drain_wait_fds_locked(&mut self) {
+        if !self.queue.is_empty() {
+            return;
+        }
+        let mut buf = 0u64;
+        for efd in &self.wait_fds {
+            unsafe {
+                let _ = libc::read(
+                    efd.fd,
+                    (&mut buf as *mut u64).cast::<c_void>(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+    }
+}
+
 pub(crate) struct DispatcherInner {
-    pub(crate) queue: Mutex<VecDeque<QueuedEvent>>,
-    pub(crate) wait_fds: Mutex<Vec<i32>>,
+    state: Mutex<DispatcherState>,
 }
 
 impl DispatcherInner {
     pub(crate) fn new() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
-            wait_fds: Mutex::new(Vec::new()),
+            state: Mutex::new(DispatcherState {
+                queue: VecDeque::new(),
+                wait_fds: Vec::new(),
+            }),
         }
     }
 
     pub(crate) fn push_event(&self, ev: QueuedEvent) {
-        self.queue.lock().unwrap().push_back(ev);
-        let fds = self.wait_fds.lock().unwrap().clone();
+        let mut st = self.state.lock().unwrap();
+        st.queue.push_back(ev);
         let val: u64 = 1;
-        for fd in fds {
+        for efd in &st.wait_fds {
             unsafe {
                 let _ = libc::write(
-                    fd,
+                    efd.fd,
                     (&val as *const u64).cast::<c_void>(),
                     std::mem::size_of::<u64>(),
                 );
@@ -337,61 +384,54 @@ impl DispatcherInner {
         }
     }
 
-    pub(crate) fn register_wait_fd(&self, fd: i32) {
-        self.wait_fds.lock().unwrap().push(fd);
-    }
-
-    pub(crate) fn unregister_wait_fd(&self, fd: i32) {
-        let mut fds = self.wait_fds.lock().unwrap();
-        if let Some(pos) = fds.iter().position(|&f| f == fd) {
-            fds.swap_remove(pos);
+    pub(crate) fn register_wait_fd(&self, efd: Arc<OwnedEventFd>) {
+        let mut st = self.state.lock().unwrap();
+        if !st.queue.is_empty() {
+            let val: u64 = 1;
             unsafe {
-                libc::close(fd);
-            }
-        }
-    }
-
-    pub(crate) fn drain_wait_fds_if_empty(&self) {
-        if !self.queue.lock().unwrap().is_empty() {
-            return;
-        }
-        let fds = self.wait_fds.lock().unwrap().clone();
-        let mut buf = 0u64;
-        for fd in fds {
-            unsafe {
-                let _ = libc::read(
-                    fd,
-                    (&mut buf as *mut u64).cast::<c_void>(),
+                let _ = libc::write(
+                    efd.fd,
+                    (&val as *const u64).cast::<c_void>(),
                     std::mem::size_of::<u64>(),
                 );
             }
         }
+        st.wait_fds.push(efd);
+    }
+
+    pub(crate) fn unregister_wait_fd(&self, efd: &Arc<OwnedEventFd>) {
+        let mut st = self.state.lock().unwrap();
+        st.wait_fds.retain(|f| !Arc::ptr_eq(f, efd));
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.state.lock().unwrap().queue.is_empty()
+    }
+
+    pub(crate) fn pop_next(&self) -> Option<QueuedEvent> {
+        let mut st = self.state.lock().unwrap();
+        let ev = st.queue.pop_front();
+        if ev.is_none() {
+            st.drain_wait_fds_locked();
+        }
+        ev
     }
 
     pub(crate) fn purge_token(&self, token: u64) {
-        self.queue.lock().unwrap().retain(|ev| match ev {
+        let mut st = self.state.lock().unwrap();
+        st.queue.retain(|ev| match ev {
             QueuedEvent::LegacyReading { entry, .. } => entry.token != token,
             QueuedEvent::ComReading { entry, .. } => entry.token != token,
             QueuedEvent::ComDevice { entry, .. } => entry.token != token,
             QueuedEvent::ComSystemButton { entry, .. } => entry.token != token,
             QueuedEvent::ComKeyboardLayout { entry, .. } => entry.token != token,
         });
-        self.drain_wait_fds_if_empty();
-    }
-}
-
-impl Drop for DispatcherInner {
-    fn drop(&mut self) {
-        let mut fds = self.wait_fds.lock().unwrap();
-        for fd in fds.drain(..) {
-            unsafe {
-                libc::close(fd);
-            }
-        }
+        st.drain_wait_fds_locked();
     }
 }
 
 pub(crate) struct DeviceRecord {
+    pub(crate) info_version: u64,
     pub(crate) connected: bool,
     pub(crate) is_aggregate: bool,
     pub(crate) aggregate_kind: u32,
@@ -702,6 +742,7 @@ fn dispatch_reading_notifications(snap: ReadingSnapshot, legacy_kind: u32, times
 
 fn notify_system_buttons(device_id: u32, current_buttons: u32, previous_buttons: u32) {
     let timestamp_us = monotonic_now_us();
+    let changed = current_buttons ^ previous_buttons;
     let (matched, dispatchers) = {
         let st = input_state().lock().unwrap();
         let matched: Vec<ComSystemButtonCallbackEntry> = st
@@ -710,6 +751,8 @@ fn notify_system_buttons(device_id: u32, current_buttons: u32, previous_buttons:
             .filter(|e| {
                 !e.state.stopped.load(Ordering::Acquire)
                     && e.device_filter.is_none_or(|f| f == device_id)
+                    && e.button_filter != 0
+                    && (changed & e.button_filter) != 0
             })
             .cloned()
             .collect();
@@ -831,6 +874,7 @@ impl VirtualGamepad {
             st.devices.insert(
                 id,
                 DeviceRecord {
+                    info_version: 1,
                     connected: true,
                     is_aggregate: false,
                     aggregate_kind: GAMEINPUT_KIND_UNKNOWN,

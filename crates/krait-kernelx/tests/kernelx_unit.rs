@@ -16,9 +16,9 @@ use krait_kernelx::{
     KraitConvertThreadToFiber, KraitCreateFiber, KraitDeleteFiber, KraitGetFiberData,
     KraitGetLogicalProcessorInformationEx, KraitGetSystemInfo, KraitProcessorRelation,
     KraitQueryPerformanceCounter, KraitQueryPerformanceFrequency, KraitResolveGamePath,
-    KraitSetThreadIdealProcessor, KraitSleep, KraitSwitchToFiber, KraitSystemInfo,
-    KraitWaitOnAddress, KraitWakeByAddressSingle, TopologyMapper, XSystemGetDeviceType,
-    KRAIT_RELATION_PROCESSOR_CORE,
+    KraitSetThreadAffinityMask, KraitSetThreadIdealProcessor, KraitSleep, KraitSwitchToFiber,
+    KraitSystemInfo, KraitWaitOnAddress, KraitWakeByAddressSingle, TopologyMapper,
+    XSystemGetDeviceType, KRAIT_RELATION_PROCESSOR_CORE,
 };
 use krait_telemetry::{
     etw_event_count, pix_current_breadcrumb, pix_marker_count, reset_telemetry_counters,
@@ -30,7 +30,8 @@ use krait_xmem::{
 };
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -414,5 +415,119 @@ fn kernelx_hardening_regressions() {
         logger.configure("kernelx=info", true);
         let line = logger.format_line(LogChannel::Kernelx, LogLevel::Info, "a\x07b");
         assert!(line.contains("\\u0007"));
+    }
+}
+
+static FIBER_RAN_COUNT: AtomicU32 = AtomicU32::new(0);
+
+extern "win64" fn fiber_return_worker(_param: *mut c_void) {
+    FIBER_RAN_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+extern "win64" fn fiber_self_delete_worker(_param: *mut c_void) {
+    FIBER_RAN_COUNT.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        let cur = CURRENT_SELF_FIBER.load(Ordering::Acquire);
+        KraitDeleteFiber(cur);
+    }
+}
+
+extern "C" fn pthread_fiber_return_entry(_arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        let main_f = KraitConvertThreadToFiber(ptr::null_mut());
+        assert!(!main_f.is_null());
+        let child = KraitCreateFiber(256 * 1024, Some(fiber_return_worker), ptr::null_mut());
+        assert!(!child.is_null());
+        KraitSwitchToFiber(child);
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn pthread_fiber_self_delete_entry(_arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        let main_f = KraitConvertThreadToFiber(ptr::null_mut());
+        assert!(!main_f.is_null());
+        let child = KraitCreateFiber(256 * 1024, Some(fiber_self_delete_worker), ptr::null_mut());
+        assert!(!child.is_null());
+        CURRENT_SELF_FIBER.store(child, Ordering::Release);
+        KraitSwitchToFiber(child);
+    }
+    ptr::null_mut()
+}
+
+static CURRENT_SELF_FIBER: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(ptr::null_mut());
+
+#[test]
+fn kernelx_fiber_exit_self_delete_unaligned_wait_and_ideal_proc() {
+    unsafe {
+        FIBER_RAN_COUNT.store(0, Ordering::Relaxed);
+
+        // 1. Returning from a created fiber on a 256 KiB stack (> M_MMAP_THRESHOLD) exits cleanly.
+        let mut t1: libc::pthread_t = 0;
+        assert_eq!(
+            libc::pthread_create(
+                &mut t1,
+                ptr::null(),
+                pthread_fiber_return_entry,
+                ptr::null_mut()
+            ),
+            0
+        );
+        assert_eq!(libc::pthread_join(t1, ptr::null_mut()), 0);
+
+        // 2. Self-deleting active fiber on a 256 KiB stack exits cleanly without stack UAF.
+        let mut t2: libc::pthread_t = 0;
+        assert_eq!(
+            libc::pthread_create(
+                &mut t2,
+                ptr::null(),
+                pthread_fiber_self_delete_entry,
+                ptr::null_mut()
+            ),
+            0
+        );
+        assert_eq!(libc::pthread_join(t2, ptr::null_mut()), 0);
+        assert_eq!(FIBER_RAN_COUNT.load(Ordering::Relaxed), 2);
+
+        // 3. Unaligned 4-byte WaitOnAddress wakes cleanly.
+        let buf = Arc::new([
+            AtomicU8::new(1),
+            AtomicU8::new(2),
+            AtomicU8::new(3),
+            AtomicU8::new(4),
+            AtomicU8::new(5),
+        ]);
+        let buf_bg = Arc::clone(&buf);
+        let unaligned_addr = buf.as_ptr().add(1) as *mut c_void;
+        let cmp = [2u8, 3u8, 4u8, 5u8];
+        let t3 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            buf_bg[1].store(9, Ordering::Release);
+            KraitWakeByAddressSingle(buf_bg.as_ptr().add(1) as *mut c_void);
+        });
+        assert_eq!(
+            KraitWaitOnAddress(unaligned_addr, cmp.as_ptr().cast(), 4, 500),
+            1
+        );
+        t3.join().unwrap();
+
+        // 4. Ideal processor query (MAXIMUM_PROCESSORS = 64) preserves existing affinity.
+        let host_cpus = TopologyMapper::host_logical_cpu_count().clamp(1, 1024);
+        let prev = KraitSetThreadIdealProcessor(0);
+        assert!(prev < host_cpus);
+        let queried = KraitSetThreadIdealProcessor(64);
+        assert_eq!(queried, 0);
+        if host_cpus >= 2 {
+            let before_mask = KraitSetThreadAffinityMask(0x3);
+            assert!(before_mask > 0);
+            let _ = KraitSetThreadIdealProcessor(1);
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set),
+                0
+            );
+            assert!(libc::CPU_ISSET(0, &set) && libc::CPU_ISSET(1, &set));
+        }
     }
 }

@@ -345,5 +345,75 @@ fn xmem_hardening_regressions() {
             KRAIT_STATUS_ABI_MISMATCH
         );
         assert_eq!(bad_q.out_status, KRAIT_STATUS_ABI_MISMATCH);
+
+        // 6. Unaligned two-phase MEM_COMMIT near end of reserved region succeeds.
+        let r2 = XMemVirtualAlloc(
+            ptr::null_mut(),
+            8192,
+            KRAIT_MEM_RESERVE,
+            KRAIT_PAGE_NOACCESS,
+        );
+        assert!(!r2.is_null());
+        let tail = (r2 as u64 + 4096 + 16) as *mut c_void;
+        assert_eq!(
+            XMemVirtualAlloc(tail, 100, KRAIT_MEM_COMMIT, KRAIT_PAGE_READWRITE),
+            tail
+        );
+        // 7. MEM_DECOMMIT (0x4000) succeeds and updates full-region protection.
+        const MEM_DECOMMIT: u32 = 0x0000_4000;
+        assert_eq!(XMemVirtualFree(r2, 4096, MEM_DECOMMIT), 1);
+        assert_eq!(XMemVirtualFree(r2, 0, MEM_DECOMMIT), 1);
+        let mut q2 = KraitUmaQueryParams {
+            abi_version: KRAIT_UNIX_ABI_VERSION,
+            ..Default::default()
+        };
+        assert_eq!(XMemVirtualQuery(r2, &mut q2), KRAIT_STATUS_SUCCESS);
+        assert_eq!(q2.out_win_protect, KRAIT_PAGE_NOACCESS);
+        assert_eq!(XMemVirtualFree(r2, 0, KRAIT_MEM_RELEASE), 1);
+
+        // 8. Non-null misaligned base hint with MEM_GRAPHICS still returns 64 KiB aligned base.
+        let hint = 0x4100_0000_1000u64 as *mut c_void;
+        let gfx2 = XMemVirtualAlloc(
+            hint,
+            4096,
+            KRAIT_MEM_RESERVE | KRAIT_MEM_COMMIT | KRAIT_MEM_GRAPHICS,
+            KRAIT_PAGE_READWRITE,
+        );
+        assert!(!gfx2.is_null());
+        assert_eq!((gfx2 as u64) % 65_536, 0);
+        assert_eq!(XMemVirtualFree(gfx2, 0, KRAIT_MEM_RELEASE), 1);
+
+        // 9. register() rejects unaligned base/size; XMemVirtualProtect rejects non-owned regions.
+        let ps = host_page_size();
+        assert!(!UmaRegionRegistry::instance().register(UmaRegion {
+            base_va: 0x6100_0000_0001,
+            size: ps,
+            page_size: ps as u32,
+            ..UmaRegion::default()
+        }));
+        assert!(!UmaRegionRegistry::instance().register(UmaRegion {
+            base_va: 0x6100_0000_0000,
+            size: ps + 1,
+            page_size: ps as u32,
+            ..UmaRegion::default()
+        }));
+        let non_owned_base = 0x6200_0000_0000u64;
+        assert!(UmaRegionRegistry::instance().register(UmaRegion {
+            base_va: non_owned_base,
+            size: ps,
+            page_size: ps as u32,
+            owned_mapping: false,
+            ..UmaRegion::default()
+        }));
+        assert_eq!(
+            XMemVirtualProtect(
+                non_owned_base as *mut c_void,
+                ps,
+                KRAIT_PAGE_READONLY,
+                ptr::null_mut()
+            ),
+            0
+        );
+        assert!(UmaRegionRegistry::instance().unregister(non_owned_base));
     }
 }

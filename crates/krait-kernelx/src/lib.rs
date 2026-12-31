@@ -123,20 +123,29 @@ struct FiberObj {
 
 const MAX_FIBER_STACK_BYTES: usize = 64 * 1024 * 1024;
 
-unsafe extern "C" fn fiber_deferred_free_dtor(ptr_val: *mut c_void) {
+unsafe extern "C" fn fiber_thread_exit_dtor(ptr_val: *mut c_void) {
     if !ptr_val.is_null() {
-        drop(Box::from_raw(ptr_val.cast::<FiberObj>()));
+        let fiber = ptr_val.cast::<FiberObj>();
+        if (*fiber).is_thread_fiber {
+            fiber_state()
+                .lock()
+                .unwrap()
+                .remove(&std::thread::current().id());
+            drop(Box::from_raw(fiber));
+        }
     }
 }
 
-fn fiber_cleanup_key() -> libc::pthread_key_t {
-    static KEY: OnceLock<libc::pthread_key_t> = OnceLock::new();
+fn fiber_thread_cleanup_key() -> Option<libc::pthread_key_t> {
+    static KEY: OnceLock<Option<libc::pthread_key_t>> = OnceLock::new();
     *KEY.get_or_init(|| {
         let mut key: libc::pthread_key_t = 0;
-        unsafe {
-            libc::pthread_key_create(&mut key, Some(fiber_deferred_free_dtor));
+        let rc = unsafe { libc::pthread_key_create(&mut key, Some(fiber_thread_exit_dtor)) };
+        if rc == 0 {
+            Some(key)
+        } else {
+            None
         }
-        key
     })
 }
 
@@ -189,7 +198,8 @@ unsafe fn address_matches(
             let p = address.cast::<u8>();
             let c = compare_address.cast::<u8>();
             for i in 0..sz {
-                if core::ptr::read_volatile(p.add(i)) != core::ptr::read_unaligned(c.add(i)) {
+                let cur = AtomicU8::from_ptr(p.add(i).cast_mut()).load(Ordering::Acquire);
+                if cur != core::ptr::read_unaligned(c.add(i)) {
                     return false;
                 }
             }
@@ -201,18 +211,21 @@ unsafe fn address_matches(
 use std::sync::atomic::{AtomicU16, AtomicU8};
 
 #[derive(Clone, Copy)]
-struct FiberPtr(*mut FiberObj);
-unsafe impl Send for FiberPtr {}
+struct ThreadFiberSlot {
+    current: *mut FiberObj,
+    thread_fiber: *mut FiberObj,
+}
+unsafe impl Send for ThreadFiberSlot {}
 
-fn fiber_state() -> &'static Mutex<HashMap<ThreadId, FiberPtr>> {
-    static STATE: OnceLock<Mutex<HashMap<ThreadId, FiberPtr>>> = OnceLock::new();
+fn fiber_state() -> &'static Mutex<HashMap<ThreadId, ThreadFiberSlot>> {
+    static STATE: OnceLock<Mutex<HashMap<ThreadId, ThreadFiberSlot>>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn get_current_fiber() -> *mut FiberObj {
     let map = fiber_state().lock().unwrap();
     map.get(&std::thread::current().id())
-        .map_or(ptr::null_mut(), |p| p.0)
+        .map_or(ptr::null_mut(), |s| s.current)
 }
 
 fn set_current_fiber(fiber: *mut FiberObj) {
@@ -220,12 +233,98 @@ fn set_current_fiber(fiber: *mut FiberObj) {
     let tid = std::thread::current().id();
     if fiber.is_null() {
         map.remove(&tid);
+    } else if let Some(slot) = map.get_mut(&tid) {
+        slot.current = fiber;
     } else {
-        map.insert(tid, FiberPtr(fiber));
+        map.insert(
+            tid,
+            ThreadFiberSlot {
+                current: fiber,
+                thread_fiber: ptr::null_mut(),
+            },
+        );
     }
 }
 
-extern "C" fn fiber_entry_trampoline(lo: u32, hi: u32) {
+extern "C-unwind" {
+    #[link_name = "pthread_exit"]
+    fn pthread_exit_unwind(retval: *mut c_void) -> !;
+}
+
+extern "C-unwind" fn fiber_os_stack_exit_trampoline(lo: u32, hi: u32) {
+    let ptr_val = (u64::from(lo) | (u64::from(hi) << 32)) as usize;
+    let fiber = ptr_val as *mut FiberObj;
+    unsafe {
+        if !fiber.is_null() {
+            drop(Box::from_raw(fiber));
+        }
+        pthread_exit_unwind(ptr::null_mut());
+    }
+}
+
+unsafe fn exit_current_created_fiber(fiber: *mut FiberObj) -> ! {
+    let slot = fiber_state()
+        .lock()
+        .unwrap()
+        .remove(&std::thread::current().id());
+    if let Some(key) = fiber_thread_cleanup_key() {
+        libc::pthread_setspecific(key, ptr::null());
+    }
+
+    #[allow(unused_mut)]
+    let mut os_rsp: Option<usize> = None;
+    if let Some(s) = slot {
+        if !s.thread_fiber.is_null() && s.thread_fiber != fiber {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                let rsp = (*s.thread_fiber).ctx.uc_mcontext.gregs[libc::REG_RSP as usize] as usize;
+                if rsp != 0 {
+                    os_rsp = Some(rsp);
+                }
+            }
+            drop(Box::from_raw(s.thread_fiber));
+        }
+    }
+
+    const TRAMP_SIZE: usize = 65_536;
+    let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+    if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) == 0 {
+        let mut stackaddr: *mut c_void = ptr::null_mut();
+        let mut stacksize: usize = 0;
+        let ok = libc::pthread_attr_getstack(&attr, &mut stackaddr, &mut stacksize) == 0;
+        libc::pthread_attr_destroy(&mut attr);
+        if ok && !stackaddr.is_null() && stacksize >= TRAMP_SIZE {
+            let stack_lo = stackaddr as usize;
+            let stack_hi = stack_lo.saturating_add(stacksize);
+            let tramp_sp = match os_rsp {
+                Some(rsp)
+                    if rsp >= stack_lo.saturating_add(TRAMP_SIZE + 4096) && rsp <= stack_hi =>
+                {
+                    ((rsp - 4096) & !15) - TRAMP_SIZE
+                }
+                _ => stack_lo,
+            };
+            let mut exit_ctx: libc::ucontext_t = std::mem::zeroed();
+            if libc::getcontext(&mut exit_ctx) == 0 {
+                exit_ctx.uc_stack.ss_sp = tramp_sp as *mut c_void;
+                exit_ctx.uc_stack.ss_size = TRAMP_SIZE;
+                exit_ctx.uc_link = ptr::null_mut();
+                let ptr_val = fiber as usize as u64;
+                let lo = (ptr_val & 0xFFFF_FFFF) as u32;
+                let hi = (ptr_val >> 32) as u32;
+                let entry: extern "C" fn() = std::mem::transmute::<
+                    extern "C-unwind" fn(u32, u32),
+                    extern "C" fn(),
+                >(fiber_os_stack_exit_trampoline);
+                libc::makecontext(&mut exit_ctx, entry, 2, lo, hi);
+                libc::setcontext(&exit_ctx);
+            }
+        }
+    }
+    pthread_exit_unwind(ptr::null_mut());
+}
+
+extern "C-unwind" fn fiber_entry_trampoline(lo: u32, hi: u32) {
     let ptr_val = (u64::from(lo) | (u64::from(hi) << 32)) as usize;
     let fiber = ptr_val as *mut FiberObj;
     if !fiber.is_null() {
@@ -233,9 +332,7 @@ extern "C" fn fiber_entry_trampoline(lo: u32, hi: u32) {
             if let Some(start_fn) = (*fiber).start_fn {
                 start_fn((*fiber).param);
             }
-            set_current_fiber(ptr::null_mut());
-            libc::pthread_setspecific(fiber_cleanup_key(), fiber.cast());
-            libc::pthread_exit(ptr::null_mut());
+            exit_current_created_fiber(fiber);
         }
     }
 }
@@ -460,13 +557,17 @@ pub unsafe extern "win64" fn KraitSetThreadAffinityMask(guest_mask: u64) -> u64 
 
 #[no_mangle]
 pub unsafe extern "win64" fn KraitSetThreadIdealProcessor(guest_cpu: u32) -> u32 {
-    let host_cpus = TopologyMapper::host_logical_cpu_count();
-    let mapped = guest_cpu % host_cpus;
-    let mut set: libc::cpu_set_t = std::mem::zeroed();
-    libc::CPU_ZERO(&mut set);
-    libc::CPU_SET(mapped as usize, &mut set);
-    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-    mapped
+    const MAXIMUM_PROCESSORS: u32 = 64;
+    thread_local! {
+        static CURRENT_IDEAL_PROCESSOR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let host_cpus = TopologyMapper::host_logical_cpu_count().clamp(1, 1024);
+    if guest_cpu >= MAXIMUM_PROCESSORS {
+        return CURRENT_IDEAL_PROCESSOR.with(|c| c.get()) % host_cpus;
+    }
+    let mapped = (guest_cpu % host_cpus).min(1023);
+    let prev = CURRENT_IDEAL_PROCESSOR.with(|c| c.replace(mapped));
+    prev % host_cpus
 }
 
 #[no_mangle]
@@ -705,7 +806,16 @@ pub unsafe extern "win64" fn KraitConvertThreadToFiber(param: *mut c_void) -> *m
         param,
         is_thread_fiber: true,
     }));
-    set_current_fiber(fiber);
+    fiber_state().lock().unwrap().insert(
+        std::thread::current().id(),
+        ThreadFiberSlot {
+            current: fiber,
+            thread_fiber: fiber,
+        },
+    );
+    if let Some(key) = fiber_thread_cleanup_key() {
+        libc::pthread_setspecific(key, fiber.cast());
+    }
     fiber.cast()
 }
 
@@ -741,8 +851,10 @@ pub unsafe extern "win64" fn KraitCreateFiber(
     let ptr_val = fiber as usize as u64;
     let lo = (ptr_val & 0xFFFF_FFFF) as u32;
     let hi = (ptr_val >> 32) as u32;
-    let entry: extern "C" fn() =
-        std::mem::transmute::<extern "C" fn(u32, u32), extern "C" fn()>(fiber_entry_trampoline);
+    let entry: extern "C" fn() = std::mem::transmute::<
+        extern "C-unwind" fn(u32, u32),
+        extern "C" fn(),
+    >(fiber_entry_trampoline);
     libc::makecontext((*fiber).ctx.as_mut(), entry, 2, lo, hi);
     fiber.cast()
 }
@@ -765,14 +877,30 @@ pub unsafe extern "win64" fn KraitDeleteFiber(fiber_raw: *mut c_void) {
         return;
     }
     if get_current_fiber() == fiber {
-        set_current_fiber(ptr::null_mut());
         if (*fiber).is_thread_fiber {
+            if let Some(key) = fiber_thread_cleanup_key() {
+                libc::pthread_setspecific(key, ptr::null());
+            }
+            fiber_state()
+                .lock()
+                .unwrap()
+                .remove(&std::thread::current().id());
             drop(Box::from_raw(fiber));
             return;
         }
-        // Defer freeing active heap stack until pthread teardown completes.
-        libc::pthread_setspecific(fiber_cleanup_key(), fiber.cast());
-        libc::pthread_exit(ptr::null_mut());
+        // Switch onto the OS thread stack before freeing the active fiber stack.
+        exit_current_created_fiber(fiber);
+    }
+    if (*fiber).is_thread_fiber {
+        if let Some(key) = fiber_thread_cleanup_key() {
+            let mut map = fiber_state().lock().unwrap();
+            if let Some(slot) = map.get_mut(&std::thread::current().id()) {
+                if slot.thread_fiber == fiber {
+                    slot.thread_fiber = ptr::null_mut();
+                    libc::pthread_setspecific(key, ptr::null());
+                }
+            }
+        }
     }
     drop(Box::from_raw(fiber));
 }

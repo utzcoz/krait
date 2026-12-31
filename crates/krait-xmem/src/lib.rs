@@ -11,6 +11,7 @@ use krait_abi::{
     KRAIT_UMA_WRITE_COMBINE, KRAIT_UNIX_ABI_VERSION,
 };
 
+const KRAIT_MEM_DECOMMIT: u32 = 0x0000_4000;
 const KRAIT_PAGE_EXECUTE: u32 = 0x10;
 const KRAIT_PAGE_WRITECOPY: u32 = 0x08;
 const KRAIT_PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
@@ -199,10 +200,13 @@ impl UmaRegionRegistry {
     }
 
     pub fn register(&self, mut region: UmaRegion) -> bool {
+        let host_ps = host_page_size();
         if region.size == 0
             || region.page_size == 0
             || !region.page_size.is_power_of_two()
-            || u64::from(region.page_size) < host_page_size()
+            || u64::from(region.page_size) < host_ps
+            || !region.base_va.is_multiple_of(host_ps)
+            || !region.size.is_multiple_of(host_ps)
         {
             return false;
         }
@@ -262,11 +266,17 @@ impl UmaRegionRegistry {
         if size == 0 {
             return false;
         }
+        let Some(end_va) = va.checked_add(size) else {
+            return false;
+        };
         let mut map = self.regions.write().unwrap();
         let Some(base) = Self::find_containing(&map, va) else {
             return false;
         };
         if let Some(r) = map.get_mut(&base) {
+            if end_va > r.base_va.saturating_add(r.size) {
+                return false;
+            }
             r.win_protect = win_protect;
             true
         } else {
@@ -411,28 +421,22 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
     if size == 0 {
         return ptr::null_mut();
     }
-    let logical_page = if (alloc_type & KRAIT_MEM_LARGE_PAGES) != 0 {
-        2_097_152u32
-    } else if (alloc_type & KRAIT_MEM_GRAPHICS) != 0 {
-        65_536u32
-    } else {
-        host_page_size() as u32
-    };
-    let page_u64 = u64::from(logical_page);
-    let Some(aligned_size) = align_up(size, page_u64) else {
-        return ptr::null_mut();
-    };
     let Some(posix_prot) = win_protect_to_posix_checked(protect) else {
         return ptr::null_mut();
     };
+    let host_ps = host_page_size();
 
-    // Handle two-phase MEM_COMMIT (without MEM_RESERVE) on an existing reserved region.
+    // Handle two-phase MEM_COMMIT (without MEM_RESERVE) on an existing owned reserved region.
     if !base.is_null()
         && (alloc_type & KRAIT_MEM_COMMIT) != 0
         && (alloc_type & KRAIT_MEM_RESERVE) == 0
     {
         let va = base as u64;
-        let Some(end_va) = va.checked_add(aligned_size) else {
+        let Some(raw_end) = va.checked_add(size) else {
+            return ptr::null_mut();
+        };
+        let m_lo = align_down(va, host_ps);
+        let Some(m_hi) = align_up(raw_end, host_ps) else {
             return ptr::null_mut();
         };
         let mut map = UmaRegionRegistry::instance().regions.write().unwrap();
@@ -442,17 +446,15 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         let Some(region) = map.get_mut(&reg_base) else {
             return ptr::null_mut();
         };
+        if !region.owned_mapping {
+            return ptr::null_mut();
+        }
         let Some(reg_end) = region.base_va.checked_add(region.size) else {
             return ptr::null_mut();
         };
-        if end_va > reg_end {
+        if m_lo < region.base_va || m_hi > reg_end {
             return ptr::null_mut();
         }
-        let ps = host_page_size();
-        let m_lo = align_down(va, ps);
-        let Some(m_hi) = align_up(end_va, ps) else {
-            return ptr::null_mut();
-        };
         if libc::mprotect(m_lo as *mut c_void, (m_hi - m_lo) as usize, posix_prot) != 0 {
             return ptr::null_mut();
         }
@@ -460,38 +462,71 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
         return base;
     }
 
-    let host_ps = host_page_size();
-    let mapped = if base.is_null() && page_u64 > host_ps {
-        let extra = page_u64 - host_ps;
-        let Some(over_size) = aligned_size.checked_add(extra) else {
-            return ptr::null_mut();
-        };
-        let raw = libc::mmap(
-            ptr::null_mut(),
-            over_size as usize,
-            posix_prot,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        if raw == libc::MAP_FAILED {
-            return ptr::null_mut();
+    let logical_page = if (alloc_type & KRAIT_MEM_LARGE_PAGES) != 0 {
+        2_097_152u32
+    } else if (alloc_type & KRAIT_MEM_GRAPHICS) != 0 {
+        65_536u32
+    } else {
+        host_ps as u32
+    };
+    let page_u64 = u64::from(logical_page);
+    let Some(aligned_size) = align_up(size, page_u64) else {
+        return ptr::null_mut();
+    };
+
+    let mapped = if page_u64 > host_ps {
+        let mut hint_mapped: Option<*mut c_void> = None;
+        if !base.is_null() && (base as u64).is_multiple_of(page_u64) {
+            let raw = libc::mmap(
+                base,
+                aligned_size as usize,
+                posix_prot,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if raw != libc::MAP_FAILED {
+                if (raw as u64).is_multiple_of(page_u64) {
+                    hint_mapped = Some(raw);
+                } else {
+                    libc::munmap(raw, aligned_size as usize);
+                }
+            }
         }
-        let raw_va = raw as u64;
-        let Some(aligned_va) = align_up(raw_va, page_u64) else {
-            libc::munmap(raw, over_size as usize);
-            return ptr::null_mut();
-        };
-        let head_trim = aligned_va - raw_va;
-        if head_trim > 0 {
-            libc::munmap(raw, head_trim as usize);
+        if let Some(m) = hint_mapped {
+            m
+        } else {
+            let extra = page_u64 - host_ps;
+            let Some(over_size) = aligned_size.checked_add(extra) else {
+                return ptr::null_mut();
+            };
+            let raw = libc::mmap(
+                ptr::null_mut(),
+                over_size as usize,
+                posix_prot,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if raw == libc::MAP_FAILED {
+                return ptr::null_mut();
+            }
+            let raw_va = raw as u64;
+            let Some(aligned_va) = align_up(raw_va, page_u64) else {
+                libc::munmap(raw, over_size as usize);
+                return ptr::null_mut();
+            };
+            let head_trim = aligned_va - raw_va;
+            if head_trim > 0 {
+                libc::munmap(raw, head_trim as usize);
+            }
+            let tail_start = aligned_va + aligned_size;
+            let raw_end = raw_va + over_size;
+            if raw_end > tail_start {
+                libc::munmap(tail_start as *mut c_void, (raw_end - tail_start) as usize);
+            }
+            aligned_va as *mut c_void
         }
-        let tail_start = aligned_va + aligned_size;
-        let raw_end = raw_va + over_size;
-        if raw_end > tail_start {
-            libc::munmap(tail_start as *mut c_void, (raw_end - tail_start) as usize);
-        }
-        aligned_va as *mut c_void
     } else {
         let raw = libc::mmap(
             base,
@@ -543,11 +578,60 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
 }
 
 #[no_mangle]
-pub unsafe extern "win64" fn XMemVirtualFree(base: *mut c_void, _size: u64, free_type: u32) -> i32 {
-    if base.is_null() || (free_type & KRAIT_MEM_RELEASE) == 0 {
+pub unsafe extern "win64" fn XMemVirtualFree(base: *mut c_void, size: u64, free_type: u32) -> i32 {
+    if base.is_null() {
         return 0;
     }
-    UmaRegionRegistry::instance().free_exact_owned(base as u64)
+    let is_release = (free_type & KRAIT_MEM_RELEASE) != 0;
+    let is_decommit = (free_type & KRAIT_MEM_DECOMMIT) != 0;
+    if is_release == is_decommit {
+        return 0;
+    }
+    if is_release {
+        return UmaRegionRegistry::instance().free_exact_owned(base as u64);
+    }
+    let va = base as u64;
+    let mut map = UmaRegionRegistry::instance().regions.write().unwrap();
+    let Some(reg_base) = UmaRegionRegistry::find_containing(&map, va) else {
+        return 0;
+    };
+    let Some(region) = map.get_mut(&reg_base) else {
+        return 0;
+    };
+    if !region.owned_mapping {
+        return 0;
+    }
+    let Some(reg_end) = region.base_va.checked_add(region.size) else {
+        return 0;
+    };
+    let (m_lo, m_hi) = if size == 0 {
+        if va != region.base_va {
+            return 0;
+        }
+        (region.base_va, reg_end)
+    } else {
+        let ps = host_page_size();
+        let Some(raw_end) = va.checked_add(size) else {
+            return 0;
+        };
+        let lo = align_down(va, ps);
+        let Some(hi) = align_up(raw_end, ps) else {
+            return 0;
+        };
+        if lo < region.base_va || hi > reg_end {
+            return 0;
+        }
+        (lo, hi)
+    };
+    let len = (m_hi - m_lo) as usize;
+    if libc::mprotect(m_lo as *mut c_void, len, libc::PROT_NONE) != 0 {
+        return 0;
+    }
+    let _ = libc::madvise(m_lo as *mut c_void, len, libc::MADV_DONTNEED);
+    if m_lo == region.base_va && m_hi == reg_end {
+        region.win_protect = KRAIT_PAGE_NOACCESS;
+    }
+    1
 }
 
 #[no_mangle]
@@ -580,10 +664,13 @@ pub unsafe extern "win64" fn XMemVirtualProtect(
     let Some(region) = map.get_mut(&reg_base) else {
         return 0;
     };
+    if !region.owned_mapping {
+        return 0;
+    }
     let Some(reg_end) = region.base_va.checked_add(region.size) else {
         return 0;
     };
-    if end_va > reg_end {
+    if aligned_start < region.base_va || aligned_end > reg_end {
         return 0;
     }
     let prev = region.win_protect;

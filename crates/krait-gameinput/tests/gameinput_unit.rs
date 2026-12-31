@@ -86,7 +86,27 @@ fn test_com_create_initialize_and_qi_refcounting() {
                 (gi_vtbl(gi).QueryInterface)(gi, &IID_IGAMEINPUT_V2, &mut qi_out),
                 S_OK
             );
-            assert_eq!(qi_out, gi.cast());
+            let is_v0 = iid == IID_IUNKNOWN || iid == IID_IGAMEINPUT_V0;
+            if is_v0 {
+                assert_ne!(qi_out, gi.cast());
+            } else {
+                assert_eq!(qi_out, gi.cast());
+            }
+            let mut id_from_gi: *mut c_void = ptr::null_mut();
+            let mut id_from_v2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (gi_vtbl(gi).QueryInterface)(gi, &IID_IUNKNOWN, &mut id_from_gi),
+                S_OK
+            );
+            let qi_v2 = qi_out.cast::<IGameInputObj>();
+            let v2_vtbl = &*(*qi_v2).lp_vtbl.cast::<IGameInputV2Vtbl>();
+            assert_eq!(
+                (v2_vtbl.v1.QueryInterface)(qi_v2, &IID_IUNKNOWN, &mut id_from_v2),
+                S_OK
+            );
+            assert_eq!(id_from_gi, id_from_v2);
+            assert_eq!((gi_vtbl(gi).Release)(gi), 3);
+            assert_eq!((gi_vtbl(gi).Release)(gi), 2);
             assert_eq!(
                 (gi_vtbl(gi).QueryInterface)(gi, &unknown_iid, &mut qi_out),
                 E_NOINTERFACE
@@ -1572,6 +1592,133 @@ fn gameinput_hardening_regressions() {
 
         assert_eq!((disp_vtbl(disp).Release)(disp), 0);
         assert_eq!((dev_vtbl(dev).Release)(dev), 0);
+        assert_eq!((gi_vtbl(gi).Release)(gi), 0);
+    }
+    VirtualGamepad::detach(dev_id);
+}
+
+struct ReentrantCtx {
+    gi: *mut IGameInputObj,
+    token: u64,
+    unreg_ret: AtomicU32,
+}
+
+unsafe extern "win64" fn on_reentrant_reading(
+    _token: u64,
+    context: *mut c_void,
+    _reading: *mut c_void,
+    _has_overrun: u8,
+) {
+    let ctx = &*(context as *const ReentrantCtx);
+    let r = (gi_vtbl(ctx.gi).UnregisterCallback)(ctx.gi, ctx.token, 50_000);
+    ctx.unreg_ret.store(u32::from(r), Ordering::SeqCst);
+}
+
+#[test]
+fn test_gameinput_com_vtable_fd_button_filter_and_reentrancy() {
+    let _g = lock_global();
+    let dev_id = VirtualGamepad::attach();
+    unsafe {
+        // 1. v0 -> QI(V2) dispatches CreateAggregateDevice cleanly; null this -> E_POINTER.
+        let gi = create_gi();
+        let mut null_out: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            (gi_vtbl(gi).QueryInterface)(ptr::null_mut(), &IID_IUNKNOWN, &mut null_out),
+            E_POINTER
+        );
+        let mut v2_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            (gi_vtbl(gi).QueryInterface)(gi, &IID_IGAMEINPUT_V2, &mut v2_ptr),
+            S_OK
+        );
+        let v2_obj = v2_ptr.cast::<IGameInputObj>();
+        let v2_vtbl = &*(*v2_obj).lp_vtbl.cast::<IGameInputV2Vtbl>();
+        let mut agg: *mut IGameInputDeviceObj = ptr::null_mut();
+        assert_eq!(
+            (v2_vtbl.CreateAggregateDevice)(v2_obj, GAMEINPUT_KIND_GAMEPAD, &mut agg),
+            S_OK
+        );
+        assert!(!agg.is_null());
+        assert_eq!((dev_vtbl(agg).Release)(agg), 0);
+
+        // 2. Repeated GetDeviceInfo returns stable identical pointer without rebuilding.
+        let app_id = VirtualGamepad::app_local_device_id(dev_id).expect("app local id");
+        let mut dev: *mut IGameInputDeviceObj = ptr::null_mut();
+        assert_eq!(
+            (v2_vtbl.v1.FindDeviceFromId)(v2_obj, &app_id, &mut dev),
+            S_OK
+        );
+        let p1 = (dev_vtbl(dev).GetDeviceInfo)(dev);
+        let p2 = (dev_vtbl(dev).GetDeviceInfo)(dev);
+        assert_eq!(p1, p2);
+
+        // 3. Releasing dispatcher before GameInputCloseWaitHandle does not double-close.
+        let mut disp: *mut IGameInputDispatcherObj = ptr::null_mut();
+        assert_eq!((gi_vtbl(gi).CreateDispatcher)(gi, &mut disp), S_OK);
+        let mut wh: *mut c_void = ptr::null_mut();
+        assert_eq!((disp_vtbl(disp).OpenWaitHandle)(disp, &mut wh), S_OK);
+        assert!(!wh.is_null());
+        assert_eq!((disp_vtbl(disp).Release)(disp), 0);
+        GameInputCloseWaitHandle(wh);
+
+        // 4. System button callback honors button_filter.
+        let sys_ctx = ValCbCtx {
+            calls: AtomicU32::new(0),
+            last_cur: AtomicU32::new(0),
+            last_prev: AtomicU32::new(0),
+        };
+        let mut sys_tok = 0u64;
+        assert_eq!(
+            (gi_vtbl(gi).RegisterSystemButtonCallback)(
+                gi,
+                dev,
+                GAMEINPUT_SYSTEM_BUTTON_SHARE,
+                (&sys_ctx as *const ValCbCtx).cast_mut().cast(),
+                Some(on_sys_or_layout),
+                &mut sys_tok
+            ),
+            S_OK
+        );
+        VirtualGamepad::inject_system_buttons(dev_id, GAMEINPUT_SYSTEM_BUTTON_GUIDE);
+        assert_eq!(sys_ctx.calls.load(Ordering::SeqCst), 0);
+        VirtualGamepad::inject_system_buttons(
+            dev_id,
+            GAMEINPUT_SYSTEM_BUTTON_GUIDE | GAMEINPUT_SYSTEM_BUTTON_SHARE,
+        );
+        assert_eq!(sys_ctx.calls.load(Ordering::SeqCst), 1);
+        assert_eq!((gi_vtbl(gi).UnregisterCallback)(gi, sys_tok, 1000), 1);
+
+        // 5. Reentrant UnregisterCallback inside a callback returns 0 without deadlocking.
+        let mut rctx = ReentrantCtx {
+            gi,
+            token: 0,
+            unreg_ret: AtomicU32::new(99),
+        };
+        let mut rtok = 0u64;
+        assert_eq!(
+            (gi_vtbl(gi).RegisterReadingCallback)(
+                gi,
+                dev,
+                GAMEINPUT_KIND_GAMEPAD,
+                0.0,
+                (&raw mut rctx).cast(),
+                Some(on_reentrant_reading),
+                &mut rtok
+            ),
+            S_OK
+        );
+        rctx.token = rtok;
+        VirtualGamepad::inject_state(
+            dev_id,
+            KraitGamepadState {
+                buttons: KRAIT_BTN_A,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rctx.unreg_ret.load(Ordering::SeqCst), 0);
+
+        assert_eq!((dev_vtbl(dev).Release)(dev), 0);
+        assert_eq!((v2_vtbl.v1.Release)(v2_obj), 1);
         assert_eq!((gi_vtbl(gi).Release)(gi), 0);
     }
     VirtualGamepad::detach(dev_id);

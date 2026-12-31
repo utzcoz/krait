@@ -84,6 +84,7 @@ struct TelemetryState {
     pix_counters: HashMap<String, f32>,
     pix_target_window: usize,
     pix_last_fence_event: usize,
+    external_pix_blocks: Vec<usize>,
 }
 
 impl TelemetryState {
@@ -94,6 +95,7 @@ impl TelemetryState {
             pix_counters: HashMap::new(),
             pix_target_window: 0,
             pix_last_fence_event: 0,
+            external_pix_blocks: Vec::new(),
         }
     }
 }
@@ -190,13 +192,19 @@ fn utf16_ptr_to_lossy(ptr: *const u16) -> String {
     if ptr.is_null() {
         return String::new();
     }
+    let mut units = Vec::new();
     let mut len = 0usize;
     unsafe {
-        while len < 4096 && *ptr.add(len) != 0 {
+        while len < 4096 {
+            let ch = core::ptr::read_unaligned(ptr.add(len));
+            if ch == 0 {
+                break;
+            }
+            units.push(ch);
             len += 1;
         }
-        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
     }
+    String::from_utf16_lossy(&units)
 }
 
 pub fn pix_set_label_callback(cb: Option<PixLabelCallback>) {
@@ -214,14 +222,16 @@ fn load_pix_callback() -> Option<PixLabelCallback> {
 }
 
 pub fn pix_current_breadcrumb() -> String {
-    LOCAL_PIX_STACK.with(|stack| {
-        let s = stack.borrow();
-        if s.is_empty() {
-            String::new()
-        } else {
-            s.join(" / ")
-        }
-    })
+    LOCAL_PIX_STACK
+        .try_with(|stack| {
+            let s = stack.borrow();
+            if s.is_empty() {
+                String::new()
+            } else {
+                s.join(" / ")
+            }
+        })
+        .unwrap_or_default()
 }
 
 pub fn pix_get_counter(name: &str) -> Option<f32> {
@@ -281,14 +291,14 @@ pub fn reset_telemetry_counters() {
     PIX_TIMING_CAPTURE_RESULT.store(0, Ordering::Relaxed);
     ETW_WRITES.store(0, Ordering::Relaxed);
     ETW_DEFAULT_ENABLED.store(false, Ordering::Relaxed);
-    LOCAL_PIX_STACK.with(|s| s.borrow_mut().clear());
+    let _ = LOCAL_PIX_STACK.try_with(|s| s.borrow_mut().clear());
     {
         let mut st = state().lock().unwrap();
         st.pix_counters.clear();
         st.pix_target_window = 0;
         st.pix_last_fence_event = 0;
     }
-    LOCAL_ACTIVITY_ID.with(|id| {
+    let _ = LOCAL_ACTIVITY_ID.try_with(|id| {
         *id.borrow_mut() = EtwGuid::zero();
     });
 }
@@ -310,7 +320,7 @@ fn emit_pix_begin(color: u32, format: *const c_char, push_cpu_stack: bool) {
             .into_owned()
     };
     if push_cpu_stack {
-        LOCAL_PIX_STACK.with(|s| {
+        let _ = LOCAL_PIX_STACK.try_with(|s| {
             let mut stack = s.borrow_mut();
             if stack.len() < MAX_PIX_STACK_DEPTH {
                 stack.push(label.clone());
@@ -326,7 +336,7 @@ fn emit_pix_begin(color: u32, format: *const c_char, push_cpu_stack: bool) {
 
 fn emit_pix_end(pop_cpu_stack: bool) {
     if pop_cpu_stack {
-        LOCAL_PIX_STACK.with(|s| {
+        let _ = LOCAL_PIX_STACK.try_with(|s| {
             s.borrow_mut().pop();
         });
     }
@@ -373,7 +383,7 @@ pub unsafe extern "win64" fn EtwEventRegister(
     let guid = if provider_id.is_null() {
         EtwGuid::zero()
     } else {
-        *(provider_id as *const EtwGuid)
+        core::ptr::read_unaligned(provider_id as *const EtwGuid)
     };
     let h = NEXT_ETW_HANDLE.fetch_add(1, Ordering::Relaxed);
     let enabled = ETW_DEFAULT_ENABLED.load(Ordering::Relaxed);
@@ -388,7 +398,7 @@ pub unsafe extern "win64" fn EtwEventRegister(
             info_data: Vec::new(),
         },
     );
-    *handle = h;
+    core::ptr::write_unaligned(handle, h);
     ERROR_SUCCESS
 }
 
@@ -464,7 +474,7 @@ pub unsafe extern "win64" fn EtwEventEnabled(handle: u64, descriptor: *const c_v
     if descriptor.is_null() {
         return 1;
     }
-    let desc = *(descriptor as *const EtwEventDescriptor);
+    let desc = core::ptr::read_unaligned(descriptor as *const EtwEventDescriptor);
     let level_ok = provider.level == 0 || desc.level <= provider.level;
     let kw_ok = desc.keyword == 0
         || provider.keyword_any == 0
@@ -496,40 +506,47 @@ pub unsafe extern "win64" fn EtwEventActivityIdControl(
     }
     match control_code {
         EVENT_ACTIVITY_CTRL_GET_ID => {
-            LOCAL_ACTIVITY_ID.with(|id| {
-                *activity_id = *id.borrow();
-            });
+            let cur = LOCAL_ACTIVITY_ID
+                .try_with(|id| *id.borrow())
+                .unwrap_or_else(|_| EtwGuid::zero());
+            core::ptr::write_unaligned(activity_id, cur);
             ERROR_SUCCESS
         }
         EVENT_ACTIVITY_CTRL_SET_ID => {
-            let new_id = *activity_id;
-            LOCAL_ACTIVITY_ID.with(|id| {
+            let new_id = core::ptr::read_unaligned(activity_id);
+            let _ = LOCAL_ACTIVITY_ID.try_with(|id| {
                 *id.borrow_mut() = new_id;
             });
             ERROR_SUCCESS
         }
         EVENT_ACTIVITY_CTRL_CREATE_ID => {
-            *activity_id = generate_activity_id();
+            core::ptr::write_unaligned(activity_id, generate_activity_id());
             ERROR_SUCCESS
         }
         EVENT_ACTIVITY_CTRL_GET_SET_ID => {
-            let new_id = *activity_id;
-            LOCAL_ACTIVITY_ID.with(|id| {
-                let mut slot = id.borrow_mut();
-                let prev = *slot;
-                *slot = new_id;
-                *activity_id = prev;
-            });
+            let new_id = core::ptr::read_unaligned(activity_id);
+            let prev = LOCAL_ACTIVITY_ID
+                .try_with(|id| {
+                    let mut slot = id.borrow_mut();
+                    let prev = *slot;
+                    *slot = new_id;
+                    prev
+                })
+                .unwrap_or_else(|_| EtwGuid::zero());
+            core::ptr::write_unaligned(activity_id, prev);
             ERROR_SUCCESS
         }
         EVENT_ACTIVITY_CTRL_CREATE_SET_ID => {
             let created = generate_activity_id();
-            LOCAL_ACTIVITY_ID.with(|id| {
-                let mut slot = id.borrow_mut();
-                let prev = *slot;
-                *slot = created;
-                *activity_id = prev;
-            });
+            let prev = LOCAL_ACTIVITY_ID
+                .try_with(|id| {
+                    let mut slot = id.borrow_mut();
+                    let prev = *slot;
+                    *slot = created;
+                    prev
+                })
+                .unwrap_or_else(|_| EtwGuid::zero());
+            core::ptr::write_unaligned(activity_id, prev);
             ERROR_SUCCESS
         }
         _ => ERROR_INVALID_PARAMETER,
@@ -570,7 +587,7 @@ unsafe fn register_trace_guids_impl(
     let guid = if control_guid.is_null() {
         EtwGuid::zero()
     } else {
-        *control_guid
+        core::ptr::read_unaligned(control_guid)
     };
     let h = NEXT_TRACE_GUID_HANDLE.fetch_add(1, Ordering::Relaxed) | TRACE_GUID_HANDLE_TAG;
     state()
@@ -578,7 +595,7 @@ unsafe fn register_trace_guids_impl(
         .unwrap()
         .trace_guids
         .insert(h, TraceGuidRegistration { guid, active: true });
-    *registration_handle = h;
+    core::ptr::write_unaligned(registration_handle, h);
     ERROR_SUCCESS
 }
 
@@ -739,7 +756,9 @@ pub unsafe extern "win64" fn PIXNotifyWakeFromFenceSignal(event_handle: *mut c_v
 
 #[no_mangle]
 pub unsafe extern "win64" fn PIXGetThreadInfo() -> *mut PixEventsThreadInfo {
-    LOCAL_PIX_BLOCK.with(|cell| &raw mut (*cell.get()).info)
+    LOCAL_PIX_BLOCK
+        .try_with(|cell| &raw mut (*cell.get()).info)
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -748,17 +767,39 @@ pub unsafe extern "win64" fn PIXEventsReplaceBlock(
     _get_earliest_time: u64,
 ) -> u64 {
     if !thread_info.is_null() {
-        LOCAL_PIX_BLOCK.with(|cell| {
-            let block_ptr = cell.get();
-            LocalPixBlock::reset_raw(block_ptr);
-            let info_ptr = &raw mut (*block_ptr).info;
-            if !std::ptr::eq(thread_info, info_ptr) {
-                (*thread_info).block = (*info_ptr).block;
-                (*thread_info).end = (*info_ptr).end;
-                (*thread_info).biased_event_memory = (*info_ptr).biased_event_memory;
+        let is_local = LOCAL_PIX_BLOCK
+            .try_with(|cell| {
+                let block_ptr = cell.get();
+                if std::ptr::eq(thread_info, &raw mut (*block_ptr).info) {
+                    LocalPixBlock::reset_raw(block_ptr);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !is_local {
+            if !(*thread_info).block.is_null() {
+                let start = (*thread_info).block;
+                if (*thread_info).end.is_null() || (*thread_info).end < start {
+                    (*thread_info).end = start.add(PIX_BIASED_LIMIT_WORDS);
+                }
+                (*thread_info).biased_event_memory = start;
+                (*thread_info).reserved = 0;
+            } else {
+                let raw = Box::into_raw(Box::new([0u64; PIX_BLOCK_WORDS]));
+                state()
+                    .lock()
+                    .unwrap()
+                    .external_pix_blocks
+                    .push(raw as usize);
+                let start = raw.cast::<u64>();
+                (*thread_info).block = start;
+                (*thread_info).end = start.add(PIX_BIASED_LIMIT_WORDS);
+                (*thread_info).biased_event_memory = start;
                 (*thread_info).reserved = 0;
             }
-        });
+        }
     }
     0
 }
