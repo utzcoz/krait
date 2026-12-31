@@ -1380,8 +1380,8 @@ fn test_abi_struct_layouts() {
     assert_eq!(size_of::<Guid>(), 16);
     assert_eq!(size_of::<GameInputVersion>(), 8);
     assert_eq!(size_of::<IGameInputVtbl>(), 22 * ptr_size);
-    assert_eq!(size_of::<IGameInputDeviceVtbl>(), 18 * ptr_size);
-    assert_eq!(size_of::<IGameInputReadingVtbl>(), 26 * ptr_size);
+    assert_eq!(size_of::<IGameInputDeviceVtbl>(), 19 * ptr_size);
+    assert_eq!(size_of::<IGameInputReadingVtbl>(), 27 * ptr_size);
     assert_eq!(size_of::<IGameInputDispatcherVtbl>(), 5 * ptr_size);
     assert_eq!(
         size_of::<IGameInputForceFeedbackEffectVtbl>(),
@@ -1722,4 +1722,126 @@ fn test_gameinput_com_vtable_fd_button_filter_and_reentrancy() {
         assert_eq!((gi_vtbl(gi).Release)(gi), 0);
     }
     VirtualGamepad::detach(dev_id);
+}
+
+#[test]
+fn gameinput_v4_class_factory_system_buttons_pnp_and_evdev_mapper() {
+    let _guard = lock_global();
+    let dev_id = VirtualGamepad::attach();
+    unsafe {
+        let mut gi_v4: *mut c_void = ptr::null_mut();
+        assert_eq!(GameInputInitialize(&IID_IGAMEINPUT_V4, &mut gi_v4), S_OK);
+        assert!(!gi_v4.is_null());
+
+        let mut cf_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            DllGetClassObject(&IID_IGAMEINPUT_V4, &IID_ICLASS_FACTORY, &mut cf_ptr),
+            S_OK
+        );
+        assert!(!cf_ptr.is_null());
+        let cf = cf_ptr.cast::<IClassFactoryObj>();
+        let cf_vtbl = &*(*cf).vtbl;
+        let mut gi_from_cf: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            (cf_vtbl.CreateInstance)(cf, ptr::null_mut(), &IID_IGAMEINPUT_V4, &mut gi_from_cf),
+            S_OK
+        );
+        assert!(!gi_from_cf.is_null());
+        assert_eq!((cf_vtbl.LockServer)(cf, 1), S_OK);
+        assert_eq!((cf_vtbl.Release)(cf), 0);
+        assert_eq!(DllCanUnloadNow(), 1);
+
+        let v3_vtbl = &*(*(gi_v4.cast::<*const IGameInputV3Vtbl>()));
+        (v3_vtbl.v2.v1.Release)(gi_from_cf.cast());
+
+        VirtualGamepad::inject_system_buttons(dev_id, GAMEINPUT_SYSTEM_BUTTON_GUIDE);
+        let mut rd: *mut IGameInputReadingObj = ptr::null_mut();
+        assert_eq!(
+            (v3_vtbl.v2.v1.GetCurrentReading)(
+                gi_v4.cast(),
+                GAMEINPUT_KIND_SYSTEM_BUTTON,
+                ptr::null_mut(),
+                &mut rd
+            ),
+            S_OK
+        );
+        assert!(!rd.is_null());
+        let mut sys = GameInputSystemButtonState::default();
+        assert_eq!(((*(*rd).lp_vtbl).GetSystemButtonState)(rd, &mut sys), 1);
+        assert_eq!(sys.buttons, GAMEINPUT_SYSTEM_BUTTON_GUIDE);
+
+        let mut dev: *mut IGameInputDeviceObj = ptr::null_mut();
+        ((*(*rd).lp_vtbl).GetDevice)(rd, &mut dev);
+        assert!(!dev.is_null());
+        let mut pnp = [0u8; 128];
+        assert_eq!(
+            ((*(*dev).lp_vtbl).GetPnpPath)(dev, pnp.len() as u32, pnp.as_mut_ptr()),
+            S_OK
+        );
+        let pnp_str = CStr::from_ptr(pnp.as_ptr().cast()).to_str().unwrap();
+        assert!(pnp_str.contains("VID_045E&PID_0B12"));
+        assert_eq!(
+            ((*(*dev).lp_vtbl).GetPnpPath)(dev, 4, pnp.as_mut_ptr()),
+            E_INVALIDARG
+        );
+
+        ((*(*dev).lp_vtbl).Release)(dev);
+        ((*(*rd).lp_vtbl).Release)(rd);
+        (v3_vtbl.v2.v1.Release)(gi_v4.cast());
+
+        let mut events_read = 0u32;
+        let gi = create_gi();
+        assert_eq!(
+            GameInputPollEvdev(gi.cast(), &mut events_read),
+            KRAIT_STATUS_SUCCESS
+        );
+        (gi_vtbl(gi).Release)(gi);
+    }
+    VirtualGamepad::detach(dev_id);
+
+    let mut mapper = EvdevGamepadMapper::new();
+    assert!(mapper
+        .apply_event(RawInputEvent {
+            type_: evdev::EV_KEY,
+            code: evdev::BTN_SOUTH,
+            value: 1,
+            ..Default::default()
+        })
+        .is_none());
+    assert!(mapper
+        .apply_event(RawInputEvent {
+            type_: evdev::EV_KEY,
+            code: evdev::BTN_MODE,
+            value: 1,
+            ..Default::default()
+        })
+        .is_none());
+    assert!(mapper
+        .apply_event(RawInputEvent {
+            type_: evdev::EV_ABS,
+            code: evdev::ABS_HAT0X,
+            value: -1,
+            ..Default::default()
+        })
+        .is_none());
+    assert!(mapper
+        .apply_event(RawInputEvent {
+            type_: evdev::EV_ABS,
+            code: evdev::ABS_RZ,
+            value: 255,
+            ..Default::default()
+        })
+        .is_none());
+    let sample = mapper
+        .apply_event(RawInputEvent {
+            type_: evdev::EV_SYN,
+            code: evdev::SYN_REPORT,
+            value: 0,
+            ..Default::default()
+        })
+        .expect("expected sample on SYN_REPORT");
+    assert_ne!(sample.gamepad.buttons & KRAIT_BTN_A, 0);
+    assert_ne!(sample.gamepad.buttons & KRAIT_BTN_DPAD_LEFT, 0);
+    assert!((sample.gamepad.right_trigger - 1.0).abs() < 0.001);
+    assert_eq!(sample.system_buttons, GAMEINPUT_SYSTEM_BUTTON_GUIDE);
 }

@@ -50,3 +50,8 @@ EXPORTS
     HeapReAlloc
     DuplicateHandle
     GetCurrentProcess
+    LoadLibraryA
+    FreeLibrary
+    GetProcAddress
+    MultiByteToWideChar
+    WideCharToMultiByte

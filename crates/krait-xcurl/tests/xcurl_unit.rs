@@ -1605,3 +1605,141 @@ fn accept_encoding_gzip_decompresses_response_body() {
     assert!(req.to_ascii_lowercase().contains("accept-encoding: gzip"));
     assert_eq!(body, payload);
 }
+
+#[test]
+fn extended_curl_easy_multi_and_ws_exports() {
+    use krait_xcurl::multi::{
+        curl_multi_assign, curl_multi_fdset, curl_multi_socket_action, curl_multi_timeout,
+    };
+    use krait_xcurl::{
+        curl_easy_pause, curl_easy_recv, curl_easy_send, curl_easy_upkeep, curl_ws_meta,
+        curl_ws_recv, curl_ws_send, CurlWsFrame, CURLE_AGAIN,
+    };
+    use std::ffi::c_long;
+
+    unsafe {
+        let mut n: usize = 99;
+        let mut meta: *const CurlWsFrame = ptr::dangling();
+        let mut buf = [0u8; 16];
+        let mut max_fd: c_int = 42;
+        let mut timeout_ms: c_long = 42;
+        let mut running: c_int = 99;
+
+        assert_eq!(
+            curl_easy_pause(ptr::null_mut(), 0),
+            CURLE_BAD_FUNCTION_ARGUMENT
+        );
+        assert_eq!(
+            curl_easy_upkeep(ptr::null_mut()),
+            CURLE_BAD_FUNCTION_ARGUMENT
+        );
+        assert_eq!(
+            curl_easy_recv(ptr::null_mut(), buf.as_mut_ptr().cast(), buf.len(), &mut n),
+            CURLE_BAD_FUNCTION_ARGUMENT
+        );
+        assert_eq!(n, 0);
+        assert_eq!(
+            curl_easy_send(ptr::null_mut(), buf.as_ptr().cast(), buf.len(), &mut n),
+            CURLE_BAD_FUNCTION_ARGUMENT
+        );
+        assert_eq!(
+            curl_ws_recv(
+                ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut n,
+                &mut meta
+            ),
+            CURLE_BAD_FUNCTION_ARGUMENT
+        );
+        assert!(meta.is_null());
+        assert_eq!(
+            curl_ws_send(
+                ptr::null_mut(),
+                buf.as_ptr().cast(),
+                buf.len(),
+                &mut n,
+                0,
+                0
+            ),
+            CURLE_BAD_FUNCTION_ARGUMENT
+        );
+        assert!(curl_ws_meta(ptr::null_mut()).is_null());
+
+        let easy = curl_easy_init();
+        assert!(!easy.is_null());
+        assert_eq!(curl_easy_pause(easy.cast(), 0), CURLE_OK);
+        assert_eq!(curl_easy_upkeep(easy.cast()), CURLE_OK);
+        assert_eq!(
+            curl_easy_recv(easy.cast(), buf.as_mut_ptr().cast(), buf.len(), &mut n),
+            CURLE_AGAIN
+        );
+        assert_eq!(
+            curl_easy_send(easy.cast(), buf.as_ptr().cast(), buf.len(), &mut n),
+            CURLE_AGAIN
+        );
+        assert_eq!(
+            curl_ws_recv(
+                easy.cast(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut n,
+                &mut meta
+            ),
+            CURLE_AGAIN
+        );
+        assert_eq!(
+            curl_ws_send(easy.cast(), buf.as_ptr().cast(), buf.len(), &mut n, 0, 0),
+            CURLE_AGAIN
+        );
+        assert!(curl_ws_meta(easy.cast()).is_null());
+
+        let multi = curl_multi_init();
+        assert!(!multi.is_null());
+        assert_eq!(
+            curl_multi_fdset(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut max_fd
+            ),
+            CURLM_BAD_HANDLE
+        );
+        assert_eq!(
+            curl_multi_fdset(
+                multi,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut max_fd
+            ),
+            CURLM_OK
+        );
+        assert_eq!(max_fd, -1);
+
+        assert_eq!(curl_multi_timeout(multi, &mut timeout_ms), CURLM_OK);
+        assert_eq!(timeout_ms, -1);
+
+        let mut user_tag = 7usize;
+        assert_eq!(
+            curl_multi_assign(multi, 12, (&mut user_tag as *mut usize).cast()),
+            CURLM_OK
+        );
+        assert_eq!(curl_multi_assign(multi, 12, ptr::null_mut()), CURLM_OK);
+
+        assert_eq!(curl_multi_add_handle(multi, easy), CURLM_OK);
+        assert_eq!(curl_multi_timeout(multi, &mut timeout_ms), CURLM_OK);
+        assert_eq!(timeout_ms, 0);
+        assert_eq!(curl_multi_remove_handle(multi, easy), CURLM_OK);
+
+        assert_eq!(
+            curl_multi_socket_action(multi, -1, 0, &mut running),
+            CURLM_OK
+        );
+        assert_eq!(running, 0);
+
+        curl_easy_cleanup(easy);
+        curl_multi_cleanup(multi);
+    }
+}

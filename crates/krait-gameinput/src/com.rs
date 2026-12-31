@@ -165,6 +165,7 @@ pub struct IGameInputDeviceVtbl {
         *mut IGameInputDeviceObj,
         *mut IGameInputRawDeviceReportObj,
     ) -> i32,
+    pub GetPnpPath: unsafe extern "win64" fn(*mut IGameInputDeviceObj, u32, *mut u8) -> i32,
 }
 
 #[repr(C)]
@@ -213,6 +214,8 @@ pub struct IGameInputReadingVtbl {
         unsafe extern "win64" fn(*mut IGameInputReadingObj, *mut GameInputUiNavigationState) -> u8,
     pub GetSensorsState:
         unsafe extern "win64" fn(*mut IGameInputReadingObj, *mut GameInputSensorsState) -> u8,
+    pub GetSystemButtonState:
+        unsafe extern "win64" fn(*mut IGameInputReadingObj, *mut GameInputSystemButtonState) -> u8,
 }
 
 #[repr(C)]
@@ -911,7 +914,11 @@ unsafe extern "win64" fn gi_query_interface(
         *out_ppv = this.cast();
         return S_OK;
     }
-    if id == IID_IGAMEINPUT_V1 || id == IID_IGAMEINPUT_V2 || id == IID_IGAMEINPUT_V3 {
+    if id == IID_IGAMEINPUT_V1
+        || id == IID_IGAMEINPUT_V2
+        || id == IID_IGAMEINPUT_V3
+        || id == IID_IGAMEINPUT_V4
+    {
         gi_add_ref(this);
         *out_ppv = (&raw mut (*this).lp_vtbl_v3).cast();
         return S_OK;
@@ -2032,6 +2039,25 @@ unsafe extern "win64" fn dev_send_raw_device_output(
     S_OK
 }
 
+unsafe extern "win64" fn dev_get_pnp_path(
+    this: *mut IGameInputDeviceObj,
+    buf_size: u32,
+    out_buf: *mut u8,
+) -> i32 {
+    if this.is_null() || out_buf.is_null() || buf_size == 0 {
+        return E_INVALIDARG;
+    }
+    let id = (*this).device_id;
+    let path = format!("\\\\?\\HID#VID_045E&PID_0B12#{id:04}");
+    let bytes = path.as_bytes();
+    if bytes.len() + 1 > buf_size as usize {
+        return E_INVALIDARG;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+    *out_buf.add(bytes.len()) = 0;
+    S_OK
+}
+
 static GAME_INPUT_DEVICE_VTBL: IGameInputDeviceVtbl = IGameInputDeviceVtbl {
     QueryInterface: dev_query_interface,
     AddRef: dev_add_ref,
@@ -2051,6 +2077,7 @@ static GAME_INPUT_DEVICE_VTBL: IGameInputDeviceVtbl = IGameInputDeviceVtbl {
     GetRawDeviceFeature: dev_get_raw_device_feature,
     SetRawDeviceFeature: dev_set_raw_device_feature,
     SendRawDeviceOutput: dev_send_raw_device_output,
+    GetPnpPath: dev_get_pnp_path,
 };
 
 // ============================================================================
@@ -2360,6 +2387,24 @@ unsafe extern "win64" fn rd_get_sensors_state(
     1
 }
 
+unsafe extern "win64" fn rd_get_system_button_state(
+    this: *mut IGameInputReadingObj,
+    out_state: *mut GameInputSystemButtonState,
+) -> u8 {
+    if this.is_null() || out_state.is_null() {
+        return 0;
+    }
+    let snap = &(&*this).snapshot;
+    if (snap.kind & GAMEINPUT_KIND_SYSTEM_BUTTON) == 0 && snap.system_buttons == 0 {
+        *out_state = GameInputSystemButtonState::default();
+        return 0;
+    }
+    *out_state = GameInputSystemButtonState {
+        buttons: snap.system_buttons,
+    };
+    1
+}
+
 static GAME_INPUT_READING_VTBL: IGameInputReadingVtbl = IGameInputReadingVtbl {
     QueryInterface: rd_query_interface,
     AddRef: rd_add_ref,
@@ -2387,6 +2432,7 @@ static GAME_INPUT_READING_VTBL: IGameInputReadingVtbl = IGameInputReadingVtbl {
     GetRacingWheelState: rd_get_racing_wheel_state,
     GetUiNavigationState: rd_get_ui_navigation_state,
     GetSensorsState: rd_get_sensors_state,
+    GetSystemButtonState: rd_get_system_button_state,
 };
 
 // ============================================================================
@@ -2814,8 +2860,11 @@ pub unsafe extern "win64" fn GameInputInitialize(
     }
     let id = *riid;
     let is_v0 = id == IID_IUNKNOWN || id == IID_IGAMEINPUT_V0;
-    let is_v123 = id == IID_IGAMEINPUT_V1 || id == IID_IGAMEINPUT_V2 || id == IID_IGAMEINPUT_V3;
-    if !is_v0 && !is_v123 {
+    let is_v1234 = id == IID_IGAMEINPUT_V1
+        || id == IID_IGAMEINPUT_V2
+        || id == IID_IGAMEINPUT_V3
+        || id == IID_IGAMEINPUT_V4;
+    if !is_v0 && !is_v1234 {
         return E_NOINTERFACE;
     }
     let obj = create_game_input_ptr();
@@ -2825,6 +2874,123 @@ pub unsafe extern "win64" fn GameInputInitialize(
         (&raw mut (*obj).lp_vtbl_v3).cast()
     };
     S_OK
+}
+
+#[repr(C)]
+pub struct IClassFactoryVtbl {
+    pub QueryInterface:
+        unsafe extern "win64" fn(*mut IClassFactoryObj, *const Guid, *mut *mut c_void) -> i32,
+    pub AddRef: unsafe extern "win64" fn(*mut IClassFactoryObj) -> u32,
+    pub Release: unsafe extern "win64" fn(*mut IClassFactoryObj) -> u32,
+    pub CreateInstance: unsafe extern "win64" fn(
+        *mut IClassFactoryObj,
+        *mut c_void,
+        *const Guid,
+        *mut *mut c_void,
+    ) -> i32,
+    pub LockServer: unsafe extern "win64" fn(*mut IClassFactoryObj, i32) -> i32,
+}
+
+#[repr(C)]
+pub struct IClassFactoryObj {
+    pub vtbl: *const IClassFactoryVtbl,
+    ref_count: AtomicU32,
+}
+
+unsafe extern "win64" fn cf_qi(
+    this: *mut IClassFactoryObj,
+    riid: *const Guid,
+    out_ppv: *mut *mut c_void,
+) -> i32 {
+    if out_ppv.is_null() {
+        return E_POINTER;
+    }
+    *out_ppv = std::ptr::null_mut();
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let id = *riid;
+    if id == IID_IUNKNOWN || id == IID_ICLASS_FACTORY {
+        cf_add_ref(this);
+        *out_ppv = this.cast();
+        return S_OK;
+    }
+    E_NOINTERFACE
+}
+
+unsafe extern "win64" fn cf_add_ref(this: *mut IClassFactoryObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "win64" fn cf_release(this: *mut IClassFactoryObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let prev = (*this).ref_count.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        let _ = Box::from_raw(this);
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "win64" fn cf_create_instance(
+    _this: *mut IClassFactoryObj,
+    outer: *mut c_void,
+    riid: *const Guid,
+    out_ppv: *mut *mut c_void,
+) -> i32 {
+    if out_ppv.is_null() {
+        return E_POINTER;
+    }
+    *out_ppv = std::ptr::null_mut();
+    if !outer.is_null() {
+        return 0x8004_0110_u32 as i32; // CLASS_E_NOAGGREGATION
+    }
+    GameInputInitialize(riid, out_ppv)
+}
+
+unsafe extern "win64" fn cf_lock_server(_this: *mut IClassFactoryObj, _lock: i32) -> i32 {
+    S_OK
+}
+
+static GAME_INPUT_CF_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
+    QueryInterface: cf_qi,
+    AddRef: cf_add_ref,
+    Release: cf_release,
+    CreateInstance: cf_create_instance,
+    LockServer: cf_lock_server,
+};
+
+#[no_mangle]
+pub unsafe extern "win64" fn DllGetClassObject(
+    _rclsid: *const Guid,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = std::ptr::null_mut();
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let obj = Box::into_raw(Box::new(IClassFactoryObj {
+        vtbl: &GAME_INPUT_CF_VTBL,
+        ref_count: AtomicU32::new(1),
+    }));
+    let hr = cf_qi(obj, riid, ppv);
+    cf_release(obj);
+    hr
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn DllCanUnloadNow() -> i32 {
+    1 // S_FALSE
 }
 
 // ============================================================================

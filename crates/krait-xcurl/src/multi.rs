@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{perform_easy_ptr_cancellable, CurlEasyObj};
-use std::collections::VecDeque;
-use std::ffi::{c_char, c_int, c_void};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{c_char, c_int, c_long, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -54,6 +54,7 @@ pub struct CurlMultiObj {
     notify: Arc<(Mutex<MultiNotify>, Condvar)>,
     last_msg: Box<CurlMsg>,
     max_connections: usize,
+    socket_ptrs: HashMap<isize, usize>,
 }
 
 impl Default for CurlMultiObj {
@@ -73,6 +74,7 @@ impl Default for CurlMultiObj {
                 result: 0,
             }),
             max_connections: 0,
+            socket_ptrs: HashMap::new(),
         }
     }
 }
@@ -378,4 +380,67 @@ pub unsafe extern "win64" fn curl_multi_strerror(code: c_int) -> *const c_char {
         CURLM_UNKNOWN_OPTION => c"Unknown multi option".as_ptr(),
         _ => c"CURLMcode unknown".as_ptr(),
     }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_multi_fdset(
+    multi: *mut CurlMultiObj,
+    _read_fd_set: *mut c_void,
+    _write_fd_set: *mut c_void,
+    _exc_fd_set: *mut c_void,
+    max_fd: *mut c_int,
+) -> c_int {
+    if multi.is_null() {
+        return CURLM_BAD_HANDLE;
+    }
+    if !max_fd.is_null() {
+        *max_fd = -1;
+    }
+    CURLM_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_multi_timeout(
+    multi: *mut CurlMultiObj,
+    milliseconds: *mut c_long,
+) -> c_int {
+    if multi.is_null() {
+        return CURLM_BAD_HANDLE;
+    }
+    if milliseconds.is_null() {
+        return CURLM_INTERNAL_ERROR;
+    }
+    let m = &mut *multi;
+    m.reap_finished();
+    let has_pending = m.transfers.iter().any(|t| !t.finished);
+    *milliseconds = if has_pending { 0 } else { -1 };
+    CURLM_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_multi_assign(
+    multi: *mut CurlMultiObj,
+    sockfd: isize,
+    sockp: *mut c_void,
+) -> c_int {
+    if multi.is_null() {
+        return CURLM_BAD_HANDLE;
+    }
+    let m = &mut *multi;
+    if sockp.is_null() {
+        m.socket_ptrs.remove(&sockfd);
+    } else {
+        m.socket_ptrs.insert(sockfd, sockp as usize);
+    }
+    CURLM_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_multi_socket_action(
+    multi: *mut CurlMultiObj,
+    _s: isize,
+    _ev_bitmask: c_int,
+    running_handles: *mut c_int,
+) -> c_int {
+    curl_multi_perform(multi, running_handles)
 }

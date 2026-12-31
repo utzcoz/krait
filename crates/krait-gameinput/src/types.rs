@@ -53,6 +53,18 @@ pub const IID_IGAMEINPUT_V3: Guid = Guid::new(
     0x4719,
     [0xA8, 0x24, 0x41, 0xAA, 0x3C, 0x6E, 0xA1, 0x46],
 );
+pub const IID_IGAMEINPUT_V4: Guid = Guid::new(
+    0xD558_83C5,
+    0x6359,
+    0x482A,
+    [0xB9, 0x35, 0x52, 0xBB, 0x4D, 0x7F, 0xB2, 0x57],
+);
+pub const IID_ICLASS_FACTORY: Guid = Guid::new(
+    0x0000_0001,
+    0x0000,
+    0x0000,
+    [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+);
 pub const IID_IGAMEINPUT_MAPPER: Guid = Guid::new(
     0x72A1_9DF2,
     0x20DD,
@@ -122,8 +134,9 @@ pub const GAMEINPUT_KIND_ARCADE_STICK: u32 = 0x0001_0000;
 pub const GAMEINPUT_KIND_FLIGHT_STICK: u32 = 0x0002_0000;
 pub const GAMEINPUT_KIND_GAMEPAD: u32 = 0x0004_0000;
 pub const GAMEINPUT_KIND_RACING_WHEEL: u32 = 0x0008_0000;
+pub const GAMEINPUT_KIND_SYSTEM_BUTTON: u32 = 0x0020_0000;
 pub const GAMEINPUT_KIND_UI_NAVIGATION: u32 = 0x0100_0000;
-pub const GAMEINPUT_KIND_ANY: u32 = 0x010F_117F;
+pub const GAMEINPUT_KIND_ANY: u32 = 0x012F_117F;
 
 pub const GAMEINPUT_NO_ENUMERATION: u32 = 0;
 pub const GAMEINPUT_ASYNC_ENUMERATION: u32 = 1;
@@ -753,4 +766,10 @@ pub struct GameInputButtonMapping {
 pub struct GameInputSwitchMapping {
     pub controller_element_kind: u32,
     pub controller_index: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameInputSystemButtonState {
+    pub buttons: u32,
 }

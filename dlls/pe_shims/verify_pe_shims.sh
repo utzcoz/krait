@@ -10,8 +10,8 @@ for spec in \
     "etwplus.dll:EtwEventRegister:EtwEventUnregister:EtwEventWrite:EtwEventWriteTransfer:EtwEventWriteString:EtwEventWriteEx:EtwEventEnabled:EtwEventProviderEnabled:EtwEventActivityIdControl:EtwEventSetInformation:EtwRegisterTraceGuidsW:EtwRegisterTraceGuidsA:EtwUnregisterTraceGuids:EtwTraceMessage" \
     "pixevt.dll:PIXBeginEvent:PIXEndEvent:PIXSetMarker:PIXBeginEventOnCommandList:PIXEndEventOnCommandList:PIXSetMarkerOnCommandList:PIXBeginEventOnCommandQueue:PIXEndEventOnCommandQueue:PIXSetMarkerOnCommandQueue:PIXReportCounter:PIXNotifyWakeFromFenceSignal:PIXGetThreadInfo:PIXEventsReplaceBlock:PIXGetCaptureState:PIXBeginCapture:PIXEndCapture:PIXLoadLatestWinPixGpuCapturerLibrary:PIXLoadLatestWinPixTimingCapturerLibrary:PIXSetTargetWindow:PIXGpuCaptureNextFrames" \
     "WinPixEventRuntime.dll:PIXBeginEvent:PIXEndEvent:PIXSetMarker:PIXBeginEventOnCommandList:PIXEndEventOnCommandList:PIXSetMarkerOnCommandList:PIXBeginEventOnCommandQueue:PIXEndEventOnCommandQueue:PIXSetMarkerOnCommandQueue:PIXReportCounter:PIXNotifyWakeFromFenceSignal:PIXGetThreadInfo:PIXEventsReplaceBlock:PIXGetCaptureState:PIXBeginCapture:PIXEndCapture:PIXLoadLatestWinPixGpuCapturerLibrary:PIXLoadLatestWinPixTimingCapturerLibrary:PIXSetTargetWindow:PIXGpuCaptureNextFrames" \
-    "GameInput.dll:GameInputCreate:GameInputInitialize:GameInputCloseWaitHandle:GameInputDeviceCreateMapper" \
-    "GameInputRedist.dll:GameInputCreate:GameInputInitialize:GameInputCloseWaitHandle:GameInputDeviceCreateMapper" \
+    "GameInput.dll:GameInputCreate:GameInputInitialize:GameInputCloseWaitHandle:GameInputDeviceCreateMapper:DllGetClassObject:DllCanUnloadNow" \
+    "GameInputRedist.dll:GameInputCreate:GameInputInitialize:GameInputCloseWaitHandle:GameInputDeviceCreateMapper:DllGetClassObject:DllCanUnloadNow" \
     "GamingServicesProxy.dll:GetGamingServicesProxy:GSProxyInitialize:GSProxyCheckLicense:GSProxyQueryEntitlement" \
     "GamingServices.dll:GamingServicesInitialize:GamingServicesGetVersion:GamingServicesIsRunning" \
     "GamingServicesNet.dll:GamingServicesNetInitialize:GamingServicesNetCreateSocket:GamingServicesNetCloseSocket" \
@@ -34,7 +34,7 @@ for spec in \
     "dxcompiler_xs.dll:DxcCreateInstance:DxcCreateInstance2:DxcCreateInstanceX" \
     "dxc_xs.dll:DxcCreateInstance:DxcCreateInstance2:DxcCreateInstanceX" \
     "d3d11_x.dll:D3D11XCreateDeviceX:D3D11XCreateDeviceXAndSwapChain:D3D11XCreateDmaEngineContext" \
-    "XCurl.dll:curl_global_init:curl_easy_init:curl_easy_perform:curl_multi_init:curl_version" \
+    "XCurl.dll:curl_global_init:curl_easy_init:curl_easy_perform:curl_easy_pause:curl_multi_init:curl_multi_timeout:curl_ws_recv:curl_version" \
     "libHttpClient.GDK.dll:HCInitialize:HCCleanup:HCHttpCallCreate:HCHttpCallPerformAsync:HCWebSocketCreate" \
     "Microsoft.Xbox.Services.GDK.C.Thunks.dll:XblInitialize:XblCleanupAsync:XblContextCreateHandle:XblGetErrorCondition" \
     "Xal.dll:XalInitialize:XalCleanupAsync:XalGetVersion:XalUserGetGamertag" \
@@ -92,7 +92,7 @@ assert imports <= {"kernel32.dll"}, f"{dll_name}: unexpected imports {imports}"
 exports = {e["name"] for e in data["exports"] if e["name"]}
 min_counts = {
     "xgameruntime.dll": 367,
-    "XCurl.dll": 61,
+    "XCurl.dll": 72,
     "libHttpClient.GDK.dll": 112,
     "Microsoft.Xbox.Services.GDK.C.Thunks.dll": 397,
     "Xal.dll": 42,

@@ -2,9 +2,11 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 pub mod com;
+pub mod evdev;
 pub mod types;
 
 pub use com::*;
+pub use evdev::{EvdevAbsRange, EvdevGamepadMapper, EvdevGamepadSample, RawInputEvent};
 pub use types::*;
 
 use krait_abi::{KRAIT_STATUS_INVALID_PARAMETER, KRAIT_STATUS_NOT_FOUND, KRAIT_STATUS_SUCCESS};
@@ -284,6 +286,7 @@ pub(crate) struct ReadingSnapshot {
     pub(crate) controller_buttons: Vec<u8>,
     pub(crate) controller_switches: Vec<i32>,
     pub(crate) raw_report: Option<RawReportSnapshot>,
+    pub(crate) system_buttons: u32,
 }
 
 pub(crate) enum QueuedEvent {
@@ -854,6 +857,7 @@ fn empty_snapshot(kind: u32, timestamp_us: u64) -> ReadingSnapshot {
         controller_buttons: Vec::new(),
         controller_switches: Vec::new(),
         raw_report: None,
+        system_buttons: GAMEINPUT_SYSTEM_BUTTON_NONE,
     }
 }
 
@@ -1239,15 +1243,24 @@ impl VirtualGamepad {
     }
 
     pub fn inject_system_buttons(device_id: u32, buttons: u32) {
-        let prev = {
+        let ts_ns = monotonic_now_ns();
+        let ts_us = ts_ns / 1000;
+        let (prev, snap) = {
             let mut st = input_state().lock().unwrap_or_else(|e| e.into_inner());
+            let seq = st.next_sequence;
+            st.next_sequence += 1;
             let Some(rec) = st.devices.get_mut(&device_id) else {
                 return;
             };
             let prev = rec.system_buttons;
             rec.system_buttons = buttons;
-            prev
+            let mut s = empty_snapshot(GAMEINPUT_KIND_SYSTEM_BUTTON, ts_us);
+            s.device_id = device_id;
+            s.system_buttons = buttons;
+            let snap = push_reading_snapshot(rec, s, seq);
+            (prev, snap)
         };
+        dispatch_reading_notifications(snap, 0, ts_ns);
         notify_system_buttons(device_id, buttons, prev);
     }
 
@@ -1635,4 +1648,22 @@ pub unsafe extern "win64" fn GameInputEnumerateEvdevDevices() -> u32 {
         }
     }
     count
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn GameInputPollEvdev(
+    input: KraitGameInputHandle,
+    out_events_read: *mut u32,
+) -> i32 {
+    if !out_events_read.is_null() {
+        *out_events_read = 0;
+    }
+    if input.is_null() {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    let read = evdev::poll_evdev_devices();
+    if !out_events_read.is_null() {
+        *out_events_read = read;
+    }
+    KRAIT_STATUS_SUCCESS
 }

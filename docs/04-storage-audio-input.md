@@ -2,7 +2,7 @@
 
 > **Back to:** [Design Index](./README.md)
 > **Modules:** `crates/krait-dstorage/`, `crates/krait-xaudio2/`, `crates/krait-gameinput/`, `crates/krait-console-os/`
-> **Scope:** This document describes Krait's **experimental native Rust crates** executed under `--runtime=native` (`krait-host` / CTest). Under `--runtime=proton`, `dstorage_pe.c` handles uncompressed CPU memory/file copies and returns `E_NOTIMPL` on compressed or GPU-destined requests; `xaudio2_x.dll` is a silent stub; and `GameInput*.dll` reads `KPG1` virtual gamepad files only.
+> **Scope:** This document describes Krait's **experimental native Rust crates** executed under `--runtime=native` (`krait-host` / CTest). Under `--runtime=proton`, `dstorage_pe.c` handles uncompressed CPU memory/file copies and returns `E_NOTIMPL` on compressed or GPU-destined requests; `xaudio2_x.dll` is a silent stub; and `GameInput*.dll` reads `KPG1` virtual gamepad files or falls back to physical XInput controllers, rumble, keyboard, and mouse via `xinput1_4.dll`/`user32.dll`.
 
 ---
 
@@ -78,6 +78,6 @@ flowchart LR
 
 ## 3. Input ABI (`crates/krait-gameinput/`)
 
-- **GameInput v0–v3 COM ABI:** Implements `IGameInput`, `IGameInputDevice`, `IGameInputReading`, `IGameInputDispatcher`, and `IGameInputMapper`, plus **16 legacy C exports** operating on virtual/injected reading snapshots and callbacks.
-- **Backend Probing:** `GameInputProbeBackendName` checks for `libSDL3.so.0` and `GameInputEnumerateEvdevDevices` enumerates `/dev/input/event*` paths without opening an event loop or reading physical controller input.
-- **PE32+ Overrides:** Cross-compiled freestanding `GameInput.dll` and `GameInputRedist.dll` shims in `dlls/pe_shims/` read Krait's 64-byte `KPG1` virtual gamepad state file (`KRAIT_GAMEPAD_STATE_FILE`) and return zeroed state when unset.
+- **GameInput v0–v4 COM ABI:** Implements `IGameInput`, `IGameInputDevice` (including `GetPnpPath`), `IGameInputReading` (including `GetSystemButtonState`), `IGameInputDispatcher`, `IGameInputMapper`, `DllGetClassObject`/`DllCanUnloadNow`, and **16 legacy C exports** operating on virtual/injected or live `evdev` reading snapshots and callbacks.
+- **Linux `evdev` Polling (`src/evdev.rs`):** `GameInputPollEvdev` scans readable `/dev/input/event*` gamepads non-blockingly and normalizes axes, triggers, D-pad/HAT0, buttons, and Guide/Share system buttons through `EvdevGamepadMapper`.
+- **PE32+ Overrides:** Cross-compiled freestanding `GameInput.dll` and `GameInputRedist.dll` shims in `dlls/pe_shims/` read Krait's 64-byte `KPG1` virtual gamepad state file (`KRAIT_GAMEPAD_STATE_FILE`) when active and otherwise bridge live physical XInput controllers, rumble, keyboard, mouse, and UI navigation via dynamically loaded `xinput1_4.dll` (fallback `xinput1_3.dll`/`xinput9_1_0.dll`) and `user32.dll`.

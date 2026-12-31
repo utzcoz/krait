@@ -54,7 +54,18 @@ pub const CURLE_UNKNOWN_OPTION: c_int = 48;
 pub const CURLE_GOT_NOTHING: c_int = 52;
 pub const CURLE_SEND_ERROR: c_int = 55;
 pub const CURLE_RECV_ERROR: c_int = 56;
+pub const CURLE_AGAIN: c_int = 81;
 pub const CURLE_NOT_BUILT_IN: c_int = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CurlWsFrame {
+    pub age: c_int,
+    pub flags: c_int,
+    pub offset: i64,
+    pub bytesleft: i64,
+    pub len: usize,
+}
 
 pub const CURL_READFUNC_ABORT: usize = 0x1000_0000;
 
@@ -1914,4 +1925,95 @@ pub unsafe extern "win64" fn KraitCurlEasyGetInfoLong(
 pub unsafe extern "win64" fn KraitCurlProbeTlsContext() -> i32 {
     let _cfg = build_tls_config(true, true);
     1
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_pause(handle: *mut CurlEasyObj, _bitmask: c_int) -> c_int {
+    if handle.is_null() {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    CURLE_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_recv(
+    handle: *mut CurlEasyObj,
+    buffer: *mut c_void,
+    _buflen: usize,
+    n: *mut usize,
+) -> c_int {
+    if !n.is_null() {
+        *n = 0;
+    }
+    if handle.is_null() || buffer.is_null() || n.is_null() {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    CURLE_AGAIN
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_send(
+    handle: *mut CurlEasyObj,
+    buffer: *const c_void,
+    _buflen: usize,
+    n: *mut usize,
+) -> c_int {
+    if !n.is_null() {
+        *n = 0;
+    }
+    if handle.is_null() || buffer.is_null() || n.is_null() {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    CURLE_AGAIN
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_easy_upkeep(handle: *mut CurlEasyObj) -> c_int {
+    if handle.is_null() {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    CURLE_OK
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_ws_recv(
+    handle: *mut CurlEasyObj,
+    buffer: *mut c_void,
+    _buflen: usize,
+    recv: *mut usize,
+    metap: *mut *const CurlWsFrame,
+) -> c_int {
+    if !recv.is_null() {
+        *recv = 0;
+    }
+    if !metap.is_null() {
+        *metap = ptr::null();
+    }
+    if handle.is_null() || buffer.is_null() || recv.is_null() || metap.is_null() {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    CURLE_AGAIN
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_ws_send(
+    handle: *mut CurlEasyObj,
+    buffer: *const c_void,
+    _buflen: usize,
+    sent: *mut usize,
+    _fragsize: i64,
+    _flags: c_uint,
+) -> c_int {
+    if !sent.is_null() {
+        *sent = 0;
+    }
+    if handle.is_null() || buffer.is_null() || sent.is_null() {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    CURLE_AGAIN
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn curl_ws_meta(_handle: *mut CurlEasyObj) -> *const CurlWsFrame {
+    ptr::null()
 }

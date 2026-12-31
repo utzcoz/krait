@@ -17,6 +17,9 @@ extern void* CreateFileA(const char* path, uint32_t access, uint32_t share, void
 extern int32_t ReadFile(void* file, void* buf, uint32_t to_read, uint32_t* read_out, void* ov);
 extern int32_t SetFilePointerEx(void* file, int64_t dist, int64_t* new_pos, uint32_t method);
 extern void* GetCurrentProcess(void);
+extern void* LoadLibraryA(const char* name);
+extern int32_t FreeLibrary(void* mod);
+extern void* GetProcAddress(void* mod, const char* name);
 extern int32_t DuplicateHandle(void* src_proc, void* src_handle, void* dst_proc, void** dst_handle, uint32_t access,
                                int32_t inherit, uint32_t options);
 typedef struct GiCriticalSection {
@@ -58,6 +61,74 @@ typedef struct GiGamepadState {
     float right_thumbstick_x;
     float right_thumbstick_y;
 } GiGamepadState;
+
+typedef struct GiKeyState {
+    uint32_t scan_code;
+    uint32_t code_point;
+    uint8_t virtual_key;
+    uint8_t is_dead_key;
+    uint8_t pad[2];
+} GiKeyState;
+
+typedef struct GiMouseState {
+    uint32_t buttons;
+    int64_t position_x;
+    int64_t position_y;
+    int64_t wheel_x;
+    int64_t wheel_y;
+} GiMouseState;
+
+typedef struct GiUiNavState {
+    uint32_t buttons;
+} GiUiNavState;
+
+typedef struct GiSysBtnState {
+    uint32_t buttons;
+} GiSysBtnState;
+
+typedef struct GiXinputGamepad {
+    uint16_t buttons;
+    uint8_t left_trigger;
+    uint8_t right_trigger;
+    int16_t thumb_lx;
+    int16_t thumb_ly;
+    int16_t thumb_rx;
+    int16_t thumb_ry;
+} GiXinputGamepad;
+
+typedef struct GiXinputState {
+    uint32_t packet_number;
+    GiXinputGamepad gamepad;
+} GiXinputState;
+
+typedef struct GiXinputVibration {
+    uint16_t left_motor_speed;
+    uint16_t right_motor_speed;
+} GiXinputVibration;
+
+typedef struct GiPoint {
+    int32_t x;
+    int32_t y;
+} GiPoint;
+
+typedef uint32_t (*FnXInputGetState)(uint32_t user_index, GiXinputState* state);
+typedef uint32_t (*FnXInputSetState)(uint32_t user_index, GiXinputVibration* vibration);
+typedef int16_t (*FnGetAsyncKeyState)(int32_t vkey);
+typedef int32_t (*FnGetCursorPos)(GiPoint* pt);
+typedef uint32_t (*FnMapVirtualKeyA)(uint32_t code, uint32_t map_type);
+
+static void* g_gi_xinput_mod = (void*)0;
+static int32_t g_gi_xinput_probed = 0;
+static FnXInputGetState g_gi_xinput_get = (FnXInputGetState)0;
+static FnXInputSetState g_gi_xinput_set = (FnXInputSetState)0;
+static uint32_t g_gi_active_xinput_slot = 0u;
+static uint32_t g_gi_last_sys_buttons = 0u;
+
+static void* g_gi_user32_mod = (void*)0;
+static int32_t g_gi_user32_probed = 0;
+static FnGetAsyncKeyState g_gi_get_async_key = (FnGetAsyncKeyState)0;
+static FnGetCursorPos g_gi_get_cursor_pos = (FnGetCursorPos)0;
+static FnMapVirtualKeyA g_gi_map_vk = (FnMapVirtualKeyA)0;
 
 typedef struct GiRumbleParams {
     float low_frequency;
@@ -134,11 +205,15 @@ static const GiGuid GI_IID_IUNKNOWN = {
 static const GiGuid GI_IID_V0 = {
     0x11BE2A7Eu, 0x4254u, 0x445Au, {0x9Cu, 0x09u, 0xFFu, 0xC4u, 0x0Fu, 0x00u, 0x69u, 0x18u}};
 static const GiGuid GI_IID_V1 = {
-    0x40FFB7E4u, 0x6150u, 0x407Au, {0xB4u, 0x39u, 0x13u, 0x2Bu, 0xADu, 0xD0u, 0x8Du, 0x2Du}};
+    0x40FFB7E4u, 0x6150u, 0x407Au, {0xB4u, 0x39u, 0x13u, 0x2Bu, 0xADu, 0xC0u, 0x8Du, 0x2Du}};
 static const GiGuid GI_IID_V2 = {
     0xB03661A3u, 0x4137u, 0x4608u, {0x97u, 0x13u, 0x30u, 0x99u, 0x2Bu, 0x5Du, 0x90u, 0x35u}};
 static const GiGuid GI_IID_V3 = {
     0xC44772B4u, 0x5248u, 0x4719u, {0xA8u, 0x24u, 0x41u, 0xAAu, 0x3Cu, 0x6Eu, 0xA1u, 0x46u}};
+static const GiGuid GI_IID_V4 = {
+    0xD55883C5u, 0x6359u, 0x482Au, {0xB9u, 0x35u, 0x52u, 0xBBu, 0x4Du, 0x7Fu, 0xB2u, 0x57u}};
+static const GiGuid GI_IID_CLASS_FACTORY = {
+    0x00000001u, 0x0000u, 0x0000u, {0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u}};
 static const GiGuid GI_IID_READING = {
     0x2156947Au, 0xE1FAu, 0x4DE0u, {0xA3u, 0x0Bu, 0xD8u, 0x12u, 0x93u, 0x1Du, 0xBDu, 0x8Du}};
 static const GiGuid GI_IID_DEVICE = {
@@ -286,7 +361,8 @@ static int32_t gi_main_qi(GiObj* self, const GiGuid* riid, void** out) {
         *out = self;
         return 0;
     }
-    if (gi_guid_eq(riid, &GI_IID_V1) || gi_guid_eq(riid, &GI_IID_V2) || gi_guid_eq(riid, &GI_IID_V3)) {
+    if (gi_guid_eq(riid, &GI_IID_V1) || gi_guid_eq(riid, &GI_IID_V2) || gi_guid_eq(riid, &GI_IID_V3) ||
+        gi_guid_eq(riid, &GI_IID_V4)) {
         gi_add_ref(self);
         *out = &self->v1_vtbl;
         return 0;
@@ -401,9 +477,90 @@ static uint32_t dev_get_status(GiObj* self) {
     return 1u; /* Connected */
 }
 
+static void gi_ensure_xinput(void) {
+    if (g_gi_cs_init) {
+        EnterCriticalSection(&g_gi_kpg_cs);
+    }
+    if (!g_gi_xinput_probed) {
+        void* mod;
+        g_gi_xinput_probed = 1;
+        mod = LoadLibraryA("xinput1_4.dll");
+        if (!mod) {
+            mod = LoadLibraryA("xinput1_3.dll");
+        }
+        if (!mod) {
+            mod = LoadLibraryA("xinput9_1_0.dll");
+        }
+        if (mod) {
+            g_gi_xinput_mod = mod;
+            g_gi_xinput_get = (FnXInputGetState)(uintptr_t)GetProcAddress(mod, "XInputGetState");
+            g_gi_xinput_set = (FnXInputSetState)(uintptr_t)GetProcAddress(mod, "XInputSetState");
+        }
+    }
+    if (g_gi_cs_init) {
+        LeaveCriticalSection(&g_gi_kpg_cs);
+    }
+}
+
+static void gi_ensure_user32(void) {
+    if (g_gi_cs_init) {
+        EnterCriticalSection(&g_gi_kpg_cs);
+    }
+    if (!g_gi_user32_probed) {
+        void* mod;
+        g_gi_user32_probed = 1;
+        mod = LoadLibraryA("user32.dll");
+        if (mod) {
+            g_gi_user32_mod = mod;
+            g_gi_get_async_key = (FnGetAsyncKeyState)(uintptr_t)GetProcAddress(mod, "GetAsyncKeyState");
+            g_gi_get_cursor_pos = (FnGetCursorPos)(uintptr_t)GetProcAddress(mod, "GetCursorPos");
+            g_gi_map_vk = (FnMapVirtualKeyA)(uintptr_t)GetProcAddress(mod, "MapVirtualKeyA");
+        }
+    }
+    if (g_gi_cs_init) {
+        LeaveCriticalSection(&g_gi_kpg_cs);
+    }
+}
+
 static void dev_set_rumble(GiObj* self, const GiRumbleParams* p) {
     (void)self;
-    (void)p;
+    if (!p) {
+        return;
+    }
+    gi_ensure_xinput();
+    if (g_gi_xinput_set) {
+        GiXinputVibration vib;
+        float lo = p->low_frequency;
+        float hi = p->high_frequency;
+        if (lo < 0.0f) {
+            lo = 0.0f;
+        }
+        if (lo > 1.0f) {
+            lo = 1.0f;
+        }
+        if (hi < 0.0f) {
+            hi = 0.0f;
+        }
+        if (hi > 1.0f) {
+            hi = 1.0f;
+        }
+        vib.left_motor_speed = (uint16_t)(lo * 65535.0f);
+        vib.right_motor_speed = (uint16_t)(hi * 65535.0f);
+        (void)g_gi_xinput_set(g_gi_active_xinput_slot, &vib);
+    }
+}
+
+static int32_t dev_get_pnp_path(GiObj* self, uint32_t buf_size, uint8_t* out_buf) {
+    static const char kPnp[] = "\\\\?\\HID#VID_045E&PID_0B12#0001";
+    uint32_t i = 0u;
+    (void)self;
+    if (!out_buf || buf_size < (uint32_t)sizeof(kPnp)) {
+        return (int32_t)0x80070057u;
+    }
+    for (i = 0u; i < (uint32_t)sizeof(kPnp); ++i) {
+        out_buf[i] = (uint8_t)kPnp[i];
+    }
+    return 0;
 }
 
 static int32_t dev_create_ff(GiObj* self, uint32_t motor, const void* params, GiObj** out) {
@@ -468,7 +625,7 @@ static const void* const g_dev_vtbl[] = {
     (const void*)dev_get_status, (const void*)stub_void,  (const void*)dev_create_ff,     (const void*)stub_u8_one,
     (const void*)stub_void,      (const void*)stub_s_ok,  (const void*)dev_set_rumble,    (const void*)stub_void,
     (const void*)stub_void,      (const void*)stub_void,  (const void*)dev_create_report, (const void*)stub_s_ok,
-    (const void*)stub_s_ok,      (const void*)stub_s_ok,
+    (const void*)stub_s_ok,      (const void*)stub_s_ok,  (const void*)dev_get_pnp_path,
 };
 
 static const void* const g_dev_v1_vtbl[] = {
@@ -476,7 +633,7 @@ static const void* const g_dev_v1_vtbl[] = {
     (const void*)dev_get_status, (const void*)stub_void,  (const void*)dev_create_ff,     (const void*)stub_u8_one,
     (const void*)stub_void,      (const void*)stub_s_ok,  (const void*)dev_set_rumble,    (const void*)stub_void,
     (const void*)stub_void,      (const void*)stub_void,  (const void*)dev_create_report, (const void*)stub_s_ok,
-    (const void*)stub_s_ok,      (const void*)stub_s_ok,
+    (const void*)stub_s_ok,      (const void*)stub_s_ok,  (const void*)dev_get_pnp_path,
 };
 
 static uint32_t rd_get_input_kind(GiObj* self) {
@@ -553,6 +710,7 @@ static uint8_t rd_get_gamepad(GiObj* self, GiGamepadState* state) {
     GiKpgPacket pkt;
     uint32_t got = 0u;
     int64_t new_pos = 0;
+    int used_kpg = 0;
     (void)self;
     if (!state) {
         return 0u;
@@ -570,56 +728,220 @@ static uint8_t rd_get_gamepad(GiObj* self, GiGamepadState* state) {
             g_gi_kpg_path[0] = '\0';
         }
     }
-    if (g_gi_kpg_path[0] == '\0') {
-        if (g_gi_cs_init) {
-            LeaveCriticalSection(&g_gi_kpg_cs);
-        }
-        return 1u;
-    }
-    if (g_gi_kpg_handle == (void*)(intptr_t)-1) {
-        g_gi_kpg_handle = CreateFileA(g_gi_kpg_path, 0x80000000u, 0x00000007u, (void*)0, 3u, 0x00000080u, (void*)0);
+    if (g_gi_kpg_path[0] != '\0') {
         if (g_gi_kpg_handle == (void*)(intptr_t)-1) {
-            if (g_gi_cs_init) {
-                LeaveCriticalSection(&g_gi_kpg_cs);
+            g_gi_kpg_handle = CreateFileA(g_gi_kpg_path, 0x80000000u, 0x00000007u, (void*)0, 3u, 0x00000080u, (void*)0);
+        }
+        if (g_gi_kpg_handle != (void*)(intptr_t)-1) {
+            gi_zero(&pkt, (uint64_t)sizeof(pkt));
+            if (SetFilePointerEx(g_gi_kpg_handle, 0, &new_pos, 0u)) {
+                if (ReadFile(g_gi_kpg_handle, &pkt, 64u, &got, (void*)0) && got >= 64u && pkt.magic == 0x4B504731u &&
+                    pkt.version == 1u && ((pkt.connected_mask & 1u) != 0u)) {
+                    state->buttons = gi_map_xinput_buttons(pkt.buttons);
+                    state->left_trigger = (float)pkt.left_trigger / 255.0f;
+                    state->right_trigger = (float)pkt.right_trigger / 255.0f;
+                    state->left_thumbstick_x = gi_norm_i16(pkt.thumb_lx);
+                    state->left_thumbstick_y = gi_norm_i16(pkt.thumb_ly);
+                    state->right_thumbstick_x = gi_norm_i16(pkt.thumb_rx);
+                    state->right_thumbstick_y = gi_norm_i16(pkt.thumb_ry);
+                    g_gi_last_sys_buttons = (pkt.buttons & 0x0400u) ? 1u : 0u;
+                    used_kpg = 1;
+                }
+            } else {
+                CloseHandle(g_gi_kpg_handle);
+                g_gi_kpg_handle = (void*)(intptr_t)-1;
             }
-            return 1u;
         }
-    }
-    gi_zero(&pkt, (uint64_t)sizeof(pkt));
-    if (!SetFilePointerEx(g_gi_kpg_handle, 0, &new_pos, 0u)) {
-        CloseHandle(g_gi_kpg_handle);
-        g_gi_kpg_handle = (void*)(intptr_t)-1;
-        if (g_gi_cs_init) {
-            LeaveCriticalSection(&g_gi_kpg_cs);
-        }
-        return 1u;
-    }
-    if (ReadFile(g_gi_kpg_handle, &pkt, 64u, &got, (void*)0) && got >= 64u && pkt.magic == 0x4B504731u &&
-        pkt.version == 1u && ((pkt.connected_mask & 1u) != 0u)) {
-        state->buttons = gi_map_xinput_buttons(pkt.buttons);
-        state->left_trigger = (float)pkt.left_trigger / 255.0f;
-        state->right_trigger = (float)pkt.right_trigger / 255.0f;
-        state->left_thumbstick_x = gi_norm_i16(pkt.thumb_lx);
-        state->left_thumbstick_y = gi_norm_i16(pkt.thumb_ly);
-        state->right_thumbstick_x = gi_norm_i16(pkt.thumb_rx);
-        state->right_thumbstick_y = gi_norm_i16(pkt.thumb_ry);
     }
     if (g_gi_cs_init) {
         LeaveCriticalSection(&g_gi_kpg_cs);
     }
+
+    if (!used_kpg) {
+        uint32_t slot;
+        gi_ensure_xinput();
+        if (g_gi_xinput_get) {
+            for (slot = 0u; slot < 4u; ++slot) {
+                GiXinputState xs;
+                gi_zero(&xs, (uint64_t)sizeof(xs));
+                if (g_gi_xinput_get(slot, &xs) == 0u) {
+                    g_gi_active_xinput_slot = slot;
+                    state->buttons = gi_map_xinput_buttons(xs.gamepad.buttons);
+                    state->left_trigger = (float)xs.gamepad.left_trigger / 255.0f;
+                    state->right_trigger = (float)xs.gamepad.right_trigger / 255.0f;
+                    state->left_thumbstick_x = gi_norm_i16(xs.gamepad.thumb_lx);
+                    state->left_thumbstick_y = gi_norm_i16(xs.gamepad.thumb_ly);
+                    state->right_thumbstick_x = gi_norm_i16(xs.gamepad.thumb_rx);
+                    state->right_thumbstick_y = gi_norm_i16(xs.gamepad.thumb_ry);
+                    g_gi_last_sys_buttons = (xs.gamepad.buttons & 0x0400u) ? 1u : 0u;
+                    break;
+                }
+            }
+        }
+    }
     return 1u;
 }
 
+static uint32_t rd_get_key_count(GiObj* self) {
+    uint32_t vk;
+    uint32_t count = 0u;
+    (void)self;
+    gi_ensure_user32();
+    if (!g_gi_get_async_key) {
+        return 0u;
+    }
+    for (vk = 0x08u; vk < 0xFFu; ++vk) {
+        if ((g_gi_get_async_key((int32_t)vk) & 0x8000) != 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static uint32_t rd_get_key_state(GiObj* self, uint32_t count, GiKeyState* out_keys) {
+    uint32_t vk;
+    uint32_t written = 0u;
+    (void)self;
+    if (!out_keys || count == 0u) {
+        return 0u;
+    }
+    gi_ensure_user32();
+    if (!g_gi_get_async_key) {
+        return 0u;
+    }
+    for (vk = 0x08u; vk < 0xFFu && written < count; ++vk) {
+        if ((g_gi_get_async_key((int32_t)vk) & 0x8000) != 0) {
+            out_keys[written].scan_code = g_gi_map_vk ? g_gi_map_vk(vk, 0u) : 0u;
+            out_keys[written].code_point = 0u;
+            out_keys[written].virtual_key = (uint8_t)vk;
+            out_keys[written].is_dead_key = 0u;
+            out_keys[written].pad[0] = 0u;
+            out_keys[written].pad[1] = 0u;
+            ++written;
+        }
+    }
+    return written;
+}
+
+static uint8_t rd_get_mouse_state(GiObj* self, GiMouseState* out_state) {
+    GiPoint pt;
+    uint32_t buttons = 0u;
+    (void)self;
+    if (!out_state) {
+        return 0u;
+    }
+    gi_zero(out_state, (uint64_t)sizeof(*out_state));
+    gi_ensure_user32();
+    if (!g_gi_get_async_key) {
+        return 0u;
+    }
+    if ((g_gi_get_async_key(0x01) & 0x8000) != 0) {
+        buttons |= 0x01u;
+    }
+    if ((g_gi_get_async_key(0x02) & 0x8000) != 0) {
+        buttons |= 0x02u;
+    }
+    if ((g_gi_get_async_key(0x04) & 0x8000) != 0) {
+        buttons |= 0x04u;
+    }
+    if ((g_gi_get_async_key(0x05) & 0x8000) != 0) {
+        buttons |= 0x08u;
+    }
+    if ((g_gi_get_async_key(0x06) & 0x8000) != 0) {
+        buttons |= 0x10u;
+    }
+    pt.x = 0;
+    pt.y = 0;
+    if (g_gi_get_cursor_pos) {
+        (void)g_gi_get_cursor_pos(&pt);
+    }
+    out_state->buttons = buttons;
+    out_state->position_x = (int64_t)pt.x;
+    out_state->position_y = (int64_t)pt.y;
+    return 1u;
+}
+
+static uint8_t rd_get_ui_nav_state(GiObj* self, GiUiNavState* out_state) {
+    GiGamepadState gp;
+    uint32_t nav = 0u;
+    if (!out_state) {
+        return 0u;
+    }
+    out_state->buttons = 0u;
+    if (rd_get_gamepad(self, &gp)) {
+        if (gp.buttons & 0x0001u) {
+            nav |= 0x0001u;
+        }
+        if (gp.buttons & 0x0002u) {
+            nav |= 0x0002u;
+        }
+        if (gp.buttons & 0x0040u) {
+            nav |= 0x0004u;
+        }
+        if (gp.buttons & 0x0080u) {
+            nav |= 0x0008u;
+        }
+        if (gp.buttons & 0x0100u) {
+            nav |= 0x0010u;
+        }
+        if (gp.buttons & 0x0200u) {
+            nav |= 0x0020u;
+        }
+        if (gp.buttons & 0x0004u) {
+            nav |= 0x0040u;
+        }
+        if (gp.buttons & 0x0008u) {
+            nav |= 0x0080u;
+        }
+        if (gp.buttons & 0x0010u) {
+            nav |= 0x0100u;
+        }
+        if (gp.buttons & 0x0020u) {
+            nav |= 0x0200u;
+        }
+        out_state->buttons = nav;
+        return 1u;
+    }
+    return 0u;
+}
+
+static uint8_t rd_get_system_button_state(GiObj* self, GiSysBtnState* out_state) {
+    (void)self;
+    if (!out_state) {
+        return 0u;
+    }
+    out_state->buttons = g_gi_last_sys_buttons;
+    return (g_gi_last_sys_buttons != 0u) ? 1u : 0u;
+}
+
 static const void* const g_rd_vtbl[] = {
-    (const void*)gi_rd_qi,          (const void*)gi_add_ref,     (const void*)gi_release,
-    (const void*)rd_get_input_kind, (const void*)rd_get_seq,     (const void*)rd_get_seq,
-    (const void*)child_get_device,  (const void*)stub_u8_zero,   (const void*)stub_u32_zero,
-    (const void*)stub_u32_zero,     (const void*)stub_u32_zero,  (const void*)stub_u32_zero,
-    (const void*)stub_u32_zero,     (const void*)stub_u32_zero,  (const void*)stub_u32_zero,
-    (const void*)stub_u32_zero,     (const void*)stub_u32_zero,  (const void*)stub_u32_zero,
-    (const void*)stub_u32_zero,     (const void*)rd_get_gamepad, (const void*)stub_u32_zero,
-    (const void*)stub_u8_zero,      (const void*)stub_u8_zero,   (const void*)stub_u8_zero,
-    (const void*)stub_u8_zero,      (const void*)stub_u8_zero,
+    (const void*)gi_rd_qi,
+    (const void*)gi_add_ref,
+    (const void*)gi_release,
+    (const void*)rd_get_input_kind,
+    (const void*)rd_get_seq,
+    (const void*)rd_get_seq,
+    (const void*)child_get_device,
+    (const void*)stub_u8_zero,
+    (const void*)stub_u32_zero,
+    (const void*)stub_u32_zero,
+    (const void*)stub_u32_zero,
+    (const void*)stub_u32_zero,
+    (const void*)stub_u32_zero,
+    (const void*)stub_u32_zero,
+    (const void*)rd_get_key_count,
+    (const void*)rd_get_key_state,
+    (const void*)rd_get_mouse_state,
+    (const void*)stub_u32_zero,
+    (const void*)stub_u32_zero,
+    (const void*)stub_u8_zero,
+    (const void*)stub_u8_zero,
+    (const void*)stub_u8_zero,
+    (const void*)rd_get_gamepad,
+    (const void*)stub_u8_zero,
+    (const void*)rd_get_ui_nav_state,
+    (const void*)stub_u8_zero,
+    (const void*)rd_get_system_button_state,
 };
 
 static uint8_t disp_dispatch(GiObj* self, uint64_t quota_us) {
@@ -911,6 +1233,14 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
             CloseHandle(g_gi_kpg_handle);
             g_gi_kpg_handle = (void*)(intptr_t)-1;
         }
+        if (g_gi_xinput_mod) {
+            FreeLibrary(g_gi_xinput_mod);
+            g_gi_xinput_mod = (void*)0;
+        }
+        if (g_gi_user32_mod) {
+            FreeLibrary(g_gi_user32_mod);
+            g_gi_user32_mod = (void*)0;
+        }
         LeaveCriticalSection(&g_gi_kpg_cs);
         DeleteCriticalSection(&g_gi_kpg_cs);
         g_gi_cs_init = 0;
@@ -968,4 +1298,68 @@ int32_t GameInputDeviceCreateMapper(GiObj* device, GiObj** out_mapper) {
     mapper->parent_device = device;
     *out_mapper = mapper;
     return 0;
+}
+
+static int32_t gi_cf_qi(GiObj* self, const GiGuid* riid, void** out) {
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = (void*)0;
+    if (!riid) {
+        return (int32_t)0x80004003u;
+    }
+    if (gi_guid_eq(riid, &GI_IID_IUNKNOWN) || gi_guid_eq(riid, &GI_IID_CLASS_FACTORY)) {
+        gi_add_ref(self);
+        *out = self;
+        return 0;
+    }
+    return (int32_t)0x80004002u;
+}
+
+static int32_t gi_cf_create_instance(GiObj* self, void* outer, const GiGuid* riid, void** out) {
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = (void*)0;
+    if (outer) {
+        return (int32_t)0x80040110u;
+    }
+    return GameInputInitialize(riid, out);
+}
+
+static int32_t gi_cf_lock_server(GiObj* self, int32_t lock) {
+    (void)self;
+    (void)lock;
+    return 0;
+}
+
+static const void* const g_cf_vtbl[] = {
+    (const void*)gi_cf_qi,          (const void*)gi_add_ref,
+    (const void*)gi_release,        (const void*)gi_cf_create_instance,
+    (const void*)gi_cf_lock_server,
+};
+
+int32_t DllGetClassObject(const GiGuid* rclsid, const GiGuid* riid, void** ppv) {
+    GiObj* cf;
+    int32_t hr;
+    (void)rclsid;
+    if (!ppv) {
+        return (int32_t)0x80004003u;
+    }
+    *ppv = (void*)0;
+    if (!riid) {
+        return (int32_t)0x80004003u;
+    }
+    cf = gi_alloc(g_cf_vtbl, 0u);
+    if (!cf) {
+        return (int32_t)0x8007000Eu;
+    }
+    hr = gi_cf_qi(cf, riid, ppv);
+    gi_release(cf);
+    return hr;
+}
+
+int32_t DllCanUnloadNow(void) {
+    return 1;
 }

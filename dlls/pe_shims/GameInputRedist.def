@@ -5,3 +5,5 @@ EXPORTS
     GameInputInitialize
     GameInputCloseWaitHandle
     GameInputDeviceCreateMapper
+    DllGetClassObject
+    DllCanUnloadNow
