@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* BCPK header + per-stream CDF/table/payload stored in SrcBuffer (as uint32 words). */
+layout(std430, binding = 0) readonly buffer SrcBuffer {
+    uint src_words[];
+};
+
+layout(std430, binding = 1) writeonly buffer DstBuffer {
+    uint dst_words[];
+};
+
+layout(push_constant) uniform BcpackParams {
+    uint stream_count;
+    uint out_byte_size;
+    uint block_bytes;
+    uint pad0;
+} pc;
+
+uint read_byte(uint byte_off) {
+    uint w = src_words[byte_off >> 2];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_u32(uint byte_off) {
+    return src_words[byte_off >> 2];
+}
+
+void write_byte_pair(uint base_off, uint b0, uint b1, uint b2, uint b3) {
+    dst_words[base_off >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+/* Each invocation decodes one independent 12-bit rANS stream (4-byte aligned output). */
+void main() {
+    uint sid = gl_GlobalInvocationID.x;
+    if (sid >= pc.stream_count) {
+        return;
+    }
+
+    /* Stream table starts at byte offset 32; each entry is 20 bytes (5 uint32 words):
+       out_offset, out_len, data_offset, data_len, initial_state.
+       Global 256-symbol frequency table follows stream table (256 uint16 = 512 bytes,
+       plus 256 uint16 cumulative = 512 bytes, plus 4096-byte slot->sym LUT = 4096 bytes). */
+    uint entry_off = 32u + sid * 20u;
+    uint out_offset = read_u32(entry_off + 0u);
+    uint out_len = read_u32(entry_off + 4u);
+    uint data_offset = read_u32(entry_off + 8u);
+    uint data_len = read_u32(entry_off + 12u);
+    uint state = read_u32(entry_off + 16u);
+
+    uint tables_base = 32u + pc.stream_count * 20u;
+    uint freq_base = tables_base;
+    uint cum_base = tables_base + 512u;
+    uint slot_base = tables_base + 1024u;
+
+    uint ptr = data_offset;
+    uint data_end = data_offset + data_len;
+
+    const uint RANS_L = 1u << 23;
+    uint buf[4] = uint[4](0u, 0u, 0u, 0u);
+    uint buf_idx = 0u;
+    uint write_pos = out_offset;
+
+    for (uint i = 0u; i < out_len; ++i) {
+        uint slot = state & 0xFFFu;
+        uint sym = read_byte(slot_base + slot);
+        uint f_word = read_u32(freq_base + ((sym >> 1) << 2));
+        uint freq = ((sym & 1u) == 0u) ? (f_word & 0xFFFFu) : (f_word >> 16);
+        uint c_word = read_u32(cum_base + ((sym >> 1) << 2));
+        uint cum = ((sym & 1u) == 0u) ? (c_word & 0xFFFFu) : (c_word >> 16);
+
+        state = freq * (state >> 12) + slot - cum;
+        while (state < RANS_L && ptr < data_end) {
+            state = (state << 8) | read_byte(ptr);
+            ptr++;
+        }
+
+        buf[buf_idx] = sym;
+        buf_idx++;
+        if (buf_idx == 4u) {
+            write_byte_pair(write_pos, buf[0], buf[1], buf[2], buf[3]);
+            write_pos += 4u;
+            buf_idx = 0u;
+        }
+    }
+    if (buf_idx > 0u) {
+        write_byte_pair(write_pos, buf[0], buf[1], buf[2], buf[3]);
+    }
+}

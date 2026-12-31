@@ -2765,6 +2765,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "krait-dstorage"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "flate2",
+ "krait-abi",
+ "krait-d3d12",
+ "krait-kernelx",
+ "krait-xg",
+ "krait-xmem",
+ "libc",
+]
+
+[[package]]
 name = "krait-gameinput"
 version = "0.1.0"
 dependencies = [

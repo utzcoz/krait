@@ -19,6 +19,7 @@ members = [
     "crates/krait-xg",
     "crates/krait-d3d12",
     "crates/krait-xaudio2",
+    "crates/krait-dstorage",
     "tools/krait-inspect",
     "tools/krait-play",
     "launcher",

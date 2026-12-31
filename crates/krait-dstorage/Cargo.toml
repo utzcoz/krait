@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "krait-dstorage"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+krait-abi = { path = "../krait-abi" }
+krait-xmem = { path = "../krait-xmem" }
+krait-xg = { path = "../krait-xg" }
+krait-d3d12 = { path = "../krait-d3d12" }
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }
+flate2 = "1"
+libc = "0.2"
+
+[dev-dependencies]
+krait-kernelx = { path = "../krait-kernelx" }
