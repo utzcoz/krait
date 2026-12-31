@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "krait/dstorage_xs.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -78,7 +80,7 @@ bool IoUringBackend::InitRing(uint32_t entries) {
         ::mmap(nullptr, sq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd_, IORING_OFF_SQ_RING);
     if (sq_ring_ == MAP_FAILED) {
         sq_ring_ = nullptr;
-        ShutdownRing();
+        ShutdownRingUnlocked();
         return false;
     }
     if (params.features & IORING_FEAT_SINGLE_MMAP) {
@@ -88,7 +90,7 @@ bool IoUringBackend::InitRing(uint32_t entries) {
                           IORING_OFF_CQ_RING);
         if (cq_ring_ == MAP_FAILED) {
             cq_ring_ = nullptr;
-            ShutdownRing();
+            ShutdownRingUnlocked();
             return false;
         }
     }
@@ -97,7 +99,7 @@ bool IoUringBackend::InitRing(uint32_t entries) {
     sqes_ = ::mmap(nullptr, sqes_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd_, IORING_OFF_SQES);
     if (sqes_ == MAP_FAILED) {
         sqes_ = nullptr;
-        ShutdownRing();
+        ShutdownRingUnlocked();
         return false;
     }
 
@@ -135,6 +137,11 @@ bool IoUringBackend::InitRing(uint32_t entries) {
 }
 
 void IoUringBackend::ShutdownRing() {
+    std::lock_guard<std::mutex> lock(ring_mu_);
+    ShutdownRingUnlocked();
+}
+
+void IoUringBackend::ShutdownRingUnlocked() {
     if (ring_fd_ >= 0 && fixed_buffers_registered_) {
         ::syscall(__NR_io_uring_register, ring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0);
         fixed_buffers_registered_ = false;
@@ -156,6 +163,7 @@ void IoUringBackend::ShutdownRing() {
     sqes_ = nullptr;
     cq_ring_ = nullptr;
     sq_ring_ = nullptr;
+    sq_entries_ = 0u;
     ring_fd_ = -1;
 }
 
@@ -165,8 +173,9 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
     if (size == 0) {
         return true;
     }
-    if (!dst || size > UINT32_MAX) {
-        error = !dst ? "null destination buffer" : "read size exceeds uint32_t limit";
+    if (!dst || size > UINT32_MAX || size > static_cast<size_t>(INT64_MAX) ||
+        offset > static_cast<uint64_t>(INT64_MAX) - size) {
+        error = !dst ? "null destination buffer" : "read offset/size exceeds supported limit";
         return false;
     }
 
@@ -179,18 +188,22 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
 
     auto try_uring = [&](int use_fd, bool& used_fixed) -> ssize_t {
         used_fixed = false;
-        if (ring_fd_ < 0)
+        std::lock_guard<std::mutex> lock(ring_mu_);
+        if (ring_fd_ < 0 || sq_entries_ == 0u)
             return -ENOSYS;
-        static std::mutex ring_mu;
-        std::lock_guard<std::mutex> lock(ring_mu);
 
         uint8_t* sq_base = static_cast<uint8_t*>(sq_ring_);
         uint8_t* cq_base = static_cast<uint8_t*>(cq_ring_);
+        const uint32_t sq_head = LoadAcquireU32(sq_base + off_sq_head_);
         const uint32_t tail = LoadAcquireU32(sq_base + off_sq_tail_);
+        if (tail - sq_head >= sq_entries_) {
+            return -EBUSY;
+        }
         const uint32_t sq_mask = *reinterpret_cast<const uint32_t*>(sq_base + off_sq_mask_);
         const uint32_t index = tail & sq_mask;
 
         const bool use_fixed = fixed_buffers_registered_ && size <= kFixedBufferSize && fixed_bufs_[0] != nullptr;
+        const uint64_t req_id = next_user_data_++;
         auto* sqe = reinterpret_cast<struct io_uring_sqe*>(sqes_) + index;
         std::memset(sqe, 0, sizeof(*sqe));
         sqe->opcode = use_fixed ? IORING_OP_READ_FIXED : IORING_OP_READ;
@@ -199,33 +212,45 @@ bool IoUringBackend::ReadAt(int fd, int direct_fd, uint64_t offset, void* dst, s
         sqe->addr = use_fixed ? reinterpret_cast<uint64_t>(fixed_bufs_[0]) : reinterpret_cast<uint64_t>(dst);
         sqe->len = static_cast<uint32_t>(size);
         sqe->buf_index = 0u;
-        sqe->user_data = 1u;
+        sqe->user_data = req_id;
 
         auto* sq_array = reinterpret_cast<uint32_t*>(sq_base + off_sq_array_);
         sq_array[index] = index;
-        StoreReleaseU32(sq_base + off_sq_tail_, tail + 1u);
+        const uint32_t new_tail = tail + 1u;
+        StoreReleaseU32(sq_base + off_sq_tail_, new_tail);
 
-        long ret = 0;
-        do {
-            ret = ::syscall(__NR_io_uring_enter, ring_fd_, 1u, 1u, IORING_ENTER_GETEVENTS, nullptr, 0);
-        } while (ret < 0 && errno == EINTR);
-        if (ret < 0) {
-            return -errno;
-        }
-        const uint32_t cq_head = LoadAcquireU32(cq_base + off_cq_head_);
-        const uint32_t cq_tail = LoadAcquireU32(cq_base + off_cq_tail_);
-        if (cq_head == cq_tail) {
-            return -EIO;
-        }
         const uint32_t cq_mask = *reinterpret_cast<const uint32_t*>(cq_base + off_cq_mask_);
         const auto* cqes = reinterpret_cast<const struct io_uring_cqe*>(cq_base + off_cq_cqes_);
-        const int32_t res = cqes[cq_head & cq_mask].res;
-        StoreReleaseU32(cq_base + off_cq_head_, cq_head + 1u);
-        if (use_fixed && res > 0) {
-            std::memcpy(dst, fixed_bufs_[0], static_cast<size_t>(res));
-            used_fixed = true;
+
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const uint32_t cur_sq_head = LoadAcquireU32(sq_base + off_sq_head_);
+            const uint32_t to_submit = new_tail - cur_sq_head;
+            const long ret =
+                ::syscall(__NR_io_uring_enter, ring_fd_, to_submit, 1u, IORING_ENTER_GETEVENTS, nullptr, 0);
+            if (ret < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return -errno;
+            }
+            uint32_t cq_head = LoadAcquireU32(cq_base + off_cq_head_);
+            const uint32_t cq_tail = LoadAcquireU32(cq_base + off_cq_tail_);
+            while (cq_head != cq_tail) {
+                const struct io_uring_cqe cqe = cqes[cq_head & cq_mask];
+                cq_head += 1u;
+                StoreReleaseU32(cq_base + off_cq_head_, cq_head);
+                if (cqe.user_data != req_id) {
+                    continue;
+                }
+                if (use_fixed && cqe.res > 0) {
+                    const size_t copy_n = std::min<size_t>(static_cast<size_t>(cqe.res), size);
+                    std::memcpy(dst, fixed_bufs_[0], copy_n);
+                    used_fixed = true;
+                }
+                return cqe.res;
+            }
         }
-        return res;
+        return -EIO;
     };
 
     if (can_direct) {

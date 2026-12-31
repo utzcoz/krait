@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "krait/xg_xs.hpp"
 
+#include <algorithm>
+#include <climits>
 #include <cstring>
 #include <memory>
 
@@ -32,6 +34,8 @@ struct DetilePushConstants {
 struct XgTextureComputer {
     KraitXgTexture2DDesc desc{};
     KraitXgTextureLayout layout{};
+    bool is_3d = false;
+    uint32_t depth = 1u;
 };
 
 } // namespace
@@ -108,40 +112,32 @@ bool XgGpuDetiler::Initialize(VkDevice device) {
         return false;
     }
 
-    constexpr uint32_t kMaxSets = 64u;
+    constexpr uint32_t kSetsPerPool = 64u;
     VkDescriptorPoolSize pool_size{};
     pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_size.descriptorCount = kMaxSets * 2u;
+    pool_size.descriptorCount = kSetsPerPool * 2u;
 
     VkDescriptorPoolCreateInfo pool_ci{};
     pool_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pool_ci.maxSets = kMaxSets;
+    pool_ci.maxSets = kSetsPerPool;
     pool_ci.poolSizeCount = 1;
     pool_ci.pPoolSizes = &pool_size;
-    if (vkCreateDescriptorPool(device_, &pool_ci, nullptr, &pool_) != VK_SUCCESS) {
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(device_, &pool_ci, nullptr, &pool) != VK_SUCCESS) {
         Shutdown();
         return false;
     }
-
-    std::vector<VkDescriptorSetLayout> layouts(kMaxSets, dsl_);
-    sets_.resize(kMaxSets, VK_NULL_HANDLE);
-    VkDescriptorSetAllocateInfo alloc_ci{};
-    alloc_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    alloc_ci.descriptorPool = pool_;
-    alloc_ci.descriptorSetCount = kMaxSets;
-    alloc_ci.pSetLayouts = layouts.data();
-    if (vkAllocateDescriptorSets(device_, &alloc_ci, sets_.data()) != VK_SUCCESS) {
-        Shutdown();
-        return false;
-    }
-    next_set_ = 0;
+    pools_.push_back(pool);
     return true;
 }
 
 void XgGpuDetiler::Shutdown() {
+    std::lock_guard<std::mutex> lock(mu_);
     if (device_ != VK_NULL_HANDLE) {
-        if (pool_ != VK_NULL_HANDLE) {
-            vkDestroyDescriptorPool(device_, pool_, nullptr);
+        for (VkDescriptorPool p : pools_) {
+            if (p != VK_NULL_HANDLE) {
+                vkDestroyDescriptorPool(device_, p, nullptr);
+            }
         }
         if (pipeline_ != VK_NULL_HANDLE) {
             vkDestroyPipeline(device_, pipeline_, nullptr);
@@ -153,13 +149,53 @@ void XgGpuDetiler::Shutdown() {
             vkDestroyDescriptorSetLayout(device_, dsl_, nullptr);
         }
     }
-    pool_ = VK_NULL_HANDLE;
+    pools_.clear();
     pipeline_ = VK_NULL_HANDLE;
     pipeline_layout_ = VK_NULL_HANDLE;
     dsl_ = VK_NULL_HANDLE;
-    sets_.clear();
-    next_set_ = 0;
     device_ = VK_NULL_HANDLE;
+}
+
+bool XgGpuDetiler::AllocateDescriptorSetLocked(VkDescriptorSet& out_set) {
+    out_set = VK_NULL_HANDLE;
+    if (device_ == VK_NULL_HANDLE || dsl_ == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!pools_.empty()) {
+        VkDescriptorSetAllocateInfo alloc_ci{};
+        alloc_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        alloc_ci.descriptorPool = pools_.back();
+        alloc_ci.descriptorSetCount = 1u;
+        alloc_ci.pSetLayouts = &dsl_;
+        const VkResult rc = vkAllocateDescriptorSets(device_, &alloc_ci, &out_set);
+        if (rc == VK_SUCCESS) {
+            return true;
+        }
+        if (rc != VK_ERROR_OUT_OF_POOL_MEMORY && rc != VK_ERROR_FRAGMENTED_POOL) {
+            return false;
+        }
+    }
+    constexpr uint32_t kSetsPerPool = 64u;
+    VkDescriptorPoolSize pool_size{};
+    pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    pool_size.descriptorCount = kSetsPerPool * 2u;
+
+    VkDescriptorPoolCreateInfo pool_ci{};
+    pool_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_ci.maxSets = kSetsPerPool;
+    pool_ci.poolSizeCount = 1;
+    pool_ci.pPoolSizes = &pool_size;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(device_, &pool_ci, nullptr, &pool) != VK_SUCCESS) {
+        return false;
+    }
+    pools_.push_back(pool);
+    VkDescriptorSetAllocateInfo alloc_ci{};
+    alloc_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    alloc_ci.descriptorPool = pool;
+    alloc_ci.descriptorSetCount = 1u;
+    alloc_ci.pSetLayouts = &dsl_;
+    return vkAllocateDescriptorSets(device_, &alloc_ci, &out_set) == VK_SUCCESS;
 }
 
 bool XgGpuDetiler::RecordConvert(VkCommandBuffer cmd, VkBuffer src_buffer, uint64_t src_offset, uint64_t src_range,
@@ -167,7 +203,8 @@ bool XgGpuDetiler::RecordConvert(VkCommandBuffer cmd, VkBuffer src_buffer, uint6
                                  const KraitXgTexture2DDesc& desc, const KraitXgTextureLayout& layout,
                                  uint32_t mip_level, uint32_t array_slice, uint32_t linear_row_pitch,
                                  bool linear_to_tiled) {
-    if (!IsReady() || mip_level >= layout.mip_levels || array_slice >= layout.array_size) {
+    if (!IsReady() || cmd == VK_NULL_HANDLE || src_buffer == VK_NULL_HANDLE || dst_buffer == VK_NULL_HANDLE ||
+        mip_level >= layout.mip_levels || array_slice >= layout.array_size) {
         return false;
     }
     KraitXgFormatInfo fmt{};
@@ -181,25 +218,51 @@ bool XgGpuDetiler::RecordConvert(VkCommandBuffer cmd, VkBuffer src_buffer, uint6
     }
 
     const KraitXgMipLayout& m = layout.mips[mip_level];
-    VkDescriptorSet set = sets_[next_set_ % sets_.size()];
-    next_set_ = (next_set_ + 1u) % sets_.size();
+    if (m.width_elements == 0u || m.height_elements == 0u || (m.reserved != 0u && array_slice >= m.reserved)) {
+        return false;
+    }
+    const uint64_t min_row_bytes = static_cast<uint64_t>(m.width_elements) * fmt.bytes_per_element;
+    if ((linear_row_pitch & 3u) != 0u || static_cast<uint64_t>(linear_row_pitch) < min_row_bytes) {
+        return false;
+    }
+    if (layout.swizzle_mode == KRAIT_XG_SWIZZLE_LINEAR &&
+        ((m.row_pitch_bytes & 3u) != 0u || static_cast<uint64_t>(m.row_pitch_bytes) < min_row_bytes)) {
+        return false;
+    }
+    const uint64_t linear_required = static_cast<uint64_t>(linear_row_pitch) * m.height_elements;
+    const uint64_t tiled_required = m.slice_pitch_bytes;
+    if (linear_required == 0u || linear_required > UINT32_MAX || tiled_required == 0u || tiled_required > UINT32_MAX) {
+        return false;
+    }
+    const uint64_t min_src = linear_to_tiled ? linear_required : tiled_required;
+    const uint64_t min_dst = linear_to_tiled ? tiled_required : linear_required;
+    if (src_range < min_src || dst_range < min_dst) {
+        return false;
+    }
 
-    VkDescriptorBufferInfo src_info{src_buffer, src_offset, src_range};
-    VkDescriptorBufferInfo dst_info{dst_buffer, dst_offset, dst_range};
-    VkWriteDescriptorSet writes[2]{};
-    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[0].dstSet = set;
-    writes[0].dstBinding = 0;
-    writes[0].descriptorCount = 1;
-    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[0].pBufferInfo = &src_info;
-    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[1].dstSet = set;
-    writes[1].dstBinding = 1;
-    writes[1].descriptorCount = 1;
-    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[1].pBufferInfo = &dst_info;
-    vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!AllocateDescriptorSetLocked(set)) {
+            return false;
+        }
+        VkDescriptorBufferInfo src_info{src_buffer, src_offset, src_range};
+        VkDescriptorBufferInfo dst_info{dst_buffer, dst_offset, dst_range};
+        VkWriteDescriptorSet writes[2]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[0].pBufferInfo = &src_info;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = set;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].pBufferInfo = &dst_info;
+        vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    }
 
     DetilePushConstants pc{};
     pc.width_elems = m.width_elements;
@@ -318,6 +381,8 @@ KRAIT_MS_ABI int32_t XGCreateTexture3DComputer(const struct KraitXgTexture3DDesc
     auto computer = std::make_unique<krait::XgTextureComputer>();
     computer->desc = {desc->width,  desc->height,       desc->depth,      desc->mip_levels,
                       desc->format, desc->swizzle_mode, desc->bind_flags, 1u};
+    computer->is_3d = true;
+    computer->depth = desc->depth;
     if (!krait::AddrLibGfx10::ComputeSurfaceLayout3D(*desc, device_type, computer->layout)) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
@@ -332,6 +397,16 @@ KRAIT_MS_ABI int32_t XGComputeTexture3DLayout(KraitXgComputerHandle computer, st
 KRAIT_MS_ABI int32_t XGCopyTexture3DLinearToTiled(KraitXgComputerHandle computer, uint32_t mip_level,
                                                   uint32_t depth_slice, const void* linear_src,
                                                   uint32_t linear_row_pitch, void* tiled_dst, uint64_t tiled_dst_size) {
+    if (!computer) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    const auto* c = static_cast<const krait::XgTextureComputer*>(computer);
+    if (c->is_3d && mip_level < c->layout.mip_levels) {
+        const uint32_t mip_d = std::max(1u, c->depth >> mip_level);
+        if (depth_slice >= mip_d) {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        }
+    }
     return XGCopyTexture2DLinearToTiled(computer, mip_level, depth_slice, linear_src, linear_row_pitch, tiled_dst,
                                         tiled_dst_size);
 }
@@ -339,6 +414,16 @@ KRAIT_MS_ABI int32_t XGCopyTexture3DLinearToTiled(KraitXgComputerHandle computer
 KRAIT_MS_ABI int32_t XGCopyTexture3DTiledToLinear(KraitXgComputerHandle computer, uint32_t mip_level,
                                                   uint32_t depth_slice, const void* tiled_src, uint64_t tiled_src_size,
                                                   void* linear_dst, uint32_t linear_row_pitch) {
+    if (!computer) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    const auto* c = static_cast<const krait::XgTextureComputer*>(computer);
+    if (c->is_3d && mip_level < c->layout.mip_levels) {
+        const uint32_t mip_d = std::max(1u, c->depth >> mip_level);
+        if (depth_slice >= mip_d) {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        }
+    }
     return XGCopyTexture2DTiledToLinear(computer, mip_level, depth_slice, tiled_src, tiled_src_size, linear_dst,
                                         linear_row_pitch);
 }

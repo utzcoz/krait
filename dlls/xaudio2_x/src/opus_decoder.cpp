@@ -3,6 +3,7 @@
 
 #include <opus/opus.h>
 
+#include <climits>
 #include <cstring>
 
 namespace krait::audio {
@@ -26,6 +27,9 @@ bool XboxOpusDecoder::Initialize(uint32_t sample_rate, uint32_t channels) {
     int err = OPUS_OK;
     OpusDecoder* dec = opus_decoder_create(static_cast<opus_int32>(sample_rate), static_cast<int>(channels), &err);
     if (!dec || err != OPUS_OK) {
+        if (dec) {
+            opus_decoder_destroy(dec);
+        }
         return false;
     }
     decoder_ = dec;
@@ -36,7 +40,7 @@ bool XboxOpusDecoder::Initialize(uint32_t sample_rate, uint32_t channels) {
 
 bool XboxOpusDecoder::DecodeSinglePacket(const uint8_t* data, size_t size, int frame_size,
                                          std::vector<float>& out_interleaved) {
-    if (!decoder_ || !data || size == 0 || frame_size <= 0) {
+    if (!decoder_ || !data || size == 0 || size > static_cast<size_t>(INT32_MAX) || frame_size <= 0) {
         return false;
     }
     out_interleaved.resize(static_cast<size_t>(frame_size) * channels_);
@@ -65,7 +69,7 @@ bool XboxOpusDecoder::DecodeFramedStream(const uint8_t* data, size_t size, Decod
         uint32_t pkt_len = 0;
         std::memcpy(&pkt_len, data + pos, 4);
         pos += 4;
-        if (pkt_len == 0 || pos + pkt_len > size) {
+        if (pkt_len == 0 || pkt_len > size - pos) {
             return false;
         }
         if (!DecodeSinglePacket(data + pos, pkt_len, max_frame, tmp)) {

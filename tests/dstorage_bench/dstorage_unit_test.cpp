@@ -440,8 +440,112 @@ int main() {
         KRAIT_CHECK(DStorageCodecDecompressBuffer(codec, cbuf.data(), c_out, dbuf.data(), dbuf.size(), &d_out) ==
                     KRAIT_STATUS_SUCCESS);
         KRAIT_CHECK(d_out == gd_src.size() && dbuf == gd_src);
+
+        /* Overflow-safe CompressBufferBound & truncated GDeflate rejection. */
+        KRAIT_CHECK(DStorageCodecCompressBufferBound(codec, UINT64_MAX) == 0u);
+        if (gd_comp.size() > 16u) {
+            std::vector<uint8_t> trunc(gd_comp.begin(), gd_comp.end() - 4);
+            std::vector<uint8_t> tdec(gd_src.size(), 0u);
+            KRAIT_CHECK(!krait::DStorageGDeflateDecompress(trunc.data(), trunc.size(), tdec.data(), tdec.size()));
+        }
         DStorageReleaseCodec(codec);
         std::cout << "[OK] GDeflate multi-tile codec, DStorage queue, and codec API roundtrip\n";
+    }
+
+    /* 8. Bounds checks, status index validation, error clearing, BCPack table validation, and barrier ordering. */
+    {
+        std::vector<uint8_t> tiny_dst(64, 0xAA);
+        KraitDStorageRequest ov_req{};
+        ov_req.file = raw_file;
+        ov_req.file_size = static_cast<uint32_t>(raw_payload.size());
+        ov_req.compression = KRAIT_DSTORAGE_COMPRESSION_NONE;
+        ov_req.dst_buffer = tiny_dst.data();
+        ov_req.dst_size = static_cast<uint32_t>(tiny_dst.size());
+        ov_req.cancellation_tag = 0xE001u;
+        KRAIT_CHECK(DStorageEnqueueRequest(q_rt, &ov_req) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageEnqueueStatus(q_rt, status, 2) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageEnqueueStatus(q_rt, status, 99) == KRAIT_STATUS_INVALID_PARAMETER);
+        DStorageSubmit(q_rt);
+        KRAIT_CHECK(DStorageIsComplete(status, 2) == 1);
+        KRAIT_CHECK(DStorageGetHResult(status, 2) == KRAIT_STATUS_INVALID_PARAMETER);
+        KraitDStorageErrorRecord er{};
+        DStorageRetrieveErrorRecord(q_rt, &er);
+        KRAIT_CHECK(er.status_code == KRAIT_STATUS_INVALID_PARAMETER && er.failed_count >= 1u);
+        KraitDStorageErrorRecord er2{};
+        DStorageRetrieveErrorRecord(q_rt, &er2);
+        KRAIT_CHECK(er2.status_code == KRAIT_STATUS_SUCCESS && er2.failed_count == 0u);
+
+        /* Subsequent valid request reports SUCCESS (no permanent error poisoning). */
+        std::vector<uint8_t> ok_dst(raw_payload.size(), 0);
+        KraitDStorageRequest ok_req = ov_req;
+        ok_req.dst_buffer = ok_dst.data();
+        ok_req.dst_size = static_cast<uint32_t>(ok_dst.size());
+        KRAIT_CHECK(DStorageEnqueueRequest(q_rt, &ok_req) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageEnqueueStatus(q_rt, status, 3) == KRAIT_STATUS_SUCCESS);
+        DStorageSubmit(q_rt);
+        KRAIT_CHECK(DStorageIsComplete(status, 3) == 1);
+        KRAIT_CHECK(DStorageGetHResult(status, 3) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(ok_dst == raw_payload);
+
+        /* Corrupted BCPack frequency table is rejected cleanly. */
+        std::vector<uint8_t> raw_bc(16 * 16 * 8, 0x5Au);
+        std::vector<uint8_t> bad_pkt;
+        std::string bperr;
+        KRAIT_CHECK(krait::BcpackEncode(KRAIT_XG_FMT_BC1_UNORM, 64, 64, raw_bc.data(), raw_bc.size(), bad_pkt, bperr));
+        const uint32_t stream_count = static_cast<uint32_t>(bad_pkt[28]) | (static_cast<uint32_t>(bad_pkt[29]) << 8);
+        const size_t tables_base = 32u + static_cast<size_t>(stream_count) * 20u;
+        bad_pkt[tables_base] ^= 0x01u;
+        std::vector<uint8_t> bad_dec;
+        krait::BcpackHeader bhdr{};
+        KRAIT_CHECK(!krait::BcpackValidatePacket(bad_pkt.data(), bad_pkt.size(), bhdr, bperr));
+        KRAIT_CHECK(!krait::BcpackDecodeCpu(bad_pkt.data(), bad_pkt.size(), bad_dec, bperr));
+
+        /* Status/Signal after a deferred request does not bypass the deferred request. */
+        ::setenv("KRAIT_DSTORAGE_MAX_INFLIGHT_MB", "1", 1);
+        KraitDStorageFactoryHandle bf = nullptr;
+        KRAIT_CHECK(DStorageGetFactory(&bf) == KRAIT_STATUS_SUCCESS);
+        KraitDStorageQueueHandle bq = nullptr;
+        KRAIT_CHECK(DStorageCreateQueue(bf, KRAIT_DSTORAGE_PRIORITY_NORMAL, dev_h, &bq) == KRAIT_STATUS_SUCCESS);
+        KraitDStorageStatusArrayHandle bsa = nullptr;
+        KRAIT_CHECK(DStorageCreateStatusArray(bf, 2, &bsa) == KRAIT_STATUS_SUCCESS);
+        KraitD3D12FenceXHandle bfence = nullptr;
+        KRAIT_CHECK(D3D12XCreateFence(dev_h, 0, &bfence) == KRAIT_STATUS_SUCCESS);
+
+        std::vector<uint8_t> half(600u * 1024u, 0x33u);
+        const fs::path hpath = tmp / "barrier.bin";
+        WriteFile(hpath, half);
+        KraitDStorageFileHandle hf = nullptr;
+        KRAIT_CHECK(DStorageOpenFile(bf, hpath.c_str(), &hf) == KRAIT_STATUS_SUCCESS);
+        std::vector<uint8_t> out_a(half.size(), 0), out_b(half.size(), 0);
+        KraitDStorageRequest ra{};
+        ra.file = hf;
+        ra.file_size = static_cast<uint32_t>(half.size());
+        ra.compression = KRAIT_DSTORAGE_COMPRESSION_NONE;
+        ra.dst_buffer = out_a.data();
+        ra.dst_size = static_cast<uint32_t>(out_a.size());
+        ra.cancellation_tag = 0xB001u;
+        KraitDStorageRequest rb = ra;
+        rb.dst_buffer = out_b.data();
+        rb.cancellation_tag = 0xB002u;
+
+        krait::DStorageResetExecutionOrder();
+        KRAIT_CHECK(DStorageEnqueueRequest(bq, &ra) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageEnqueueRequest(bq, &rb) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageEnqueueStatus(bq, bsa, 0) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(DStorageEnqueueSignal(bq, bfence, 42) == KRAIT_STATUS_SUCCESS);
+        DStorageSubmit(bq);
+        KRAIT_CHECK(DStorageIsComplete(bsa, 0) == 1 && DStorageGetHResult(bsa, 0) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(D3D12XGetFenceCompletedValue(bfence) == 42);
+        const auto bar_order = krait::DStorageGetExecutionOrder();
+        KRAIT_CHECK(bar_order.size() == 2 && bar_order[0] == 0xB001u && bar_order[1] == 0xB002u);
+
+        DStorageCloseFile(hf);
+        D3D12XRelease(bfence);
+        DStorageReleaseStatusArray(bsa);
+        DStorageReleaseQueue(bq);
+        DStorageReleaseFactory(bf);
+        ::unsetenv("KRAIT_DSTORAGE_MAX_INFLIGHT_MB");
+        std::cout << "[OK] DStorage bounds checks, error clearing, BCPack table validation, and barrier ordering\n";
     }
 
     XMemVirtualFree(uma_dst, 0, KRAIT_MEM_RELEASE);

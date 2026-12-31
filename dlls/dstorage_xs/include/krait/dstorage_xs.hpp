@@ -3,6 +3,7 @@
 #define KRAIT_DSTORAGE_XS_HPP
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -121,6 +122,11 @@ class IoUringBackend {
     IoUringBackend();
     ~IoUringBackend();
 
+    IoUringBackend(const IoUringBackend&) = delete;
+    IoUringBackend& operator=(const IoUringBackend&) = delete;
+    IoUringBackend(IoUringBackend&&) = delete;
+    IoUringBackend& operator=(IoUringBackend&&) = delete;
+
     bool UsingIoUring() const { return ring_fd_ >= 0; }
     bool HasFixedBuffers() const { return fixed_buffers_registered_; }
     bool LastReadUsedFixedBuffers() const;
@@ -133,7 +139,10 @@ class IoUringBackend {
 
     bool InitRing(uint32_t entries);
     void ShutdownRing();
+    void ShutdownRingUnlocked();
 
+    std::mutex ring_mu_;
+    uint64_t next_user_data_ = 1u;
     int ring_fd_ = -1;
     void* sq_ring_ = nullptr;
     size_t sq_ring_sz_ = 0;

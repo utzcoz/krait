@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -226,13 +227,14 @@ class XgGpuDetiler {
                        uint32_t linear_row_pitch, bool linear_to_tiled);
 
   private:
+    bool AllocateDescriptorSetLocked(VkDescriptorSet& out_set);
+
+    std::mutex mu_;
     VkDevice device_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
-    VkDescriptorPool pool_ = VK_NULL_HANDLE;
-    std::vector<VkDescriptorSet> sets_;
-    size_t next_set_ = 0;
+    std::vector<VkDescriptorPool> pools_;
 };
 
 } // namespace krait

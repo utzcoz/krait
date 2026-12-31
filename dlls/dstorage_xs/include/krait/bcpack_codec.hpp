@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,8 @@ bool BcpackEncode(uint32_t xg_format, uint32_t width, uint32_t height, const uin
 
 bool BcpackParseHeader(const uint8_t* packet, size_t packet_size, BcpackHeader& out_header);
 
+bool BcpackValidatePacket(const uint8_t* packet, size_t packet_size, BcpackHeader& out_header, std::string& error);
+
 bool BcpackDecodeCpu(const uint8_t* packet, size_t packet_size, std::vector<uint8_t>& out_raw_blocks,
                      std::string& error);
 
@@ -56,13 +59,14 @@ class BcpackGpuDecoder {
                       VkBuffer dst_raw_buf, uint64_t dst_offset, uint64_t dst_size, const BcpackHeader& header);
 
   private:
+    bool AllocateDescriptorSetLocked(VkDescriptorSet& out_set);
+
+    std::mutex mu_;
     VkDevice device_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
-    VkDescriptorPool pool_ = VK_NULL_HANDLE;
-    std::vector<VkDescriptorSet> sets_;
-    size_t next_set_ = 0;
+    std::vector<VkDescriptorPool> pools_;
 };
 
 } // namespace krait

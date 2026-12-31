@@ -224,19 +224,94 @@ bool BcpackParseHeader(const uint8_t* packet, size_t packet_size, BcpackHeader& 
     return out_header.version == 1u && out_header.stream_count > 0 && out_header.raw_size > 0;
 }
 
-bool BcpackDecodeCpu(const uint8_t* packet, size_t packet_size, std::vector<uint8_t>& out_raw_blocks,
-                     std::string& error) {
-    BcpackHeader hdr{};
-    if (!BcpackParseHeader(packet, packet_size, hdr) || hdr.stream_count > kMaxStreams) {
+bool BcpackValidatePacket(const uint8_t* packet, size_t packet_size, BcpackHeader& out_header, std::string& error) {
+    if (!BcpackParseHeader(packet, packet_size, out_header) || out_header.stream_count > kMaxStreams) {
         error = "invalid BCPack header";
         return false;
     }
-    const size_t tables_base = 32u + static_cast<size_t>(hdr.stream_count) * 20u;
+    uint32_t expected_block_bytes = 0u;
+    if (!IsSupportedBcFormat(out_header.xg_format, expected_block_bytes) ||
+        out_header.block_bytes != expected_block_bytes) {
+        error = "unsupported BCPack format or block size";
+        return false;
+    }
+    constexpr uint64_t kMaxRawBytes = 512ull * 1024ull * 1024ull;
+    if (out_header.width == 0u || out_header.height == 0u || out_header.raw_size > kMaxRawBytes) {
+        error = "invalid BCPack dimensions or raw size";
+        return false;
+    }
+    const uint64_t w_blk = (static_cast<uint64_t>(out_header.width) + 3ull) / 4ull;
+    const uint64_t h_blk = (static_cast<uint64_t>(out_header.height) + 3ull) / 4ull;
+    const uint64_t max_w = ((w_blk + 127ull) / 128ull) * 128ull;
+    const uint64_t max_h = ((h_blk + 127ull) / 128ull) * 128ull;
+    if (max_w > UINT64_MAX / max_h || (max_w * max_h) > UINT64_MAX / expected_block_bytes) {
+        error = "BCPack surface size overflow";
+        return false;
+    }
+    const uint64_t max_surface_bytes = std::max<uint64_t>(65536ull, max_w * max_h * expected_block_bytes);
+    if (out_header.raw_size > max_surface_bytes) {
+        error = "BCPack raw size exceeds texture bounds";
+        return false;
+    }
+
+    const size_t tables_base = 32u + static_cast<size_t>(out_header.stream_count) * 20u;
     const size_t min_size = tables_base + 512u + 512u + kRansScale;
     if (packet_size < min_size) {
         error = "truncated BCPack tables";
         return false;
     }
+
+    std::array<uint16_t, 256> freqs{};
+    std::array<uint16_t, 256> cum{};
+    std::memcpy(freqs.data(), packet + tables_base, 512u);
+    std::memcpy(cum.data(), packet + tables_base + 512u, 512u);
+    const uint8_t* slot_to_sym = packet + tables_base + 1024u;
+
+    uint32_t running = 0u;
+    for (size_t s = 0; s < 256; ++s) {
+        if (cum[s] != running) {
+            error = "invalid BCPack cumulative frequency table";
+            return false;
+        }
+        running += freqs[s];
+    }
+    if (running != kRansScale) {
+        error = "invalid BCPack frequency table sum";
+        return false;
+    }
+    for (uint32_t slot = 0; slot < kRansScale; ++slot) {
+        const uint8_t sym = slot_to_sym[slot];
+        const uint32_t f = freqs[sym];
+        const uint32_t c = cum[sym];
+        if (f == 0u || slot < c || slot >= c + f) {
+            error = "invalid BCPack slot lookup table";
+            return false;
+        }
+    }
+
+    for (uint32_t sid = 0; sid < out_header.stream_count; ++sid) {
+        const uint8_t* e = packet + 32u + static_cast<size_t>(sid) * 20u;
+        const uint32_t out_off = ReadU32(e + 0);
+        const uint32_t out_len = ReadU32(e + 4);
+        const uint32_t data_off = ReadU32(e + 8);
+        const uint32_t data_len = ReadU32(e + 12);
+        if ((out_off & 3u) != 0u ||
+            static_cast<uint64_t>(out_off) + static_cast<uint64_t>(out_len) > out_header.raw_size ||
+            static_cast<uint64_t>(data_off) + static_cast<uint64_t>(data_len) > packet_size) {
+            error = "BCPack stream out of bounds";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool BcpackDecodeCpu(const uint8_t* packet, size_t packet_size, std::vector<uint8_t>& out_raw_blocks,
+                     std::string& error) {
+    BcpackHeader hdr{};
+    if (!BcpackValidatePacket(packet, packet_size, hdr, error)) {
+        return false;
+    }
+    const size_t tables_base = 32u + static_cast<size_t>(hdr.stream_count) * 20u;
 
     std::array<uint16_t, 256> freqs{};
     std::array<uint16_t, 256> cum{};
@@ -253,11 +328,6 @@ bool BcpackDecodeCpu(const uint8_t* packet, size_t packet_size, std::vector<uint
         const uint32_t data_len = ReadU32(e + 12);
         uint32_t state = ReadU32(e + 16);
 
-        if (static_cast<uint64_t>(out_off) + static_cast<uint64_t>(out_len) > hdr.raw_size ||
-            static_cast<uint64_t>(data_off) + static_cast<uint64_t>(data_len) > packet_size) {
-            error = "BCPack stream out of bounds";
-            return false;
-        }
         size_t ptr = data_off;
         const size_t data_end = static_cast<size_t>(data_off) + data_len;
         for (uint32_t i = 0; i < out_len; ++i) {
@@ -324,29 +394,25 @@ bool BcpackGpuDecoder::Initialize(VkDevice device) {
         return false;
     }
 
-    constexpr uint32_t kMaxSets = 64;
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxSets * 2};
-    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kMaxSets, 1, &ps};
-    if (vkCreateDescriptorPool(device_, &dp_ci, nullptr, &pool_) != VK_SUCCESS) {
+    constexpr uint32_t kSetsPerPool = 64u;
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSetsPerPool * 2u};
+    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kSetsPerPool, 1, &ps};
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(device_, &dp_ci, nullptr, &pool) != VK_SUCCESS) {
         Shutdown();
         return false;
     }
-    std::vector<VkDescriptorSetLayout> layouts(kMaxSets, dsl_);
-    sets_.resize(kMaxSets, VK_NULL_HANDLE);
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool_, kMaxSets,
-                                   layouts.data()};
-    if (vkAllocateDescriptorSets(device_, &ai, sets_.data()) != VK_SUCCESS) {
-        Shutdown();
-        return false;
-    }
-    next_set_ = 0;
+    pools_.push_back(pool);
     return true;
 }
 
 void BcpackGpuDecoder::Shutdown() {
+    std::lock_guard<std::mutex> lock(mu_);
     if (device_ != VK_NULL_HANDLE) {
-        if (pool_ != VK_NULL_HANDLE)
-            vkDestroyDescriptorPool(device_, pool_, nullptr);
+        for (VkDescriptorPool p : pools_) {
+            if (p != VK_NULL_HANDLE)
+                vkDestroyDescriptorPool(device_, p, nullptr);
+        }
         if (pipeline_ != VK_NULL_HANDLE)
             vkDestroyPipeline(device_, pipeline_, nullptr);
         if (pipeline_layout_ != VK_NULL_HANDLE)
@@ -354,32 +420,67 @@ void BcpackGpuDecoder::Shutdown() {
         if (dsl_ != VK_NULL_HANDLE)
             vkDestroyDescriptorSetLayout(device_, dsl_, nullptr);
     }
-    pool_ = VK_NULL_HANDLE;
+    pools_.clear();
     pipeline_ = VK_NULL_HANDLE;
     pipeline_layout_ = VK_NULL_HANDLE;
     dsl_ = VK_NULL_HANDLE;
-    sets_.clear();
-    next_set_ = 0;
     device_ = VK_NULL_HANDLE;
+}
+
+bool BcpackGpuDecoder::AllocateDescriptorSetLocked(VkDescriptorSet& out_set) {
+    out_set = VK_NULL_HANDLE;
+    if (device_ == VK_NULL_HANDLE || dsl_ == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!pools_.empty()) {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pools_.back(), 1u,
+                                       &dsl_};
+        const VkResult rc = vkAllocateDescriptorSets(device_, &ai, &out_set);
+        if (rc == VK_SUCCESS) {
+            return true;
+        }
+        if (rc != VK_ERROR_OUT_OF_POOL_MEMORY && rc != VK_ERROR_FRAGMENTED_POOL) {
+            return false;
+        }
+    }
+    constexpr uint32_t kSetsPerPool = 64u;
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSetsPerPool * 2u};
+    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kSetsPerPool, 1, &ps};
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(device_, &dp_ci, nullptr, &pool) != VK_SUCCESS) {
+        return false;
+    }
+    pools_.push_back(pool);
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1u, &dsl_};
+    return vkAllocateDescriptorSets(device_, &ai, &out_set) == VK_SUCCESS;
 }
 
 bool BcpackGpuDecoder::RecordDecode(VkCommandBuffer cmd, VkBuffer src_packet_buf, uint64_t src_offset,
                                     uint64_t src_size, VkBuffer dst_raw_buf, uint64_t dst_offset, uint64_t dst_size,
                                     const BcpackHeader& header) {
-    if (!IsReady() || header.stream_count == 0) {
+    if (!IsReady() || cmd == VK_NULL_HANDLE || src_packet_buf == VK_NULL_HANDLE || dst_raw_buf == VK_NULL_HANDLE ||
+        header.stream_count == 0u || header.stream_count > kMaxStreams || header.raw_size == 0u) {
         return false;
     }
-    VkDescriptorSet set = sets_[next_set_ % sets_.size()];
-    next_set_ = (next_set_ + 1u) % sets_.size();
-
-    VkDescriptorBufferInfo s_info{src_packet_buf, src_offset, src_size};
-    VkDescriptorBufferInfo d_info{dst_raw_buf, dst_offset, dst_size};
-    VkWriteDescriptorSet writes[2]{};
-    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,     0,      0, 1,
-                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &s_info, nullptr};
-    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,     1,      0, 1,
-                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &d_info, nullptr};
-    vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    const uint64_t min_src = 32ull + static_cast<uint64_t>(header.stream_count) * 20ull + 512ull + 512ull + kRansScale;
+    if (src_size < min_src || dst_size < header.raw_size) {
+        return false;
+    }
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!AllocateDescriptorSetLocked(set)) {
+            return false;
+        }
+        VkDescriptorBufferInfo s_info{src_packet_buf, src_offset, src_size};
+        VkDescriptorBufferInfo d_info{dst_raw_buf, dst_offset, dst_size};
+        VkWriteDescriptorSet writes[2]{};
+        writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,     0,      0, 1,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &s_info, nullptr};
+        writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,     1,      0, 1,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &d_info, nullptr};
+        vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    }
 
     BcpackPushConstants pc{header.stream_count, header.raw_size, header.block_bytes, 0u};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);

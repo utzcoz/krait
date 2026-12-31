@@ -91,6 +91,7 @@ struct KraitX3DDspSettings {
     float lpf_direct_coefficient;
 };
 
+#pragma pack(push, 1)
 struct KraitWaveFormatEx {
     uint16_t format_tag;
     uint16_t channels;
@@ -115,6 +116,12 @@ struct KraitXma2WaveFormatEx {
     uint8_t encoder_version;
     uint16_t block_count;
 };
+#pragma pack(pop)
+
+#ifdef __cplusplus
+static_assert(sizeof(KraitWaveFormatEx) == 18, "KraitWaveFormatEx must match packed WAVEFORMATEX size");
+static_assert(sizeof(KraitXma2WaveFormatEx) == 52, "KraitXma2WaveFormatEx must match packed XMA2WAVEFORMATEX size");
+#endif
 
 struct KraitAudioBuffer {
     uint32_t flags;

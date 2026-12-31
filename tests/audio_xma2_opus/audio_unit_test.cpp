@@ -99,6 +99,14 @@ int main() {
     /* Expect [10..30) (20) + 2*[20..30) (20) + [30..50) (20) = 60 frames = 120 floats. */
     KRAIT_CHECK(win.size() == 120);
     KRAIT_CHECK(win[0] == 10.0f && win[40] == 20.0f && win[60] == 20.0f && win[80] == 30.0f);
+    /* play_begin >= loop_end must never emit frames before play_begin. */
+    const auto win_clamped = krait::audio::ApplyPlayAndLoopWindow(ramp.data(), 100, 2, 40, 20, 0, 10, 3);
+    KRAIT_CHECK(win_clamped.size() == 40 && win_clamped[0] == 40.0f && win_clamped[38] == 59.0f);
+    /* Infinite loop count constants must remain bounded without OOM. */
+    const auto win_inf = krait::audio::ApplyPlayAndLoopWindow(ramp.data(), 100, 2, 0, 100, 0, 100, 255u);
+    KRAIT_CHECK(!win_inf.empty());
+    static_assert(sizeof(KraitWaveFormatEx) == 18, "packed WAVEFORMATEX");
+    static_assert(sizeof(KraitXma2WaveFormatEx) == 52, "packed XMA2WAVEFORMATEX");
     std::cout << "[OK] Exact PlayBegin/PlayLength/LoopBegin/LoopLength/LoopCount windowing\n";
 
     /* 3. WAVE_FORMAT_XMA2 (0x0166) libavcodec decoder availability and lifecycle. */
@@ -194,6 +202,65 @@ int main() {
     XAudio2DestroyVoice(master);
     XAudio2Release(engine);
 
+    /* 6b. Infinite loop playback, 24 kHz -> 48 kHz resampling, re-entrant XAPO, and X3D NaN rejection. */
+    {
+        KraitX3DHandle bad_x3d = nullptr;
+        KRAIT_CHECK(X3DAudioInitialize(0x3u, NAN, &bad_x3d) == KRAIT_STATUS_INVALID_PARAMETER);
+
+        KraitXAudio2Handle eng2 = nullptr;
+        KraitXAudio2VoiceHandle mst2 = nullptr;
+        KraitXAudio2VoiceHandle loop_v = nullptr;
+        KraitXAudio2VoiceHandle rs_v = nullptr;
+        KRAIT_CHECK(XAudio2Create(&eng2, 0) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(XAudio2CreateMasteringVoice(eng2, 2, 48000u, &mst2) == KRAIT_STATUS_SUCCESS);
+
+        KraitWaveFormatEx f32_48k{KRAIT_WAVE_FORMAT_IEEE_FLOAT, 2u, 48000u, 384000u, 8u, 32u, 0u};
+        KRAIT_CHECK(XAudio2CreateSourceVoice(eng2, &f32_48k, nullptr, 0, &loop_v) == KRAIT_STATUS_SUCCESS);
+        std::vector<float> pulse(16 * 2, 0.5f);
+        KraitAudioBuffer inf_buf{};
+        inf_buf.audio_data = reinterpret_cast<const uint8_t*>(pulse.data());
+        inf_buf.audio_bytes = static_cast<uint32_t>(pulse.size() * sizeof(float));
+        inf_buf.loop_begin = 0u;
+        inf_buf.loop_length = 16u;
+        inf_buf.loop_count = 255u; /* XAUDIO2_LOOP_INFINITE */
+        KRAIT_CHECK(XAudio2SubmitSourceBuffer(loop_v, &inf_buf) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(XAudio2StartVoice(loop_v) == KRAIT_STATUS_SUCCESS);
+
+        struct ReentrantCtx {
+            KraitXAudio2VoiceHandle voice = nullptr;
+            uint32_t calls = 0;
+        } rctx{loop_v, 0};
+        auto reentrant_fx = [](void* ctx, float*, uint64_t) KRAIT_MS_ABI {
+            auto* rc = static_cast<ReentrantCtx*>(ctx);
+            rc->calls += 1u;
+            (void)XAudio2SetVoiceVolume(rc->voice, 0.75f);
+        };
+        KraitXapoDesc rchain[1]{{KRAIT_XAPO_CUSTOM, 1u, 0.0f, 0.0f, +reentrant_fx, &rctx}};
+        KRAIT_CHECK(XAudio2SetEffectChain(loop_v, rchain, 1u) == KRAIT_STATUS_SUCCESS);
+
+        std::vector<float> lout(64 * 2, 0.0f);
+        KRAIT_CHECK(XAudio2RenderFrames(eng2, lout.data(), 64) == 64u);
+        KRAIT_CHECK(rctx.calls == 1u && lout[63 * 2] > 0.1f);
+        XAudio2DestroyVoice(loop_v);
+
+        /* 24 kHz -> 48 kHz linear resampling doubles rendered frame count. */
+        KraitWaveFormatEx f32_24k{KRAIT_WAVE_FORMAT_IEEE_FLOAT, 1u, 24000u, 96000u, 4u, 32u, 0u};
+        KRAIT_CHECK(XAudio2CreateSourceVoice(eng2, &f32_24k, nullptr, 0, &rs_v) == KRAIT_STATUS_SUCCESS);
+        std::vector<float> src24(100, 0.5f);
+        KraitAudioBuffer b24{};
+        b24.audio_data = reinterpret_cast<const uint8_t*>(src24.data());
+        b24.audio_bytes = static_cast<uint32_t>(src24.size() * sizeof(float));
+        KRAIT_CHECK(XAudio2SubmitSourceBuffer(rs_v, &b24) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(XAudio2StartVoice(rs_v) == KRAIT_STATUS_SUCCESS);
+        std::vector<float> rout(256 * 2, 0.0f);
+        const uint64_t rframes = XAudio2RenderFrames(eng2, rout.data(), 256);
+        KRAIT_CHECK(rframes >= 190u && rframes <= 210u);
+        XAudio2DestroyVoice(rs_v);
+        XAudio2DestroyVoice(mst2);
+        XAudio2Release(eng2);
+        std::cout << "[OK] Infinite loop, re-entrant XAPO, 24k->48k resampling, and X3D NaN guard\n";
+    }
+
     /* 7. 7.1.4 bed downmix and 3D dynamic Spatial Audio binaural object rendering. */
     const float f714[12] = {0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f};
     krait::audio::DownmixFrameToStereo(f714, 12, dl, dr);
@@ -260,6 +327,23 @@ int main() {
                 KRAIT_STATUS_SUCCESS);
     KRAIT_CHECK(avail_dyn == 16u);
     KRAIT_CHECK(KraitSpatialAudioStreamEndUpdatingObjects(sa_stream) == KRAIT_STATUS_SUCCESS);
+
+    /* Non-finite position/sample inputs must yield finite output and never poison later blocks. */
+    KraitSpatialAudioObjectHandle obj_nan = nullptr;
+    KRAIT_CHECK(KraitSpatialAudioActivateObject(sa_stream, KRAIT_AUDIO_OBJECT_TYPE_DYNAMIC, &obj_nan) ==
+                KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(KraitSpatialAudioObjectSetPosition(obj_nan, INFINITY, NAN, 1.0f) == KRAIT_STATUS_SUCCESS);
+    float* buf_nan = nullptr;
+    uint32_t len_nan = 0u;
+    KRAIT_CHECK(KraitSpatialAudioObjectGetBuffer(obj_nan, &buf_nan, &len_nan) == KRAIT_STATUS_SUCCESS);
+    buf_nan[0] = NAN;
+    buf_nan[1] = 0.5f;
+    KRAIT_CHECK(KraitSpatialAudioStreamRenderStereo(sa_stream, sa_pcm.data(), 64u) == 64u);
+    for (size_t i = 0; i < 64u * 2u; ++i) {
+        KRAIT_CHECK(std::isfinite(sa_pcm[i]));
+    }
+    KraitSpatialAudioObjectRelease(obj_nan);
+
     KRAIT_CHECK(KraitSpatialAudioStreamStop(sa_stream) == KRAIT_STATUS_SUCCESS);
     KraitSpatialAudioStreamRelease(sa_stream);
     KraitSpatialAudioClientRelease(sa_client);

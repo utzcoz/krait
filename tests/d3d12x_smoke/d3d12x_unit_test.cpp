@@ -125,7 +125,33 @@ void TestXgRoundTripAllModes() {
     KRAIT_CHECK(XGCopyTexture3DTiledToLinear(c3, 0, 2, vol_tiled.data(), vol_tiled.size(), slice_out.data(), 32 * 4) ==
                 KRAIT_STATUS_SUCCESS);
     KRAIT_CHECK(slice_out == slice_in);
+    /* Mip 1 has depth 2, so depth_slice = 2 must be rejected. */
+    KRAIT_CHECK(XGCopyTexture3DLinearToTiled(c3, 1, 2, slice_in.data(), 16 * 4, vol_tiled.data(), vol_tiled.size()) ==
+                KRAIT_STATUS_INVALID_PARAMETER);
+    KRAIT_CHECK(XGCopyTexture3DTiledToLinear(c3, 1, 2, vol_tiled.data(), vol_tiled.size(), slice_out.data(), 16 * 4) ==
+                KRAIT_STATUS_INVALID_PARAMETER);
     XGReleaseTextureComputer(c3);
+
+    /* Overflowing 2D texture dimensions must be rejected cleanly. */
+    KraitXgTexture2DDesc ov2d{0x10000000u, 16u, 1u, 1u, KRAIT_XG_FMT_R32G32B32A32_FLOAT, KRAIT_XG_SWIZZLE_LINEAR,
+                              0u,          1u};
+    KraitXgComputerHandle ov_comp = nullptr;
+    KRAIT_CHECK(XGCreateTexture2DComputer(&ov2d, KRAIT_CONSOLE_DEVICE_SERIES_X, &ov_comp) ==
+                KRAIT_STATUS_INVALID_PARAMETER);
+
+    /* Unbalanced PIXEndEvent must not invoke end-label callback, and null ETW handle returns 87. */
+    static int g_pix_end_calls = 0;
+    g_pix_end_calls = 0;
+    krait::ResetTelemetryCounters();
+    krait::PixSetLabelCallback([](int kind, const char*, uint32_t) {
+        if (kind == 2) {
+            g_pix_end_calls += 1;
+        }
+    });
+    PIXEndEvent(nullptr);
+    KRAIT_CHECK(g_pix_end_calls == 0);
+    krait::PixSetLabelCallback(nullptr);
+    KRAIT_CHECK(EtwEventRegister(nullptr, nullptr, nullptr, nullptr) == 87u);
 
     std::cout << "[OK] xg_xs linear<->tiled round-trip (all modes, LUTs, 3D textures, new formats)\n";
 }
@@ -190,6 +216,11 @@ void TestXgGpuDetileParity(krait::D3D12DeviceXProxy* dev) {
     std::memset(dst_ptr, 0, linear_bytes);
 
     KRAIT_CHECK(dev->RunImmediate([&](VkCommandBuffer cmd) {
+        /* Reject non-4-byte-aligned row pitch and undersized destination range. */
+        KRAIT_CHECK(!dev->GpuDetiler().RecordConvert(cmd, src_buf, 0, tiled.size(), dst_buf, 0, linear_bytes, desc,
+                                                     layout, 0, 0, row_bytes + 2u, false));
+        KRAIT_CHECK(!dev->GpuDetiler().RecordConvert(cmd, src_buf, 0, tiled.size(), dst_buf, 0, linear_bytes - 4u, desc,
+                                                     layout, 0, 0, row_bytes, false));
         KRAIT_CHECK(dev->GpuDetiler().RecordConvert(cmd, src_buf, 0, tiled.size(), dst_buf, 0, linear_bytes, desc,
                                                     layout, 0, 0, row_bytes, false));
     }));

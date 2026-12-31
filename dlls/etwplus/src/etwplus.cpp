@@ -26,9 +26,10 @@ KRAIT_MS_ABI uint32_t EtwEventRegister(const void* provider_id, const void* enab
     (void)provider_id;
     (void)enable_cb;
     (void)ctx;
-    if (handle) {
-        *handle = krait::g_next_handle.fetch_add(1, std::memory_order_relaxed);
+    if (!handle) {
+        return 87u; /* ERROR_INVALID_PARAMETER */
     }
+    *handle = krait::g_next_handle.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
 

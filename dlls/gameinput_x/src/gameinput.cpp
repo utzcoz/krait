@@ -13,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -70,7 +71,7 @@ float g_deadzone = 0.08f;
 std::unordered_map<uint32_t, DeviceRecord> g_devices;
 std::vector<CallbackEntry> g_callbacks;
 std::vector<ReadingCallbackEntry> g_reading_callbacks;
-std::vector<GameInputDispatcherObj*> g_dispatchers;
+std::vector<std::shared_ptr<GameInputDispatcherObj>> g_dispatchers;
 
 uint64_t MonotonicNowNs() {
     timespec ts{};
@@ -79,18 +80,24 @@ uint64_t MonotonicNowNs() {
 }
 
 float ClampUnit(float v) {
-    return std::clamp(v, 0.0f, 1.0f);
+    return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f;
 }
 
 void ApplyRadialDeadzone(float& x, float& y, float deadzone) {
-    const float mag = std::sqrt(x * x + y * y);
-    if (mag <= deadzone) {
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+        x = 0.0f;
+        y = 0.0f;
+        return;
+    }
+    const float dz = std::isfinite(deadzone) ? std::clamp(deadzone, 0.0f, 0.9f) : 0.08f;
+    const float mag = std::hypot(x, y);
+    if (!std::isfinite(mag) || mag <= dz) {
         x = 0.0f;
         y = 0.0f;
         return;
     }
     const float clamped = std::min(mag, 1.0f);
-    const float scaled = (clamped - deadzone) / (1.0f - deadzone);
+    const float scaled = (clamped - dz) / (1.0f - dz);
     const float scale = scaled / mag;
     x *= scale;
     y *= scale;
@@ -111,7 +118,7 @@ void NotifyCallbacks(uint32_t device_id, uint32_t connected) {
 
 void NotifyReadingCallbacks(uint32_t device_id, uint32_t kind, uint64_t timestamp_ns) {
     std::vector<ReadingCallbackEntry> matched;
-    std::vector<GameInputDispatcherObj*> dispatchers;
+    std::vector<std::shared_ptr<GameInputDispatcherObj>> dispatchers;
     {
         std::lock_guard lock(g_input_mutex);
         for (const auto& entry : g_reading_callbacks) {
@@ -125,7 +132,7 @@ void NotifyReadingCallbacks(uint32_t device_id, uint32_t kind, uint64_t timestam
         return;
     }
     if (!dispatchers.empty()) {
-        for (auto* disp : dispatchers) {
+        for (const auto& disp : dispatchers) {
             std::lock_guard dlock(disp->mu);
             for (const auto& entry : matched) {
                 disp->queue.push_back(QueuedReadingEvent{entry, device_id, kind, timestamp_ns});
@@ -195,10 +202,20 @@ void NotifyReadingCallbacks(uint32_t device_id, uint32_t kind, uint64_t timestam
 }
 
 [[gnu::noinline]] void UnregisterReadingCbImpl(uint64_t token) {
-    std::lock_guard lock(g_input_mutex);
-    g_reading_callbacks.erase(std::remove_if(g_reading_callbacks.begin(), g_reading_callbacks.end(),
-                                             [token](const ReadingCallbackEntry& e) { return e.token == token; }),
-                              g_reading_callbacks.end());
+    std::vector<std::shared_ptr<GameInputDispatcherObj>> dispatchers;
+    {
+        std::lock_guard lock(g_input_mutex);
+        g_reading_callbacks.erase(std::remove_if(g_reading_callbacks.begin(), g_reading_callbacks.end(),
+                                                 [token](const ReadingCallbackEntry& e) { return e.token == token; }),
+                                  g_reading_callbacks.end());
+        dispatchers = g_dispatchers;
+    }
+    for (const auto& disp : dispatchers) {
+        std::lock_guard dlock(disp->mu);
+        disp->queue.erase(std::remove_if(disp->queue.begin(), disp->queue.end(),
+                                         [token](const QueuedReadingEvent& ev) { return ev.entry.token == token; }),
+                          disp->queue.end());
+    }
 }
 
 [[gnu::noinline]] int32_t CreateDispatcherImpl(KraitGameInputHandle input,
@@ -206,12 +223,13 @@ void NotifyReadingCallbacks(uint32_t device_id, uint32_t kind, uint64_t timestam
     if (!input || !out_dispatcher) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    auto* disp = new GameInputDispatcherObj();
+    auto disp = std::make_shared<GameInputDispatcherObj>();
+    auto* raw = disp.get();
     {
         std::lock_guard lock(g_input_mutex);
-        g_dispatchers.push_back(disp);
+        g_dispatchers.push_back(std::move(disp));
     }
-    *out_dispatcher = disp;
+    *out_dispatcher = raw;
     return KRAIT_STATUS_SUCCESS;
 }
 
@@ -220,9 +238,25 @@ void NotifyReadingCallbacks(uint32_t device_id, uint32_t kind, uint64_t timestam
     if (!dispatcher) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    auto* disp = static_cast<GameInputDispatcherObj*>(dispatcher);
+    std::shared_ptr<GameInputDispatcherObj> disp;
+    {
+        std::lock_guard lock(g_input_mutex);
+        for (const auto& d : g_dispatchers) {
+            if (d.get() == dispatcher) {
+                disp = d;
+                break;
+            }
+        }
+    }
+    if (!disp) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
     const uint64_t start_ns = MonotonicNowNs();
-    const uint64_t deadline_ns = quota_us > 0 ? start_ns + quota_us * 1000ULL : UINT64_MAX;
+    uint64_t deadline_ns = UINT64_MAX;
+    if (quota_us > 0u) {
+        const uint64_t quota_ns = quota_us > (UINT64_MAX / 1000ULL) ? UINT64_MAX : (quota_us * 1000ULL);
+        deadline_ns = (quota_ns > UINT64_MAX - start_ns) ? UINT64_MAX : (start_ns + quota_ns);
+    }
     uint32_t dispatched = 0;
     for (;;) {
         QueuedReadingEvent ev{};
@@ -234,10 +268,20 @@ void NotifyReadingCallbacks(uint32_t device_id, uint32_t kind, uint64_t timestam
             ev = disp->queue.front();
             disp->queue.pop_front();
         }
-        if (ev.entry.cb) {
-            ev.entry.cb(ev.entry.token, ev.entry.context, ev.device_id, ev.kind, ev.timestamp_ns);
+        bool still_registered = false;
+        {
+            std::lock_guard lock(g_input_mutex);
+            for (const auto& entry : g_reading_callbacks) {
+                if (entry.token == ev.entry.token) {
+                    still_registered = true;
+                    break;
+                }
+            }
         }
-        ++dispatched;
+        if (still_registered && ev.entry.cb) {
+            ev.entry.cb(ev.entry.token, ev.entry.context, ev.device_id, ev.kind, ev.timestamp_ns);
+            ++dispatched;
+        }
         if (MonotonicNowNs() >= deadline_ns) {
             break;
         }
@@ -249,15 +293,21 @@ void NotifyReadingCallbacks(uint32_t device_id, uint32_t kind, uint64_t timestam
 }
 
 [[gnu::noinline]] void ReleaseDispatcherImpl(KraitGameInputDispatcherHandle dispatcher) {
-    auto* disp = static_cast<GameInputDispatcherObj*>(dispatcher);
-    if (!disp) {
+    if (!dispatcher) {
         return;
     }
+    std::shared_ptr<GameInputDispatcherObj> held;
     {
         std::lock_guard lock(g_input_mutex);
-        g_dispatchers.erase(std::remove(g_dispatchers.begin(), g_dispatchers.end(), disp), g_dispatchers.end());
+        for (auto it = g_dispatchers.begin(); it != g_dispatchers.end(); ++it) {
+            if (it->get() == dispatcher) {
+                held = std::move(*it);
+                g_dispatchers.erase(it);
+                break;
+            }
+        }
     }
-    delete disp;
+    held.reset();
 }
 
 [[gnu::noinline]] int32_t ProbeBackendNameImpl(char* out_buf, uint32_t buf_size) {
@@ -408,7 +458,7 @@ KraitRumbleParams VirtualGamepad::LastRumble(uint32_t device_id) {
 
 void VirtualGamepad::SetDeadzone(float radius) {
     std::lock_guard lock(g_input_mutex);
-    g_deadzone = std::clamp(radius, 0.0f, 0.9f);
+    g_deadzone = std::isfinite(radius) ? std::clamp(radius, 0.0f, 0.9f) : 0.08f;
 }
 
 } // namespace krait

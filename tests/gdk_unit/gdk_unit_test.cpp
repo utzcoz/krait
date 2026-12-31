@@ -370,6 +370,141 @@ void TestXCurlLoopbackAndTls() {
     KraitCurlEasyCleanup(h2);
     server2.join();
 
+    // Regression: CRLF header rejection, chunked length overflow safety, redirect limit (47), and header stripping.
+    {
+        KraitCurlHandle h_crlf = KraitCurlEasyInit();
+        KraitCurlSlistHandle bad_hdr = KraitCurlSlistAppend(nullptr, "X-Bad: 1\r\nEvil: 2");
+        KRAIT_CHECK(KraitCurlEasySetOptPtr(h_crlf, KRAIT_CURLOPT_URL, const_cast<char*>("http://127.0.0.1/x")) == 0);
+        KRAIT_CHECK(KraitCurlEasySetOptPtr(h_crlf, KRAIT_CURLOPT_HTTPHEADER, bad_hdr) == 0);
+        KRAIT_CHECK(KraitCurlEasyPerform(h_crlf) == 3);
+        KraitCurlSlistFreeAll(bad_hdr);
+        KraitCurlEasyCleanup(h_crlf);
+
+        // Overflowing chunk header must not crash or over-read.
+        int srv3 = ::socket(AF_INET, SOCK_STREAM, 0);
+        KRAIT_CHECK(srv3 >= 0);
+        sockaddr_in a3{};
+        a3.sin_family = AF_INET;
+        a3.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a3.sin_port = 0;
+        KRAIT_CHECK(::bind(srv3, reinterpret_cast<struct sockaddr*>(&a3), sizeof(a3)) == 0);
+        socklen_t l3 = sizeof(a3);
+        KRAIT_CHECK(::getsockname(srv3, reinterpret_cast<struct sockaddr*>(&a3), &l3) == 0);
+        KRAIT_CHECK(::listen(srv3, 1) == 0);
+        const uint16_t p3 = ntohs(a3.sin_port);
+        std::thread server3([srv3]() {
+            const int c = ::accept(srv3, nullptr, nullptr);
+            if (c >= 0) {
+                char buf[512];
+                (void)::recv(c, buf, sizeof(buf), 0);
+                const std::string resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                                         "FFFFFFFFFFFFFFF0\r\nabc\r\n0\r\n\r\n";
+                (void)::send(c, resp.data(), resp.size(), 0);
+                ::close(c);
+            }
+            ::close(srv3);
+        });
+        KraitCurlHandle h3 = KraitCurlEasyInit();
+        std::string b3;
+        const std::string u3 = "http://127.0.0.1:" + std::to_string(p3) + "/ov";
+        KRAIT_CHECK(KraitCurlEasySetOptPtr(h3, KRAIT_CURLOPT_URL, const_cast<char*>(u3.c_str())) == 0);
+        KRAIT_CHECK(KraitCurlEasySetOptPtr(h3, KRAIT_CURLOPT_WRITEFUNCTION, reinterpret_cast<void*>(&OnHttpWrite)) ==
+                    0);
+        KRAIT_CHECK(KraitCurlEasySetOptPtr(h3, KRAIT_CURLOPT_WRITEDATA, &b3) == 0);
+        KRAIT_CHECK(KraitCurlEasyPerform(h3) == 0);
+        KRAIT_CHECK(b3.empty());
+        KraitCurlEasyCleanup(h3);
+        server3.join();
+
+        // Infinite 302 loop returns CURLE_TOO_MANY_REDIRECTS (47).
+        int srv4 = ::socket(AF_INET, SOCK_STREAM, 0);
+        KRAIT_CHECK(srv4 >= 0);
+        sockaddr_in a4{};
+        a4.sin_family = AF_INET;
+        a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a4.sin_port = 0;
+        KRAIT_CHECK(::bind(srv4, reinterpret_cast<struct sockaddr*>(&a4), sizeof(a4)) == 0);
+        socklen_t l4 = sizeof(a4);
+        KRAIT_CHECK(::getsockname(srv4, reinterpret_cast<struct sockaddr*>(&a4), &l4) == 0);
+        KRAIT_CHECK(::listen(srv4, 8) == 0);
+        const uint16_t p4 = ntohs(a4.sin_port);
+        std::thread server4([srv4]() {
+            for (int i = 0; i < 6; ++i) {
+                const int c = ::accept(srv4, nullptr, nullptr);
+                if (c >= 0) {
+                    char buf[512];
+                    (void)::recv(c, buf, sizeof(buf), 0);
+                    const std::string r =
+                        "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    (void)::send(c, r.data(), r.size(), 0);
+                    ::close(c);
+                }
+            }
+            ::close(srv4);
+        });
+        KraitCurlHandle h4 = KraitCurlEasyInit();
+        const std::string u4 = "http://127.0.0.1:" + std::to_string(p4) + "/loop";
+        KRAIT_CHECK(KraitCurlEasySetOptPtr(h4, KRAIT_CURLOPT_URL, const_cast<char*>(u4.c_str())) == 0);
+        KRAIT_CHECK(KraitCurlEasySetOptLong(h4, KRAIT_CURLOPT_FOLLOWLOCATION, 1) == 0);
+        KRAIT_CHECK(KraitCurlEasyPerform(h4) == 47);
+        KraitCurlEasyCleanup(h4);
+        server4.join();
+
+        // Cross-origin redirect strips Authorization and Cookie headers.
+        int srv5_a = ::socket(AF_INET, SOCK_STREAM, 0);
+        int srv5_b = ::socket(AF_INET, SOCK_STREAM, 0);
+        KRAIT_CHECK(srv5_a >= 0 && srv5_b >= 0);
+        sockaddr_in a5a{}, a5b{};
+        a5a.sin_family = a5b.sin_family = AF_INET;
+        a5a.sin_addr.s_addr = a5b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        KRAIT_CHECK(::bind(srv5_a, reinterpret_cast<struct sockaddr*>(&a5a), sizeof(a5a)) == 0);
+        KRAIT_CHECK(::bind(srv5_b, reinterpret_cast<struct sockaddr*>(&a5b), sizeof(a5b)) == 0);
+        socklen_t l5a = sizeof(a5a), l5b = sizeof(a5b);
+        KRAIT_CHECK(::getsockname(srv5_a, reinterpret_cast<struct sockaddr*>(&a5a), &l5a) == 0);
+        KRAIT_CHECK(::getsockname(srv5_b, reinterpret_cast<struct sockaddr*>(&a5b), &l5b) == 0);
+        KRAIT_CHECK(::listen(srv5_a, 1) == 0 && ::listen(srv5_b, 1) == 0);
+        const uint16_t p5a = ntohs(a5a.sin_port);
+        const uint16_t p5b = ntohs(a5b.sin_port);
+        std::string b_req;
+        std::thread server5([srv5_a, srv5_b, p5b, &b_req]() {
+            const int ca = ::accept(srv5_a, nullptr, nullptr);
+            if (ca >= 0) {
+                char buf[1024];
+                (void)::recv(ca, buf, sizeof(buf), 0);
+                const std::string r = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" + std::to_string(p5b) +
+                                      "/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                (void)::send(ca, r.data(), r.size(), 0);
+                ::close(ca);
+            }
+            const int cb = ::accept(srv5_b, nullptr, nullptr);
+            if (cb >= 0) {
+                char buf[1024]{};
+                const ssize_t n = ::recv(cb, buf, sizeof(buf) - 1, 0);
+                if (n > 0) {
+                    b_req.assign(buf, static_cast<size_t>(n));
+                }
+                const std::string r = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                (void)::send(cb, r.data(), r.size(), 0);
+                ::close(cb);
+            }
+            ::close(srv5_a);
+            ::close(srv5_b);
+        });
+        KraitCurlHandle h5 = KraitCurlEasyInit();
+        KraitCurlSlistHandle sh5 = KraitCurlSlistAppend(nullptr, "Authorization: Bearer secret");
+        sh5 = KraitCurlSlistAppend(sh5, "Cookie: sid=123");
+        const std::string u5 = "http://127.0.0.1:" + std::to_string(p5a) + "/redir";
+        KRAIT_CHECK(KraitCurlEasySetOptPtr(h5, KRAIT_CURLOPT_URL, const_cast<char*>(u5.c_str())) == 0);
+        KRAIT_CHECK(KraitCurlEasySetOptPtr(h5, KRAIT_CURLOPT_HTTPHEADER, sh5) == 0);
+        KRAIT_CHECK(KraitCurlEasySetOptLong(h5, KRAIT_CURLOPT_FOLLOWLOCATION, 1) == 0);
+        KRAIT_CHECK(KraitCurlEasyPerform(h5) == 0);
+        KRAIT_CHECK(b_req.find("Authorization:") == std::string::npos);
+        KRAIT_CHECK(b_req.find("Cookie:") == std::string::npos);
+        KraitCurlSlistFreeAll(sh5);
+        KraitCurlEasyCleanup(h5);
+        server5.join();
+    }
+
     KraitCurlGlobalCleanup();
 }
 
@@ -452,11 +587,34 @@ void TestGameInput() {
     /* Queued until dispatched manually. */
     KRAIT_CHECK(rcb.count == 0u);
     uint32_t dispatched = 0;
-    KRAIT_CHECK(GameInputDispatchEvents(disp, 0, &dispatched) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(GameInputDispatchEvents(disp, UINT64_MAX, &dispatched) == KRAIT_STATUS_SUCCESS);
     KRAIT_CHECK(dispatched == 2u && rcb.count == 2u && rcb.last_kind == KRAIT_GAMEINPUT_KIND_MOUSE);
 
+    /* Unregistering purges already-queued events so freed context is never invoked. */
+    krait::VirtualGamepad::InjectKeyboardState(dev_id, kb);
     GameInputUnregisterReadingCallback(gi, rtok);
+    uint32_t after_unreg = 99u;
+    KRAIT_CHECK(GameInputDispatchEvents(disp, 0, &after_unreg) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(after_unreg == 0u && rcb.count == 2u);
     GameInputReleaseDispatcher(disp);
+
+    /* NaN deadzone/trigger/stick/rumble inputs sanitize to finite values. */
+    krait::VirtualGamepad::SetDeadzone(NAN);
+    KraitGamepadState nan_in{};
+    nan_in.left_trigger = NAN;
+    nan_in.right_trigger = INFINITY;
+    nan_in.left_thumbstick_x = NAN;
+    nan_in.left_thumbstick_y = INFINITY;
+    krait::VirtualGamepad::InjectState(dev_id, nan_in);
+    KraitGamepadState nan_out{};
+    KRAIT_CHECK(GameInputGetCurrentGamepadReading(gi, dev_id, &nan_out) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(nan_out.left_trigger == 0.0f && nan_out.right_trigger == 0.0f);
+    KRAIT_CHECK(nan_out.left_thumbstick_x == 0.0f && nan_out.left_thumbstick_y == 0.0f);
+    KraitRumbleParams nan_rumble{NAN, INFINITY, NAN, INFINITY};
+    KRAIT_CHECK(GameInputSetRumbleState(gi, dev_id, &nan_rumble) == KRAIT_STATUS_SUCCESS);
+    const KraitRumbleParams obs_nan = krait::VirtualGamepad::LastRumble(dev_id);
+    KRAIT_CHECK(obs_nan.low_frequency == 0.0f && obs_nan.high_frequency == 0.0f && obs_nan.left_trigger == 0.0f &&
+                obs_nan.right_trigger == 0.0f);
 
     char backend_name[32]{};
     KRAIT_CHECK(GameInputProbeBackendName(backend_name, sizeof(backend_name)) == KRAIT_STATUS_SUCCESS);

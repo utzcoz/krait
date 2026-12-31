@@ -32,7 +32,7 @@ bool Xma2Decoder::Initialize(uint32_t sample_rate, uint32_t channels, uint32_t b
                              size_t extradata_size) {
     Shutdown();
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_XMA2);
-    if (!codec || sample_rate == 0 || channels == 0) {
+    if (!codec || sample_rate == 0 || sample_rate > static_cast<uint32_t>(INT_MAX) || channels == 0 || channels > 64u) {
         return false;
     }
     AVCodecContext* avctx = avcodec_alloc_context3(codec);
@@ -45,6 +45,10 @@ bool Xma2Decoder::Initialize(uint32_t sample_rate, uint32_t channels, uint32_t b
     avctx->request_sample_fmt = AV_SAMPLE_FMT_FLTP;
 
     if (extradata && extradata_size > 0) {
+        if (extradata_size > static_cast<size_t>(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)) {
+            avcodec_free_context(&avctx);
+            return false;
+        }
         avctx->extradata_size = static_cast<int>(extradata_size);
         avctx->extradata = static_cast<uint8_t*>(av_mallocz(extradata_size + AV_INPUT_BUFFER_PADDING_SIZE));
         if (!avctx->extradata) {
@@ -91,43 +95,69 @@ bool Xma2Decoder::DecodePacket(const uint8_t* data, size_t size, DecodedPcm& out
     out.channels = channels_;
     out.samples.clear();
 
-    const int send_rc = avcodec_send_packet(avctx, pkt);
-    if (send_rc >= 0) {
+    auto drain_frames = [&]() -> bool {
         while (avcodec_receive_frame(avctx, frame) >= 0) {
             const int ch =
                 frame->ch_layout.nb_channels > 0 ? frame->ch_layout.nb_channels : static_cast<int>(channels_);
-            out.channels = static_cast<uint32_t>(ch);
             const int nb = frame->nb_samples;
+            if (ch <= 0 || nb <= 0) {
+                av_frame_unref(frame);
+                continue;
+            }
+            const size_t ch_sz = static_cast<size_t>(ch);
+            const size_t nb_sz = static_cast<size_t>(nb);
+            if (nb_sz > SIZE_MAX / ch_sz) {
+                av_frame_unref(frame);
+                return false;
+            }
+            const size_t add_samples = nb_sz * ch_sz;
             const size_t base = out.samples.size();
-            out.samples.resize(base + static_cast<size_t>(nb) * static_cast<size_t>(ch));
+            if (add_samples > SIZE_MAX - base) {
+                av_frame_unref(frame);
+                return false;
+            }
+            out.channels = static_cast<uint32_t>(ch);
+            out.samples.resize(base + add_samples, 0.0f);
             if (frame->format == AV_SAMPLE_FMT_FLTP && frame->extended_data) {
-                for (int i = 0; i < nb; ++i) {
-                    for (int c = 0; c < ch; ++c) {
+                for (size_t i = 0; i < nb_sz; ++i) {
+                    for (size_t c = 0; c < ch_sz; ++c) {
                         const float* plane = reinterpret_cast<const float*>(frame->extended_data[c]);
-                        out.samples[base + static_cast<size_t>(i * ch + c)] = plane ? plane[i] : 0.0f;
+                        out.samples[base + i * ch_sz + c] = plane ? plane[i] : 0.0f;
                     }
                 }
             } else if (frame->format == AV_SAMPLE_FMT_S16P && frame->extended_data) {
-                for (int i = 0; i < nb; ++i) {
-                    for (int c = 0; c < ch; ++c) {
+                for (size_t i = 0; i < nb_sz; ++i) {
+                    for (size_t c = 0; c < ch_sz; ++c) {
                         const int16_t* plane = reinterpret_cast<const int16_t*>(frame->extended_data[c]);
-                        out.samples[base + static_cast<size_t>(i * ch + c)] =
-                            plane ? (static_cast<float>(plane[i]) / 32768.0f) : 0.0f;
+                        out.samples[base + i * ch_sz + c] = plane ? (static_cast<float>(plane[i]) / 32768.0f) : 0.0f;
                     }
                 }
             } else if (frame->format == AV_SAMPLE_FMT_FLT) {
                 const float* src = reinterpret_cast<const float*>(frame->data[0]);
                 if (src) {
-                    std::memcpy(out.samples.data() + base, src, static_cast<size_t>(nb * ch) * sizeof(float));
+                    std::memcpy(out.samples.data() + base, src, add_samples * sizeof(float));
                 }
             }
             av_frame_unref(frame);
         }
+        return true;
+    };
+
+    int send_rc = avcodec_send_packet(avctx, pkt);
+    bool drain_ok = true;
+    if (send_rc == AVERROR(EAGAIN)) {
+        drain_ok = drain_frames();
+        if (drain_ok) {
+            send_rc = avcodec_send_packet(avctx, pkt);
+        }
+    }
+    if (drain_ok && send_rc >= 0) {
+        drain_ok = drain_frames();
     }
 
     av_packet_free(&pkt);
     av_frame_free(&frame);
-    return send_rc >= 0;
+    return drain_ok && send_rc >= 0;
 }
 
 } // namespace krait::audio
