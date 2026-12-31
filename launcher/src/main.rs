@@ -13,7 +13,8 @@ use krait_run::cloud_sync::{
     resolve_connected_storage_auth, sanitize_title_id, SessionMonitor, TitleSyncContext,
 };
 use krait_run::config::{
-    default_data_dir, select_executable, HardwareProfile, RuntimeBackend, TargetFamily,
+    default_data_dir, select_executable, select_executable_for_runtime, HardwareProfile,
+    RuntimeBackend, TargetFamily,
 };
 use krait_run::msixvc::{
     detect_xodus_binary, ensure_default_profile, ensure_outside_repo, find_xodus_binary,
@@ -28,8 +29,9 @@ use krait_run::proton::{
     apply_nvapi_env, apply_shader_cache_env, collect_bundled_dll_names_recursive,
     find_gst_plugins_dir, find_pe_shims_dir, find_proton_dir, find_steam_client_dir,
     find_xodus_service_binary, invalidate_stale_gst_registry, merge_colon_path,
-    merge_winedlloverrides, patch_proton_mf_bytestream_handlers, proton_uses_mediaconv,
-    remove_skipped_shims, stage_pe_shims_with_skip, wait_proton_wineserver, wait_wine_wineserver,
+    merge_winedlloverrides, patch_proton_mf_bytestream_handlers, proton_mf_bytestream_needs_patch,
+    proton_uses_mediaconv, remove_skipped_shims, stage_pe_shims_with_skip, wait_proton_wineserver,
+    wait_wine_wineserver,
 };
 use krait_run::runners::{install_heroic_tool, install_lutris_runner, RunnerPreset};
 use krait_run::steam::install_steam_compat_tool_with_preset;
@@ -784,6 +786,7 @@ fn run() -> Result<i32, String> {
     let mut target_family: Option<TargetFamily> = None;
     let mut profile = HardwareProfile::SeriesX;
     let mut runtime = RuntimeBackend::Native;
+    let mut runtime_explicit = false;
     let mut host_bin: Option<PathBuf> = None;
     let mut market: Option<String> = None;
     let mut proton_dir: Option<PathBuf> = None;
@@ -842,6 +845,7 @@ fn run() -> Result<i32, String> {
         } else if let Some(val) = arg.strip_prefix("--runtime=") {
             runtime =
                 RuntimeBackend::parse(val).ok_or_else(|| format!("invalid runtime: {val}"))?;
+            runtime_explicit = true;
         } else if let Some(val) = arg.strip_prefix("--overlay=") {
             overlay_mode =
                 OverlayMode::parse(val).ok_or_else(|| format!("invalid overlay mode: {val}"))?;
@@ -946,6 +950,10 @@ fn run() -> Result<i32, String> {
         i += 1;
     }
 
+    if steam_compat && !runtime_explicit {
+        runtime = RuntimeBackend::Proton;
+    }
+
     let input_path = input.ok_or_else(|| usage().to_owned())?;
     if !data_dir.is_absolute() {
         data_dir = env::current_dir()
@@ -958,7 +966,8 @@ fn run() -> Result<i32, String> {
         let xml = fs::read_to_string(&manifest_path)
             .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
         let manifest = parse_microsoft_game_config(&xml);
-        let selected = select_executable(&manifest, target_family)
+        let prefer_pc = matches!(runtime, RuntimeBackend::Proton | RuntimeBackend::Wine);
+        let selected = select_executable_for_runtime(&manifest, target_family, prefer_pc)
             .ok_or("no executable declared in MicrosoftGame.config")?;
         let exe_name = validate_exe_rel_path(&selected.name)?;
         let tid = manifest
@@ -1296,7 +1305,7 @@ fn run() -> Result<i32, String> {
         .ok()
         .filter(|s| !s.trim().is_empty());
 
-    let bundled_skip = if !override_bundled {
+    let bundled_skip = if !override_bundled && !matches!(runtime, RuntimeBackend::Native) {
         collect_bundled_dll_names_recursive(&source_dir)
     } else {
         std::collections::HashSet::new()
@@ -1585,7 +1594,10 @@ fn run() -> Result<i32, String> {
                     &layout.prefix_dir,
                     &gdir.join("libgstkraitavdec.so"),
                 );
-                if proton_uses_mediaconv(&pdir) && system_reg.is_file() {
+                if proton_uses_mediaconv(&pdir)
+                    && system_reg.is_file()
+                    && proton_mf_bytestream_needs_patch(&system_reg).unwrap_or(false)
+                {
                     wait_proton_wineserver(&pdir, &layout.prefix_dir);
                     if let Err(e) = patch_proton_mf_bytestream_handlers(&system_reg) {
                         eprintln!(

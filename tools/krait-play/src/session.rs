@@ -10,7 +10,7 @@ use crate::gamepad::{
 };
 use crate::protocol::{send_request_with_timeout, PlayRequest, PlayResponse, SessionStatus};
 use krait_inspect::manifest::{find_game_config, parse_microsoft_game_config};
-use krait_run::proton::{find_pe_shims_dir, find_proton_dir, find_steam_client_dir};
+use krait_run::proton::{find_proton_dir, find_steam_client_dir};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -212,6 +212,25 @@ fn kill_process_group(pid: u32) {
         let _ = libc::kill(-kpid, libc::SIGKILL);
         let _ = libc::kill(kpid, libc::SIGKILL);
     }
+}
+
+fn graceful_stop_process_group(pid: u32, grace: Duration) {
+    let Some(kpid) = validate_kill_pid(pid) else {
+        return;
+    };
+    unsafe {
+        let _ = libc::kill(-kpid, libc::SIGTERM);
+        let _ = libc::kill(kpid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        let alive = unsafe { libc::kill(kpid, 0) == 0 };
+        if !alive {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    kill_process_group(pid);
 }
 
 fn wait_or_kill_pid(pid: u32, timeout: Duration) {
@@ -936,7 +955,6 @@ pub fn run_daemon(mut cfg: StartConfig) -> Result<(), String> {
     let play_shims = find_play_shims_dir(cfg.play_shims_dir.as_deref()).ok_or(
         "playtest PE shims not found (build CMake target krait_pe_play_shims or set KRAIT_PLAY_SHIMS_DIR)",
     )?;
-    let _ = find_pe_shims_dir(None);
 
     let gamepad_path = abs_sdir.join("gamepad_state.bin");
     let ready_path = abs_sdir.join("launch_ready.flag");
@@ -999,8 +1017,13 @@ pub fn run_daemon(mut cfg: StartConfig) -> Result<(), String> {
     for extra in &cfg.extra_args {
         game_cmd.arg(extra);
     }
+    let gamepad_state_env = if matches!(cfg.runtime.as_str(), "proton" | "wine") {
+        to_wine_z_path(&gamepad_path)
+    } else {
+        gamepad_path.to_string_lossy().into_owned()
+    };
     game_cmd
-        .env("KRAIT_GAMEPAD_STATE_FILE", to_wine_z_path(&gamepad_path))
+        .env("KRAIT_GAMEPAD_STATE_FILE", gamepad_state_env)
         .env("KRAIT_LAUNCH_READY_FILE", &ready_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(game_log))
@@ -1107,11 +1130,11 @@ pub fn run_daemon(mut cfg: StartConfig) -> Result<(), String> {
     thread::sleep(Duration::from_millis(120));
 
     if let Some(ref mut ch) = daemon.bridge_child {
-        kill_process_group(ch.id());
+        graceful_stop_process_group(ch.id(), Duration::from_millis(1500));
         let _ = ch.wait();
     }
     if let Some(ref mut ch) = daemon.game_child {
-        kill_process_group(ch.id());
+        graceful_stop_process_group(ch.id(), Duration::from_millis(1500));
         let _ = ch.wait();
     }
     kill_wineserver_for_prefix(&cfg.runtime, cfg.proton_dir.as_deref(), &prefix_dir);

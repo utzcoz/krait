@@ -128,8 +128,51 @@ void* curl_easy_duphandle(void* h) {
     (void)h;
     return (void*)(uintptr_t)(__atomic_fetch_add(&g_next_handle, 1u, __ATOMIC_ACQ_REL));
 }
-int32_t curl_easy_escape(void) {
-    return 0;
+static size_t hc_strlen(const char* s);
+
+static int hc_is_unreserved_url_char(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+           c == '.' || c == '~';
+}
+
+char* curl_easy_escape(void* handle, const char* string, int32_t length) {
+    static const char kHex[] = "0123456789ABCDEF";
+    size_t in_len;
+    size_t out_len = 0u;
+    size_t i;
+    char* out;
+    size_t pos = 0u;
+    void* heap = GetProcessHeap();
+    (void)handle;
+    if (!string || !heap) {
+        return (char*)0;
+    }
+    if (length < 0) {
+        return (char*)0;
+    }
+    in_len = (length == 0) ? hc_strlen(string) : (size_t)length;
+    if (in_len > ((size_t)-1 - 1u) / 3u) {
+        return (char*)0;
+    }
+    for (i = 0u; i < in_len; ++i) {
+        out_len += hc_is_unreserved_url_char((uint8_t)string[i]) ? 1u : 3u;
+    }
+    out = (char*)HeapAlloc(heap, 8u, out_len + 1u);
+    if (!out) {
+        return (char*)0;
+    }
+    for (i = 0u; i < in_len; ++i) {
+        uint8_t c = (uint8_t)string[i];
+        if (hc_is_unreserved_url_char(c)) {
+            out[pos++] = (char)c;
+        } else {
+            out[pos++] = '%';
+            out[pos++] = kHex[(c >> 4) & 0xFu];
+            out[pos++] = kHex[c & 0xFu];
+        }
+    }
+    out[pos] = '\0';
+    return out;
 }
 int32_t curl_easy_getinfo(void* handle, int32_t info, void* out) {
     uint32_t type = ((uint32_t)info) & 0x00F00000u;
@@ -184,7 +227,10 @@ int32_t curl_formget(void) {
     return 0;
 }
 void curl_free(void* a) {
-    (void)a;
+    void* heap = GetProcessHeap();
+    if (a && heap) {
+        HeapFree(heap, 0u, a);
+    }
 }
 int32_t curl_getdate(void) {
     return 0;

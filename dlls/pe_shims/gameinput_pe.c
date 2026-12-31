@@ -199,13 +199,18 @@ static int gi_guid_eq(const GiGuid* a, const GiGuid* b) {
     return 1;
 }
 
+static int64_t g_gi_qpf = 0;
+
 static uint64_t gi_now_us(void) {
     int64_t c = 0;
-    int64_t f = 0;
+    int64_t f = __atomic_load_n(&g_gi_qpf, __ATOMIC_ACQUIRE);
     QueryPerformanceCounter(&c);
-    QueryPerformanceFrequency(&f);
     if (f <= 0) {
-        return (uint64_t)c;
+        if (QueryPerformanceFrequency(&f) && f > 0) {
+            __atomic_store_n(&g_gi_qpf, f, __ATOMIC_RELEASE);
+        } else {
+            return (uint64_t)c;
+        }
     }
     return (uint64_t)((c / f) * 1000000LL + ((c % f) * 1000000LL) / f);
 }
@@ -356,6 +361,7 @@ static const void* const g_mapper_vtbl[] = {
 static const void* const g_ff_vtbl[];
 static const void* const g_rep_vtbl[];
 static const void* const g_dev_vtbl[];
+static const void* const g_dev_v1_vtbl[];
 static const void* const g_rd_vtbl[];
 static const void* const g_disp_vtbl[];
 
@@ -379,6 +385,15 @@ static float stub_f32_one(void) {
 static const GiDeviceInfo* dev_get_info(GiObj* self) {
     (void)self;
     return &g_default_dev_info;
+}
+
+static int32_t dev_v1_get_info(GiObj* self, const GiDeviceInfo** out_info) {
+    (void)self;
+    if (!out_info) {
+        return (int32_t)0x80004003u;
+    }
+    *out_info = &g_default_dev_info;
+    return 0;
 }
 
 static uint32_t dev_get_status(GiObj* self) {
@@ -450,6 +465,14 @@ static const void* const g_rep_vtbl[] = {
 
 static const void* const g_dev_vtbl[] = {
     (const void*)gi_dev_qi,      (const void*)gi_add_ref, (const void*)gi_release,        (const void*)dev_get_info,
+    (const void*)dev_get_status, (const void*)stub_void,  (const void*)dev_create_ff,     (const void*)stub_u8_one,
+    (const void*)stub_void,      (const void*)stub_s_ok,  (const void*)dev_set_rumble,    (const void*)stub_void,
+    (const void*)stub_void,      (const void*)stub_void,  (const void*)dev_create_report, (const void*)stub_s_ok,
+    (const void*)stub_s_ok,      (const void*)stub_s_ok,
+};
+
+static const void* const g_dev_v1_vtbl[] = {
+    (const void*)gi_dev_qi,      (const void*)gi_add_ref, (const void*)gi_release,        (const void*)dev_v1_get_info,
     (const void*)dev_get_status, (const void*)stub_void,  (const void*)dev_create_ff,     (const void*)stub_u8_one,
     (const void*)stub_void,      (const void*)stub_s_ok,  (const void*)dev_set_rumble,    (const void*)stub_void,
     (const void*)stub_void,      (const void*)stub_void,  (const void*)dev_create_report, (const void*)stub_s_ok,
@@ -607,19 +630,32 @@ static uint8_t disp_dispatch(GiObj* self, uint64_t quota_us) {
 
 static int32_t disp_open_wait_handle(GiObj* self, void** out_handle) {
     void* dup = (void*)0;
+    void* ev;
     void* proc;
     if (!out_handle) {
         return (int32_t)0x80004003u;
     }
     *out_handle = (void*)0;
-    if (!self->event_handle) {
-        self->event_handle = CreateEventA((void*)0, 0, 0, (const char*)0);
+    ev = __atomic_load_n(&self->event_handle, __ATOMIC_ACQUIRE);
+    if (!ev) {
+        void* created = CreateEventA((void*)0, 0, 0, (const char*)0);
+        if (!created) {
+            return (int32_t)0x8007000Eu;
+        }
+        void* expected = (void*)0;
+        if (__atomic_compare_exchange_n(&self->event_handle, &expected, created, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            ev = created;
+        } else {
+            CloseHandle(created);
+            ev = expected;
+        }
     }
-    if (!self->event_handle) {
+    if (!ev) {
         return (int32_t)0x8007000Eu;
     }
     proc = GetCurrentProcess();
-    if (!DuplicateHandle(proc, self->event_handle, proc, &dup, 0u, 0, 2u /* DUPLICATE_SAME_ACCESS */)) {
+    if (!DuplicateHandle(proc, ev, proc, &dup, 0u, 0, 2u /* DUPLICATE_SAME_ACCESS */)) {
         return (int32_t)0x80004005u;
     }
     *out_handle = dup;
@@ -639,7 +675,8 @@ static uint64_t gi_get_timestamp(GiObj* self) {
     return gi_now_us();
 }
 
-static int32_t gi_get_current_reading(GiObj* self, uint32_t kind, GiObj* dev, GiObj** out) {
+static int32_t gi_get_current_reading_with_vtbl(GiObj* self, uint32_t kind, GiObj* dev, const void* const* dev_vtbl,
+                                                GiObj** out) {
     GiObj* rd;
     (void)self;
     if (!out) {
@@ -653,10 +690,14 @@ static int32_t gi_get_current_reading(GiObj* self, uint32_t kind, GiObj* dev, Gi
         gi_add_ref(dev);
         rd->parent_device = dev;
     } else {
-        rd->parent_device = gi_alloc(g_dev_vtbl, 0x0004000Eu);
+        rd->parent_device = gi_alloc(dev_vtbl, 0x0004000Eu);
     }
     *out = rd;
     return 0;
+}
+
+static int32_t gi_get_current_reading(GiObj* self, uint32_t kind, GiObj* dev, GiObj** out) {
+    return gi_get_current_reading_with_vtbl(self, kind, dev, g_dev_vtbl, out);
 }
 
 static int32_t gi_get_adjacent_reading(GiObj* self, GiObj* ref_reading, uint32_t kind, GiObj* dev, GiObj** out) {
@@ -773,7 +814,7 @@ static uint64_t gi_v1_get_timestamp(void* self) {
     return gi_get_timestamp(gi_from_v1(self));
 }
 static int32_t gi_v1_get_current_reading(void* self, uint32_t kind, GiObj* dev, GiObj** out) {
-    return gi_get_current_reading(gi_from_v1(self), kind, dev, out);
+    return gi_get_current_reading_with_vtbl(gi_from_v1(self), kind, dev, g_dev_v1_vtbl, out);
 }
 static int32_t gi_v1_get_adjacent_reading(void* self, GiObj* ref_reading, uint32_t kind, GiObj* dev, GiObj** out) {
     return gi_get_adjacent_reading(gi_from_v1(self), ref_reading, kind, dev, out);
@@ -793,10 +834,21 @@ static int32_t gi_v1_create_dispatcher(void* self, GiObj** out) {
     return gi_create_dispatcher(gi_from_v1(self), out);
 }
 static int32_t gi_v1_find_device(void* self, const void* id, GiObj** out) {
-    return gi_find_device(gi_from_v1(self), id, out);
+    (void)self;
+    (void)id;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = gi_alloc(g_dev_v1_vtbl, 0x0004000Eu);
+    return *out ? 0 : (int32_t)0x8007000Eu;
 }
 static int32_t gi_v2_create_aggregate_device(void* self, uint32_t kind, GiObj** out) {
-    return gi_create_aggregate_device(gi_from_v1(self), kind, out);
+    (void)self;
+    if (!out) {
+        return (int32_t)0x80004003u;
+    }
+    *out = gi_alloc(g_dev_v1_vtbl, kind ? kind : 0x0004000Eu);
+    return *out ? 0 : (int32_t)0x8007000Eu;
 }
 
 static const void* const g_gi_vtbl[] = {
@@ -853,7 +905,7 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
         InitializeCriticalSection(&g_gi_kpg_cs);
         g_gi_cs_init = 1;
         OutputDebugStringA("[krait:gameinput] loaded freestanding PE32+ shim\n");
-    } else if (reason == 0u && g_gi_cs_init) {
+    } else if (reason == 0u && g_gi_cs_init && !reserved) {
         EnterCriticalSection(&g_gi_kpg_cs);
         if (g_gi_kpg_handle != (void*)(intptr_t)-1) {
             CloseHandle(g_gi_kpg_handle);

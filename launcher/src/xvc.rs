@@ -838,7 +838,12 @@ impl<R: Read + Seek> XvdDriveReader<R> {
             });
 
             if let Some(region) = enc_region {
-                let key_id = region.key_id.unwrap();
+                let key_id = region.key_id.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "encrypted XVC region missing key slot",
+                    )
+                })?;
                 let key_guid = self.xvc.as_ref().and_then(|x| x.keys.get(&key_id));
                 let cik = self.ciks.lookup(key_guid).ok_or_else(|| {
                     let guid_str = key_guid

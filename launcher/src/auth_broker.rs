@@ -284,10 +284,11 @@ fn read_request_capped(path: &Path) -> Result<Option<Vec<u8>>, io::Error> {
     Ok(Some(raw))
 }
 
-fn process_mailbox_once(auth_dir: &Path, inner: &Arc<Mutex<BrokerInner>>) {
+fn process_mailbox_once(auth_dir: &Path, inner: &Arc<Mutex<BrokerInner>>) -> bool {
     let Ok(entries) = fs::read_dir(auth_dir) else {
-        return;
+        return false;
     };
+    let mut handled_any = false;
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -308,6 +309,7 @@ fn process_mailbox_once(auth_dir: &Path, inner: &Arc<Mutex<BrokerInner>>) {
         if id.is_empty() || id.contains('/') || id.contains('\\') {
             continue;
         }
+        handled_any = true;
         let raw_opt = match read_request_capped(&path) {
             Ok(v) => v,
             Err(_) => continue,
@@ -327,6 +329,7 @@ fn process_mailbox_once(auth_dir: &Path, inner: &Arc<Mutex<BrokerInner>>) {
         };
         let _ = write_response_atomic(auth_dir, id, status, &token, &signature);
     }
+    handled_any
 }
 
 pub struct AuthBrokerHandle {
@@ -468,9 +471,14 @@ impl AuthBrokerHandle {
                     ready = guard;
                 }
             }
+            let mut idle_sleep = Duration::from_millis(2);
             while !stop_bg.load(Ordering::Acquire) {
-                process_mailbox_once(&dir_bg, &inner);
-                thread::sleep(Duration::from_millis(2));
+                if process_mailbox_once(&dir_bg, &inner) {
+                    idle_sleep = Duration::from_millis(2);
+                } else {
+                    thread::sleep(idle_sleep);
+                    idle_sleep = (idle_sleep * 2).min(Duration::from_millis(50));
+                }
             }
         });
         Ok(Self {

@@ -484,16 +484,39 @@ pub fn decode_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| format!("failed to decode PNG frame {}: {e}", path.display()))?;
-    let data = &buf[..info.buffer_size()];
+    let buf_size = info.buffer_size();
+    if buf_size > buf.len() {
+        return Err(format!(
+            "PNG frame buffer size ({buf_size}) exceeds output buffer ({})",
+            buf.len()
+        ));
+    }
+    let data = &buf[..buf_size];
     let w = info.width;
     let h = info.height;
     let pixels = (w as usize)
         .checked_mul(h as usize)
         .ok_or("PNG dimensions overflow")?;
+    let expected_bytes = match info.color_type {
+        png::ColorType::Rgba => pixels.checked_mul(4),
+        png::ColorType::Rgb => pixels.checked_mul(3),
+        png::ColorType::GrayscaleAlpha => pixels.checked_mul(2),
+        png::ColorType::Grayscale => Some(pixels),
+        png::ColorType::Indexed => {
+            return Err("unexpected indexed PNG after EXPAND transformation".to_owned());
+        }
+    }
+    .ok_or("PNG buffer size overflow")?;
+    if data.len() < expected_bytes {
+        return Err(format!(
+            "truncated PNG pixel buffer: got {} bytes, expected {expected_bytes}",
+            data.len()
+        ));
+    }
     let mut rgba = vec![0u8; pixels.checked_mul(4).ok_or("PNG buffer size overflow")?];
     match info.color_type {
         png::ColorType::Rgba => {
-            rgba.copy_from_slice(&data[..pixels * 4]);
+            rgba.copy_from_slice(&data[..expected_bytes]);
         }
         png::ColorType::Rgb => {
             for i in 0..pixels {
@@ -780,6 +803,29 @@ mod tests {
         bytes.extend_from_slice(&13u32.to_be_bytes());
         bytes.extend_from_slice(&ihdr);
         bytes.extend_from_slice(&0u32.to_be_bytes()); // CRC ignored when header rejected early
+        fs::write(&path, &bytes).unwrap();
+        let res = decode_png_rgba(&path);
+        let _ = fs::remove_file(&path);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_malformed_png_safely() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("krait_trunc_png_{stamp}.png"));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(&ihdr);
+        bytes.extend_from_slice(&0u32.to_be_bytes());
         fs::write(&path, &bytes).unwrap();
         let res = decode_png_rgba(&path);
         let _ = fs::remove_file(&path);

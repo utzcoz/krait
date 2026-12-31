@@ -309,12 +309,24 @@ static void k_zero(void* dst, size_t n) {
     }
 }
 
+static int32_t g_save_root_state = 0; /* 0=uninit, 1=initializing, 2=ready */
+
 static void k_copy(void* dst, const void* src, size_t n) {
-    volatile uint8_t* d = (volatile uint8_t*)dst;
+    uint8_t* d = (uint8_t*)dst;
     const uint8_t* s = (const uint8_t*)src;
-    size_t i;
-    for (i = 0u; i < n; ++i) {
+    size_t i = 0u;
+    if (!d || !s || n == 0u) {
+        return;
+    }
+    while (i + sizeof(uint64_t) <= n) {
+        uint64_t word;
+        __builtin_memcpy(&word, s + i, sizeof(word));
+        __builtin_memcpy(d + i, &word, sizeof(word));
+        i += sizeof(uint64_t);
+    }
+    while (i < n) {
         d[i] = s[i];
+        ++i;
     }
 }
 
@@ -421,17 +433,6 @@ static void k_free(void* ptr) {
     }
 }
 
-static void k_trace(const char* msg) {
-    if (g_trace_enabled < 0) {
-        char buf[8];
-        uint32_t n = GetEnvironmentVariableA("KRAIT_GDK_TRACE", buf, (uint32_t)sizeof(buf));
-        g_trace_enabled = (n == 1u && buf[0] == '1') ? 1 : 0;
-    }
-    if (g_trace_enabled) {
-        OutputDebugStringA(msg);
-    }
-}
-
 static int k_trace_on(void) {
     int cached = __atomic_load_n(&g_trace_enabled, __ATOMIC_ACQUIRE);
     if (cached < 0) {
@@ -441,6 +442,12 @@ static int k_trace_on(void) {
         __atomic_store_n(&g_trace_enabled, cached, __ATOMIC_RELEASE);
     }
     return cached;
+}
+
+static void k_trace(const char* msg) {
+    if (k_trace_on()) {
+        OutputDebugStringA(msg);
+    }
 }
 
 static void k_trace_append(char* dst, size_t cap, size_t* pos, const char* s) {
@@ -578,29 +585,33 @@ static int k_parse_hex_u32(const char* s, uint32_t* out) {
     return 1;
 }
 
+static void k_normalize_env_path(const char* raw, char* out, size_t cap);
+
 static void k_ensure_save_root(void) {
-    char raw[260];
-    uint32_t n;
-    if (g_save_root[0] != '\0') {
+    if (__atomic_load_n(&g_save_root_state, __ATOMIC_ACQUIRE) == 2) {
         return;
     }
-    n = GetEnvironmentVariableA("KRAIT_SAVE_DIR", raw, (uint32_t)sizeof(raw));
-    if (n == 0u || n >= (uint32_t)sizeof(raw)) {
-        k_strcpy(g_save_root, sizeof(g_save_root), "D:\\saves");
-    } else if (raw[0] == '/') {
-        size_t i = 0u;
-        size_t pos = 0u;
-        g_save_root[pos++] = 'Z';
-        g_save_root[pos++] = ':';
-        while (raw[i] != '\0' && pos + 1u < sizeof(g_save_root)) {
-            g_save_root[pos++] = (raw[i] == '/') ? '\\' : raw[i];
-            ++i;
+    int32_t expected = 0;
+    if (__atomic_compare_exchange_n(&g_save_root_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        char raw[260];
+        char root[260];
+        uint32_t n = GetEnvironmentVariableA("KRAIT_SAVE_DIR", raw, (uint32_t)sizeof(raw));
+        if (n == 0u || n >= (uint32_t)sizeof(raw)) {
+            k_strcpy(root, sizeof(root), "D:\\saves");
+        } else {
+            k_normalize_env_path(raw, root, sizeof(root));
+            if (root[0] == '\0') {
+                k_strcpy(root, sizeof(root), "D:\\saves");
+            }
         }
-        g_save_root[pos] = '\0';
+        k_strcpy(g_save_root, sizeof(g_save_root), root);
+        k_mkdir_recursive(g_save_root);
+        __atomic_store_n(&g_save_root_state, 2, __ATOMIC_RELEASE);
     } else {
-        k_strcpy(g_save_root, sizeof(g_save_root), raw);
+        while (__atomic_load_n(&g_save_root_state, __ATOMIC_ACQUIRE) == 1) {
+            Sleep(0u);
+        }
     }
-    k_mkdir_recursive(g_save_root);
 }
 
 static void k_normalize_env_path(const char* raw, char* out, size_t cap) {
@@ -2844,7 +2855,11 @@ static int32_t k_start_token_async(uint32_t is_utf16, const char* method, const 
     }
     if (ad_len > 0u && ad_len < (uint32_t)sizeof(auth_dir)) {
         void* th;
-        k_strcpy(ctx->auth_dir, sizeof(ctx->auth_dir), auth_dir);
+        k_normalize_env_path(auth_dir, ctx->auth_dir, sizeof(ctx->auth_dir));
+        if (ctx->auth_dir[0] == '\0') {
+            k_async_release(st);
+            return kHrInvalidArg;
+        }
         if (body && body_size > 0u && body_size <= 1048576u) {
             ctx->body_copy = (uint8_t*)k_alloc(body_size);
             if (ctx->body_copy) {
@@ -2920,9 +2935,13 @@ static int32_t k_token_res_size(KraitAsyncBlock* async, size_t* size, uint32_t i
         }
     }
     {
-        char tok[kMaxTokenBytes];
-        size_t tlen = k_resolve_online_token(tok, sizeof(tok));
+        char* tok = (char*)k_alloc(kMaxTokenBytes);
+        if (!tok) {
+            return kHrOutOfMemory;
+        }
+        size_t tlen = k_resolve_online_token(tok, kMaxTokenBytes);
         *size = k_token_struct_bytes(is_utf16, tlen, 0u);
+        k_free(tok);
     }
     return kHrOk;
 }
@@ -2949,7 +2968,7 @@ int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, size_t buf_size,
     const char* sig_src = "";
     size_t tlen = 0u;
     size_t slen = 0u;
-    char fallback[kMaxTokenBytes];
+    char* fallback = 0;
     if (st && !__atomic_load_n(&st->result_ready, __ATOMIC_ACQUIRE)) {
         k_async_release(st);
         return kHrPending;
@@ -2973,7 +2992,12 @@ int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, size_t buf_size,
             k_async_release(st);
             return meta_status;
         }
-        tlen = k_resolve_online_token(fallback, sizeof(fallback));
+        fallback = (char*)k_alloc(kMaxTokenBytes);
+        if (!fallback) {
+            k_async_release(st);
+            return kHrOutOfMemory;
+        }
+        tlen = k_resolve_online_token(fallback, kMaxTokenBytes);
         tok_src = fallback;
     }
     {
@@ -2983,6 +3007,7 @@ int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, size_t buf_size,
         const char* tok_ptr;
         const char* sig_ptr;
         if (!buf || buf_size < needed) {
+            k_free(fallback);
             k_async_release(st);
             return kHrInsufficientBuffer;
         }
@@ -3006,6 +3031,7 @@ int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, size_t buf_size,
             *used = needed;
         }
     }
+    k_free(fallback);
     if (st) {
         KraitAsyncState* det = k_async_detach_state(async);
         if (det) {
@@ -3042,7 +3068,7 @@ int32_t XUserGetTokenAndSignatureUtf16Result(KraitAsyncBlock* async, size_t buf_
     const char* sig_src = "";
     size_t tlen = 0u;
     size_t slen = 0u;
-    char fallback[kMaxTokenBytes];
+    char* fallback = 0;
     if (st && !__atomic_load_n(&st->result_ready, __ATOMIC_ACQUIRE)) {
         k_async_release(st);
         return kHrPending;
@@ -3066,7 +3092,12 @@ int32_t XUserGetTokenAndSignatureUtf16Result(KraitAsyncBlock* async, size_t buf_
             k_async_release(st);
             return meta_status;
         }
-        tlen = k_resolve_online_token(fallback, sizeof(fallback));
+        fallback = (char*)k_alloc(kMaxTokenBytes);
+        if (!fallback) {
+            k_async_release(st);
+            return kHrOutOfMemory;
+        }
+        tlen = k_resolve_online_token(fallback, kMaxTokenBytes);
         tok_src = fallback;
     }
     {
@@ -3076,6 +3107,7 @@ int32_t XUserGetTokenAndSignatureUtf16Result(KraitAsyncBlock* async, size_t buf_
         uint16_t* sig_dst;
         size_t i;
         if (!buf || buf_size < needed) {
+            k_free(fallback);
             k_async_release(st);
             return kHrInsufficientBuffer;
         }
@@ -3102,6 +3134,7 @@ int32_t XUserGetTokenAndSignatureUtf16Result(KraitAsyncBlock* async, size_t buf_
             *used = needed;
         }
     }
+    k_free(fallback);
     if (st) {
         KraitAsyncState* det = k_async_detach_state(async);
         if (det) {

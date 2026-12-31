@@ -71,9 +71,10 @@ impl RuntimeBackend {
     }
 }
 
-pub fn select_executable(
+pub fn select_executable_for_runtime(
     manifest: &GameManifest,
     preferred: Option<TargetFamily>,
+    prefer_pc: bool,
 ) -> Option<&ExecutableEntry> {
     if let Some(target) = preferred {
         let name = target.as_str();
@@ -95,7 +96,12 @@ pub fn select_executable(
         }
     }
 
-    for family in ["Scarlett", "PC", "XboxOne"] {
+    let order = if prefer_pc {
+        ["PC", "Scarlett", "XboxOne"]
+    } else {
+        ["Scarlett", "PC", "XboxOne"]
+    };
+    for family in order {
         if let Some(found) = manifest
             .executables
             .iter()
@@ -115,6 +121,13 @@ pub fn select_executable(
     }
 
     manifest.executables.first()
+}
+
+pub fn select_executable(
+    manifest: &GameManifest,
+    preferred: Option<TargetFamily>,
+) -> Option<&ExecutableEntry> {
+    select_executable_for_runtime(manifest, preferred, false)
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -158,6 +171,10 @@ mod tests {
                 .unwrap()
                 .name,
             "GameOne.exe"
+        );
+        assert_eq!(
+            select_executable_for_runtime(&m, None, true).unwrap().name,
+            "GamePC.exe"
         );
         assert_eq!(
             RuntimeBackend::parse("proton"),

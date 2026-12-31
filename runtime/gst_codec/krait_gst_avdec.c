@@ -218,6 +218,7 @@ typedef struct {
     AVFrame* (*av_frame_alloc)(void);
     void (*av_frame_free)(AVFrame** frame);
     void (*av_frame_unref)(AVFrame* frame);
+    void (*av_frame_move_ref)(AVFrame* dst, AVFrame* src);
 
     void* (*av_mallocz)(size_t size);
     void (*av_freep)(void* ptr);
@@ -553,11 +554,21 @@ static int krait_ff_load(void) {
 
     g_ff.avutil_handle = dlopen(avutil_abs, RTLD_NOW | RTLD_LOCAL);
     if (!g_ff.avutil_handle) {
+        const char* err_abs = dlerror();
         g_ff.avutil_handle = dlopen(avutil_name, RTLD_NOW | RTLD_LOCAL);
+        if (!g_ff.avutil_handle) {
+            fprintf(stderr, "[kraitavdec] failed to load %s (%s) or %s (%s)\n", avutil_abs,
+                    err_abs ? err_abs : "unknown error", avutil_name, dlerror() ? dlerror() : "unknown error");
+        }
     }
     g_ff.avcodec_handle = dlopen(avcodec_abs, RTLD_NOW | RTLD_LOCAL);
     if (!g_ff.avcodec_handle) {
+        const char* err_abs = dlerror();
         g_ff.avcodec_handle = dlopen(avcodec_name, RTLD_NOW | RTLD_LOCAL);
+        if (!g_ff.avcodec_handle) {
+            fprintf(stderr, "[kraitavdec] failed to load %s (%s) or %s (%s)\n", avcodec_abs,
+                    err_abs ? err_abs : "unknown error", avcodec_name, dlerror() ? dlerror() : "unknown error");
+        }
     }
     if (!g_ff.avutil_handle || !g_ff.avcodec_handle) {
         if (g_ff.avutil_handle) {
@@ -641,6 +652,11 @@ static int krait_ff_load(void) {
             break;
         }
         memcpy(&g_ff.av_frame_unref, &tmp, sizeof(tmp));
+        if (krait_load_sym(g_ff.avutil_handle, "av_frame_move_ref", &tmp) != 0) {
+            rc = -1;
+            break;
+        }
+        memcpy(&g_ff.av_frame_move_ref, &tmp, sizeof(tmp));
         if (krait_load_sym(g_ff.avutil_handle, "av_mallocz", &tmp) != 0) {
             rc = -1;
             break;
@@ -763,7 +779,16 @@ static int krait_pack_frame_nv12(const AVFrame* frame, uint8_t* dst, size_t dst_
             const uint8_t* u_src = frame->data[1] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[1];
             const uint8_t* v_src = frame->data[2] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[2];
             uint8_t* uv_row = uv_dst + row * stride;
-            for (size_t col = 0; col < cw; ++col) {
+            size_t col = 0;
+            while (col + 4u <= cw) {
+                uint64_t packed = (uint64_t)u_src[col] | ((uint64_t)v_src[col] << 8) |
+                                  ((uint64_t)u_src[col + 1u] << 16) | ((uint64_t)v_src[col + 1u] << 24) |
+                                  ((uint64_t)u_src[col + 2u] << 32) | ((uint64_t)v_src[col + 2u] << 40) |
+                                  ((uint64_t)u_src[col + 3u] << 48) | ((uint64_t)v_src[col + 3u] << 56);
+                memcpy(uv_row + col * 2u, &packed, sizeof(packed));
+                col += 4u;
+            }
+            for (; col < cw; ++col) {
                 uv_row[col * 2u] = u_src[col];
                 uv_row[col * 2u + 1u] = v_src[col];
             }
@@ -773,6 +798,39 @@ static int krait_pack_frame_nv12(const AVFrame* frame, uint8_t* dst, size_t dst_
         }
         break;
     }
+#ifdef AV_PIX_FMT_P010LE
+    case AV_PIX_FMT_P010LE: {
+        if (!frame->data[0] || !frame->data[1] || krait_abs_stride(frame->linesize[0]) < uw * 2u ||
+            krait_abs_stride(frame->linesize[1]) < uv_bytes * 2u) {
+            return -1;
+        }
+        for (size_t row = 0; row < uh; ++row) {
+            const uint8_t* y_src = frame->data[0] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[0];
+            uint8_t* y_row = y_dst + row * stride;
+            for (size_t col = 0; col < uw; ++col) {
+                uint16_t sample = 0;
+                memcpy(&sample, y_src + col * 2u, sizeof(sample));
+                y_row[col] = (uint8_t)(sample >> 8);
+            }
+            if (y_pad > 0) {
+                memset(y_row + uw, 0, y_pad);
+            }
+        }
+        for (size_t row = 0; row < ch; ++row) {
+            const uint8_t* uv_src = frame->data[1] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[1];
+            uint8_t* uv_row = uv_dst + row * stride;
+            for (size_t col = 0; col < uv_bytes; ++col) {
+                uint16_t sample = 0;
+                memcpy(&sample, uv_src + col * 2u, sizeof(sample));
+                uv_row[col] = (uint8_t)(sample >> 8);
+            }
+            if (uv_pad > 0) {
+                memset(uv_row + uv_bytes, 0, uv_pad);
+            }
+        }
+        break;
+    }
+#endif
     case AV_PIX_FMT_YUV420P10LE: {
         if (!frame->data[0] || !frame->data[1] || !frame->data[2] || krait_abs_stride(frame->linesize[0]) < uw * 2u ||
             krait_abs_stride(frame->linesize[1]) < cw * 2u || krait_abs_stride(frame->linesize[2]) < cw * 2u) {
@@ -988,12 +1046,25 @@ static KraitGBoolean krait_push_caps_and_segment(void* srcpad, void* caps, void*
 
 static int krait_drain_frames(KraitAvDecState* st) {
     int last_flow = KRAIT_GST_FLOW_OK;
+    AVFrame* local_frame = g_ff.av_frame_alloc();
+    if (!local_frame) {
+        return KRAIT_GST_FLOW_ERROR;
+    }
 
     for (;;) {
         void* out_buf = NULL;
         void* out_caps = NULL;
         void* pending_seg = NULL;
         void* srcpad = NULL;
+        int w = 0;
+        int h = 0;
+        int fps_num = 30;
+        int fps_den = 1;
+        int par_num = 1;
+        int par_den = 1;
+        int need_caps = 0;
+        uint64_t pts = KRAIT_GST_CLOCK_TIME_NONE;
+        uint64_t dur = 0;
 
         pthread_mutex_lock(&st->lock);
         if (!st->ctx || !st->frame) {
@@ -1005,21 +1076,38 @@ static int krait_drain_frames(KraitAvDecState* st) {
             pthread_mutex_unlock(&st->lock);
             break;
         }
+        g_ff.av_frame_move_ref(local_frame, st->frame);
 
-        int w = st->frame->width;
-        int h = st->frame->height;
+        w = local_frame->width;
+        h = local_frame->height;
         if (w <= 0 || h <= 0) {
-            g_ff.av_frame_unref(st->frame);
             pthread_mutex_unlock(&st->lock);
-            return KRAIT_GST_FLOW_ERROR;
+            g_ff.av_frame_unref(local_frame);
+            last_flow = KRAIT_GST_FLOW_ERROR;
+            break;
         }
-        int fps_num = st->fps_num > 0 ? st->fps_num : 30;
-        int fps_den = st->fps_den > 0 ? st->fps_den : 1;
-        int par_num = st->par_num > 0 ? st->par_num : 1;
-        int par_den = st->par_den > 0 ? st->par_den : 1;
+        fps_num = st->fps_num > 0 ? st->fps_num : 30;
+        fps_den = st->fps_den > 0 ? st->fps_den : 1;
+        par_num = st->par_num > 0 ? st->par_num : 1;
+        par_den = st->par_den > 0 ? st->par_den : 1;
         srcpad = st->srcpad;
+        need_caps = (!st->src_caps_sent || w != st->out_width || h != st->out_height);
 
-        int need_caps = (!st->src_caps_sent || w != st->out_width || h != st->out_height);
+        if (local_frame->pts != AV_NOPTS_VALUE && local_frame->pts >= 0) {
+            pts = (uint64_t)local_frame->pts;
+            st->last_pts = pts;
+        } else if (st->last_pts != KRAIT_GST_CLOCK_TIME_NONE) {
+            pts = st->last_pts;
+        }
+
+#if LIBAVUTIL_VERSION_MAJOR >= 58
+        int64_t frame_dur = local_frame->duration;
+#else
+        int64_t frame_dur = local_frame->pkt_duration;
+#endif
+        dur = (frame_dur > 0) ? (uint64_t)frame_dur : (uint64_t)1000000000ULL * (uint64_t)fps_den / (uint64_t)fps_num;
+        pthread_mutex_unlock(&st->lock);
+
         if (need_caps) {
             out_caps = krait_make_nv12_caps(w, h, fps_num, fps_den, par_num, par_den);
         }
@@ -1027,33 +1115,34 @@ static int krait_drain_frames(KraitAvDecState* st) {
         size_t total = krait_nv12_total_size(w, h);
         out_buf = (total > 0) ? g_gst.gst_buffer_new_allocate(NULL, total, NULL) : NULL;
         if (!out_buf) {
-            g_ff.av_frame_unref(st->frame);
-            pthread_mutex_unlock(&st->lock);
+            g_ff.av_frame_unref(local_frame);
             if (out_caps) {
                 g_gst.gst_mini_object_unref(out_caps);
             }
-            return KRAIT_GST_FLOW_ERROR;
+            last_flow = KRAIT_GST_FLOW_ERROR;
+            break;
         }
 
         KraitGstMapInfo out_map;
         memset(&out_map, 0, sizeof(out_map));
         int pack_ok = -1;
         if (g_gst.gst_buffer_map(out_buf, &out_map, KRAIT_GST_MAP_WRITE)) {
-            pack_ok = krait_pack_frame_nv12(st->frame, out_map.data, out_map.size);
+            pack_ok = krait_pack_frame_nv12(local_frame, out_map.data, out_map.size);
             g_gst.gst_buffer_unmap(out_buf, &out_map);
         }
+        g_ff.av_frame_unref(local_frame);
 
         if (pack_ok != 0) {
-            g_ff.av_frame_unref(st->frame);
-            pthread_mutex_unlock(&st->lock);
             g_gst.gst_mini_object_unref(out_buf);
             if (out_caps) {
                 g_gst.gst_mini_object_unref(out_caps);
             }
-            return KRAIT_GST_FLOW_ERROR;
+            last_flow = KRAIT_GST_FLOW_ERROR;
+            break;
         }
 
         if (need_caps && out_caps) {
+            pthread_mutex_lock(&st->lock);
             st->out_width = w;
             st->out_height = h;
             st->src_caps_sent = 1;
@@ -1061,31 +1150,14 @@ static int krait_drain_frames(KraitAvDecState* st) {
                 pending_seg = st->pending_segment;
                 st->pending_segment = NULL;
             }
+            pthread_mutex_unlock(&st->lock);
         }
-
-        uint64_t pts = KRAIT_GST_CLOCK_TIME_NONE;
-        if (st->frame->pts != AV_NOPTS_VALUE && st->frame->pts >= 0) {
-            pts = (uint64_t)st->frame->pts;
-            st->last_pts = pts;
-        } else if (st->last_pts != KRAIT_GST_CLOCK_TIME_NONE) {
-            pts = st->last_pts;
-        }
-
-#if LIBAVUTIL_VERSION_MAJOR >= 58
-        int64_t frame_dur = st->frame->duration;
-#else
-        int64_t frame_dur = st->frame->pkt_duration;
-#endif
-        uint64_t dur =
-            (frame_dur > 0) ? (uint64_t)frame_dur : (uint64_t)1000000000ULL * (uint64_t)fps_den / (uint64_t)fps_num;
-
-        g_ff.av_frame_unref(st->frame);
-        pthread_mutex_unlock(&st->lock);
 
         if (out_caps || pending_seg) {
             if (!krait_push_caps_and_segment(srcpad, out_caps, pending_seg)) {
                 g_gst.gst_mini_object_unref(out_buf);
-                return KRAIT_GST_FLOW_ERROR;
+                last_flow = KRAIT_GST_FLOW_ERROR;
+                break;
             }
         }
 
@@ -1099,6 +1171,7 @@ static int krait_drain_frames(KraitAvDecState* st) {
         }
     }
 
+    g_ff.av_frame_free(&local_frame);
     return last_flow;
 }
 

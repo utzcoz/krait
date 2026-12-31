@@ -14,6 +14,13 @@ extern void* CreateEventA(void* sa, int32_t manual, int32_t init, const char* na
 extern int32_t SetEvent(void* h);
 extern int32_t ResetEvent(void* h);
 extern int32_t CloseHandle(void* h);
+typedef struct DsCriticalSection {
+    uint64_t opaque[5];
+} DsCriticalSection;
+extern void InitializeCriticalSection(DsCriticalSection* cs);
+extern void EnterCriticalSection(DsCriticalSection* cs);
+extern void LeaveCriticalSection(DsCriticalSection* cs);
+extern void DeleteCriticalSection(DsCriticalSection* cs);
 
 static void ds_zero(void* dst, uint64_t n) {
     volatile uint8_t* p = (volatile uint8_t*)dst;
@@ -24,11 +31,21 @@ static void ds_zero(void* dst, uint64_t n) {
 }
 
 static void ds_copy(void* dst, const void* src, uint64_t n) {
-    volatile uint8_t* d = (volatile uint8_t*)dst;
-    const volatile uint8_t* s = (const volatile uint8_t*)src;
-    uint64_t i;
-    for (i = 0u; i < n; ++i) {
+    uint8_t* d = (uint8_t*)dst;
+    const uint8_t* s = (const uint8_t*)src;
+    uint64_t i = 0u;
+    if (!d || !s || n == 0u) {
+        return;
+    }
+    while (i + sizeof(uint64_t) <= n) {
+        uint64_t word;
+        __builtin_memcpy(&word, s + i, sizeof(word));
+        __builtin_memcpy(d + i, &word, sizeof(word));
+        i += sizeof(uint64_t);
+    }
+    while (i < n) {
         d[i] = s[i];
+        ++i;
     }
 }
 
@@ -43,6 +60,8 @@ typedef struct DsObj {
     const void* const* vtbl;
     int32_t ref_count;
     void* file_handle;
+    DsCriticalSection file_cs;
+    int32_t file_cs_init;
     void* error_event;
     uint32_t codec_format;
     uint32_t num_threads;
@@ -104,6 +123,10 @@ static uint32_t ds_release(DsObj* self) {
         if (self->file_handle && self->file_handle != (void*)(intptr_t)-1) {
             CloseHandle(self->file_handle);
         }
+        if (self->file_cs_init) {
+            DeleteCriticalSection(&self->file_cs);
+            self->file_cs_init = 0;
+        }
         if (self->error_event) {
             CloseHandle(self->error_event);
         }
@@ -159,9 +182,18 @@ static DsObj* ds_alloc(const void* const* vtbl) {
 }
 
 static void file_close(DsObj* self) {
-    if (self && self->file_handle != (void*)(intptr_t)-1) {
+    if (!self) {
+        return;
+    }
+    if (self->file_cs_init) {
+        EnterCriticalSection(&self->file_cs);
+    }
+    if (self->file_handle != (void*)(intptr_t)-1) {
         CloseHandle(self->file_handle);
         self->file_handle = (void*)(intptr_t)-1;
+    }
+    if (self->file_cs_init) {
+        LeaveCriticalSection(&self->file_cs);
     }
 }
 
@@ -196,12 +228,12 @@ static void queue_record_error(DsObj* self, int32_t hr) {
     if (!self || hr >= 0) {
         return;
     }
-    if (self->failure_count == 0u) {
-        self->first_failure_hr = hr;
-    }
-    self->failure_count += 1u;
-    if (self->error_event) {
-        SetEvent(self->error_event);
+    int32_t expected_hr = 0;
+    __atomic_compare_exchange_n(&self->first_failure_hr, &expected_hr, hr, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    __atomic_add_fetch(&self->failure_count, 1u, __ATOMIC_ACQ_REL);
+    void* ev = __atomic_load_n(&self->error_event, __ATOMIC_ACQUIRE);
+    if (ev) {
+        SetEvent(ev);
     }
 }
 
@@ -214,6 +246,7 @@ static void queue_enqueue_request(DsObj* self, const DsRequest* req) {
     source_type = req->flags & 0x1u;
     dest_type = (req->flags >> 1) & 0x7Fu;
     if (req->compression_format != 0u || dest_type != 0u) {
+        queue_record_error(self, (int32_t)0x80004001u); /* E_NOTIMPL */
         return;
     }
     if (!req->dest.memory.buffer || req->dest.memory.size == 0u) {
@@ -236,7 +269,7 @@ static void queue_enqueue_request(DsObj* self, const DsRequest* req) {
         uint32_t rem = req->source.file.size;
         uint8_t* dst = (uint8_t*)req->dest.memory.buffer;
         int64_t new_pos = 0;
-        if (!fobj || fobj->vtbl != g_file_vtbl || fobj->file_handle == (void*)(intptr_t)-1) {
+        if (!fobj || fobj->vtbl != g_file_vtbl) {
             queue_record_error(self, (int32_t)0x80070006u);
             return;
         }
@@ -244,18 +277,37 @@ static void queue_enqueue_request(DsObj* self, const DsRequest* req) {
             queue_record_error(self, (int32_t)0x8007007Au);
             return;
         }
+        if (fobj->file_cs_init) {
+            EnterCriticalSection(&fobj->file_cs);
+        }
+        if (fobj->file_handle == (void*)(intptr_t)-1) {
+            if (fobj->file_cs_init) {
+                LeaveCriticalSection(&fobj->file_cs);
+            }
+            queue_record_error(self, (int32_t)0x80070006u);
+            return;
+        }
         if (!SetFilePointerEx(fobj->file_handle, (int64_t)req->source.file.offset, &new_pos, 0u)) {
+            if (fobj->file_cs_init) {
+                LeaveCriticalSection(&fobj->file_cs);
+            }
             queue_record_error(self, (int32_t)0x80004005u);
             return;
         }
         while (rem > 0u) {
             uint32_t got = 0u;
             if (!ReadFile(fobj->file_handle, dst, rem, &got, (void*)0) || got == 0u) {
+                if (fobj->file_cs_init) {
+                    LeaveCriticalSection(&fobj->file_cs);
+                }
                 queue_record_error(self, (int32_t)0x80070026u); /* ERROR_HANDLE_EOF */
                 return;
             }
             dst += got;
             rem -= got;
+        }
+        if (fobj->file_cs_init) {
+            LeaveCriticalSection(&fobj->file_cs);
         }
     }
 }
@@ -265,7 +317,9 @@ static void queue_enqueue_status(DsObj* self, DsObj* status_array, uint32_t inde
         return;
     }
     if (status_array->status_hrs) {
-        status_array->status_hrs[index] = (self->failure_count > 0u) ? self->first_failure_hr : 0;
+        uint32_t count = __atomic_load_n(&self->failure_count, __ATOMIC_ACQUIRE);
+        int32_t first_hr = __atomic_load_n(&self->first_failure_hr, __ATOMIC_ACQUIRE);
+        status_array->status_hrs[index] = (count > 0u) ? first_hr : 0;
     }
     if (status_array->status_done) {
         __atomic_store_n(&status_array->status_done[index], 1u, __ATOMIC_RELEASE);
@@ -307,15 +361,16 @@ static void queue_retrieve_error_record(DsObj* self, void* record) {
     if (!self) {
         return;
     }
-    if (self->failure_count > 0u) {
-        ds_write_u32_le(d + 0u, self->failure_count);
-        ds_write_u32_le(d + 8u, (uint32_t)self->first_failure_hr);
+    uint32_t count = __atomic_exchange_n(&self->failure_count, 0u, __ATOMIC_ACQ_REL);
+    int32_t first_hr = __atomic_exchange_n(&self->first_failure_hr, 0, __ATOMIC_ACQ_REL);
+    if (count > 0u) {
+        ds_write_u32_le(d + 0u, count);
+        ds_write_u32_le(d + 8u, (uint32_t)first_hr);
         ds_write_u32_le(d + 12u, 1u); /* DSTORAGE_COMMAND_TYPE_REQUEST */
     }
-    self->failure_count = 0u;
-    self->first_failure_hr = 0;
-    if (self->error_event) {
-        ResetEvent(self->error_event);
+    void* ev = __atomic_load_n(&self->error_event, __ATOMIC_ACQUIRE);
+    if (ev) {
+        ResetEvent(ev);
     }
 }
 
@@ -478,6 +533,8 @@ static int32_t factory_open_file(DsObj* self, const uint16_t* path_w, const void
         return (int32_t)0x8007000Eu;
     }
     fobj->file_handle = h;
+    InitializeCriticalSection(&fobj->file_cs);
+    fobj->file_cs_init = 1;
     *out = fobj;
     return 0;
 }

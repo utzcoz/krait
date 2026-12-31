@@ -243,6 +243,39 @@ pub fn stage_pe_shims_with_options(
     )
 }
 
+fn files_have_same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 16384];
+    let mut bb = [0u8; 16384];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else {
+            return false;
+        };
+        if na == 0 {
+            return true;
+        }
+        let mut off = 0;
+        while off < na {
+            match fb.read(&mut bb[off..na]) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => off += n,
+            }
+        }
+        if ba[..na] != bb[..na] {
+            return false;
+        }
+    }
+}
+
 pub fn stage_pe_shims_with_skip(
     shims_dir: &Path,
     dst_dir: &Path,
@@ -292,6 +325,15 @@ pub fn stage_pe_shims_with_skip(
         if exists && !overwrite_existing && !forced.contains(&fname_lower) {
             continue;
         }
+        let dst = dst_dir.join(&fname);
+        let unchanged = existing_paths.is_some_and(|paths| paths.len() == 1 && paths[0] == dst)
+            && files_have_same_bytes(&src, &dst);
+        if unchanged {
+            if let Some(stem) = src.file_stem().and_then(|s| s.to_str()) {
+                stems.push(stem.to_ascii_lowercase());
+            }
+            continue;
+        }
         if let Some(paths) = existing_paths {
             for old in paths {
                 if old.symlink_metadata().is_ok() {
@@ -299,7 +341,6 @@ pub fn stage_pe_shims_with_skip(
                 }
             }
         }
-        let dst = dst_dir.join(&fname);
         if dst.symlink_metadata().is_ok() {
             let _ = fs::remove_file(&dst);
         }
@@ -478,8 +519,36 @@ fn is_target_mf_bytestream_section(line: &str) -> bool {
     false
 }
 
+fn mf_content_needs_patch(content: &str) -> bool {
+    let mut in_target_section = false;
+    let target_prefix = format!("\"{MF_MP4_HANDLER_CLSID}\"=");
+    let decodebin_needle = format!("\"{MF_DECODEBIN_HANDLER_CLSID}\"");
+    for raw_line in content.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim_start().starts_with('[') {
+            in_target_section = is_target_mf_bytestream_section(line);
+            continue;
+        }
+        if in_target_section {
+            let lower = line.trim_start().to_ascii_lowercase();
+            if lower.starts_with(&target_prefix) && !lower.contains(&decodebin_needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn proton_mf_bytestream_needs_patch(system_reg: &Path) -> io::Result<bool> {
+    let content = fs::read_to_string(system_reg)?;
+    Ok(mf_content_needs_patch(&content))
+}
+
 pub fn patch_proton_mf_bytestream_handlers(system_reg: &Path) -> io::Result<bool> {
     let content = fs::read_to_string(system_reg)?;
+    if !mf_content_needs_patch(&content) {
+        return Ok(false);
+    }
     let had_trailing_newline = content.ends_with('\n');
     let mut out_lines = Vec::new();
     let mut in_target_section = false;
@@ -731,6 +800,43 @@ mod tests {
         let stems_all = stage_pe_shims_with_options(&src, &dst, true, &[]).unwrap();
         assert_eq!(stems_all, vec!["gameinput", "xcurl", "xgameruntime"]);
         assert_eq!(fs::read(dst.join("XCurl.dll")).unwrap(), b"SHIM");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_rewriting_identical_staged_pe_shim() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_stage_skip_same_{stamp}"));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        let shim_src = src.join("xgameruntime.dll");
+        let shim_dst = dst.join("xgameruntime.dll");
+        fs::write(&shim_src, b"IDENTICAL_SHIM_PAYLOAD").unwrap();
+        fs::write(&shim_dst, b"IDENTICAL_SHIM_PAYLOAD").unwrap();
+
+        let before_meta = fs::metadata(&shim_dst).unwrap();
+        let stems = stage_pe_shims_with_skip(
+            &src,
+            &dst,
+            true,
+            &["xgameruntime.dll"],
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
+        let after_meta = fs::metadata(&shim_dst).unwrap();
+        assert_eq!(stems, vec!["xgameruntime"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(before_meta.ino(), after_meta.ino());
+        }
+        let _ = (before_meta, after_meta);
         let _ = fs::remove_dir_all(&root);
     }
 

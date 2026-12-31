@@ -433,6 +433,8 @@ static int32_t wgi_read_kpg(KpgGamepadPacket* out) {
         return 0;
     }
     if (!ReadFile(g_state_handle, out, KPG_FILE_SIZE, &read_bytes, (void*)0) || read_bytes < KPG_FILE_SIZE) {
+        CloseHandle(g_state_handle);
+        g_state_handle = INVALID_HANDLE;
         if (g_wgi_cs_init) {
             LeaveCriticalSection(&g_wgi_cs);
         }
@@ -1634,7 +1636,7 @@ int32_t DllMain(void* instance, uint32_t reason, void* reserved) {
         InitializeCriticalSection(&g_wgi_cs);
         g_wgi_cs_init = 1;
         wgi_init_globals();
-    } else if (reason == 0u && g_wgi_cs_init) {
+    } else if (reason == 0u && g_wgi_cs_init && !reserved) {
         EnterCriticalSection(&g_wgi_cs);
         if (g_state_handle != INVALID_HANDLE) {
             CloseHandle(g_state_handle);

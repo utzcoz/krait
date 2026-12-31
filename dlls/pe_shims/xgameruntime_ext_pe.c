@@ -15,6 +15,9 @@ extern int32_t CreateDirectoryA(const char* path, void* security_attrs);
 extern void OutputDebugStringA(const char* msg);
 extern uint64_t GetTickCount64(void);
 extern void Sleep(uint32_t ms);
+extern uint32_t TlsAlloc(void);
+extern void* TlsGetValue(uint32_t index);
+extern int32_t TlsSetValue(uint32_t index, void* value);
 
 typedef struct KraitAsyncBlock {
     void* queue;
@@ -114,6 +117,8 @@ static uint32_t g_ext_cc_enabled = 0u;
 static uint32_t g_ext_streaming_init = 0u;
 static uint32_t g_ext_capture_enabled = 1u;
 static uint32_t g_ext_thread_ts = 0u;
+static uint32_t g_ext_ts_tls = 0xFFFFFFFFu;
+static int32_t g_ext_ts_tls_state = 0; /* 0=uninit, 1=initing, 2=ready */
 static uint32_t g_ext_error_options = 0u;
 static void* g_ext_error_callback = 0;
 
@@ -141,10 +146,21 @@ static void ext_zero(void* dst, size_t n) {
 }
 
 static void ext_copy(void* dst, const void* src, size_t n) {
-    volatile uint8_t* d = (volatile uint8_t*)dst;
+    uint8_t* d = (uint8_t*)dst;
     const uint8_t* s = (const uint8_t*)src;
-    for (size_t i = 0u; i < n; ++i) {
+    size_t i = 0u;
+    if (!d || !s || n == 0u) {
+        return;
+    }
+    while (i + sizeof(uint64_t) <= n) {
+        uint64_t word;
+        __builtin_memcpy(&word, s + i, sizeof(word));
+        __builtin_memcpy(d + i, &word, sizeof(word));
+        i += sizeof(uint64_t);
+    }
+    while (i < n) {
         d[i] = s[i];
+        ++i;
     }
 }
 
@@ -797,7 +813,7 @@ int32_t XGameSaveFilesGetFolderWithUiAsync(void* user, const char* scid, KraitAs
     if (!async) {
         return kExtHrInvalidArg;
     }
-    ext_get_storage_dir("KRAIT_SAVE_DIR", "C:\\krait_saves", dir, sizeof(dir));
+    ext_get_storage_dir("KRAIT_SAVE_DIR", "D:\\saves", dir, sizeof(dir));
     XAsyncComplete(async, kExtHrOk, ext_strlen(dir) + 1u);
     return kExtHrOk;
 }
@@ -805,7 +821,7 @@ int32_t XGameSaveFilesGetFolderWithUiAsync(void* user, const char* scid, KraitAs
 int32_t XGameSaveFilesGetFolderWithUiResult(KraitAsyncBlock* async, size_t folder_size, char* folder) {
     char dir[260];
     (void)async;
-    ext_get_storage_dir("KRAIT_SAVE_DIR", "C:\\krait_saves", dir, sizeof(dir));
+    ext_get_storage_dir("KRAIT_SAVE_DIR", "D:\\saves", dir, sizeof(dir));
     return ext_copy_str(folder, folder_size, dir, 0);
 }
 
@@ -1219,7 +1235,7 @@ int32_t XGameUiShowTextEntryResult(KraitAsyncBlock* async, uint32_t size, char* 
     if (used) {
         *used = 1u;
     }
-    return kExtHrOk;
+    return kExtHrCanceled;
 }
 
 int32_t XGameUiShowWebAuthenticationAsync(KraitAsyncBlock* async, void* user, const char* request_uri,
@@ -2470,12 +2486,36 @@ uint8_t XSystemIsHandleValid(void* handle) {
 
 void XThreadAssertNotTimeSensitive(void) {}
 
+static uint32_t ext_ts_tls_slot(void) {
+    if (__atomic_load_n(&g_ext_ts_tls_state, __ATOMIC_ACQUIRE) != 2) {
+        int32_t expected = 0;
+        if (__atomic_compare_exchange_n(&g_ext_ts_tls_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            g_ext_ts_tls = TlsAlloc();
+            __atomic_store_n(&g_ext_ts_tls_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&g_ext_ts_tls_state, __ATOMIC_ACQUIRE) == 1) {
+                Sleep(0u);
+            }
+        }
+    }
+    return g_ext_ts_tls;
+}
+
 uint8_t XThreadIsTimeSensitive(void) {
-    return g_ext_thread_ts != 0u ? 1u : 0u;
+    uint32_t slot = ext_ts_tls_slot();
+    if (slot != 0xFFFFFFFFu) {
+        return TlsGetValue(slot) != 0 ? 1u : 0u;
+    }
+    return __atomic_load_n(&g_ext_thread_ts, __ATOMIC_ACQUIRE) != 0u ? 1u : 0u;
 }
 
 int32_t XThreadSetTimeSensitive(uint8_t is_time_sensitive) {
-    g_ext_thread_ts = is_time_sensitive ? 1u : 0u;
+    uint32_t slot = ext_ts_tls_slot();
+    if (slot != 0xFFFFFFFFu) {
+        TlsSetValue(slot, (void*)(uintptr_t)(is_time_sensitive ? 1u : 0u));
+        return kExtHrOk;
+    }
+    __atomic_store_n(&g_ext_thread_ts, is_time_sensitive ? 1u : 0u, __ATOMIC_RELEASE);
     return kExtHrOk;
 }
 
@@ -2596,7 +2636,7 @@ static void ext_load_gamerpic(const uint8_t** out_data, size_t* out_len) {
             __atomic_store_n(&g_gamerpic_state, 2, __ATOMIC_RELEASE);
         } else {
             while (__atomic_load_n(&g_gamerpic_state, __ATOMIC_ACQUIRE) == 1) {
-                /* spin briefly until initializer finishes */
+                Sleep(0u);
             }
         }
     }

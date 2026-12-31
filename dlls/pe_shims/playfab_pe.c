@@ -8,6 +8,8 @@ extern void* GetProcessHeap(void);
 extern void* HeapAlloc(void* heap, uint32_t flags, size_t bytes);
 extern int32_t HeapFree(void* heap, uint32_t flags, void* ptr);
 extern void OutputDebugStringA(const char* msg);
+extern uint32_t GetEnvironmentVariableA(const char* name, char* buf, uint32_t size);
+extern int32_t CreateDirectoryA(const char* path, void* security_attrs);
 typedef struct KraitPfCriticalSection {
     uint64_t opaque[5];
 } KraitPfCriticalSection;
@@ -127,12 +129,11 @@ static int32_t pf_zero_struct_result(size_t buf_size, void* buf, void** out_resu
 
 int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
-    (void)reserved;
     if (reason == 1u) {
         InitializeCriticalSection(&g_gc_cs);
         g_gc_cs_init = 1;
         OutputDebugStringA("[krait:playfab] loaded freestanding PE32+ shim\n");
-    } else if (reason == 0u && g_gc_cs_init) {
+    } else if (reason == 0u && g_gc_cs_init && !reserved) {
         DeleteCriticalSection(&g_gc_cs);
         g_gc_cs_init = 0;
     }
@@ -1776,21 +1777,77 @@ int32_t PFGameSaveFilesAddUserWithUiResult(KraitPfAsyncBlock* p0) {
     (void)p0;
     return 0;
 }
+static void pf_mkdir_recursive(const char* path) {
+    char tmp[520];
+    size_t i;
+    size_t start = 0u;
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    pf_strcpy(tmp, sizeof(tmp), path);
+    if (tmp[0] != '\0' && tmp[1] == ':') {
+        start = (tmp[2] == '\\' || tmp[2] == '/') ? 3u : 2u;
+    }
+    for (i = start; tmp[i] != '\0'; ++i) {
+        if (tmp[i] == '\\' || tmp[i] == '/') {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+            if (i > start) {
+                CreateDirectoryA(tmp, 0);
+            }
+            tmp[i] = saved;
+        }
+    }
+    CreateDirectoryA(tmp, 0);
+}
+
+static size_t pf_resolve_save_dir(char* out, size_t out_sz) {
+    char raw[384];
+    uint32_t n = GetEnvironmentVariableA("KRAIT_SAVE_DIR", raw, (uint32_t)sizeof(raw));
+    if (n == 0u || n >= (uint32_t)sizeof(raw)) {
+        pf_strcpy(out, out_sz, "D:\\saves");
+    } else if (raw[0] == '/') {
+        size_t i = 0u;
+        size_t pos = 0u;
+        if (out_sz > 2u) {
+            out[pos++] = 'Z';
+            out[pos++] = ':';
+        }
+        while (raw[i] != '\0' && pos + 1u < out_sz) {
+            out[pos++] = (raw[i] == '/') ? '\\' : raw[i];
+            ++i;
+        }
+        if (out_sz > 0u) {
+            out[pos] = '\0';
+        }
+    } else {
+        pf_strcpy(out, out_sz, raw);
+    }
+    pf_mkdir_recursive(out);
+    return pf_strlen(out) + 1u;
+}
+
 int32_t PFGameSaveFilesGetFolder(void* user, size_t buf_size, char* buf, size_t* used) {
+    char dir[520];
+    size_t needed;
     (void)user;
-    if (buf && buf_size > 0u) {
-        buf[0] = '\0';
-    }
+    needed = pf_resolve_save_dir(dir, sizeof(dir));
     if (used) {
-        *used = 1u;
+        *used = needed;
     }
+    if (!buf || buf_size < needed) {
+        return (int32_t)0x8007007Au;
+    }
+    pf_copy(buf, dir, needed);
     return 0;
 }
 int32_t PFGameSaveFilesGetFolderSize(void* user, size_t* size) {
+    char dir[520];
     (void)user;
-    if (size) {
-        *size = 1u;
+    if (!size) {
+        return (int32_t)0x80070057u;
     }
+    *size = pf_resolve_save_dir(dir, sizeof(dir));
     return 0;
 }
 int32_t PFGameSaveFilesGetRemainingQuota(void* user, int64_t* remaining) {
