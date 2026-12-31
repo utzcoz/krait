@@ -80,7 +80,7 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
             HeapFree(GetProcessHeap(), 0u, id);
             TlsSetValue(g_etw_tls_idx, (void*)0);
         }
-    } else if (reason == 0u && g_etw_tls_idx != ETW_TLS_OUT_OF_INDEXES) {
+    } else if (reason == 0u && !reserved && g_etw_tls_idx != ETW_TLS_OUT_OF_INDEXES) {
         uint8_t* id = (uint8_t*)TlsGetValue(g_etw_tls_idx);
         if (id) {
             HeapFree(GetProcessHeap(), 0u, id);

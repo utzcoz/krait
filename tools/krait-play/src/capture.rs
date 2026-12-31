@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 pub const THUMB_W: usize = 32;
 pub const THUMB_H: usize = 18;
@@ -82,16 +83,42 @@ pub fn capture_screen(out_path: &Path, mode: CaptureMode) -> Result<(), String> 
     capture_screen_with_format(out_path, mode, CaptureFormat::Png).map(|_| ())
 }
 
+fn run_capture_cmd(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::ExitStatus, String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to invoke {label}: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Ok(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{label} timed out"));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("failed to wait for {label}: {e}")),
+        }
+    }
+}
+
 pub fn capture_screen_with_format(
     out_path: &Path,
     mode: CaptureMode,
     format: CaptureFormat,
 ) -> Result<CaptureFormat, String> {
-    if let Some(parent) = out_path.parent() {
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create capture dir {}: {e}", parent.display()))?;
     }
     let _ = fs::remove_file(out_path);
+    let timeout = Duration::from_secs(15);
 
     let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".to_owned());
     let wayland = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_owned());
@@ -111,20 +138,17 @@ pub fn capture_screen_with_format(
             .arg(out_path)
             .env("DISPLAY", &display)
             .env("WAYLAND_DISPLAY", &wayland);
-        let status = cmd
-            .status()
-            .map_err(|e| format!("failed to invoke spectacle: {e}"))?;
+        let status = run_capture_cmd(&mut cmd, timeout, "spectacle")?;
         if status.success() && out_path.is_file() {
             return Ok(format);
         }
         if mode == CaptureMode::Active {
-            let status_fb = Command::new("spectacle")
-                .args(["-b", "-n", "-f", "-o"])
+            let mut fb = Command::new("spectacle");
+            fb.args(["-b", "-n", "-f", "-o"])
                 .arg(out_path)
                 .env("DISPLAY", &display)
-                .env("WAYLAND_DISPLAY", &wayland)
-                .status()
-                .map_err(|e| format!("failed to invoke spectacle fallback: {e}"))?;
+                .env("WAYLAND_DISPLAY", &wayland);
+            let status_fb = run_capture_cmd(&mut fb, timeout, "spectacle fallback")?;
             if status_fb.success() && out_path.is_file() {
                 return Ok(format);
             }
@@ -136,15 +160,14 @@ pub fn capture_screen_with_format(
     } else {
         out_path.to_path_buf()
     };
+    let _ = fs::remove_file(&png_fallback);
 
     if find_in_path("import") {
-        let target = "root";
-        let status = Command::new("import")
-            .args(["-window", target])
+        let mut cmd = Command::new("import");
+        cmd.args(["-window", "root"])
             .arg(&png_fallback)
-            .env("DISPLAY", &display)
-            .status()
-            .map_err(|e| format!("failed to invoke import: {e}"))?;
+            .env("DISPLAY", &display);
+        let status = run_capture_cmd(&mut cmd, timeout, "import")?;
         if status.success() && png_fallback.is_file() {
             return Ok(CaptureFormat::Png);
         }
@@ -156,9 +179,7 @@ pub fn capture_screen_with_format(
             cmd.arg("-u");
         }
         cmd.arg("-o").arg(&png_fallback).env("DISPLAY", &display);
-        let status = cmd
-            .status()
-            .map_err(|e| format!("failed to invoke scrot: {e}"))?;
+        let status = run_capture_cmd(&mut cmd, timeout, "scrot")?;
         if status.success() && png_fallback.is_file() {
             return Ok(CaptureFormat::Png);
         }
@@ -167,7 +188,17 @@ pub fn capture_screen_with_format(
     Err("no working screenshot capture tool found (spectacle, import, or scrot)".to_owned())
 }
 
+const MAX_PPM_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
 pub fn decode_ppm_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let meta =
+        fs::metadata(path).map_err(|e| format!("failed to stat PPM {}: {e}", path.display()))?;
+    if meta.len() > MAX_PPM_FILE_BYTES {
+        return Err(format!(
+            "PPM file {} exceeds maximum allowed size ({MAX_PPM_FILE_BYTES} bytes)",
+            path.display()
+        ));
+    }
     let bytes =
         fs::read(path).map_err(|e| format!("failed to read PPM {}: {e}", path.display()))?;
     let mut pos = 0usize;
@@ -245,12 +276,27 @@ pub fn encode_ppm_rgb(path: &Path, w: u32, h: u32, rgb: &[u8]) -> Result<(), Str
 }
 
 pub fn downscale_rgb_nearest(w: u32, h: u32, rgb: &[u8], max_width: u32) -> (u32, u32, Vec<u8>) {
-    if max_width == 0 || w <= max_width || w == 0 || h == 0 {
+    let src_expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(3));
+    if max_width == 0
+        || w <= max_width
+        || w == 0
+        || h == 0
+        || src_expected.is_none_or(|len| rgb.len() < len)
+    {
         return (w, h, rgb.to_vec());
     }
     let dst_w = max_width;
     let dst_h = ((u64::from(h) * u64::from(dst_w) + u64::from(w) / 2) / u64::from(w)).max(1) as u32;
-    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 3];
+    let Some(dst_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|p| p.checked_mul(3))
+        .filter(|&n| n <= MAX_PNG_RGBA_BYTES)
+    else {
+        return (w, h, rgb.to_vec());
+    };
+    let mut out = vec![0u8; dst_len];
     for dy in 0..dst_h {
         let sy = ((u64::from(dy) * u64::from(h)) / u64::from(dst_h)).min(u64::from(h - 1)) as usize;
         for dx in 0..dst_w {
@@ -265,12 +311,27 @@ pub fn downscale_rgb_nearest(w: u32, h: u32, rgb: &[u8], max_width: u32) -> (u32
 }
 
 fn downscale_rgba_nearest(w: u32, h: u32, rgba: &[u8], max_width: u32) -> (u32, u32, Vec<u8>) {
-    if max_width == 0 || w <= max_width || w == 0 || h == 0 {
+    let src_expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(4));
+    if max_width == 0
+        || w <= max_width
+        || w == 0
+        || h == 0
+        || src_expected.is_none_or(|len| rgba.len() < len)
+    {
         return (w, h, rgba.to_vec());
     }
     let dst_w = max_width;
     let dst_h = ((u64::from(h) * u64::from(dst_w) + u64::from(w) / 2) / u64::from(w)).max(1) as u32;
-    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let Some(dst_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .filter(|&n| n <= MAX_PNG_RGBA_BYTES)
+    else {
+        return (w, h, rgba.to_vec());
+    };
+    let mut out = vec![0u8; dst_len];
     for dy in 0..dst_h {
         let sy = ((u64::from(dy) * u64::from(h)) / u64::from(dst_h)).min(u64::from(h - 1)) as usize;
         for dx in 0..dst_w {
@@ -294,6 +355,16 @@ fn analyze_pixels(
 ) -> Result<(FrameStats, Vec<u8>), String> {
     if w == 0 || h == 0 {
         return Err("decoded image has zero dimension".to_owned());
+    }
+    if stride < 3 {
+        return Err("unsupported pixel stride".to_owned());
+    }
+    let required = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(stride))
+        .ok_or("image dimensions overflow")?;
+    if pixels.len() < required {
+        return Err("image pixel buffer shorter than dimensions".to_owned());
     }
 
     let mut thumb = vec![0u8; THUMB_LEN];
@@ -682,6 +753,11 @@ mod tests {
         let (sw, sh, small_rgb) = downscale_rgb_nearest(100, 50, &vec![7u8; 100 * 50 * 3], 250);
         assert_eq!((sw, sh), (100, 50));
         assert_eq!(small_rgb.len(), 100 * 50 * 3);
+
+        // Short pixel buffers must not panic in downscale or analyze.
+        let (dw, dh, unchanged) = downscale_rgb_nearest(100, 50, &[1, 2, 3], 10);
+        assert_eq!((dw, dh, unchanged.len()), (100, 50, 3));
+        assert!(analyze_pixels(Path::new("x.ppm"), 10, 10, &[1, 2, 3], 3, None).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

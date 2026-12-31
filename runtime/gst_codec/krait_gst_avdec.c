@@ -177,11 +177,15 @@ typedef struct {
     void (*gst_mini_object_unref)(void* obj);
 
     void* (*gst_caps_from_string)(const char* string);
+    unsigned int (*gst_caps_get_size)(const void* caps);
     void* (*gst_caps_get_structure)(const void* caps, unsigned int index);
     KraitGBoolean (*gst_structure_get_int)(const void* s, const char* fieldname, int* value);
     KraitGBoolean (*gst_structure_get_fraction)(const void* s, const char* fieldname, int* num, int* den);
     const char* (*gst_structure_get_string)(const void* s, const char* fieldname);
     const void* (*gst_structure_get_value)(const void* s, const char* fieldname);
+    KraitGBoolean (*g_type_check_value_holds)(const void* value, KraitGType type);
+    KraitGType (*gst_buffer_get_type)(void);
+    KraitGType (*gst_value_array_get_type)(void);
     unsigned int (*gst_value_array_get_size)(const void* value);
     const void* (*gst_value_array_get_value)(const void* value, unsigned int index);
 
@@ -428,6 +432,14 @@ static int krait_gst_load_runtime(void) {
     g_gst.gobj_handle = krait_dlopen_prefer_loaded("libgobject-2.0.so.0");
     g_gst.gst_handle = krait_dlopen_prefer_loaded("libgstreamer-1.0.so.0");
     if (!g_gst.gobj_handle || !g_gst.gst_handle) {
+        if (g_gst.gobj_handle) {
+            dlclose(g_gst.gobj_handle);
+            g_gst.gobj_handle = NULL;
+        }
+        if (g_gst.gst_handle) {
+            dlclose(g_gst.gst_handle);
+            g_gst.gst_handle = NULL;
+        }
         pthread_mutex_unlock(&g_init_lock);
         return -1;
     }
@@ -482,6 +494,22 @@ static int krait_gst_load_runtime(void) {
         LOAD_SYM(g_gst.gst_handle, g_gst, gst_structure_get_value);
         {
             void* _opt = NULL;
+            if (krait_load_sym(g_gst.gobj_handle, "g_type_check_value_holds", &_opt) == 0) {
+                memcpy(&g_gst.g_type_check_value_holds, &_opt, sizeof(_opt));
+            }
+            _opt = NULL;
+            if (krait_load_sym(g_gst.gst_handle, "gst_caps_get_size", &_opt) == 0) {
+                memcpy(&g_gst.gst_caps_get_size, &_opt, sizeof(_opt));
+            }
+            _opt = NULL;
+            if (krait_load_sym(g_gst.gst_handle, "gst_buffer_get_type", &_opt) == 0) {
+                memcpy(&g_gst.gst_buffer_get_type, &_opt, sizeof(_opt));
+            }
+            _opt = NULL;
+            if (krait_load_sym(g_gst.gst_handle, "gst_value_array_get_type", &_opt) == 0) {
+                memcpy(&g_gst.gst_value_array_get_type, &_opt, sizeof(_opt));
+            }
+            _opt = NULL;
             if (krait_load_sym(g_gst.gst_handle, "gst_value_array_get_size", &_opt) == 0) {
                 memcpy(&g_gst.gst_value_array_get_size, &_opt, sizeof(_opt));
             }
@@ -497,6 +525,15 @@ static int krait_gst_load_runtime(void) {
 
     if (rc == 0) {
         g_gst.loaded = 1;
+    } else {
+        if (g_gst.gobj_handle) {
+            dlclose(g_gst.gobj_handle);
+            g_gst.gobj_handle = NULL;
+        }
+        if (g_gst.gst_handle) {
+            dlclose(g_gst.gst_handle);
+            g_gst.gst_handle = NULL;
+        }
     }
     pthread_mutex_unlock(&g_init_lock);
     return rc;
@@ -523,6 +560,14 @@ static int krait_ff_load(void) {
         g_ff.avcodec_handle = dlopen(avcodec_name, RTLD_NOW | RTLD_LOCAL);
     }
     if (!g_ff.avutil_handle || !g_ff.avcodec_handle) {
+        if (g_ff.avutil_handle) {
+            dlclose(g_ff.avutil_handle);
+            g_ff.avutil_handle = NULL;
+        }
+        if (g_ff.avcodec_handle) {
+            dlclose(g_ff.avcodec_handle);
+            g_ff.avcodec_handle = NULL;
+        }
         pthread_mutex_unlock(&g_init_lock);
         return -1;
     }
@@ -610,132 +655,221 @@ static int krait_ff_load(void) {
 
     if (rc == 0) {
         g_ff.loaded = 1;
+    } else {
+        if (g_ff.avutil_handle) {
+            dlclose(g_ff.avutil_handle);
+            g_ff.avutil_handle = NULL;
+        }
+        if (g_ff.avcodec_handle) {
+            dlclose(g_ff.avcodec_handle);
+            g_ff.avcodec_handle = NULL;
+        }
     }
     pthread_mutex_unlock(&g_init_lock);
     return rc;
 }
 
+static size_t krait_abs_stride(int ls) {
+    return ls < 0 ? (size_t)(-(int64_t)ls) : (size_t)ls;
+}
+
 static size_t krait_nv12_stride(int width) {
+    if (width <= 0) {
+        return 0;
+    }
     return ((size_t)width + 3u) & ~3u;
 }
 
 static size_t krait_nv12_total_size(int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return 0;
+    }
     size_t stride = krait_nv12_stride(width);
     size_t h2 = ((size_t)height + 1u) & ~1u;
-    return stride * h2 + stride * (h2 / 2u);
+    size_t uv_h = h2 / 2u;
+    if (stride == 0 || h2 > SIZE_MAX / stride) {
+        return 0;
+    }
+    size_t y_plane = stride * h2;
+    if (uv_h > SIZE_MAX / stride) {
+        return 0;
+    }
+    size_t uv_plane = stride * uv_h;
+    if (y_plane > SIZE_MAX - uv_plane) {
+        return 0;
+    }
+    return y_plane + uv_plane;
 }
 
 static int krait_pack_frame_nv12(const AVFrame* frame, uint8_t* dst, size_t dst_size) {
     if (!frame || !dst || frame->width <= 0 || frame->height <= 0) {
         return -1;
     }
-    int w = frame->width;
-    int h = frame->height;
-    size_t stride = krait_nv12_stride(w);
-    size_t h2 = ((size_t)h + 1u) & ~1u;
-    size_t y_plane_size = stride * h2;
+    size_t uw = (size_t)frame->width;
+    size_t uh = (size_t)frame->height;
+    size_t stride = krait_nv12_stride(frame->width);
+    size_t h2 = (uh + 1u) & ~1u;
     size_t uv_h = h2 / 2u;
-    size_t total = y_plane_size + stride * uv_h;
-    if (dst_size < total) {
+    size_t total = krait_nv12_total_size(frame->width, frame->height);
+    if (total == 0 || dst_size < total) {
         return -1;
     }
+    size_t y_plane_size = stride * h2;
 
     uint8_t* y_dst = dst;
     uint8_t* uv_dst = dst + y_plane_size;
-    int cw = (w + 1) / 2;
-    int ch = (h + 1) / 2;
+    size_t cw = (uw + 1u) / 2u;
+    size_t ch = (uh + 1u) / 2u;
+    size_t y_pad = stride - uw;
+    size_t uv_bytes = cw * 2u;
+    size_t uv_pad = stride - uv_bytes;
 
     switch (frame->format) {
     case AV_PIX_FMT_NV12: {
-        if (!frame->data[0] || !frame->data[1]) {
+        if (!frame->data[0] || !frame->data[1] || krait_abs_stride(frame->linesize[0]) < uw ||
+            krait_abs_stride(frame->linesize[1]) < uv_bytes) {
             return -1;
         }
-        for (int row = 0; row < h; ++row) {
-            memcpy(y_dst + (size_t)row * stride, frame->data[0] + row * frame->linesize[0], (size_t)w);
+        for (size_t row = 0; row < uh; ++row) {
+            uint8_t* out = y_dst + row * stride;
+            memcpy(out, frame->data[0] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[0], uw);
+            if (y_pad > 0) {
+                memset(out + uw, 0, y_pad);
+            }
         }
-        for (int row = 0; row < ch; ++row) {
-            memcpy(uv_dst + (size_t)row * stride, frame->data[1] + row * frame->linesize[1], (size_t)(cw * 2));
+        for (size_t row = 0; row < ch; ++row) {
+            uint8_t* out = uv_dst + row * stride;
+            memcpy(out, frame->data[1] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[1], uv_bytes);
+            if (uv_pad > 0) {
+                memset(out + uv_bytes, 0, uv_pad);
+            }
         }
         break;
     }
     case AV_PIX_FMT_YUV420P:
     case AV_PIX_FMT_YUVJ420P: {
-        if (!frame->data[0] || !frame->data[1] || !frame->data[2]) {
+        if (!frame->data[0] || !frame->data[1] || !frame->data[2] || krait_abs_stride(frame->linesize[0]) < uw ||
+            krait_abs_stride(frame->linesize[1]) < cw || krait_abs_stride(frame->linesize[2]) < cw) {
             return -1;
         }
-        for (int row = 0; row < h; ++row) {
-            memcpy(y_dst + (size_t)row * stride, frame->data[0] + row * frame->linesize[0], (size_t)w);
+        for (size_t row = 0; row < uh; ++row) {
+            uint8_t* out = y_dst + row * stride;
+            memcpy(out, frame->data[0] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[0], uw);
+            if (y_pad > 0) {
+                memset(out + uw, 0, y_pad);
+            }
         }
-        for (int row = 0; row < ch; ++row) {
-            const uint8_t* u_src = frame->data[1] + row * frame->linesize[1];
-            const uint8_t* v_src = frame->data[2] + row * frame->linesize[2];
-            uint8_t* uv_row = uv_dst + (size_t)row * stride;
-            for (int col = 0; col < cw; ++col) {
-                uv_row[col * 2] = u_src[col];
-                uv_row[col * 2 + 1] = v_src[col];
+        for (size_t row = 0; row < ch; ++row) {
+            const uint8_t* u_src = frame->data[1] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[1];
+            const uint8_t* v_src = frame->data[2] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[2];
+            uint8_t* uv_row = uv_dst + row * stride;
+            for (size_t col = 0; col < cw; ++col) {
+                uv_row[col * 2u] = u_src[col];
+                uv_row[col * 2u + 1u] = v_src[col];
+            }
+            if (uv_pad > 0) {
+                memset(uv_row + uv_bytes, 0, uv_pad);
             }
         }
         break;
     }
     case AV_PIX_FMT_YUV420P10LE: {
-        if (!frame->data[0] || !frame->data[1] || !frame->data[2]) {
+        if (!frame->data[0] || !frame->data[1] || !frame->data[2] || krait_abs_stride(frame->linesize[0]) < uw * 2u ||
+            krait_abs_stride(frame->linesize[1]) < cw * 2u || krait_abs_stride(frame->linesize[2]) < cw * 2u) {
             return -1;
         }
-        for (int row = 0; row < h; ++row) {
-            const uint16_t* y_src = (const uint16_t*)(frame->data[0] + row * frame->linesize[0]);
-            uint8_t* y_row = y_dst + (size_t)row * stride;
-            for (int col = 0; col < w; ++col) {
-                y_row[col] = (uint8_t)(y_src[col] >> 2);
+        for (size_t row = 0; row < uh; ++row) {
+            const uint8_t* y_src = frame->data[0] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[0];
+            uint8_t* y_row = y_dst + row * stride;
+            for (size_t col = 0; col < uw; ++col) {
+                uint16_t sample = 0;
+                memcpy(&sample, y_src + col * 2u, sizeof(sample));
+                y_row[col] = (uint8_t)(sample >> 2);
+            }
+            if (y_pad > 0) {
+                memset(y_row + uw, 0, y_pad);
             }
         }
-        for (int row = 0; row < ch; ++row) {
-            const uint16_t* u_src = (const uint16_t*)(frame->data[1] + row * frame->linesize[1]);
-            const uint16_t* v_src = (const uint16_t*)(frame->data[2] + row * frame->linesize[2]);
-            uint8_t* uv_row = uv_dst + (size_t)row * stride;
-            for (int col = 0; col < cw; ++col) {
-                uv_row[col * 2] = (uint8_t)(u_src[col] >> 2);
-                uv_row[col * 2 + 1] = (uint8_t)(v_src[col] >> 2);
+        for (size_t row = 0; row < ch; ++row) {
+            const uint8_t* u_src = frame->data[1] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[1];
+            const uint8_t* v_src = frame->data[2] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[2];
+            uint8_t* uv_row = uv_dst + row * stride;
+            for (size_t col = 0; col < cw; ++col) {
+                uint16_t us = 0;
+                uint16_t vs = 0;
+                memcpy(&us, u_src + col * 2u, sizeof(us));
+                memcpy(&vs, v_src + col * 2u, sizeof(vs));
+                uv_row[col * 2u] = (uint8_t)(us >> 2);
+                uv_row[col * 2u + 1u] = (uint8_t)(vs >> 2);
+            }
+            if (uv_pad > 0) {
+                memset(uv_row + uv_bytes, 0, uv_pad);
             }
         }
         break;
     }
     case AV_PIX_FMT_YUV422P:
     case AV_PIX_FMT_YUVJ422P: {
-        if (!frame->data[0] || !frame->data[1] || !frame->data[2]) {
+        if (!frame->data[0] || !frame->data[1] || !frame->data[2] || krait_abs_stride(frame->linesize[0]) < uw ||
+            krait_abs_stride(frame->linesize[1]) < cw || krait_abs_stride(frame->linesize[2]) < cw) {
             return -1;
         }
-        for (int row = 0; row < h; ++row) {
-            memcpy(y_dst + (size_t)row * stride, frame->data[0] + row * frame->linesize[0], (size_t)w);
+        for (size_t row = 0; row < uh; ++row) {
+            uint8_t* out = y_dst + row * stride;
+            memcpy(out, frame->data[0] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[0], uw);
+            if (y_pad > 0) {
+                memset(out + uw, 0, y_pad);
+            }
         }
-        for (int row = 0; row < ch; ++row) {
-            int srow = row * 2;
-            const uint8_t* u_src = frame->data[1] + srow * frame->linesize[1];
-            const uint8_t* v_src = frame->data[2] + srow * frame->linesize[2];
-            uint8_t* uv_row = uv_dst + (size_t)row * stride;
-            for (int col = 0; col < cw; ++col) {
-                uv_row[col * 2] = u_src[col];
-                uv_row[col * 2 + 1] = v_src[col];
+        for (size_t row = 0; row < ch; ++row) {
+            size_t srow = row * 2u;
+            if (srow >= uh) {
+                srow = uh - 1u;
+            }
+            const uint8_t* u_src = frame->data[1] + (ptrdiff_t)srow * (ptrdiff_t)frame->linesize[1];
+            const uint8_t* v_src = frame->data[2] + (ptrdiff_t)srow * (ptrdiff_t)frame->linesize[2];
+            uint8_t* uv_row = uv_dst + row * stride;
+            for (size_t col = 0; col < cw; ++col) {
+                uv_row[col * 2u] = u_src[col];
+                uv_row[col * 2u + 1u] = v_src[col];
+            }
+            if (uv_pad > 0) {
+                memset(uv_row + uv_bytes, 0, uv_pad);
             }
         }
         break;
     }
     case AV_PIX_FMT_YUV444P:
     case AV_PIX_FMT_YUVJ444P: {
-        if (!frame->data[0] || !frame->data[1] || !frame->data[2]) {
+        if (!frame->data[0] || !frame->data[1] || !frame->data[2] || krait_abs_stride(frame->linesize[0]) < uw ||
+            krait_abs_stride(frame->linesize[1]) < uw || krait_abs_stride(frame->linesize[2]) < uw) {
             return -1;
         }
-        for (int row = 0; row < h; ++row) {
-            memcpy(y_dst + (size_t)row * stride, frame->data[0] + row * frame->linesize[0], (size_t)w);
+        for (size_t row = 0; row < uh; ++row) {
+            uint8_t* out = y_dst + row * stride;
+            memcpy(out, frame->data[0] + (ptrdiff_t)row * (ptrdiff_t)frame->linesize[0], uw);
+            if (y_pad > 0) {
+                memset(out + uw, 0, y_pad);
+            }
         }
-        for (int row = 0; row < ch; ++row) {
-            int srow = row * 2;
-            const uint8_t* u_src = frame->data[1] + srow * frame->linesize[1];
-            const uint8_t* v_src = frame->data[2] + srow * frame->linesize[2];
-            uint8_t* uv_row = uv_dst + (size_t)row * stride;
-            for (int col = 0; col < cw; ++col) {
-                int scol = col * 2;
-                uv_row[col * 2] = u_src[scol];
-                uv_row[col * 2 + 1] = v_src[scol];
+        for (size_t row = 0; row < ch; ++row) {
+            size_t srow = row * 2u;
+            if (srow >= uh) {
+                srow = uh - 1u;
+            }
+            const uint8_t* u_src = frame->data[1] + (ptrdiff_t)srow * (ptrdiff_t)frame->linesize[1];
+            const uint8_t* v_src = frame->data[2] + (ptrdiff_t)srow * (ptrdiff_t)frame->linesize[2];
+            uint8_t* uv_row = uv_dst + row * stride;
+            for (size_t col = 0; col < cw; ++col) {
+                size_t scol = col * 2u;
+                if (scol >= uw) {
+                    scol = uw - 1u;
+                }
+                uv_row[col * 2u] = u_src[scol];
+                uv_row[col * 2u + 1u] = v_src[scol];
+            }
+            if (uv_pad > 0) {
+                memset(uv_row + uv_bytes, 0, uv_pad);
             }
         }
         break;
@@ -744,9 +878,10 @@ static int krait_pack_frame_nv12(const AVFrame* frame, uint8_t* dst, size_t dst_
         return -1;
     }
 
-    if ((size_t)h < h2) {
-        memcpy(y_dst + (size_t)h * stride, y_dst + (size_t)(h - 1) * stride, (size_t)w);
+    if (uh < h2) {
+        memcpy(y_dst + uh * stride, y_dst + (uh - 1u) * stride, stride);
     }
+    (void)uv_h;
     return 0;
 }
 
@@ -781,6 +916,10 @@ static int krait_open_codec_locked(KraitAvDecState* st) {
         ctx->height = st->height;
     }
     if (st->extradata && st->extradata_size > 0) {
+        if (st->extradata_size > (size_t)INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+            g_ff.avcodec_free_context(&ctx);
+            return -1;
+        }
         ctx->extradata = (uint8_t*)g_ff.av_mallocz(st->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
         if (!ctx->extradata) {
             g_ff.avcodec_free_context(&ctx);
@@ -828,17 +967,23 @@ static void* krait_make_nv12_caps(int w, int h, int fps_num, int fps_den, int pa
     return g_gst.gst_caps_from_string(caps_str);
 }
 
-static void krait_push_caps_and_segment(void* srcpad, void* caps, void* pending_seg) {
+static KraitGBoolean krait_push_caps_and_segment(void* srcpad, void* caps, void* pending_seg) {
+    KraitGBoolean ok = 1;
     if (caps) {
         void* ev = g_gst.gst_event_new_caps(caps);
         g_gst.gst_mini_object_unref(caps);
         if (ev) {
-            (void)g_gst.gst_pad_push_event(srcpad, ev);
+            ok = g_gst.gst_pad_push_event(srcpad, ev);
+        } else {
+            ok = 0;
         }
     }
     if (pending_seg) {
-        (void)g_gst.gst_pad_push_event(srcpad, pending_seg);
+        if (!g_gst.gst_pad_push_event(srcpad, pending_seg)) {
+            ok = 0;
+        }
     }
+    return ok;
 }
 
 static int krait_drain_frames(KraitAvDecState* st) {
@@ -880,7 +1025,7 @@ static int krait_drain_frames(KraitAvDecState* st) {
         }
 
         size_t total = krait_nv12_total_size(w, h);
-        out_buf = g_gst.gst_buffer_new_allocate(NULL, total, NULL);
+        out_buf = (total > 0) ? g_gst.gst_buffer_new_allocate(NULL, total, NULL) : NULL;
         if (!out_buf) {
             g_ff.av_frame_unref(st->frame);
             pthread_mutex_unlock(&st->lock);
@@ -938,7 +1083,10 @@ static int krait_drain_frames(KraitAvDecState* st) {
         pthread_mutex_unlock(&st->lock);
 
         if (out_caps || pending_seg) {
-            krait_push_caps_and_segment(srcpad, out_caps, pending_seg);
+            if (!krait_push_caps_and_segment(srcpad, out_caps, pending_seg)) {
+                g_gst.gst_mini_object_unref(out_buf);
+                return KRAIT_GST_FLOW_ERROR;
+            }
         }
 
         krait_gst_buf_set_u64(out_buf, KRAIT_GST_BUF_PTS_OFFSET, pts);
@@ -1041,7 +1189,10 @@ static int krait_pack_xiph_extradata(const uint8_t* const* packets, const size_t
     }
     size_t total = 0;
     for (size_t i = 0; i < count; ++i) {
-        if (sizes[i] > UINT16_MAX) {
+        if (sizes[i] > UINT16_MAX || (sizes[i] > 0 && !packets[i])) {
+            return -1;
+        }
+        if (2u + sizes[i] > SIZE_MAX - total) {
             return -1;
         }
         total += 2u + sizes[i];
@@ -1091,7 +1242,8 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
         st->extradata = NULL;
         st->extradata_size = 0;
 
-        if (caps) {
+        int caps_ok = 1;
+        if (caps && (!g_gst.gst_caps_get_size || g_gst.gst_caps_get_size(caps) > 0)) {
             const void* s = g_gst.gst_caps_get_structure(caps, 0);
             if (s) {
                 int v = 0;
@@ -1129,16 +1281,24 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
                 }
                 const void* cd_val = g_gst.gst_structure_get_value(s, "codec_data");
                 if (cd_val) {
-                    void* cd_buf = g_gst.g_value_get_boxed(cd_val);
-                    if (cd_buf) {
+                    int cd_type_ok = !g_gst.g_type_check_value_holds || !g_gst.gst_buffer_get_type ||
+                                     g_gst.g_type_check_value_holds(cd_val, g_gst.gst_buffer_get_type());
+                    void* cd_buf = cd_type_ok ? g_gst.g_value_get_boxed(cd_val) : NULL;
+                    if (!cd_type_ok) {
+                        caps_ok = 0;
+                    } else if (cd_buf) {
                         KraitGstMapInfo cm;
                         memset(&cm, 0, sizeof(cm));
                         if (g_gst.gst_buffer_map(cd_buf, &cm, KRAIT_GST_MAP_READ)) {
-                            if (cm.size > 0) {
+                            if (cm.size > (size_t)INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+                                caps_ok = 0;
+                            } else if (cm.size > 0 && cm.data) {
                                 st->extradata = (uint8_t*)malloc(cm.size);
                                 if (st->extradata) {
                                     memcpy(st->extradata, cm.data, cm.size);
                                     st->extradata_size = cm.size;
+                                } else {
+                                    caps_ok = 0;
                                 }
                             }
                             g_gst.gst_buffer_unmap(cd_buf, &cm);
@@ -1147,32 +1307,40 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
                 } else if (st->spec->is_theora && g_gst.gst_value_array_get_size && g_gst.gst_value_array_get_value) {
                     const void* sh_val = g_gst.gst_structure_get_value(s, "streamheader");
                     if (sh_val) {
-                        unsigned int n = g_gst.gst_value_array_get_size(sh_val);
-                        if (n >= 1 && n <= 3) {
-                            void* bufs[3] = {NULL, NULL, NULL};
-                            KraitGstMapInfo maps[3];
-                            const uint8_t* ptrs[3] = {NULL, NULL, NULL};
-                            size_t lens[3] = {0, 0, 0};
-                            unsigned int mapped = 0;
-                            memset(maps, 0, sizeof(maps));
-                            for (unsigned int k = 0; k < n; ++k) {
-                                const void* item = g_gst.gst_value_array_get_value(sh_val, k);
-                                if (!item) {
-                                    break;
+                        int sh_type_ok = !g_gst.g_type_check_value_holds || !g_gst.gst_value_array_get_type ||
+                                         g_gst.g_type_check_value_holds(sh_val, g_gst.gst_value_array_get_type());
+                        if (sh_type_ok) {
+                            unsigned int n = g_gst.gst_value_array_get_size(sh_val);
+                            if (n >= 1 && n <= 3) {
+                                void* bufs[3] = {NULL, NULL, NULL};
+                                KraitGstMapInfo maps[3];
+                                const uint8_t* ptrs[3] = {NULL, NULL, NULL};
+                                size_t lens[3] = {0, 0, 0};
+                                unsigned int mapped = 0;
+                                memset(maps, 0, sizeof(maps));
+                                for (unsigned int k = 0; k < n; ++k) {
+                                    const void* item = g_gst.gst_value_array_get_value(sh_val, k);
+                                    if (!item) {
+                                        break;
+                                    }
+                                    if (g_gst.g_type_check_value_holds && g_gst.gst_buffer_get_type &&
+                                        !g_gst.g_type_check_value_holds(item, g_gst.gst_buffer_get_type())) {
+                                        break;
+                                    }
+                                    bufs[k] = g_gst.g_value_get_boxed(item);
+                                    if (!bufs[k] || !g_gst.gst_buffer_map(bufs[k], &maps[k], KRAIT_GST_MAP_READ)) {
+                                        break;
+                                    }
+                                    ptrs[k] = maps[k].data;
+                                    lens[k] = maps[k].size;
+                                    mapped++;
                                 }
-                                bufs[k] = g_gst.g_value_get_boxed(item);
-                                if (!bufs[k] || !g_gst.gst_buffer_map(bufs[k], &maps[k], KRAIT_GST_MAP_READ)) {
-                                    break;
+                                if (mapped == n) {
+                                    (void)krait_pack_xiph_extradata(ptrs, lens, n, &st->extradata, &st->extradata_size);
                                 }
-                                ptrs[k] = maps[k].data;
-                                lens[k] = maps[k].size;
-                                mapped++;
-                            }
-                            if (mapped == n) {
-                                (void)krait_pack_xiph_extradata(ptrs, lens, n, &st->extradata, &st->extradata_size);
-                            }
-                            for (unsigned int k = 0; k < mapped; ++k) {
-                                g_gst.gst_buffer_unmap(bufs[k], &maps[k]);
+                                for (unsigned int k = 0; k < mapped; ++k) {
+                                    g_gst.gst_buffer_unmap(bufs[k], &maps[k]);
+                                }
                             }
                         }
                     }
@@ -1180,7 +1348,7 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
             }
         }
 
-        open_ok = (krait_open_codec_locked(st) == 0);
+        open_ok = caps_ok && (krait_open_codec_locked(st) == 0);
         if (open_ok && st->width > 0 && st->height > 0) {
             out_caps = krait_make_nv12_caps(st->width, st->height, st->fps_num, st->fps_den, st->par_num, st->par_den);
             if (out_caps) {
@@ -1197,7 +1365,9 @@ static int krait_sink_event_impl(KraitAvDecState* st, void* event) {
 
         g_gst.gst_mini_object_unref(event);
         if (out_caps || pending_seg) {
-            krait_push_caps_and_segment(srcpad, out_caps, pending_seg);
+            if (!krait_push_caps_and_segment(srcpad, out_caps, pending_seg)) {
+                return 0;
+            }
         }
         return open_ok ? 1 : 0;
     }
@@ -1257,14 +1427,26 @@ static KraitGBoolean krait_src_event_impl(KraitAvDecState* st, void* event) {
 #define DEFINE_SPEC_TRAMPOLINES(idx)                                                                                   \
     static int krait_sink_chain_##idx(void* pad, void* parent, void* buffer) {                                         \
         (void)pad;                                                                                                     \
+        if (!parent) {                                                                                                 \
+            g_gst.gst_mini_object_unref(buffer);                                                                       \
+            return KRAIT_GST_FLOW_ERROR;                                                                               \
+        }                                                                                                              \
         return krait_sink_chain_impl(krait_state_from_elem(parent, &g_specs[idx]), buffer);                            \
     }                                                                                                                  \
     static KraitGBoolean krait_sink_event_##idx(void* pad, void* parent, void* event) {                                \
         (void)pad;                                                                                                     \
+        if (!parent) {                                                                                                 \
+            g_gst.gst_mini_object_unref(event);                                                                        \
+            return 0;                                                                                                  \
+        }                                                                                                              \
         return krait_sink_event_impl(krait_state_from_elem(parent, &g_specs[idx]), event);                             \
     }                                                                                                                  \
     static KraitGBoolean krait_src_event_##idx(void* pad, void* parent, void* event) {                                 \
         (void)pad;                                                                                                     \
+        if (!parent) {                                                                                                 \
+            g_gst.gst_mini_object_unref(event);                                                                        \
+            return 0;                                                                                                  \
+        }                                                                                                              \
         return krait_src_event_impl(krait_state_from_elem(parent, &g_specs[idx]), event);                              \
     }                                                                                                                  \
     static void krait_finalize_##idx(void* obj) {                                                                      \
@@ -1634,6 +1816,72 @@ KRAIT_EXPORT int krait_avdec_self_test(void) {
         f.data[1] = NULL;
         if (krait_pack_frame_nv12(&f, nv12, sizeof(nv12)) == 0) {
             return 19;
+        }
+    }
+
+    /* Verify NULL Xiph packet rejection, undersized linesize rejection, padding zeroing, and odd 10-bit stride. */
+    {
+        const uint8_t* bad_ptrs[1] = {NULL};
+        const size_t bad_lens[1] = {4};
+        uint8_t* packed = NULL;
+        size_t packed_len = 0;
+        if (krait_pack_xiph_extradata(bad_ptrs, bad_lens, 1, &packed, &packed_len) == 0) {
+            free(packed);
+            return 20;
+        }
+
+        uint8_t y5[15];
+        uint8_t u5[6];
+        uint8_t v5[6];
+        uint8_t nv12_5[48];
+        memset(y5, 0x41, sizeof(y5));
+        memset(u5, 0x52, sizeof(u5));
+        memset(v5, 0x63, sizeof(v5));
+        memset(nv12_5, 0xEE, sizeof(nv12_5));
+        AVFrame odd;
+        memset(&odd, 0, sizeof(odd));
+        odd.format = AV_PIX_FMT_YUV420P;
+        odd.width = 5;
+        odd.height = 3;
+        odd.data[0] = y5;
+        odd.data[1] = u5;
+        odd.data[2] = v5;
+        odd.linesize[0] = 4;
+        odd.linesize[1] = 3;
+        odd.linesize[2] = 3;
+        if (krait_pack_frame_nv12(&odd, nv12_5, sizeof(nv12_5)) == 0) {
+            return 21;
+        }
+        odd.linesize[0] = 5;
+        if (krait_pack_frame_nv12(&odd, nv12_5, sizeof(nv12_5)) != 0) {
+            return 22;
+        }
+        if (nv12_5[5] != 0 || nv12_5[6] != 0 || nv12_5[7] != 0) {
+            return 23;
+        }
+
+        uint8_t y10[2 * 9];
+        uint8_t u10[2 * 5];
+        uint8_t v10[2 * 5];
+        uint8_t nv12_10[12];
+        memset(y10, 0, sizeof(y10));
+        memset(u10, 0, sizeof(u10));
+        memset(v10, 0, sizeof(v10));
+        uint16_t s_val = 0x0200u;
+        memcpy(y10 + 1, &s_val, sizeof(s_val));
+        AVFrame f10;
+        memset(&f10, 0, sizeof(f10));
+        f10.format = AV_PIX_FMT_YUV420P10LE;
+        f10.width = 2;
+        f10.height = 2;
+        f10.data[0] = y10 + 1;
+        f10.data[1] = u10 + 1;
+        f10.data[2] = v10 + 1;
+        f10.linesize[0] = 5;
+        f10.linesize[1] = 3;
+        f10.linesize[2] = 3;
+        if (krait_pack_frame_nv12(&f10, nv12_10, sizeof(nv12_10)) != 0 || nv12_10[0] != 0x80u) {
+            return 24;
         }
     }
 

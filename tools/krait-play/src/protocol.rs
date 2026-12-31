@@ -2,9 +2,10 @@
 
 use crate::capture::{CaptureFormat, CaptureMode, FrameStats};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -124,9 +125,17 @@ impl PlayResponse {
     }
 }
 
-pub fn send_request(sock_path: &Path, req: &PlayRequest) -> Result<PlayResponse, String> {
+const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
+
+pub fn send_request_with_timeout(
+    sock_path: &Path,
+    req: &PlayRequest,
+    timeout: Duration,
+) -> Result<PlayResponse, String> {
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("failed to connect to {}: {e}", sock_path.display()))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     let payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
     stream
         .write_all(payload.as_bytes())
@@ -134,9 +143,17 @@ pub fn send_request(sock_path: &Path, req: &PlayRequest) -> Result<PlayResponse,
         .and_then(|()| stream.flush())
         .map_err(|e| format!("failed to send request: {e}"))?;
     let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader
+    let reader = BufReader::new(stream);
+    let n = reader
+        .take(MAX_RESPONSE_BYTES + 1)
         .read_line(&mut line)
         .map_err(|e| format!("failed to read response: {e}"))?;
+    if n as u64 > MAX_RESPONSE_BYTES {
+        return Err("daemon response exceeds maximum size".to_owned());
+    }
     serde_json::from_str(&line).map_err(|e| format!("invalid daemon response: {e}"))
+}
+
+pub fn send_request(sock_path: &Path, req: &PlayRequest) -> Result<PlayResponse, String> {
+    send_request_with_timeout(sock_path, req, Duration::from_secs(60))
 }

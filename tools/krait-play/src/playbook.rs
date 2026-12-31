@@ -144,11 +144,25 @@ fn require_ok(
 }
 
 fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
+    run_steps_inner(sock, steps, 0)
+}
+
+const MAX_REPEAT_DEPTH: usize = 32;
+const MAX_WAIT_MS: u64 = 300_000;
+const MAX_POLL_TIMEOUT_MS: u64 = 86_400_000;
+const MAX_AUTOPLAY_SECS: u64 = 86_400;
+
+fn run_steps_inner(sock: &Path, steps: &[PlayStep], depth: usize) -> Result<usize, String> {
+    if depth > MAX_REPEAT_DEPTH {
+        return Err(format!(
+            "playbook repeat nesting exceeds maximum depth ({MAX_REPEAT_DEPTH})"
+        ));
+    }
     let mut executed = 0usize;
     for step in steps {
         match step {
             PlayStep::Wait { ms } => {
-                thread::sleep(Duration::from_millis(*ms));
+                thread::sleep(Duration::from_millis((*ms).min(MAX_WAIT_MS)));
             }
             PlayStep::Focus => {
                 let r = send_request(sock, &PlayRequest::Focus)?;
@@ -172,7 +186,10 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                 poll_ms,
                 mode,
             } => {
-                let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
+                let capped = (*timeout_ms).min(MAX_POLL_TIMEOUT_MS);
+                let deadline = Instant::now()
+                    .checked_add(Duration::from_millis(capped))
+                    .ok_or("wait_non_black timeout overflow")?;
                 let mut ready = false;
                 while Instant::now() < deadline {
                     let r = require_ok(
@@ -194,7 +211,7 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                             break;
                         }
                     }
-                    thread::sleep(Duration::from_millis((*poll_ms).max(100)));
+                    thread::sleep(Duration::from_millis((*poll_ms).clamp(100, MAX_WAIT_MS)));
                 }
                 if !ready {
                     return Err(format!(
@@ -208,7 +225,10 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                 poll_ms,
                 mode,
             } => {
-                let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
+                let capped = (*timeout_ms).min(MAX_POLL_TIMEOUT_MS);
+                let deadline = Instant::now()
+                    .checked_add(Duration::from_millis(capped))
+                    .ok_or("wait_frame_change timeout overflow")?;
                 let mut changed = false;
                 while Instant::now() < deadline {
                     let r = require_ok(
@@ -230,7 +250,7 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
                             break;
                         }
                     }
-                    thread::sleep(Duration::from_millis((*poll_ms).max(100)));
+                    thread::sleep(Duration::from_millis((*poll_ms).clamp(100, MAX_WAIT_MS)));
                 }
                 if !changed {
                     return Err(format!(
@@ -357,11 +377,11 @@ fn run_steps(sock: &Path, steps: &[PlayStep]) -> Result<usize, String> {
             }
             PlayStep::Repeat { count, steps: sub } => {
                 for _ in 0..*count {
-                    executed += run_steps(sock, sub)?;
+                    executed = executed.saturating_add(run_steps_inner(sock, sub, depth + 1)?);
                 }
             }
         }
-        executed += 1;
+        executed = executed.saturating_add(1);
     }
     Ok(executed)
 }
@@ -373,7 +393,11 @@ pub fn run_auto_play(
     mode: CaptureMode,
     exec_cmd: Option<&str>,
 ) -> Result<usize, String> {
-    let deadline = Instant::now() + Duration::from_secs(duration_secs.max(1));
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(
+            duration_secs.clamp(1, MAX_AUTOPLAY_SECS),
+        ))
+        .ok_or("auto-play duration overflow")?;
     let start = Instant::now();
     let mut ticks = 0usize;
 
@@ -479,16 +503,62 @@ pub fn run_auto_play(
                     .arg(cmd_str)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
                     .spawn()
                     .map_err(|e| format!("failed to spawn policy command: {e}"))?;
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(input_json.as_bytes());
                     let _ = stdin.write_all(b"\n");
                 }
-                let out = child
-                    .wait_with_output()
-                    .map_err(|e| format!("failed to wait on policy command: {e}"))?;
-                let text = String::from_utf8_lossy(&out.stdout);
+                let mut stdout_pipe = child.stdout.take();
+                let mut stderr_pipe = child.stderr.take();
+                let out_reader = thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut s) = stdout_pipe {
+                        use std::io::Read;
+                        let _ = s.take(1024 * 1024).read_to_end(&mut buf);
+                    }
+                    buf
+                });
+                let err_reader = thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut s) = stderr_pipe {
+                        use std::io::Read;
+                        let _ = s.take(64 * 1024).read_to_end(&mut buf);
+                    }
+                    buf
+                });
+                let cmd_deadline = Instant::now() + Duration::from_secs(30);
+                let status = loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break st,
+                        Ok(None) => {
+                            if Instant::now() >= cmd_deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                let _ = out_reader.join();
+                                let _ = err_reader.join();
+                                return Err("policy command timed out after 30s".to_owned());
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(e) => {
+                            let _ = out_reader.join();
+                            let _ = err_reader.join();
+                            return Err(format!("failed to wait on policy command: {e}"));
+                        }
+                    }
+                };
+                let stdout_bytes = out_reader.join().unwrap_or_default();
+                let stderr_bytes = err_reader.join().unwrap_or_default();
+                if !status.success() {
+                    let err_txt = String::from_utf8_lossy(&stderr_bytes);
+                    return Err(format!(
+                        "policy command exited with {status}: {}",
+                        err_txt.trim()
+                    ));
+                }
+                let text = String::from_utf8_lossy(&stdout_bytes);
                 for line in text.lines() {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
@@ -627,5 +697,18 @@ mod tests {
         .contains("mock failure"));
         handle.join().unwrap();
         let _ = fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn rejects_excessive_repeat_nesting_depth() {
+        let mut step = PlayStep::Wait { ms: 0 };
+        for _ in 0..=(MAX_REPEAT_DEPTH + 1) {
+            step = PlayStep::Repeat {
+                count: 1,
+                steps: vec![step],
+            };
+        }
+        let err = run_steps(Path::new("/nonexistent.sock"), &[step]).unwrap_err();
+        assert!(err.contains("maximum depth"));
     }
 }

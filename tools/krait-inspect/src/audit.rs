@@ -3191,6 +3191,8 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
     DllCategory::ExternalUnknown
 }
 
+const MAX_AUDIT_PE_BYTES: u64 = 512 * 1024 * 1024;
+
 fn collect_pe_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -3202,7 +3204,8 @@ fn collect_pe_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         };
         if !ft.is_symlink() && ft.is_dir() {
             collect_pe_files(&path, out);
-        } else if path.is_file()
+        } else if !ft.is_symlink()
+            && ft.is_file()
             && path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -3249,6 +3252,20 @@ pub fn audit_game_dir(root: &Path) -> Result<GameAuditReport, String> {
             .unwrap_or(path)
             .display()
             .to_string();
+        let meta = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                parse_warnings.push(format!("{rel}: stat error: {e}"));
+                continue;
+            }
+        };
+        if meta.len() > MAX_AUDIT_PE_BYTES {
+            parse_warnings.push(format!(
+                "{rel}: skipped ({} bytes exceeds audit limit)",
+                meta.len()
+            ));
+            continue;
+        }
         let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(e) => {

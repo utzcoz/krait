@@ -295,14 +295,14 @@ static void send_key_event(void* hwnd, uint32_t vk, int32_t is_up) {
     WinInput inp;
     uint32_t scan = MapVirtualKeyA(vk, 0u);
     uint32_t flags = is_up ? KEYEVENTF_KEYUP : 0u;
-    intptr_t lparam = 1 | ((intptr_t)(scan & 0xFFu) << 16);
+    uint32_t lp_bits = 1u | ((scan & 0xFFu) << 16);
 
     if (is_extended_vk(vk)) {
         flags |= KEYEVENTF_EXTENDEDKEY;
-        lparam |= ((intptr_t)1 << 24);
+        lp_bits |= (1u << 24);
     }
     if (is_up) {
-        lparam |= ((intptr_t)3 << 30);
+        lp_bits |= (3u << 30);
     }
 
     br_zero(&inp, (uint64_t)sizeof(inp));
@@ -310,10 +310,8 @@ static void send_key_event(void* hwnd, uint32_t vk, int32_t is_up) {
     inp.u.ki.wVk = (uint16_t)vk;
     inp.u.ki.wScan = (uint16_t)scan;
     inp.u.ki.dwFlags = flags;
-    SendInput(1u, &inp, (int32_t)sizeof(WinInput));
-
-    if (hwnd) {
-        PostMessageA(hwnd, is_up ? WM_KEYUP : WM_KEYDOWN, (uintptr_t)vk, lparam);
+    if (SendInput(1u, &inp, (int32_t)sizeof(WinInput)) == 0u && hwnd) {
+        PostMessageA(hwnd, is_up ? WM_KEYUP : WM_KEYDOWN, (uintptr_t)vk, (intptr_t)(uintptr_t)lp_bits);
     }
 }
 
@@ -394,10 +392,9 @@ static void send_mouse_move(void* hwnd, int32_t nx_10000, int32_t ny_10000, int3
     inp.u.mi.dx = abs_x;
     inp.u.mi.dy = abs_y;
     inp.u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-    SendInput(1u, &inp, (int32_t)sizeof(WinInput));
-
-    if (hwnd) {
-        PostMessageA(hwnd, WM_MOUSEMOVE, 0u, (intptr_t)((cx & 0xFFFF) | ((cy & 0xFFFF) << 16)));
+    if (SendInput(1u, &inp, (int32_t)sizeof(WinInput)) == 0u && hwnd) {
+        uint32_t lp_bits = ((uint32_t)cx & 0xFFFFu) | (((uint32_t)cy & 0xFFFFu) << 16);
+        PostMessageA(hwnd, WM_MOUSEMOVE, 0u, (intptr_t)(uintptr_t)lp_bits);
     }
     if (out_cx) {
         *out_cx = cx;
@@ -418,7 +415,7 @@ static void send_mouse_btn(void* hwnd, int32_t btn, int32_t is_up, int32_t cx, i
     uint32_t mi_flag;
     uint32_t wm;
     uintptr_t wparam = 0u;
-    intptr_t lparam = (intptr_t)((cx & 0xFFFF) | ((cy & 0xFFFF) << 16));
+    uint32_t lp_bits = ((uint32_t)cx & 0xFFFFu) | (((uint32_t)cy & 0xFFFFu) << 16);
 
     if (btn == 1) {
         mi_flag = is_up ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_RIGHTDOWN;
@@ -437,10 +434,8 @@ static void send_mouse_btn(void* hwnd, int32_t btn, int32_t is_up, int32_t cx, i
     br_zero(&inp, (uint64_t)sizeof(inp));
     inp.type = INPUT_MOUSE;
     inp.u.mi.dwFlags = mi_flag;
-    SendInput(1u, &inp, (int32_t)sizeof(WinInput));
-
-    if (hwnd) {
-        PostMessageA(hwnd, wm, wparam, lparam);
+    if (SendInput(1u, &inp, (int32_t)sizeof(WinInput)) == 0u && hwnd) {
+        PostMessageA(hwnd, wm, wparam, (intptr_t)(uintptr_t)lp_bits);
     }
 }
 
@@ -549,6 +544,8 @@ static void handle_command_line(const char* line) {
         (void)parse_next_int(&p, &hold_ms);
         if (hold_ms < 10) {
             hold_ms = 10;
+        } else if (hold_ms > 30000) {
+            hold_ms = 30000;
         }
         if (hwnd) {
             SetForegroundWindow(hwnd);
@@ -591,6 +588,8 @@ static void handle_command_line(const char* line) {
         (void)parse_next_int(&p, &hold_ms);
         if (hold_ms < 10) {
             hold_ms = 10;
+        } else if (hold_ms > 30000) {
+            hold_ms = 30000;
         }
         if (hwnd) {
             ShowWindow(hwnd, SW_RESTORE);

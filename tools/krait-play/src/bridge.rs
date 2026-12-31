@@ -137,7 +137,9 @@ impl BridgeClient {
     pub fn send_and_wait(&self, line: &str, timeout: Duration) -> io::Result<Option<BridgeAck>> {
         let prev_seq = self.latest_ack().map(|a| a.seq).unwrap_or(0);
         self.send_line(line)?;
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
         while Instant::now() < deadline {
             if let Some(ack) = self.latest_ack() {
                 if ack.seq > prev_seq {
@@ -167,7 +169,7 @@ impl BridgeClient {
         hold_ms: u32,
         timeout: Duration,
     ) -> io::Result<Option<BridgeAck>> {
-        let hold = hold_ms.max(10);
+        let hold = hold_ms.clamp(10, 30_000);
         let wait = timeout.saturating_add(Duration::from_millis(u64::from(hold)));
         self.send_and_wait(&format!("KEY_TAP {vk} {hold}"), wait)
     }
@@ -186,7 +188,7 @@ impl BridgeClient {
         hold_ms: u32,
         timeout: Duration,
     ) -> io::Result<Option<BridgeAck>> {
-        let hold = hold_ms.max(10);
+        let hold = hold_ms.clamp(10, 30_000);
         let wait = timeout.saturating_add(Duration::from_millis(u64::from(hold)));
         let ix = (nx.clamp(0.0, 1.0) * 10000.0).round() as i32;
         let iy = (ny.clamp(0.0, 1.0) * 10000.0).round() as i32;

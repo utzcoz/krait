@@ -135,7 +135,7 @@ fn escape_c_string(raw: &str) -> String {
             b'\r' => out.push_str("\\r"),
             b'\t' => out.push_str("\\t"),
             0x20..=0x7e => out.push(b as char),
-            other => out.push_str(&format!("\\x{other:02x}")),
+            other => out.push_str(&format!("\\{other:03o}")),
         }
     }
     out
@@ -167,7 +167,14 @@ pub fn generate_stub_sources(dll: &ImportedDll) -> (String, String) {
     cpp.push_str("extern \"C\" {\n\n");
 
     def.push_str("; SPDX-License-Identifier: GPL-3.0-only\n");
-    def.push_str(&format!("LIBRARY {lib_name}\n"));
+    if lib_name
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b == b';')
+    {
+        def.push_str(&format!("LIBRARY \"{lib_name}\"\n"));
+    } else {
+        def.push_str(&format!("LIBRARY {lib_name}\n"));
+    }
     def.push_str("EXPORTS\n");
 
     for sym in &dll.symbols {
@@ -201,21 +208,44 @@ pub fn generate_stub_sources(dll: &ImportedDll) -> (String, String) {
 
 pub fn write_stubs(imports: &[ImportedDll], out_dir: &Path) -> io::Result<Vec<String>> {
     fs::create_dir_all(out_dir)?;
-    let mut merged = BTreeMap::<String, ImportedDll>::new();
+    let mut merged = BTreeMap::<String, (ImportedDll, HashSet<(bool, String)>)>::new();
     for dll in imports {
-        let stem = stem_for_dll(&dll.name);
-        let entry = merged.entry(stem).or_insert_with(|| ImportedDll {
-            name: dll.name.clone(),
-            symbols: Vec::new(),
+        let key = dll.name.to_ascii_lowercase();
+        let (entry, seen) = merged.entry(key).or_insert_with(|| {
+            (
+                ImportedDll {
+                    name: dll.name.clone(),
+                    symbols: Vec::new(),
+                },
+                HashSet::new(),
+            )
         });
         for sym in &dll.symbols {
-            if !entry.symbols.contains(sym) {
+            let sym_key = match sym {
+                ImportSymbol::Named { name, .. } => (true, name.clone()),
+                ImportSymbol::Ordinal(ord) => (false, ord.to_string()),
+            };
+            if seen.insert(sym_key) {
                 entry.symbols.push(sym.clone());
             }
         }
     }
+    let mut used_stems = HashSet::<String>::new();
     let mut written = Vec::new();
-    for (stem, dll) in &merged {
+    for (dll, _) in merged.values() {
+        let base_stem = stem_for_dll(&dll.name);
+        let stem = if used_stems.insert(base_stem.clone()) {
+            base_stem
+        } else {
+            let mut n = 1usize;
+            loop {
+                let cand = format!("{base_stem}_{n}");
+                if used_stems.insert(cand.clone()) {
+                    break cand;
+                }
+                n += 1;
+            }
+        };
         let (cpp, def) = generate_stub_sources(dll);
         let cpp_path = out_dir.join(format!("{stem}_stub.cpp"));
         let def_path = out_dir.join(format!("{stem}_stub.def"));
@@ -307,6 +337,35 @@ mod tests {
         let cpp_out = fs::read_to_string(dir.join("dup_stub.cpp")).unwrap();
         assert!(cpp_out.contains("Alpha(void)"));
         assert!(cpp_out.contains("Beta(void)"));
+
+        // Distinct DLLs with colliding sanitized stems must emit separate stub files.
+        let collide = vec![
+            ImportedDll {
+                name: "foo-bar.dll".into(),
+                symbols: vec![
+                    ImportSymbol::Named {
+                        hint: 1,
+                        name: "Shared".into(),
+                    },
+                    ImportSymbol::Named {
+                        hint: 99,
+                        name: "Shared".into(),
+                    },
+                ],
+            },
+            ImportedDll {
+                name: "foo_bar.dll".into(),
+                symbols: vec![ImportSymbol::Named {
+                    hint: 0,
+                    name: "Other".into(),
+                }],
+            },
+        ];
+        let c_written = write_stubs(&collide, &dir).unwrap();
+        assert_eq!(c_written.len(), 4);
+        assert_eq!(escape_c_string("\x01A"), "\\001A");
+        let first_cpp = fs::read_to_string(dir.join("foo_bar_stub.cpp")).unwrap();
+        assert_eq!(first_cpp.matches("Shared(void)").count(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

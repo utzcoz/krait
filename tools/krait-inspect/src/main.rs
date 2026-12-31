@@ -366,8 +366,37 @@ fn resolve_target(path: &Path) -> Result<(PathBuf, Option<GameManifest>), String
                 })
                 .or_else(|| manifest.executables.first());
             if let Some(entry) = preferred {
-                let exe_path = path.join(&entry.name);
+                let normalized = entry.name.replace('\\', "/");
+                if normalized.is_empty()
+                    || normalized.starts_with('/')
+                    || normalized.contains('\0')
+                    || Path::new(&normalized).components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(format!(
+                        "unsafe executable path in manifest: {}",
+                        entry.name
+                    ));
+                }
+                let exe_path = path.join(&normalized);
                 if exe_path.is_file() {
+                    let canon_root = fs::canonicalize(path)
+                        .map_err(|e| format!("failed to canonicalize {}: {e}", path.display()))?;
+                    let canon_exe = fs::canonicalize(&exe_path).map_err(|e| {
+                        format!("failed to canonicalize {}: {e}", exe_path.display())
+                    })?;
+                    if !canon_exe.starts_with(&canon_root) {
+                        return Err(format!(
+                            "manifest executable escapes game directory: {}",
+                            entry.name
+                        ));
+                    }
                     return Ok((exe_path, Some(manifest)));
                 }
                 return Err(format!(

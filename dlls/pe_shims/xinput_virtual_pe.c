@@ -171,6 +171,8 @@ static int32_t xi_read_kpg(KpgGamepadPacket* out) {
         return 0;
     }
     if (!ReadFile(g_state_handle, out, KPG_FILE_SIZE, &read_bytes, (void*)0) || read_bytes < KPG_FILE_SIZE) {
+        CloseHandle(g_state_handle);
+        g_state_handle = INVALID_HANDLE;
         if (g_xi_cs_init) {
             LeaveCriticalSection(&g_xi_cs);
         }
@@ -219,7 +221,7 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
         InitializeCriticalSection(&g_xi_cs);
         g_xi_cs_init = 1;
         OutputDebugStringA("[krait:xinput] loaded virtual playtest XInput shim\n");
-    } else if (reason == 0u && g_xi_cs_init) {
+    } else if (reason == 0u && !reserved && g_xi_cs_init) {
         EnterCriticalSection(&g_xi_cs);
         if (g_state_handle != INVALID_HANDLE) {
             CloseHandle(g_state_handle);

@@ -94,12 +94,13 @@ fn read_cstr(data: &[u8], off: usize) -> Result<String, PeError> {
     let slice = data
         .get(off..)
         .ok_or_else(|| PeError(format!("out of bounds reading cstr at 0x{off:x}")))?;
-    let end = slice
+    let window = &slice[..slice.len().min(4097)];
+    let end = window
         .iter()
         .position(|&b| b == 0)
-        .ok_or_else(|| PeError(format!("unterminated string at 0x{off:x}")))?;
+        .ok_or_else(|| PeError(format!("unterminated or oversized string at 0x{off:x}")))?;
     let limit = end.min(4096);
-    Ok(String::from_utf8_lossy(&slice[..limit]).into_owned())
+    Ok(String::from_utf8_lossy(&window[..limit]).into_owned())
 }
 
 pub fn machine_name(machine: u16) -> &'static str {
@@ -148,6 +149,9 @@ fn rva_to_offset(sections: &[SectionInfo], rva: u32, header_size: u32) -> Option
     None
 }
 
+const MAX_TOTAL_IMPORT_SYMBOLS: usize = 131_072;
+const MAX_EXPORT_NAME_BYTES: usize = 16 * 1024 * 1024;
+
 fn parse_imports(
     data: &[u8],
     sections: &[SectionInfo],
@@ -166,9 +170,11 @@ fn parse_imports(
     };
 
     let mut imports = Vec::new();
+    let mut seen_thunks = std::collections::HashSet::<usize>::new();
+    let mut total_symbols = 0usize;
     let max_descs = (dir_size as usize / 20).clamp(1, 4096);
     for _ in 0..max_descs {
-        if desc_off + 20 > data.len() {
+        if desc_off + 20 > data.len() || total_symbols >= MAX_TOTAL_IMPORT_SYMBOLS {
             break;
         }
         let orig_first_thunk = read_u32(data, desc_off)?;
@@ -192,32 +198,37 @@ fn parse_imports(
 
         let mut symbols = Vec::new();
         if let Some(mut thunk_off) = rva_to_offset(sections, thunk_rva, header_size) {
-            let entry_size = if is_pe32_plus { 8 } else { 4 };
-            for _ in 0..65536 {
-                if thunk_off + entry_size > data.len() {
-                    break;
-                }
-                let val = if is_pe32_plus {
-                    read_u64(data, thunk_off)?
-                } else {
-                    read_u32(data, thunk_off)? as u64
-                };
-                thunk_off += entry_size;
-                if val == 0 {
-                    break;
-                }
-                let ordinal_flag = if is_pe32_plus { 1u64 << 63 } else { 1u64 << 31 };
-                if (val & ordinal_flag) != 0 {
-                    symbols.push(ImportSymbol::Ordinal((val & 0xFFFF) as u16));
-                } else {
-                    let ibn_rva = (val & 0x7FFF_FFFF) as u32;
-                    let ibn_off =
-                        rva_to_offset(sections, ibn_rva, header_size).ok_or_else(|| {
-                            PeError(format!("invalid import-by-name RVA 0x{ibn_rva:x}"))
-                        })?;
-                    let hint = read_u16(data, ibn_off)?;
-                    let name = read_cstr(data, ibn_off + 2)?;
-                    symbols.push(ImportSymbol::Named { hint, name });
+            if seen_thunks.insert(thunk_off) {
+                let entry_size = if is_pe32_plus { 8 } else { 4 };
+                for _ in 0..65536 {
+                    if thunk_off + entry_size > data.len()
+                        || total_symbols >= MAX_TOTAL_IMPORT_SYMBOLS
+                    {
+                        break;
+                    }
+                    let val = if is_pe32_plus {
+                        read_u64(data, thunk_off)?
+                    } else {
+                        read_u32(data, thunk_off)? as u64
+                    };
+                    thunk_off += entry_size;
+                    if val == 0 {
+                        break;
+                    }
+                    let ordinal_flag = if is_pe32_plus { 1u64 << 63 } else { 1u64 << 31 };
+                    if (val & ordinal_flag) != 0 {
+                        symbols.push(ImportSymbol::Ordinal((val & 0xFFFF) as u16));
+                    } else {
+                        let ibn_rva = (val & 0x7FFF_FFFF) as u32;
+                        let ibn_off =
+                            rva_to_offset(sections, ibn_rva, header_size).ok_or_else(|| {
+                                PeError(format!("invalid import-by-name RVA 0x{ibn_rva:x}"))
+                            })?;
+                        let hint = read_u16(data, ibn_off)?;
+                        let name = read_cstr(data, ibn_off + 2)?;
+                        symbols.push(ImportSymbol::Named { hint, name });
+                    }
+                    total_symbols += 1;
                 }
             }
         }
@@ -260,19 +271,24 @@ fn parse_exports(
     };
 
     let mut name_map = std::collections::HashMap::<usize, Vec<String>>::new();
+    let mut name_bytes = 0usize;
     if let (Some(names_off), Some(ords_off)) = (
         rva_to_offset(sections, addr_of_names_rva, header_size),
         rva_to_offset(sections, addr_of_ordinals_rva, header_size),
     ) {
         let count = num_names.min(65536);
         for i in 0..count {
-            if names_off + i * 4 + 4 > data.len() || ords_off + i * 2 + 2 > data.len() {
+            if names_off + i * 4 + 4 > data.len()
+                || ords_off + i * 2 + 2 > data.len()
+                || name_bytes >= MAX_EXPORT_NAME_BYTES
+            {
                 break;
             }
             let n_rva = read_u32(data, names_off + i * 4)?;
             let ord_idx = read_u16(data, ords_off + i * 2)? as usize;
             if let Some(n_off) = rva_to_offset(sections, n_rva, header_size) {
                 if let Ok(name) = read_cstr(data, n_off) {
+                    name_bytes = name_bytes.saturating_add(name.len());
                     name_map.entry(ord_idx).or_default().push(name);
                 }
             }
@@ -332,6 +348,19 @@ pub fn parse_pe(data: &[u8]) -> Result<PeReport, PeError> {
     let characteristics = read_u16(data, coff_off + 18)?;
 
     let opt_off = coff_off + 20;
+    if size_of_opt_header < 70 {
+        return Err(PeError(format!(
+            "PE optional header too small ({size_of_opt_header} bytes; need at least 70)"
+        )));
+    }
+    let opt_end = opt_off
+        .checked_add(size_of_opt_header)
+        .ok_or_else(|| PeError("PE optional header offset overflow".into()))?;
+    if opt_end > data.len() {
+        return Err(PeError(
+            "PE optional header extends past end of file".into(),
+        ));
+    }
     let magic = read_u16(data, opt_off)?;
     let is_pe32_plus = match magic {
         PE32_MAGIC => false,
@@ -568,5 +597,19 @@ mod tests {
         assert_eq!(exps[1].name.as_deref(), Some("AliasB"));
         assert_eq!(exps[0].ordinal, 1);
         assert_eq!(exps[1].ordinal, 1);
+    }
+
+    #[test]
+    fn rejects_short_optional_header_and_unterminated_cstr() {
+        let mut buf = vec![0u8; 0x100];
+        buf[0..2].copy_from_slice(b"MZ");
+        put_u32(&mut buf, 0x3c, 0x40);
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        put_u16(&mut buf, 0x44, IMAGE_FILE_MACHINE_AMD64);
+        put_u16(&mut buf, 0x44 + 16, 40); // < 70
+        assert!(parse_pe(&buf).is_err());
+
+        let no_nul = vec![b'A'; 5000];
+        assert!(read_cstr(&no_nul, 0).is_err());
     }
 }

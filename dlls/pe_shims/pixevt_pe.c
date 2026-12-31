@@ -34,7 +34,8 @@ static PixTlsSlot g_fallback_slot;
 
 static void reset_slot(PixTlsSlot* slot) {
     slot->info.block = slot->event_block;
-    slot->info.end = slot->event_block + (PIX_BLOCK_QWORDS - PIX_FASTPATH_HEADROOM_QWORDS);
+    slot->info.end =
+        g_capture_state ? (slot->event_block + (PIX_BLOCK_QWORDS - PIX_FASTPATH_HEADROOM_QWORDS)) : slot->event_block;
     slot->info.biased_event_memory = slot->event_block;
     slot->info.reserved = 0u;
 }
@@ -81,7 +82,7 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
             HeapFree(GetProcessHeap(), 0u, slot);
             TlsSetValue(g_pix_tls_idx, (void*)0);
         }
-    } else if (reason == 0u && g_pix_tls_idx != PIX_TLS_OUT_OF_INDEXES) {
+    } else if (reason == 0u && !reserved && g_pix_tls_idx != PIX_TLS_OUT_OF_INDEXES) {
         PixTlsSlot* slot = (PixTlsSlot*)TlsGetValue(g_pix_tls_idx);
         if (slot) {
             HeapFree(GetProcessHeap(), 0u, slot);
@@ -104,7 +105,11 @@ static void log_label(const char* prefix, const char* format) {
 void PIXBeginEvent(void* cmd_list, uint32_t color, const char* format) {
     (void)cmd_list;
     (void)color;
-    log_label("[krait:pix:begin] ", format);
+    (void)format;
+    /* WinPixEventRuntime callers may invoke the 2-arg overload leaving r8 uninitialized. */
+    if (g_log_labels) {
+        OutputDebugStringA("[krait:pix:begin]\n");
+    }
 }
 
 void PIXEndEvent(void* cmd_list) {
@@ -117,11 +122,16 @@ void PIXEndEvent(void* cmd_list) {
 void PIXSetMarker(void* cmd_list, uint32_t color, const char* format) {
     (void)cmd_list;
     (void)color;
-    log_label("[krait:pix:marker] ", format);
+    (void)format;
+    if (g_log_labels) {
+        OutputDebugStringA("[krait:pix:marker]\n");
+    }
 }
 
 void PIXBeginEventOnCommandList(void* cmd_list, uint64_t color, const char* format) {
-    PIXBeginEvent(cmd_list, (uint32_t)color, format);
+    (void)cmd_list;
+    (void)color;
+    log_label("[krait:pix:begin] ", format);
 }
 
 void PIXEndEventOnCommandList(void* cmd_list) {
@@ -129,11 +139,15 @@ void PIXEndEventOnCommandList(void* cmd_list) {
 }
 
 void PIXSetMarkerOnCommandList(void* cmd_list, uint64_t color, const char* format) {
-    PIXSetMarker(cmd_list, (uint32_t)color, format);
+    (void)cmd_list;
+    (void)color;
+    log_label("[krait:pix:marker] ", format);
 }
 
 void PIXBeginEventOnCommandQueue(void* cmd_queue, uint64_t color, const char* format) {
-    PIXBeginEvent(cmd_queue, (uint32_t)color, format);
+    (void)cmd_queue;
+    (void)color;
+    log_label("[krait:pix:begin] ", format);
 }
 
 void PIXEndEventOnCommandQueue(void* cmd_queue) {
@@ -141,7 +155,9 @@ void PIXEndEventOnCommandQueue(void* cmd_queue) {
 }
 
 void PIXSetMarkerOnCommandQueue(void* cmd_queue, uint64_t color, const char* format) {
-    PIXSetMarker(cmd_queue, (uint32_t)color, format);
+    (void)cmd_queue;
+    (void)color;
+    log_label("[krait:pix:marker] ", format);
 }
 
 void PIXReportCounter(const uint16_t* name, float value) {
@@ -161,7 +177,7 @@ uint64_t PIXEventsReplaceBlock(PixEventsThreadInfo* thread_info, uint64_t get_ea
     PixEventsThreadInfo* cur = get_or_create_thread_info();
     (void)get_earliest_time;
     cur->biased_event_memory = cur->block;
-    cur->end = cur->block + (PIX_BLOCK_QWORDS - PIX_FASTPATH_HEADROOM_QWORDS);
+    cur->end = g_capture_state ? (cur->block + (PIX_BLOCK_QWORDS - PIX_FASTPATH_HEADROOM_QWORDS)) : cur->block;
     cur->reserved = 0u;
     if (thread_info) {
         thread_info->block = cur->block;
