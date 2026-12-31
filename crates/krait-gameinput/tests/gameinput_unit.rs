@@ -1941,12 +1941,14 @@ fn gameinput_v31_v4_aggregate_merge_and_mapper() {
             (mvt.Release)(mapper);
         }
 
+        let v31_vt = &**(v31 as *mut *const IGameInputV2Vtbl);
+        let v4_vt = &**(v4 as *mut *const IGameInputV2Vtbl);
         (rvt.Release)(rd_v1 as *mut IGameInputReadingObj);
         (rvt.Release)(reading);
         (dvt.Release)(dev_v1 as *mut IGameInputDeviceObj);
         (dvt.Release)(agg);
-        (vt.Release)(v4 as *mut IGameInputObj);
-        (vt.Release)(v31 as *mut IGameInputObj);
+        (v4_vt.v1.Release)(v4 as *mut IGameInputObj);
+        (v31_vt.v1.Release)(v31 as *mut IGameInputObj);
         (vt.Release)(gi);
     }
 }
