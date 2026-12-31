@@ -370,7 +370,7 @@ cargo build -p krait-gui --features x11
 
 ## Release Packaging & Installation
 
-Bundle a self-contained Linux x86-64 release archive (`dist/krait-<version>-linux-x86_64.tar.gz` and matching `.sha256` checksum) containing `krait-run`, `krait-gui`, `krait-inspect`, `krait-play`, `krait-host`, `krait-shader-bake`, all 103 PE32+ overrides, playtest shims, `libgstkraitavdec.so`, icons, desktop entry, and helper scripts:
+Bundle a self-contained Linux x86-64 release archive (`dist/krait-<version>-linux-x86_64.tar.gz` and matching `.sha256` checksum) containing `krait-run`, `krait-gui`, `krait-inspect`, `krait-play`, `krait-host`, `krait-shader-bake`, all 122 PE32+ overrides, playtest shims, `libgstkraitavdec.so`, icons, desktop entry, and helper scripts:
 
 ```bash
 bash scripts/package_release.sh --version 0.1.0

@@ -14,14 +14,21 @@ path = "src/main.rs"
 
 [dependencies]
 krait-abi = { path = "../krait-abi" }
+krait-console-os = { path = "../krait-console-os" }
 krait-d3d12 = { path = "../krait-d3d12" }
+krait-directml = { path = "../krait-directml" }
 krait-dstorage = { path = "../krait-dstorage" }
 krait-gameinput = { path = "../krait-gameinput" }
+krait-gamingservices = { path = "../krait-gamingservices" }
 krait-kernelx = { path = "../krait-kernelx" }
+krait-libhttpclient = { path = "../krait-libhttpclient" }
+krait-playfab = { path = "../krait-playfab" }
 krait-telemetry = { path = "../krait-telemetry" }
+krait-xal = { path = "../krait-xal" }
 krait-xaudio2 = { path = "../krait-xaudio2" }
 krait-xcurl = { path = "../krait-xcurl" }
 krait-xg = { path = "../krait-xg" }
 krait-xgameruntime = { path = "../krait-xgameruntime" }
 krait-xmem = { path = "../krait-xmem" }
+krait-xsapi = { path = "../krait-xsapi" }
 libc = "0.2"

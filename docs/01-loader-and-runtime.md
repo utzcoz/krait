@@ -13,7 +13,7 @@ sequenceDiagram
     participant Run as "krait-run (Rust CLI)"
     participant FS as "OverlayFS / RAM Overlay"
     participant Wine as "Wine / Proton (or krait-host)"
-    participant Shims as "103 PE32+ Shims & Native Modules"
+    participant Shims as "122 PE32+ Shims & Native Modules"
     participant Cloud as "krait-cloud (Saves & Achievements)"
     participant Game as "Game Executable (x86-64 PE)"
 

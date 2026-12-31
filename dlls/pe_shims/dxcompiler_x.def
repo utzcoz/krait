@@ -1,0 +1,6 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY dxcompiler_x.dll
+EXPORTS
+    DxcCreateInstance
+    DxcCreateInstance2
+    DxcCreateInstanceX

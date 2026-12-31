@@ -493,6 +493,82 @@ krait_add_pe_shim(Microsoft.Xbox.GameChat
     "${CMAKE_CURRENT_SOURCE_DIR}/Microsoft.Xbox.GameChat.def"
     "${CMAKE_CURRENT_SOURCE_DIR}/playfab_pe.c"
 )
+krait_add_pe_shim(dxgi_xs
+    "${CMAKE_CURRENT_SOURCE_DIR}/dxgi_xs.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(dxgi_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/dxgi_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(mmdevapi_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/mmdevapi_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(mfplat_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/mfplat_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(mfreadwrite_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/mfreadwrite_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(mf_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/mf_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(bcrypt_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/bcrypt_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(crypt32_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/crypt32_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(winhttp_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/winhttp_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(sechost_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/sechost_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(xinputuap
+    "${CMAKE_CURRENT_SOURCE_DIR}/xinputuap.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(acphal
+    "${CMAKE_CURRENT_SOURCE_DIR}/acphal.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_os_pe.c"
+)
+krait_add_pe_shim(dxcompiler_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/dxcompiler_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_os_pe.c"
+)
+krait_add_pe_shim(dml_x
+    "${CMAKE_CURRENT_SOURCE_DIR}/dml_x.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/directml_pe.c"
+)
+krait_add_pe_shim(vccorlib140_app
+    "${CMAKE_CURRENT_SOURCE_DIR}/vccorlib140_app.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(vcruntime140_app
+    "${CMAKE_CURRENT_SOURCE_DIR}/vcruntime140_app.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(msvcp140_app
+    "${CMAKE_CURRENT_SOURCE_DIR}/msvcp140_app.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(concrt140_app
+    "${CMAKE_CURRENT_SOURCE_DIR}/concrt140_app.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
+krait_add_pe_shim(ucrtbase_app
+    "${CMAKE_CURRENT_SOURCE_DIR}/ucrtbase_app.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/console_era_pe.c"
+)
 
 add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/xgameruntime.dll"
@@ -598,6 +674,25 @@ add_custom_target(krait_pe_shims ALL DEPENDS
     "${PE_OUT_DIR}/PartyWin7.dll"
     "${PE_OUT_DIR}/PartyXboxLive.dll"
     "${PE_OUT_DIR}/Microsoft.Xbox.GameChat.dll"
+    "${PE_OUT_DIR}/dxgi_xs.dll"
+    "${PE_OUT_DIR}/dxgi_x.dll"
+    "${PE_OUT_DIR}/mmdevapi_x.dll"
+    "${PE_OUT_DIR}/mfplat_x.dll"
+    "${PE_OUT_DIR}/mfreadwrite_x.dll"
+    "${PE_OUT_DIR}/mf_x.dll"
+    "${PE_OUT_DIR}/bcrypt_x.dll"
+    "${PE_OUT_DIR}/crypt32_x.dll"
+    "${PE_OUT_DIR}/winhttp_x.dll"
+    "${PE_OUT_DIR}/sechost_x.dll"
+    "${PE_OUT_DIR}/xinputuap.dll"
+    "${PE_OUT_DIR}/acphal.dll"
+    "${PE_OUT_DIR}/dxcompiler_x.dll"
+    "${PE_OUT_DIR}/dml_x.dll"
+    "${PE_OUT_DIR}/vccorlib140_app.dll"
+    "${PE_OUT_DIR}/vcruntime140_app.dll"
+    "${PE_OUT_DIR}/msvcp140_app.dll"
+    "${PE_OUT_DIR}/concrt140_app.dll"
+    "${PE_OUT_DIR}/ucrtbase_app.dll"
 )
 
 add_test(

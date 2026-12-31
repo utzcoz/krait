@@ -1,0 +1,16 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY crypt32_x.dll
+EXPORTS
+    CertOpenStore
+    CertOpenSystemStoreA
+    CertOpenSystemStoreW
+    CertCloseStore
+    CertFindCertificateInStore
+    CertFreeCertificateContext
+    CertGetCertificateChain
+    CertFreeCertificateChain
+    CertVerifyCertificateChainPolicy
+    CryptProtectData
+    CryptUnprotectData
+    CryptStringToBinaryA
+    CryptBinaryToStringA

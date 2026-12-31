@@ -1,0 +1,13 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY ucrtbase_app.dll
+EXPORTS
+    malloc=krait_crt_malloc
+    calloc=krait_crt_calloc
+    realloc=krait_crt_realloc
+    free=krait_crt_free
+    strlen=krait_crt_strlen
+    strcmp=krait_crt_strcmp
+    memcpy=krait_crt_memcpy
+    memmove=krait_crt_memmove
+    memset=krait_crt_memset
+    memcmp=krait_crt_memcmp

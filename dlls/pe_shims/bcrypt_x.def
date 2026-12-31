@@ -1,0 +1,17 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY bcrypt_x.dll
+EXPORTS
+    BCryptOpenAlgorithmProvider
+    BCryptCloseAlgorithmProvider
+    BCryptGetProperty
+    BCryptSetProperty
+    BCryptCreateHash
+    BCryptHashData
+    BCryptFinishHash
+    BCryptDestroyHash
+    BCryptGenRandom
+    BCryptGenerateSymmetricKey
+    BCryptDestroyKey
+    BCryptEncrypt
+    BCryptDecrypt
+    BCryptDeriveKeyPBKDF2

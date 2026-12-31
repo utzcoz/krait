@@ -1,0 +1,6 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY vccorlib140_app.dll
+EXPORTS
+    KraitAppCrtInit=krait_app_init
+    KraitAppCrtTerminate=krait_app_term
+    KraitAppCrtGetAbiVersion=krait_app_abi_version

@@ -108,7 +108,26 @@ for spec in \
     "PlayFabMultiplayerWin.dll:PFMultiplayerInitialize:PFMultiplayerCreateAndJoinLobby:PFMultiplayerGetErrorMessage" \
     "PartyWin7.dll:PartyInitialize:PartyCleanup:PartyCreateLocalUser:PartyCreateNewNetwork" \
     "PartyXboxLive.dll:PartyXblInitialize:PartyXblCleanup:PartyXblLoginToPlayFab" \
-    "Microsoft.Xbox.GameChat.dll:ChatManagerInitialize:ChatManagerAddLocalUser:GameChat2Initialize:GameChat2Cleanup"; do
+    "Microsoft.Xbox.GameChat.dll:ChatManagerInitialize:ChatManagerAddLocalUser:GameChat2Initialize:GameChat2Cleanup" \
+    "dxgi_xs.dll:CreateDXGIFactory:CreateDXGIFactory1:CreateDXGIFactory2:DXGIDeclareAdapterRemovalSupport" \
+    "dxgi_x.dll:CreateDXGIFactory:CreateDXGIFactory1:CreateDXGIFactory2:DXGIDeclareAdapterRemovalSupport" \
+    "mmdevapi_x.dll:ActivateAudioInterfaceAsync:MMDevCreateEnumerator" \
+    "mfplat_x.dll:MFStartup:MFShutdown:MFCreateAttributes:MFCreateMediaType:MFCreateSample:MFCreateDXGIDeviceManager" \
+    "mfreadwrite_x.dll:MFCreateSourceReaderFromURL:MFCreateSourceReaderFromByteStream:MFCreateSinkWriterFromURL" \
+    "mf_x.dll:MFCreateMediaSession:MFCreateTopology:MFCreateAudioRendererActivate:MFCreateVideoRendererActivate" \
+    "bcrypt_x.dll:BCryptOpenAlgorithmProvider:BCryptCreateHash:BCryptHashData:BCryptFinishHash:BCryptGenRandom" \
+    "crypt32_x.dll:CertOpenStore:CertCloseStore:CertGetCertificateChain:CryptProtectData:CryptUnprotectData" \
+    "winhttp_x.dll:WinHttpOpen:WinHttpConnect:WinHttpOpenRequest:WinHttpSendRequest:WinHttpReceiveResponse" \
+    "sechost_x.dll:OpenSCManagerA:OpenServiceA:CloseServiceHandle:QueryServiceStatus:LookupAccountSidW" \
+    "xinputuap.dll:XInputGetState:XInputSetState:XInputGetCapabilities:XInputEnable:XInputGetBatteryInformation" \
+    "acphal.dll:AcpHalCreate:AcpHalCreateXmaContext:AcpHalProcessSrc:AcpHalMixBuffers" \
+    "dxcompiler_x.dll:DxcCreateInstance:DxcCreateInstance2:DxcCreateInstanceX" \
+    "dml_x.dll:DMLCreateDevice:DMLCreateDevice1:DMLCreateDeviceAndDirectMLOperator:DMLCreateDeviceX" \
+    "vccorlib140_app.dll:KraitAppCrtInit:KraitAppCrtTerminate:KraitAppCrtGetAbiVersion" \
+    "vcruntime140_app.dll:memcpy:memmove:memset:memcmp:KraitAppCrtGetAbiVersion" \
+    "msvcp140_app.dll:KraitAppCrtInit:KraitAppCrtTerminate:KraitAppCrtGetAbiVersion" \
+    "concrt140_app.dll:KraitAppCrtInit:KraitAppCrtTerminate:KraitAppCrtGetAbiVersion" \
+    "ucrtbase_app.dll:malloc:calloc:realloc:free:strlen:strcmp:memcpy:memset"; do
     IFS=':' read -r dll_name syms <<< "$spec"
     dll_path="${PE_DIR}/${dll_name}"
     if [[ ! -f "$dll_path" ]]; then

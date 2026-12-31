@@ -1,0 +1,19 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY winhttp_x.dll
+EXPORTS
+    WinHttpOpen
+    WinHttpCloseHandle
+    WinHttpConnect
+    WinHttpOpenRequest
+    WinHttpAddRequestHeaders
+    WinHttpSendRequest
+    WinHttpReceiveResponse
+    WinHttpQueryHeaders
+    WinHttpQueryDataAvailable
+    WinHttpReadData
+    WinHttpWriteData
+    WinHttpSetOption
+    WinHttpQueryOption
+    WinHttpCrackUrl
+    WinHttpSetTimeouts
+    WinHttpGetIEProxyConfigForCurrentUser

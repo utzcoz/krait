@@ -7,17 +7,25 @@
 )]
 
 pub mod acp;
+pub mod app_crt_x;
 pub mod combase_x;
+pub mod crypto_net_x;
 pub mod d3d11_x;
 pub mod diagnostics;
 pub mod dxcompiler_xs;
+pub mod dxgi_x;
+pub mod media_audio_x;
 pub mod ws2_32_x;
 
 pub use acp::*;
+pub use app_crt_x::*;
 pub use combase_x::*;
+pub use crypto_net_x::*;
 pub use d3d11_x::*;
 pub use diagnostics::*;
 pub use dxcompiler_xs::*;
+pub use dxgi_x::*;
+pub use media_audio_x::*;
 pub use ws2_32_x::*;
 
 pub const S_OK: i32 = 0;

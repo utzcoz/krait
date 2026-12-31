@@ -1,0 +1,13 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY sechost_x.dll
+EXPORTS
+    OpenSCManagerA
+    OpenSCManagerW
+    OpenServiceA
+    OpenServiceW
+    CloseServiceHandle
+    QueryServiceStatus
+    QueryServiceStatusEx
+    LookupAccountSidW
+    LookupAccountNameW
+    ConvertSidToStringSidW

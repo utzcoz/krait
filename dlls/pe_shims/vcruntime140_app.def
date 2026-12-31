@@ -1,0 +1,8 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY vcruntime140_app.dll
+EXPORTS
+    memcpy=krait_crt_memcpy
+    memmove=krait_crt_memmove
+    memset=krait_crt_memset
+    memcmp=krait_crt_memcmp
+    KraitAppCrtGetAbiVersion=krait_app_abi_version

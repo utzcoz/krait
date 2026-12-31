@@ -2838,16 +2838,23 @@ name = "krait-pe-loader"
 version = "0.1.0"
 dependencies = [
  "krait-abi",
+ "krait-console-os",
  "krait-d3d12",
+ "krait-directml",
  "krait-dstorage",
  "krait-gameinput",
+ "krait-gamingservices",
  "krait-kernelx",
+ "krait-libhttpclient",
+ "krait-playfab",
  "krait-telemetry",
+ "krait-xal",
  "krait-xaudio2",
  "krait-xcurl",
  "krait-xg",
  "krait-xgameruntime",
  "krait-xmem",
+ "krait-xsapi",
  "libc",
 ]
 

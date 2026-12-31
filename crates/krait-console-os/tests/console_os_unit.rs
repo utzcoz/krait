@@ -1102,3 +1102,140 @@ fn test_console_os_audit_regressions() {
         }
     }
 }
+
+#[test]
+fn test_era_dxgi_media_crypto_net_and_app_crt() {
+    unsafe {
+        // DXGI factory, adapter enumeration, and swapchain lifecycle.
+        let mut factory: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            CreateDXGIFactory2(0, &IID_IDXGI_FACTORY, &mut factory),
+            S_OK
+        );
+        assert!(!factory.is_null());
+        #[repr(C)]
+        struct VtblPrefix {
+            vtbl: *const *const c_void,
+        }
+        let vtbl = (*factory.cast::<VtblPrefix>()).vtbl;
+        let enum_adapters: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(7));
+        let mut adapter: *mut c_void = ptr::null_mut();
+        assert_eq!(enum_adapters(factory, 0, &mut adapter), S_OK);
+        assert!(!adapter.is_null());
+        let a_vtbl = (*adapter.cast::<VtblPrefix>()).vtbl;
+        let get_desc: unsafe extern "win64" fn(*mut c_void, *mut DxgiAdapterDesc) -> i32 =
+            std::mem::transmute(*a_vtbl.add(8));
+        let mut adesc: DxgiAdapterDesc = std::mem::zeroed();
+        assert_eq!(get_desc(adapter, &mut adesc), S_OK);
+        assert_eq!(adesc.vendor_id, 0x1002);
+        let a_rel: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*a_vtbl.add(2));
+        assert_eq!(a_rel(adapter), 0);
+        let f_rel: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        assert_eq!(f_rel(factory), 0);
+
+        // Media Foundation & MMDevAPI lifecycle.
+        assert_eq!(MFStartup(0x20070, 0), S_OK);
+        let mut attrs: *mut c_void = ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attrs, 4), S_OK);
+        let mut mtype: *mut c_void = ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mtype), S_OK);
+        let mut reader: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            MFCreateSourceReaderFromURL(ptr::null(), attrs, &mut reader),
+            S_OK
+        );
+        let mut sess: *mut c_void = ptr::null_mut();
+        assert_eq!(MFCreateMediaSession(ptr::null_mut(), &mut sess), S_OK);
+        let mut op: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            ActivateAudioInterfaceAsync(
+                ptr::null(),
+                &IID_IUNKNOWN,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut op
+            ),
+            S_OK
+        );
+        for obj in [attrs, mtype, reader, sess, op] {
+            let rel: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*(*obj.cast::<VtblPrefix>()).vtbl.add(2));
+            assert_eq!(rel(obj), 0);
+        }
+        assert_eq!(MFShutdown(), S_OK);
+
+        // Real FIPS 180-4 SHA-256 vector for "abc" via BCrypt.
+        let mut alg: *mut c_void = ptr::null_mut();
+        let mut hash: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            BCryptOpenAlgorithmProvider(&mut alg, ptr::null(), ptr::null(), 0),
+            0
+        );
+        assert_eq!(
+            BCryptCreateHash(alg, &mut hash, ptr::null_mut(), 0, ptr::null(), 0, 0),
+            0
+        );
+        assert_eq!(BCryptHashData(hash, b"abc".as_ptr(), 3, 0), 0);
+        let mut digest = [0u8; 32];
+        assert_eq!(BCryptFinishHash(hash, digest.as_mut_ptr(), 32, 0), 0);
+        let expected: [u8; 32] = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        assert_eq!(digest, expected);
+        assert_eq!(BCryptDestroyHash(hash), 0);
+        let mut rnd = [0u8; 32];
+        assert_eq!(BCryptGenRandom(alg, rnd.as_mut_ptr(), 32, 0), 0);
+        assert!(rnd.iter().any(|&b| b != 0));
+        assert_eq!(BCryptCloseAlgorithmProvider(alg, 0), 0);
+
+        // Crypt32, WinHTTP, SecHost, XInputUap, and AppCRT helpers.
+        let store = CertOpenStore(ptr::null(), 0, 0, 0, ptr::null());
+        assert!(!store.is_null());
+        assert_eq!(CertCloseStore(store, 0), 1);
+
+        let wh = WinHttpOpen(ptr::null(), 0, ptr::null(), ptr::null(), 0);
+        let conn = WinHttpConnect(wh, ptr::null(), 443, 0);
+        let req = WinHttpOpenRequest(
+            conn,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            0,
+        );
+        assert_eq!(
+            WinHttpSendRequest(req, ptr::null(), 0, ptr::null(), 0, 0, 0),
+            1
+        );
+        assert_eq!(WinHttpReceiveResponse(req, ptr::null_mut()), 1);
+        assert_eq!(WinHttpCloseHandle(req), 1);
+        assert_eq!(WinHttpCloseHandle(conn), 1);
+        assert_eq!(WinHttpCloseHandle(wh), 1);
+
+        let scm = OpenSCManagerA(ptr::null(), ptr::null(), 0);
+        let svc = OpenServiceA(scm, ptr::null(), 0);
+        let mut st = [0u32; 7];
+        assert_eq!(QueryServiceStatus(svc, st.as_mut_ptr()), 1);
+        assert_eq!(st[1], 4);
+        assert_eq!(CloseServiceHandle(svc), 1);
+        assert_eq!(CloseServiceHandle(scm), 1);
+
+        XInputEnable(1);
+        let mut xst = XInputState::default();
+        assert_eq!(XInputGetState(0, &mut xst), 0);
+        assert_eq!(XInputGetState(1, &mut xst), 1167);
+        let mut bat = XInputBatteryInformation::default();
+        assert_eq!(XInputGetBatteryInformation(0, 0, &mut bat), 0);
+        assert_eq!(bat.battery_level, 3);
+
+        let mem = KraitAppCrtAlloc(64);
+        assert!(!mem.is_null());
+        KraitAppCrtFree(mem, 64);
+        assert_eq!(KraitAppCrtGetAbiVersion(), 140);
+    }
+}

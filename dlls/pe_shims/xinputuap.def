@@ -1,0 +1,10 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY xinputuap.dll
+EXPORTS
+    XInputGetState
+    XInputSetState
+    XInputGetCapabilities
+    XInputEnable
+    XInputGetBatteryInformation
+    XInputGetKeystroke
+    XInputGetAudioDeviceIds

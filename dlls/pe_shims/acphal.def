@@ -1,0 +1,30 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY acphal.dll
+EXPORTS
+    AcpHalCreate
+    AcpHalRelease
+    AcpHalAllocateShapeContexts
+    AcpHalReleaseShapeContexts
+    AcpHalGetMemoryUsage
+    AcpHalCreateXmaContext
+    AcpHalDestroyXmaContext
+    AcpHalSubmitXmaPacket
+    AcpHalGetXmaPosition
+    AcpHalCreateOpusContext
+    AcpHalDestroyOpusContext
+    AcpHalDecodeOpusPacket
+    AcpHalCreateSrcContext
+    AcpHalDestroySrcContext
+    AcpHalProcessSrc
+    AcpHalCreateEqContext
+    AcpHalDestroyEqContext
+    AcpHalCreateMixerContext
+    AcpHalDestroyMixerContext
+    AcpHalSetMixerGain
+    AcpHalMixBuffers
+    AcpHalConnectNodes
+    AcpHalDisconnectNodes
+    AcpHalSubmitCommands
+    AcpHalQueryQueueStatus
+    AcpHalWaitForApuInterrupt
+    AcpHalGetApuStatus

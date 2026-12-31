@@ -1,0 +1,14 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY mfplat_x.dll
+EXPORTS
+    MFStartup
+    MFShutdown
+    MFCreateAttributes
+    MFCreateMediaType
+    MFCreateMemoryBuffer
+    MFCreateSample
+    MFCreateAsyncResult
+    MFPutWorkItem2
+    MFLockPlatform
+    MFUnlockPlatform
+    MFCreateDXGIDeviceManager

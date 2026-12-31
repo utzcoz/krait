@@ -2385,6 +2385,242 @@ pub fn krait_implemented_exports() -> HashMap<&'static str, HashSet<&'static str
                 "D3D11XRelease",
             ],
         ),
+        (
+            "acphal.dll",
+            &[
+                "AcpHalCreate",
+                "AcpHalRelease",
+                "AcpHalAllocateShapeContexts",
+                "AcpHalReleaseShapeContexts",
+                "AcpHalGetMemoryUsage",
+                "AcpHalCreateXmaContext",
+                "AcpHalDestroyXmaContext",
+                "AcpHalSubmitXmaPacket",
+                "AcpHalGetXmaPosition",
+                "AcpHalCreateOpusContext",
+                "AcpHalDestroyOpusContext",
+                "AcpHalDecodeOpusPacket",
+                "AcpHalCreateSrcContext",
+                "AcpHalDestroySrcContext",
+                "AcpHalProcessSrc",
+                "AcpHalCreateEqContext",
+                "AcpHalDestroyEqContext",
+                "AcpHalCreateMixerContext",
+                "AcpHalDestroyMixerContext",
+                "AcpHalSetMixerGain",
+                "AcpHalMixBuffers",
+                "AcpHalConnectNodes",
+                "AcpHalDisconnectNodes",
+                "AcpHalSubmitCommands",
+                "AcpHalQueryQueueStatus",
+                "AcpHalWaitForApuInterrupt",
+                "AcpHalGetApuStatus",
+            ],
+        ),
+        (
+            "dxcompiler_x.dll",
+            &[
+                "DxcCreateInstance",
+                "DxcCreateInstance2",
+                "DxcCreateInstanceX",
+            ],
+        ),
+        (
+            "dml_x.dll",
+            &[
+                "DMLCreateDevice",
+                "DMLCreateDevice1",
+                "DMLCreateDeviceAndDirectMLOperator",
+                "DMLCreateDeviceX",
+                "DMLGetLastDispatchBackend",
+            ],
+        ),
+        (
+            "dxgi_xs.dll",
+            &[
+                "CreateDXGIFactory",
+                "CreateDXGIFactory1",
+                "CreateDXGIFactory2",
+                "DXGIGetDebugInterface1",
+                "DXGIDeclareAdapterRemovalSupport",
+            ],
+        ),
+        (
+            "dxgi_x.dll",
+            &[
+                "CreateDXGIFactory",
+                "CreateDXGIFactory1",
+                "CreateDXGIFactory2",
+                "DXGIGetDebugInterface1",
+                "DXGIDeclareAdapterRemovalSupport",
+            ],
+        ),
+        (
+            "mmdevapi_x.dll",
+            &["ActivateAudioInterfaceAsync", "MMDevCreateEnumerator"],
+        ),
+        (
+            "mfplat_x.dll",
+            &[
+                "MFStartup",
+                "MFShutdown",
+                "MFCreateAttributes",
+                "MFCreateMediaType",
+                "MFCreateMemoryBuffer",
+                "MFCreateSample",
+                "MFCreateAsyncResult",
+                "MFPutWorkItem2",
+                "MFLockPlatform",
+                "MFUnlockPlatform",
+                "MFCreateDXGIDeviceManager",
+            ],
+        ),
+        (
+            "mfreadwrite_x.dll",
+            &[
+                "MFCreateSourceReaderFromURL",
+                "MFCreateSourceReaderFromByteStream",
+                "MFCreateSourceReaderFromMediaSource",
+                "MFCreateSinkWriterFromURL",
+            ],
+        ),
+        (
+            "mf_x.dll",
+            &[
+                "MFCreateMediaSession",
+                "MFCreateTopology",
+                "MFCreateTopologyNode",
+                "MFCreateAudioRendererActivate",
+                "MFCreateVideoRendererActivate",
+                "MFGetService",
+            ],
+        ),
+        (
+            "bcrypt_x.dll",
+            &[
+                "BCryptOpenAlgorithmProvider",
+                "BCryptCloseAlgorithmProvider",
+                "BCryptGetProperty",
+                "BCryptSetProperty",
+                "BCryptCreateHash",
+                "BCryptHashData",
+                "BCryptFinishHash",
+                "BCryptDestroyHash",
+                "BCryptGenRandom",
+                "BCryptGenerateSymmetricKey",
+                "BCryptDestroyKey",
+                "BCryptEncrypt",
+                "BCryptDecrypt",
+                "BCryptDeriveKeyPBKDF2",
+            ],
+        ),
+        (
+            "crypt32_x.dll",
+            &[
+                "CertOpenStore",
+                "CertOpenSystemStoreA",
+                "CertOpenSystemStoreW",
+                "CertCloseStore",
+                "CertFindCertificateInStore",
+                "CertFreeCertificateContext",
+                "CertGetCertificateChain",
+                "CertFreeCertificateChain",
+                "CertVerifyCertificateChainPolicy",
+                "CryptProtectData",
+                "CryptUnprotectData",
+                "CryptStringToBinaryA",
+                "CryptBinaryToStringA",
+            ],
+        ),
+        (
+            "winhttp_x.dll",
+            &[
+                "WinHttpOpen",
+                "WinHttpCloseHandle",
+                "WinHttpConnect",
+                "WinHttpOpenRequest",
+                "WinHttpAddRequestHeaders",
+                "WinHttpSendRequest",
+                "WinHttpReceiveResponse",
+                "WinHttpQueryHeaders",
+                "WinHttpQueryDataAvailable",
+                "WinHttpReadData",
+                "WinHttpWriteData",
+                "WinHttpSetOption",
+                "WinHttpQueryOption",
+                "WinHttpCrackUrl",
+                "WinHttpSetTimeouts",
+                "WinHttpGetIEProxyConfigForCurrentUser",
+            ],
+        ),
+        (
+            "sechost_x.dll",
+            &[
+                "OpenSCManagerA",
+                "OpenSCManagerW",
+                "OpenServiceA",
+                "OpenServiceW",
+                "CloseServiceHandle",
+                "QueryServiceStatus",
+                "QueryServiceStatusEx",
+                "LookupAccountSidW",
+                "LookupAccountNameW",
+                "ConvertSidToStringSidW",
+            ],
+        ),
+        (
+            "xinputuap.dll",
+            &[
+                "XInputGetState",
+                "XInputSetState",
+                "XInputGetCapabilities",
+                "XInputEnable",
+                "XInputGetBatteryInformation",
+                "XInputGetKeystroke",
+                "XInputGetAudioDeviceIds",
+            ],
+        ),
+        (
+            "vccorlib140_app.dll",
+            &[
+                "KraitAppCrtInit",
+                "KraitAppCrtTerminate",
+                "KraitAppCrtGetAbiVersion",
+            ],
+        ),
+        (
+            "vcruntime140_app.dll",
+            &[
+                "memcpy",
+                "memmove",
+                "memset",
+                "memcmp",
+                "KraitAppCrtGetAbiVersion",
+            ],
+        ),
+        (
+            "msvcp140_app.dll",
+            &[
+                "KraitAppCrtInit",
+                "KraitAppCrtTerminate",
+                "KraitAppCrtGetAbiVersion",
+            ],
+        ),
+        (
+            "concrt140_app.dll",
+            &[
+                "KraitAppCrtInit",
+                "KraitAppCrtTerminate",
+                "KraitAppCrtGetAbiVersion",
+            ],
+        ),
+        (
+            "ucrtbase_app.dll",
+            &[
+                "malloc", "calloc", "realloc", "free", "strlen", "strcmp", "memcpy", "memmove",
+                "memset", "memcmp",
+            ],
+        ),
     ];
 
     let mut map = HashMap::new();
@@ -2402,9 +2638,12 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
     match dll_lower {
         "kernelx.dll" | "xmem.dll" | "d3d12_xs.dll" | "d3d12_x.dll" | "d3d11_x.dll"
         | "xg_xs.dll" | "xg_x.dll" | "dstorage_xs.dll" | "dstorage_x.dll" | "etwplus.dll"
-        | "pixevt.dll" | "pix_x.dll" | "acp.dll" | "combase_x.dll" | "ws2_32_x.dll"
-        | "toolhelpx.dll" | "dbghelpx.dll" | "xruntime.dll" | "dxcompiler_xs.dll"
-        | "dxc_xs.dll" | "dml_xs.dll" | "xaudio2_x.dll" => {
+        | "pixevt.dll" | "pix_x.dll" | "acp.dll" | "acphal.dll" | "combase_x.dll"
+        | "ws2_32_x.dll" | "toolhelpx.dll" | "dbghelpx.dll" | "xruntime.dll"
+        | "dxcompiler_xs.dll" | "dxcompiler_x.dll" | "dxc_xs.dll" | "dml_xs.dll" | "dml_x.dll"
+        | "xaudio2_x.dll" | "dxgi_xs.dll" | "dxgi_x.dll" | "mmdevapi_x.dll" | "mfplat_x.dll"
+        | "mfreadwrite_x.dll" | "mf_x.dll" | "bcrypt_x.dll" | "crypt32_x.dll" | "winhttp_x.dll"
+        | "sechost_x.dll" => {
             return DllCategory::XboxConsole;
         }
         "xgameruntime.dll"
@@ -2566,6 +2805,7 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
                 | "msvcp140_2_app.dll"
                 | "concrt140_app.dll"
                 | "vcomp140_app.dll"
+                | "ucrtbase_app.dll"
                 | "bcryptprimitives.dll"
                 | "wintypes.dll"
                 | "twinapi.appcore.dll"
@@ -3274,7 +3514,7 @@ mod tests {
                         break;
                     }
                     let mut parts = line.split_whitespace();
-                    let name = parts.next().unwrap();
+                    let name = parts.next().unwrap().split('=').next().unwrap();
                     let mut ord_tok = None;
                     let mut noname = false;
                     for tok in parts {
@@ -3301,8 +3541,17 @@ mod tests {
                 continue;
             }
             let cat = classify_dll(&dll_lower, &empty);
-            if dll_lower == "xaudio2_9redist.dll" {
+            if matches!(dll_lower.as_str(), "xaudio2_9redist.dll" | "xinputuap.dll") {
                 assert_eq!(cat, DllCategory::ProtonGraphicsAudioInput, "{fname}");
+            } else if matches!(
+                dll_lower.as_str(),
+                "vccorlib140_app.dll"
+                    | "vcruntime140_app.dll"
+                    | "msvcp140_app.dll"
+                    | "concrt140_app.dll"
+                    | "ucrtbase_app.dll"
+            ) {
+                assert_eq!(cat, DllCategory::WineWin32, "{fname}");
             } else {
                 assert!(
                     matches!(cat, DllCategory::XboxGdk | DllCategory::XboxConsole),
@@ -3320,6 +3569,6 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 103);
+        assert_eq!(checked, 122);
     }
 }

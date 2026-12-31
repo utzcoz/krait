@@ -1,0 +1,9 @@
+; SPDX-License-Identifier: GPL-3.0-only
+LIBRARY mf_x.dll
+EXPORTS
+    MFCreateMediaSession
+    MFCreateTopology
+    MFCreateTopologyNode
+    MFCreateAudioRendererActivate
+    MFCreateVideoRendererActivate
+    MFGetService
