@@ -51,8 +51,10 @@ class UmaRegionRegistry {
 
     bool Register(UmaRegion region);
     bool Unregister(uint64_t base_va);
+    std::optional<UmaRegionSnapshot> UnregisterAndReturn(uint64_t base_va);
     std::optional<UmaRegionSnapshot> Lookup(uint64_t va) const;
     bool UpdateProtect(uint64_t va, uint64_t size, uint32_t win_protect);
+    bool ProtectRegionRange(uint64_t va, uint64_t size, uint32_t new_protect, uint32_t* old_protect);
     void MarkCpuDirtyRange(uint64_t va, uint64_t size);
     bool MarkCpuRangeWritableBeforeKernelIo(uint64_t va, uint64_t size);
     void DrainDirtyRanges(uint64_t base_va, std::vector<PageRange>& out);

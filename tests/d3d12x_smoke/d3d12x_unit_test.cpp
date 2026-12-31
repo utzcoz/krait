@@ -395,20 +395,52 @@ void TestUmaTier2DirtyTrackingAndReadback() {
     KRAIT_CHECK(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
     KRAIT_CHECK(dev->UmaManager().ReadbackGpuToHost(va, 16));
     KRAIT_CHECK(words[0] == 123u);
-    D3D12XRelease(pso);
-    std::cout << "[OK] D3D12X PSO, inline root constants, root buffer view, and Dispatch verified\n";
+    /* Reject root-constant 32-bit wrap, oversized push constants, and ReadbackGpuToHost overflow. */
+    KRAIT_CHECK(D3D12XSetComputeRoot32BitConstants(cl, 0xFFFFFFFFu, 2u, &add_val) == KRAIT_STATUS_INVALID_PARAMETER);
+    KraitD3D12PipelineStateXHandle bad_pso = nullptr;
+    KRAIT_CHECK(D3D12XCreateComputePipelineStateSpirv(dev_h, kPushAddSpv, sizeof(kPushAddSpv) / 4u, "main", 1u, 512u,
+                                                      &bad_pso) == KRAIT_STATUS_INVALID_PARAMETER);
+    KRAIT_CHECK(!dev->UmaManager().ReadbackGpuToHost(va, UINT64_MAX));
+
+    /* Exercise 100 compute dispatches (>64 old descriptor pool limit) within one command list and across resets. */
+    words[0] = 0u;
+    KRAIT_CHECK(D3D12XResetCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XSetPipelineState(cl, pso) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XSetComputeRoot32BitConstants(cl, 0u, 1u, &add_val) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XSetComputeRootBufferView(cl, 0u, res_a, 0u) == KRAIT_STATUS_SUCCESS);
+    for (int i = 0; i < 100; ++i) {
+        KRAIT_CHECK(D3D12XDispatch(cl, 1u, 1u, 1u) == KRAIT_STATUS_SUCCESS);
+    }
+    KRAIT_CHECK(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XResetCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XSetPipelineState(cl, pso) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XSetComputeRoot32BitConstants(cl, 0u, 1u, &add_val) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XSetComputeRootBufferView(cl, 0u, res_a, 0u) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XDispatch(cl, 1u, 1u, 1u) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XCloseCommandList(cl) == KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(D3D12XExecuteCommandLists(q, 1, &cl) == KRAIT_STATUS_SUCCESS);
+    std::cout << "[OK] D3D12X 100-dispatch loop and overflow checks verified\n";
+
+    /* Exercise 300 PresentX frames (>256 old descriptor pool limit). */
+    for (int i = 0; i < 300; ++i) {
+        KRAIT_CHECK(D3D12XPresentX(q, &pp) == KRAIT_STATUS_SUCCESS);
+    }
+    std::cout << "[OK] D3D12X 300-frame PresentX loop verified\n";
 
     KRAIT_CHECK(dev->ValidationErrorCount() == 0);
 
     TestXgGpuDetileParity(dev);
 
+    /* Release device before child handles to verify child COM AddRef/Release lifetime safety. */
+    KRAIT_CHECK(D3D12XRelease(dev_h) > 0u);
+    D3D12XRelease(pso);
     D3D12XRelease(tex);
     D3D12XRelease(res_b);
     D3D12XRelease(res_a);
     D3D12XRelease(fence);
     D3D12XRelease(cl);
     D3D12XRelease(q);
-    D3D12XRelease(dev_h);
     XMemVirtualFree(uma_mem, 0, KRAIT_MEM_RELEASE);
     ::unsetenv("KRAIT_UMA_MODE");
     ::unsetenv("KRAIT_UMA_TRACKER");

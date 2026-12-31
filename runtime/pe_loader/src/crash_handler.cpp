@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -24,7 +25,7 @@ SigAction g_prev_segv{};
 SigAction g_prev_bus{};
 std::atomic<uint64_t> g_image_base{0};
 std::atomic<uint64_t> g_image_size{0};
-std::atomic<int> g_in_crash_handler{0};
+thread_local volatile sig_atomic_t g_in_crash_handler = 0;
 std::once_flag g_install_once;
 alignas(16) char g_alt_stack[32768];
 
@@ -73,11 +74,7 @@ void AppendDecI32(char* dst, size_t cap, size_t& pos, int32_t val) {
     }
 }
 
-void CrashSignalHandler(int sig, siginfo_t* info, void* uctx) {
-    if (g_in_crash_handler.exchange(1, std::memory_order_acq_rel) != 0) {
-        ::_exit(128 + (sig & 0x7F));
-    }
-
+void WriteCrashBanner(int sig, const siginfo_t* info, const void* uctx) {
     uint64_t fault_va = 0;
     uint64_t rip = 0;
     uint64_t rsp = 0;
@@ -114,20 +111,68 @@ void CrashSignalHandler(int sig, siginfo_t* info, void* uctx) {
     AppendStr(buf, sizeof(buf), pos, "\n");
     const ssize_t ignored = ::write(STDERR_FILENO, buf, pos);
     (void)ignored;
+}
+
+void ReRaiseIfSoftware(int sig, const siginfo_t* info) {
+    if (info && info->si_code <= 0) {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, sig);
+        ::sigprocmask(SIG_UNBLOCK, &set, nullptr);
+        ::raise(sig);
+    }
+}
+
+void CrashSignalHandler(int sig, siginfo_t* info, void* uctx) {
+    const int saved_errno = errno;
+    if (g_in_crash_handler) {
+        ::_exit(128 + (sig & 0x7F));
+    }
+    g_in_crash_handler = 1;
 
     const SigAction& prev = (sig == SIGBUS) ? g_prev_bus : g_prev_segv;
-    g_in_crash_handler.store(0, std::memory_order_release);
     if ((prev.sa_flags & SA_SIGINFO) && prev.sa_sigaction && prev.sa_sigaction != &CrashSignalHandler) {
+        errno = saved_errno;
         prev.sa_sigaction(sig, info, uctx);
+        SigAction cur{};
+        ::sigaction(sig, nullptr, &cur);
+        if (!(cur.sa_flags & SA_SIGINFO) && cur.sa_handler == SIG_DFL) {
+            WriteCrashBanner(sig, info, uctx);
+            g_in_crash_handler = 0;
+            errno = saved_errno;
+            ReRaiseIfSoftware(sig, info);
+            return;
+        }
+        g_in_crash_handler = 0;
+        errno = saved_errno;
         return;
     }
     if (!(prev.sa_flags & SA_SIGINFO) && prev.sa_handler != SIG_DFL && prev.sa_handler != SIG_IGN &&
         prev.sa_handler != nullptr) {
+        errno = saved_errno;
         prev.sa_handler(sig);
+        SigAction cur{};
+        ::sigaction(sig, nullptr, &cur);
+        if (!(cur.sa_flags & SA_SIGINFO) && cur.sa_handler == SIG_DFL) {
+            WriteCrashBanner(sig, info, uctx);
+            g_in_crash_handler = 0;
+            errno = saved_errno;
+            ReRaiseIfSoftware(sig, info);
+            return;
+        }
+        g_in_crash_handler = 0;
+        errno = saved_errno;
         return;
     }
-    ::signal(sig, SIG_DFL);
-    ::raise(sig);
+
+    WriteCrashBanner(sig, info, uctx);
+    SigAction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    ::sigaction(sig, &dfl, nullptr);
+    g_in_crash_handler = 0;
+    errno = saved_errno;
+    ReRaiseIfSoftware(sig, info);
 }
 
 } // namespace
@@ -191,16 +236,21 @@ std::string FormatCrashReport(const CrashContext& ctx) {
 
 void InstallCrashHandler() {
     std::call_once(g_install_once, []() {
-        stack_t ss{};
-        ss.ss_sp = g_alt_stack;
-        ss.ss_size = sizeof(g_alt_stack);
-        ss.ss_flags = 0;
-        (void)::sigaltstack(&ss, nullptr);
+        stack_t old_ss{};
+        if (::sigaltstack(nullptr, &old_ss) == 0 && (old_ss.ss_flags & SS_DISABLE) != 0) {
+            stack_t ss{};
+            ss.ss_sp = g_alt_stack;
+            ss.ss_size = sizeof(g_alt_stack);
+            ss.ss_flags = 0;
+            (void)::sigaltstack(&ss, nullptr);
+        }
 
         SigAction sa{};
         sa.sa_sigaction = &CrashSignalHandler;
         sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
         sigemptyset(&sa.sa_mask);
+        sigaddset(&sa.sa_mask, SIGSEGV);
+        sigaddset(&sa.sa_mask, SIGBUS);
         ::sigaction(SIGSEGV, &sa, &g_prev_segv);
         ::sigaction(SIGBUS, &sa, &g_prev_bus);
     });

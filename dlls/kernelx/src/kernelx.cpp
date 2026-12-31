@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <linux/userfaultfd.h>
+#include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -15,6 +16,8 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -44,6 +47,53 @@ constexpr uint32_t kOrdinalPingValue = 0x00424242u;
 
 std::atomic<uint32_t> g_device_type{KRAIT_CONSOLE_DEVICE_SERIES_X};
 
+constexpr size_t kMaxFiberStackBytes = 64u * 1024u * 1024u;
+constexpr size_t kWaitBucketCount = 256u;
+
+alignas(64) std::atomic<uint32_t> g_wait_buckets[kWaitBucketCount];
+
+std::atomic<uint32_t>& WaitBucketFor(const void* addr) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
+    const size_t idx = ((p >> 2) ^ (p >> 10)) & (kWaitBucketCount - 1u);
+    return g_wait_buckets[idx];
+}
+
+bool AddressMatchesAtomic(volatile void* address, const void* compare_address, size_t sz) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(address);
+    if (sz == 1u) {
+        const uint8_t cur = __atomic_load_n(reinterpret_cast<const volatile uint8_t*>(address), __ATOMIC_ACQUIRE);
+        uint8_t cmp = 0;
+        std::memcpy(&cmp, compare_address, 1u);
+        return cur == cmp;
+    }
+    if (sz == 2u && (a % 2u) == 0u) {
+        const uint16_t cur = __atomic_load_n(reinterpret_cast<const volatile uint16_t*>(address), __ATOMIC_ACQUIRE);
+        uint16_t cmp = 0;
+        std::memcpy(&cmp, compare_address, 2u);
+        return cur == cmp;
+    }
+    if (sz == 4u && (a % 4u) == 0u) {
+        const uint32_t cur = __atomic_load_n(reinterpret_cast<const volatile uint32_t*>(address), __ATOMIC_ACQUIRE);
+        uint32_t cmp = 0;
+        std::memcpy(&cmp, compare_address, 4u);
+        return cur == cmp;
+    }
+    if (sz == 8u && (a % 8u) == 0u) {
+        const uint64_t cur = __atomic_load_n(reinterpret_cast<const volatile uint64_t*>(address), __ATOMIC_ACQUIRE);
+        uint64_t cmp = 0;
+        std::memcpy(&cmp, compare_address, 8u);
+        return cur == cmp;
+    }
+    const auto* p = reinterpret_cast<const volatile uint8_t*>(address);
+    const auto* c = static_cast<const uint8_t*>(compare_address);
+    for (size_t i = 0; i < sz; ++i) {
+        if (__atomic_load_n(p + i, __ATOMIC_ACQUIRE) != c[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct FiberObj {
     ucontext_t ctx{};
     std::vector<uint8_t> stack;
@@ -52,9 +102,14 @@ struct FiberObj {
     bool is_thread_fiber = false;
 };
 
+struct ThreadFiberSlot {
+    FiberObj* current = nullptr;
+    FiberObj* thread_fiber = nullptr;
+};
+
 struct FiberState {
     std::mutex mutex;
-    std::unordered_map<std::thread::id, FiberObj*> current_fiber;
+    std::unordered_map<std::thread::id, ThreadFiberSlot> slots;
 };
 
 FiberState& GetFiberState() {
@@ -62,21 +117,113 @@ FiberState& GetFiberState() {
     return state;
 }
 
+std::once_flag g_fiber_key_once;
+pthread_key_t g_fiber_cleanup_key{};
+bool g_fiber_key_ready = false;
+
+void FiberThreadExitDtor(void* raw) {
+    if (!raw) {
+        return;
+    }
+    auto* fiber = static_cast<FiberObj*>(raw);
+    if (fiber->is_thread_fiber) {
+        {
+            auto& st = GetFiberState();
+            std::lock_guard<std::mutex> lock(st.mutex);
+            st.slots.erase(std::this_thread::get_id());
+        }
+        delete fiber;
+    }
+}
+
+bool EnsureFiberCleanupKey() {
+    std::call_once(g_fiber_key_once, []() {
+        g_fiber_key_ready = (::pthread_key_create(&g_fiber_cleanup_key, &FiberThreadExitDtor) == 0);
+    });
+    return g_fiber_key_ready;
+}
+
 FiberObj* GetCurrentFiber() {
     auto& st = GetFiberState();
     std::lock_guard<std::mutex> lock(st.mutex);
-    auto it = st.current_fiber.find(std::this_thread::get_id());
-    return it == st.current_fiber.end() ? nullptr : it->second;
+    auto it = st.slots.find(std::this_thread::get_id());
+    return it == st.slots.end() ? nullptr : it->second.current;
 }
 
 void SetCurrentFiber(FiberObj* fiber) {
     auto& st = GetFiberState();
     std::lock_guard<std::mutex> lock(st.mutex);
+    const std::thread::id tid = std::this_thread::get_id();
     if (fiber) {
-        st.current_fiber[std::this_thread::get_id()] = fiber;
+        auto it = st.slots.find(tid);
+        if (it != st.slots.end()) {
+            it->second.current = fiber;
+        } else {
+            st.slots.emplace(tid, ThreadFiberSlot{fiber, nullptr});
+        }
     } else {
-        st.current_fiber.erase(std::this_thread::get_id());
+        st.slots.erase(tid);
     }
+}
+
+void FiberOsStackExitTrampoline(uint32_t lo, uint32_t hi) {
+    const uintptr_t ptr_val = static_cast<uintptr_t>(lo) | (static_cast<uintptr_t>(hi) << 32);
+    auto* fiber = reinterpret_cast<FiberObj*>(ptr_val);
+    delete fiber;
+    ::pthread_exit(nullptr);
+}
+
+[[noreturn]] void ExitCurrentCreatedFiber(FiberObj* fiber) {
+    ThreadFiberSlot slot{};
+    {
+        auto& st = GetFiberState();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        auto it = st.slots.find(std::this_thread::get_id());
+        if (it != st.slots.end()) {
+            slot = it->second;
+            st.slots.erase(it);
+        }
+    }
+    if (EnsureFiberCleanupKey()) {
+        ::pthread_setspecific(g_fiber_cleanup_key, nullptr);
+    }
+
+    uintptr_t os_rsp = 0;
+    if (slot.thread_fiber && slot.thread_fiber != fiber) {
+#if defined(__x86_64__)
+        os_rsp = static_cast<uintptr_t>(slot.thread_fiber->ctx.uc_mcontext.gregs[REG_RSP]);
+#endif
+        delete slot.thread_fiber;
+    }
+
+    constexpr size_t kTrampSize = 65536u;
+    pthread_attr_t attr{};
+    if (::pthread_getattr_np(::pthread_self(), &attr) == 0) {
+        void* stackaddr = nullptr;
+        size_t stacksize = 0;
+        const bool ok = (::pthread_attr_getstack(&attr, &stackaddr, &stacksize) == 0);
+        ::pthread_attr_destroy(&attr);
+        if (ok && stackaddr && stacksize >= kTrampSize) {
+            const uintptr_t stack_lo = reinterpret_cast<uintptr_t>(stackaddr);
+            const uintptr_t stack_hi = stack_lo + stacksize;
+            uintptr_t tramp_sp = stack_lo;
+            if (os_rsp != 0 && os_rsp >= stack_lo + kTrampSize + 4096u && os_rsp <= stack_hi) {
+                tramp_sp = ((os_rsp - 4096u) & ~static_cast<uintptr_t>(15u)) - kTrampSize;
+            }
+            ucontext_t exit_ctx{};
+            if (::getcontext(&exit_ctx) == 0) {
+                exit_ctx.uc_stack.ss_sp = reinterpret_cast<void*>(tramp_sp);
+                exit_ctx.uc_stack.ss_size = kTrampSize;
+                exit_ctx.uc_link = nullptr;
+                const uintptr_t ptr_val = reinterpret_cast<uintptr_t>(fiber);
+                const uint32_t lo = static_cast<uint32_t>(ptr_val & 0xFFFFFFFFu);
+                const uint32_t hi = static_cast<uint32_t>((ptr_val >> 32) & 0xFFFFFFFFu);
+                ::makecontext(&exit_ctx, reinterpret_cast<void (*)()>(&FiberOsStackExitTrampoline), 2, lo, hi);
+                ::setcontext(&exit_ctx);
+            }
+        }
+    }
+    ::pthread_exit(nullptr);
 }
 
 void FiberEntryTrampoline(uint32_t lo, uint32_t hi) {
@@ -85,6 +232,7 @@ void FiberEntryTrampoline(uint32_t lo, uint32_t hi) {
     if (fiber && fiber->start_fn) {
         fiber->start_fn(fiber->param);
     }
+    ExitCurrentCreatedFiber(fiber);
 }
 
 bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
@@ -99,8 +247,8 @@ bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
     return true;
 }
 
-std::string ResolveCaseInsensitive(const fs::path& root, std::string_view rel) {
-    fs::path current = root;
+bool ResolveCaseInsensitive(const fs::path& root, std::string_view rel, std::string& out_resolved) {
+    std::vector<std::string_view> stack;
     size_t pos = 0;
     while (pos < rel.size()) {
         while (pos < rel.size() && (rel[pos] == '\\' || rel[pos] == '/')) {
@@ -118,6 +266,21 @@ std::string ResolveCaseInsensitive(const fs::path& root, std::string_view rel) {
         if (seg == ".") {
             continue;
         }
+        if (seg == "..") {
+            if (stack.empty()) {
+                return false;
+            }
+            stack.pop_back();
+            continue;
+        }
+        if (seg.find(':') != std::string_view::npos) {
+            return false;
+        }
+        stack.push_back(seg);
+    }
+
+    fs::path current = root;
+    for (std::string_view seg : stack) {
         fs::path exact = current / std::string(seg);
         std::error_code ec;
         if (fs::exists(exact, ec)) {
@@ -139,7 +302,8 @@ std::string ResolveCaseInsensitive(const fs::path& root, std::string_view rel) {
             current /= std::string(seg);
         }
     }
-    return current.string();
+    out_resolved = current.string();
+    return true;
 }
 
 [[gnu::noinline]] int32_t ProbeUserfaultfd() {
@@ -178,7 +342,10 @@ std::string ResolveCaseInsensitive(const fs::path& root, std::string_view rel) {
         return KRAIT_STATUS_NOT_FOUND;
     }
     std::string_view rel = sv.substr(2);
-    const std::string resolved = ResolveCaseInsensitive(fs::path(env_root), rel);
+    std::string resolved;
+    if (!ResolveCaseInsensitive(fs::path(env_root), rel, resolved)) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
     if (resolved.size() + 1 > out_size) {
         return KRAIT_STATUS_NO_MEMORY;
     }
@@ -194,12 +361,19 @@ std::string ResolveCaseInsensitive(const fs::path& root, std::string_view rel) {
     auto* fiber = new FiberObj();
     fiber->param = param;
     fiber->is_thread_fiber = true;
-    SetCurrentFiber(fiber);
+    {
+        auto& st = GetFiberState();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        st.slots[std::this_thread::get_id()] = ThreadFiberSlot{fiber, fiber};
+    }
+    if (EnsureFiberCleanupKey()) {
+        ::pthread_setspecific(g_fiber_cleanup_key, fiber);
+    }
     return fiber;
 }
 
 [[gnu::noinline]] void* CreateFiberImpl(uint64_t stack_size, KraitFiberStartFn start_fn, void* param) {
-    if (!start_fn) {
+    if (!start_fn || stack_size > kMaxFiberStackBytes) {
         return nullptr;
     }
     const size_t sz = std::max<size_t>(static_cast<size_t>(stack_size), 65536u);
@@ -237,7 +411,28 @@ std::string ResolveCaseInsensitive(const fs::path& root, std::string_view rel) {
         return;
     }
     if (GetCurrentFiber() == fiber) {
-        SetCurrentFiber(nullptr);
+        if (fiber->is_thread_fiber) {
+            if (EnsureFiberCleanupKey()) {
+                ::pthread_setspecific(g_fiber_cleanup_key, nullptr);
+            }
+            {
+                auto& st = GetFiberState();
+                std::lock_guard<std::mutex> lock(st.mutex);
+                st.slots.erase(std::this_thread::get_id());
+            }
+            delete fiber;
+            return;
+        }
+        ExitCurrentCreatedFiber(fiber);
+    }
+    if (fiber->is_thread_fiber && EnsureFiberCleanupKey()) {
+        auto& st = GetFiberState();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        auto it = st.slots.find(std::this_thread::get_id());
+        if (it != st.slots.end() && it->second.thread_fiber == fiber) {
+            it->second.thread_fiber = nullptr;
+            ::pthread_setspecific(g_fiber_cleanup_key, nullptr);
+        }
     }
     delete fiber;
 }
@@ -303,8 +498,9 @@ uint64_t TopologyMapper::MapGuestMaskToHostMask(uint64_t guest_mask, uint32_t ho
         return 0;
     }
     const uint32_t effective_host = host_cpus > 64u ? 64u : host_cpus;
+    const uint32_t guest_cpus = std::min<uint32_t>(ReportedLogicalCpuCount(), 64u);
     uint64_t host_mask = 0;
-    for (uint32_t bit = 0; bit < kConsoleTitleThreads; ++bit) {
+    for (uint32_t bit = 0; bit < guest_cpus; ++bit) {
         if ((guest_mask & (1ULL << bit)) != 0) {
             const uint32_t mapped = bit % effective_host;
             host_mask |= (1ULL << mapped);
@@ -516,35 +712,59 @@ KRAIT_MS_ABI int32_t KraitWaitOnAddress(volatile void* address, const void* comp
         (address_size != 1 && address_size != 2 && address_size != 4 && address_size != 8)) {
         return 0;
     }
-    if (std::memcmp(const_cast<const void*>(address), compare_address, static_cast<size_t>(address_size)) != 0) {
+    const size_t sz = static_cast<size_t>(address_size);
+    std::atomic<uint32_t>& bucket = krait::WaitBucketFor(const_cast<const void*>(address));
+    const uint32_t seq = bucket.load(std::memory_order_acquire);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!krait::AddressMatchesAtomic(address, compare_address, sz)) {
         return 1;
     }
-    uint32_t expected = 0;
-    std::memcpy(&expected, compare_address, std::min<size_t>(static_cast<size_t>(address_size), 4u));
-    timespec ts{};
-    timespec* ts_ptr = nullptr;
-    if (timeout_ms != 0xFFFFFFFFu) {
-        ts.tv_sec = static_cast<time_t>(timeout_ms / 1000u);
-        ts.tv_nsec = static_cast<long>(timeout_ms % 1000u) * 1000000L;
-        ts_ptr = &ts;
+
+    const bool infinite = (timeout_ms == 0xFFFFFFFFu);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(infinite ? 0u : timeout_ms);
+    for (;;) {
+        timespec ts{};
+        timespec* ts_ptr = nullptr;
+        if (!infinite) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return krait::AddressMatchesAtomic(address, compare_address, sz) ? 0 : 1;
+            }
+            const auto rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+            ts.tv_sec = static_cast<time_t>(rem_ns / 1000000000LL);
+            ts.tv_nsec = static_cast<long>(rem_ns % 1000000000LL);
+            ts_ptr = &ts;
+        }
+        const long rc =
+            ::syscall(SYS_futex, reinterpret_cast<uintptr_t>(&bucket), FUTEX_WAIT_PRIVATE, seq, ts_ptr, nullptr, 0);
+        if (rc == 0 || errno == EAGAIN) {
+            return 1;
+        }
+        if (errno == EINTR) {
+            if (!krait::AddressMatchesAtomic(address, compare_address, sz)) {
+                return 1;
+            }
+            continue;
+        }
+        return krait::AddressMatchesAtomic(address, compare_address, sz) ? 0 : 1;
     }
-    const long rc =
-        ::syscall(SYS_futex, reinterpret_cast<uintptr_t>(address), FUTEX_WAIT_PRIVATE, expected, ts_ptr, nullptr, 0);
-    if (rc == 0 || errno == EAGAIN) {
-        return 1;
-    }
-    return 0;
 }
 
 KRAIT_MS_ABI void KraitWakeByAddressSingle(void* address) {
     if (address) {
-        ::syscall(SYS_futex, reinterpret_cast<uintptr_t>(address), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+        std::atomic<uint32_t>& bucket = krait::WaitBucketFor(address);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        bucket.fetch_add(1u, std::memory_order_acq_rel);
+        ::syscall(SYS_futex, reinterpret_cast<uintptr_t>(&bucket), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
     }
 }
 
 KRAIT_MS_ABI void KraitWakeByAddressAll(void* address) {
     if (address) {
-        ::syscall(SYS_futex, reinterpret_cast<uintptr_t>(address), FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, nullptr, nullptr, 0);
+        std::atomic<uint32_t>& bucket = krait::WaitBucketFor(address);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        bucket.fetch_add(1u, std::memory_order_acq_rel);
+        ::syscall(SYS_futex, reinterpret_cast<uintptr_t>(&bucket), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
     }
 }
 

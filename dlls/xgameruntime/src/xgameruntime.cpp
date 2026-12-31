@@ -9,10 +9,13 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -24,11 +27,60 @@ constexpr int64_t kDefaultSaveQuota = 256LL * 1024 * 1024;
 constexpr uint32_t kIanaEthernet = 6u;
 
 std::mutex g_runtime_mutex;
+std::mutex g_async_cv_mutex;
+std::condition_variable g_async_cv;
+std::unordered_map<void*, void (*)(void*)> g_async_results;
 int32_t g_init_refcount = 0;
 bool g_offline_mode = true;
 fs::path g_save_root;
 fs::path g_profile_dir;
 fs::path g_game_dir;
+
+fs::path ResolveSaveRootLocked() {
+    if (!g_save_root.empty()) {
+        return g_save_root;
+    }
+    if (const char* save_env = std::getenv("KRAIT_SAVE_DIR"); save_env && save_env[0] != '\0') {
+        return fs::path(save_env);
+    }
+    return fs::temp_directory_path() / "krait_saves";
+}
+
+void TrackAsyncResult(void* ptr, void (*deleter)(void*)) {
+    if (!ptr || !deleter) {
+        return;
+    }
+    std::lock_guard lock(g_runtime_mutex);
+    g_async_results[ptr] = deleter;
+}
+
+void UntrackAsyncResult(void* ptr) {
+    if (!ptr) {
+        return;
+    }
+    std::lock_guard lock(g_runtime_mutex);
+    g_async_results.erase(ptr);
+}
+
+void ReleaseAsyncResult(KraitAsyncBlock* async, bool delete_obj) {
+    if (!async || !async->result_ptr) {
+        return;
+    }
+    void* ptr = async->result_ptr;
+    async->result_ptr = nullptr;
+    void (*deleter)(void*) = nullptr;
+    {
+        std::lock_guard lock(g_runtime_mutex);
+        auto it = g_async_results.find(ptr);
+        if (it != g_async_results.end()) {
+            deleter = it->second;
+            g_async_results.erase(it);
+        }
+    }
+    if (delete_obj && deleter) {
+        deleter(ptr);
+    }
+}
 
 struct ProfileData {
     std::string gamertag = "KraitPlayer";
@@ -54,6 +106,10 @@ struct TaskPort {
 
 struct TaskQueueObj {
     TaskPort ports[2];
+};
+
+struct TaskQueueHandleBox {
+    std::shared_ptr<TaskQueueObj> queue;
 };
 
 struct UserObj {
@@ -94,14 +150,15 @@ bool IsSafeName(const char* raw) {
         return false;
     }
     const std::string_view sv(raw);
-    if (sv.find("..") != std::string_view::npos || sv.find('/') != std::string_view::npos ||
+    if (sv == "." || sv == ".." || sv.find("..") != std::string_view::npos || sv.find('/') != std::string_view::npos ||
         sv.find('\\') != std::string_view::npos) {
         return false;
     }
     return true;
 }
 
-void WorkerLoop(TaskPort* port) {
+void WorkerLoop(std::shared_ptr<TaskQueueObj> owner, uint32_t port_idx) {
+    TaskPort* port = &owner->ports[port_idx];
     while (true) {
         TaskItem item;
         {
@@ -119,30 +176,40 @@ void WorkerLoop(TaskPort* port) {
     }
 }
 
-void StartPortWorker(TaskPort& port, uint32_t mode) {
+void StartPortWorker(const std::shared_ptr<TaskQueueObj>& owner, uint32_t port_idx, uint32_t mode) {
+    TaskPort& port = owner->ports[port_idx];
     port.mode = mode;
     if (mode == KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL || mode == KRAIT_TASK_QUEUE_DISPATCH_SERIALIZED_THREADPOOL) {
-        port.worker = std::thread(WorkerLoop, &port);
+        port.worker = std::thread(WorkerLoop, owner, port_idx);
     }
 }
 
-void StopPortWorker(TaskPort& port) {
+void StopPortWorker(const std::shared_ptr<TaskQueueObj>& owner, uint32_t port_idx) {
+    TaskPort& port = owner->ports[port_idx];
     {
         std::lock_guard lock(port.mutex);
         port.stopping = true;
     }
     port.cv.notify_all();
+    bool has_worker = false;
     if (port.worker.joinable()) {
-        port.worker.join();
+        has_worker = true;
+        if (port.worker.get_id() == std::this_thread::get_id()) {
+            port.worker.detach();
+        } else {
+            port.worker.join();
+        }
     }
-    std::deque<TaskItem> remaining;
-    {
-        std::lock_guard lock(port.mutex);
-        remaining.swap(port.items);
-    }
-    for (const auto& item : remaining) {
-        if (item.callback) {
-            item.callback(item.context, 1);
+    if (!has_worker) {
+        std::deque<TaskItem> remaining;
+        {
+            std::lock_guard lock(port.mutex);
+            remaining.swap(port.items);
+        }
+        for (const auto& item : remaining) {
+            if (item.callback) {
+                item.callback(item.context, 1);
+            }
         }
     }
 }
@@ -236,13 +303,26 @@ KRAIT_MS_ABI void AsyncCompletionThunk(void* ctx, uint32_t canceled) {
     }
 }
 
-void CompleteAsync(KraitAsyncBlock* async, int32_t status, void* result_ptr) {
+void CompleteAsync(KraitAsyncBlock* async, int32_t status, void* result_ptr, void (*deleter)(void*)) {
     if (!async) {
+        if (result_ptr && deleter) {
+            deleter(result_ptr);
+        }
         return;
     }
-    async->status = status;
-    async->result_ptr = result_ptr;
-    async->completed = 1u;
+    if (async->result_ptr) {
+        ReleaseAsyncResult(async, true);
+    }
+    if (result_ptr && deleter) {
+        TrackAsyncResult(result_ptr, deleter);
+    }
+    {
+        std::lock_guard lock(g_async_cv_mutex);
+        __atomic_store_n(&async->status, status, __ATOMIC_RELEASE);
+        async->result_ptr = result_ptr;
+        __atomic_store_n(&async->completed, 1u, __ATOMIC_RELEASE);
+    }
+    g_async_cv.notify_all();
     if (async->callback) {
         if (async->queue) {
             XTaskQueueSubmitCallback(async->queue, KRAIT_TASK_QUEUE_PORT_COMPLETION, async, &AsyncCompletionThunk);
@@ -280,19 +360,19 @@ KRAIT_MS_ABI int32_t XGameRuntimeInitialize(void) {
         const char* offline_env = std::getenv("KRAIT_OFFLINE");
         g_offline_mode = !(offline_env && std::string_view(offline_env) == "0");
 
-        if (const char* save_env = std::getenv("KRAIT_SAVE_DIR")) {
+        if (const char* save_env = std::getenv("KRAIT_SAVE_DIR"); save_env && save_env[0] != '\0') {
             g_save_root = fs::path(save_env);
         } else {
             g_save_root = fs::temp_directory_path() / "krait_saves";
         }
 
-        if (const char* prof_env = std::getenv("KRAIT_PROFILE_DIR")) {
+        if (const char* prof_env = std::getenv("KRAIT_PROFILE_DIR"); prof_env && prof_env[0] != '\0') {
             g_profile_dir = fs::path(prof_env);
         } else {
             g_profile_dir = g_save_root / "profile";
         }
 
-        if (const char* game_env = std::getenv("KRAIT_GAME_DIR")) {
+        if (const char* game_env = std::getenv("KRAIT_GAME_DIR"); game_env && game_env[0] != '\0') {
             g_game_dir = fs::path(game_env);
         } else {
             g_game_dir.clear();
@@ -305,9 +385,20 @@ KRAIT_MS_ABI int32_t XGameRuntimeInitialize(void) {
 }
 
 KRAIT_MS_ABI void XGameRuntimeUninitialize(void) {
-    std::lock_guard lock(g_runtime_mutex);
-    if (g_init_refcount > 0) {
-        --g_init_refcount;
+    std::unordered_map<void*, void (*)(void*)> leaked;
+    {
+        std::lock_guard lock(g_runtime_mutex);
+        if (g_init_refcount > 0) {
+            --g_init_refcount;
+            if (g_init_refcount == 0) {
+                leaked.swap(g_async_results);
+            }
+        }
+    }
+    for (const auto& [ptr, deleter] : leaked) {
+        if (ptr && deleter) {
+            deleter(ptr);
+        }
     }
 }
 
@@ -316,10 +407,10 @@ KRAIT_MS_ABI int32_t XTaskQueueCreate(uint32_t work_mode, uint32_t completion_mo
         completion_mode > KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    auto* q = new TaskQueueObj();
-    StartPortWorker(q->ports[KRAIT_TASK_QUEUE_PORT_WORK], work_mode);
-    StartPortWorker(q->ports[KRAIT_TASK_QUEUE_PORT_COMPLETION], completion_mode);
-    *out_queue = q;
+    auto q = std::make_shared<TaskQueueObj>();
+    StartPortWorker(q, KRAIT_TASK_QUEUE_PORT_WORK, work_mode);
+    StartPortWorker(q, KRAIT_TASK_QUEUE_PORT_COMPLETION, completion_mode);
+    *out_queue = new TaskQueueHandleBox{std::move(q)};
     return KRAIT_STATUS_SUCCESS;
 }
 
@@ -327,10 +418,14 @@ KRAIT_MS_ABI void XTaskQueueCloseHandle(KraitTaskQueueHandle queue) {
     if (!queue) {
         return;
     }
-    auto* q = static_cast<TaskQueueObj*>(queue);
-    StopPortWorker(q->ports[KRAIT_TASK_QUEUE_PORT_WORK]);
-    StopPortWorker(q->ports[KRAIT_TASK_QUEUE_PORT_COMPLETION]);
-    delete q;
+    auto* box = static_cast<TaskQueueHandleBox*>(queue);
+    std::shared_ptr<TaskQueueObj> q = std::move(box->queue);
+    delete box;
+    if (!q) {
+        return;
+    }
+    StopPortWorker(q, KRAIT_TASK_QUEUE_PORT_WORK);
+    StopPortWorker(q, KRAIT_TASK_QUEUE_PORT_COMPLETION);
 }
 
 KRAIT_MS_ABI int32_t XTaskQueueSubmitCallback(KraitTaskQueueHandle queue, uint32_t port_idx, void* context,
@@ -338,14 +433,20 @@ KRAIT_MS_ABI int32_t XTaskQueueSubmitCallback(KraitTaskQueueHandle queue, uint32
     if (!queue || port_idx > KRAIT_TASK_QUEUE_PORT_COMPLETION || !callback) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    auto* q = static_cast<TaskQueueObj*>(queue);
-    TaskPort& port = q->ports[port_idx];
+    auto* box = static_cast<TaskQueueHandleBox*>(queue);
+    if (!box->queue) {
+        return KRAIT_STATUS_INVALID_PARAMETER;
+    }
+    TaskPort& port = box->queue->ports[port_idx];
     if (port.mode == KRAIT_TASK_QUEUE_DISPATCH_IMMEDIATE) {
         callback(context, 0);
         return KRAIT_STATUS_SUCCESS;
     }
     {
         std::lock_guard lock(port.mutex);
+        if (port.stopping) {
+            return KRAIT_STATUS_INVALID_PARAMETER;
+        }
         port.items.push_back(TaskItem{context, callback});
     }
     port.cv.notify_one();
@@ -356,8 +457,11 @@ KRAIT_MS_ABI uint32_t XTaskQueueDispatch(KraitTaskQueueHandle queue, uint32_t po
     if (!queue || port_idx > KRAIT_TASK_QUEUE_PORT_COMPLETION) {
         return 0;
     }
-    auto* q = static_cast<TaskQueueObj*>(queue);
-    TaskPort& port = q->ports[port_idx];
+    auto* box = static_cast<TaskQueueHandleBox*>(queue);
+    if (!box->queue) {
+        return 0;
+    }
+    TaskPort& port = box->queue->ports[port_idx];
     TaskItem item;
     {
         std::unique_lock lock(port.mutex);
@@ -383,14 +487,16 @@ KRAIT_MS_ABI uint32_t XTaskQueueDispatch(KraitTaskQueueHandle queue, uint32_t po
 }
 
 KRAIT_MS_ABI int32_t XAsyncGetStatus(KraitAsyncBlock* async, uint32_t wait) {
-    (void)wait;
     if (!async) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    if (!async->completed) {
+    if (wait != 0u) {
+        std::unique_lock lock(g_async_cv_mutex);
+        g_async_cv.wait(lock, [async] { return __atomic_load_n(&async->completed, __ATOMIC_ACQUIRE) != 0u; });
+    } else if (__atomic_load_n(&async->completed, __ATOMIC_ACQUIRE) == 0u) {
         return 1;
     }
-    return async->status;
+    return __atomic_load_n(&async->status, __ATOMIC_ACQUIRE);
 }
 
 KRAIT_MS_ABI int32_t XUserAddAsync(uint32_t options, KraitAsyncBlock* async) {
@@ -404,7 +510,7 @@ KRAIT_MS_ABI int32_t XUserAddAsync(uint32_t options, KraitAsyncBlock* async) {
         profile = g_profile;
     }
     auto* user = new UserObj{profile.xuid, profile.gamertag, profile.locale, KRAIT_USER_STATE_SIGNED_IN};
-    CompleteAsync(async, KRAIT_STATUS_SUCCESS, user);
+    CompleteAsync(async, KRAIT_STATUS_SUCCESS, user, [](void* p) { delete static_cast<UserObj*>(p); });
     return KRAIT_STATUS_SUCCESS;
 }
 
@@ -412,9 +518,10 @@ KRAIT_MS_ABI int32_t XUserAddResult(KraitAsyncBlock* async, KraitUserHandle* out
     if (!async || !out_user || !async->result_ptr) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
+    UntrackAsyncResult(async->result_ptr);
     *out_user = async->result_ptr;
     async->result_ptr = nullptr;
-    return async->status;
+    return __atomic_load_n(&async->status, __ATOMIC_ACQUIRE);
 }
 
 KRAIT_MS_ABI int32_t XUserGetId(KraitUserHandle user, uint64_t* out_xuid) {
@@ -492,25 +599,28 @@ KRAIT_MS_ABI int32_t XUserGetTokenAndSignatureAsync(KraitUserHandle user, const 
         }
     }
     auto* heap_tok = new std::string(std::move(token));
-    CompleteAsync(async, KRAIT_STATUS_SUCCESS, heap_tok);
+    CompleteAsync(async, KRAIT_STATUS_SUCCESS, heap_tok, [](void* p) { delete static_cast<std::string*>(p); });
     return KRAIT_STATUS_SUCCESS;
 }
 
 KRAIT_MS_ABI int32_t XUserGetTokenAndSignatureResult(KraitAsyncBlock* async, char* token_buf, uint64_t token_buf_size,
                                                      uint64_t* out_used) {
-    if (!async || !async->result_ptr || !token_buf || token_buf_size == 0) {
+    if (!async || !async->result_ptr) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     auto* tok = static_cast<std::string*>(async->result_ptr);
-    const size_t copy_len = std::min(tok->size(), static_cast<size_t>(token_buf_size - 1));
-    std::memcpy(token_buf, tok->data(), copy_len);
-    token_buf[copy_len] = '\0';
+    const uint64_t required = static_cast<uint64_t>(tok->size()) + 1u;
     if (out_used) {
-        *out_used = tok->size() + 1;
+        *out_used = required;
     }
-    delete tok;
-    async->result_ptr = nullptr;
-    return async->status;
+    if (!token_buf || token_buf_size < required) {
+        return (!token_buf && !out_used) ? KRAIT_STATUS_INVALID_PARAMETER : KRAIT_STATUS_NO_MEMORY;
+    }
+    std::memcpy(token_buf, tok->data(), tok->size());
+    token_buf[tok->size()] = '\0';
+    const int32_t status = __atomic_load_n(&async->status, __ATOMIC_ACQUIRE);
+    ReleaseAsyncResult(async, true);
+    return status;
 }
 
 KRAIT_MS_ABI void XUserCloseHandle(KraitUserHandle user) {
@@ -527,7 +637,7 @@ KRAIT_MS_ABI int32_t XGameSaveInitializeProvider(KraitUserHandle user, const cha
     fs::path root;
     {
         std::lock_guard lock(g_runtime_mutex);
-        root = g_save_root / "xgamesave";
+        root = ResolveSaveRootLocked() / "xgamesave";
     }
     std::error_code ec;
     fs::create_directories(root, ec);
@@ -604,6 +714,9 @@ KRAIT_MS_ABI int32_t XGameSaveSubmitUpdate(KraitGameSaveUpdateHandle update) {
     auto* u = static_cast<SaveUpdateObj*>(update);
     std::error_code ec;
     fs::create_directories(u->container_dir, ec);
+    if (ec) {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
     for (const auto& op : u->ops) {
         const fs::path target = u->container_dir / op.blob_name;
         if (op.is_delete) {
@@ -614,6 +727,8 @@ KRAIT_MS_ABI int32_t XGameSaveSubmitUpdate(KraitGameSaveUpdateHandle update) {
         {
             std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
             if (!out) {
+                std::error_code rm_ec;
+                fs::remove(tmp, rm_ec);
                 return KRAIT_STATUS_NO_MEMORY;
             }
             if (!op.data.empty()) {
@@ -621,11 +736,16 @@ KRAIT_MS_ABI int32_t XGameSaveSubmitUpdate(KraitGameSaveUpdateHandle update) {
             }
             out.flush();
             if (!out.good()) {
+                out.close();
+                std::error_code rm_ec;
+                fs::remove(tmp, rm_ec);
                 return KRAIT_STATUS_NO_MEMORY;
             }
         }
         fs::rename(tmp, target, ec);
         if (ec) {
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
             return KRAIT_STATUS_NO_MEMORY;
         }
     }
@@ -671,8 +791,16 @@ KRAIT_MS_ABI int32_t XGameSaveGetRemainingQuota(KraitGameSaveProviderHandle prov
     int64_t used = 0;
     std::error_code ec;
     for (const auto& entry : fs::recursive_directory_iterator(p->root_dir, ec)) {
-        if (entry.is_regular_file(ec)) {
-            used += static_cast<int64_t>(entry.file_size(ec));
+        std::error_code file_ec;
+        if (entry.is_regular_file(file_ec) && !file_ec) {
+            const uintmax_t sz = entry.file_size(file_ec);
+            if (!file_ec && sz != static_cast<uintmax_t>(-1)) {
+                const int64_t add = (sz > static_cast<uintmax_t>(std::numeric_limits<int64_t>::max()))
+                                        ? std::numeric_limits<int64_t>::max()
+                                        : static_cast<int64_t>(sz);
+                used = (add > std::numeric_limits<int64_t>::max() - used) ? std::numeric_limits<int64_t>::max()
+                                                                          : (used + add);
+            }
         }
     }
     *out_remaining_bytes = used < kDefaultSaveQuota ? (kDefaultSaveQuota - used) : 0;
@@ -691,7 +819,8 @@ KRAIT_MS_ABI int32_t XGameSaveEnumerateContainerInfo(KraitGameSaveProviderHandle
     std::error_code ec;
     if (fs::is_directory(p->root_dir, ec)) {
         for (const auto& entry : fs::directory_iterator(p->root_dir, ec)) {
-            if (!entry.is_directory(ec)) {
+            std::error_code dir_ec;
+            if (!entry.is_directory(dir_ec) || dir_ec) {
                 continue;
             }
             const std::string name = entry.path().filename().string();
@@ -700,10 +829,15 @@ KRAIT_MS_ABI int32_t XGameSaveEnumerateContainerInfo(KraitGameSaveProviderHandle
             }
             KraitGameSaveContainerInfo info{};
             std::strncpy(info.name, name.c_str(), sizeof(info.name) - 1);
-            for (const auto& f : fs::directory_iterator(entry.path(), ec)) {
-                if (f.is_regular_file(ec)) {
-                    info.blob_count += 1;
-                    info.total_size += f.file_size(ec);
+            std::error_code sub_ec;
+            for (const auto& f : fs::directory_iterator(entry.path(), sub_ec)) {
+                std::error_code file_ec;
+                if (f.is_regular_file(file_ec) && !file_ec) {
+                    const uintmax_t sz = f.file_size(file_ec);
+                    if (!file_ec && sz != static_cast<uintmax_t>(-1)) {
+                        info.blob_count += 1;
+                        info.total_size += static_cast<uint64_t>(sz);
+                    }
                 }
             }
             items.push_back(info);
@@ -729,16 +863,21 @@ KRAIT_MS_ABI int32_t XGameSaveEnumerateBlobInfo(KraitGameSaveContainerHandle con
     std::error_code ec;
     if (fs::is_directory(c->dir, ec)) {
         for (const auto& entry : fs::directory_iterator(c->dir, ec)) {
-            if (!entry.is_regular_file(ec)) {
+            std::error_code file_ec;
+            if (!entry.is_regular_file(file_ec) || file_ec) {
                 continue;
             }
             const std::string name = entry.path().filename().string();
             if (!pfx.empty() && !name.starts_with(pfx)) {
                 continue;
             }
+            const uintmax_t sz = entry.file_size(file_ec);
+            if (file_ec || sz == static_cast<uintmax_t>(-1)) {
+                continue;
+            }
             KraitGameSaveBlobInfo info{};
             std::strncpy(info.name, name.c_str(), sizeof(info.name) - 1);
-            info.size = entry.file_size(ec);
+            info.size = static_cast<uint64_t>(sz);
             items.push_back(info);
         }
     }
@@ -774,7 +913,7 @@ KRAIT_MS_ABI int32_t XStoreQueryGameLicenseAsync(KraitStoreContextHandle context
         std::lock_guard lock(g_runtime_mutex);
         license->dlc_count = CountLocalDlc();
     }
-    CompleteAsync(async, KRAIT_STATUS_SUCCESS, license);
+    CompleteAsync(async, KRAIT_STATUS_SUCCESS, license, [](void* p) { delete static_cast<KraitStoreLicense*>(p); });
     return KRAIT_STATUS_SUCCESS;
 }
 
@@ -784,9 +923,9 @@ KRAIT_MS_ABI int32_t XStoreQueryGameLicenseResult(KraitAsyncBlock* async, KraitS
     }
     auto* lic = static_cast<KraitStoreLicense*>(async->result_ptr);
     *out_license = *lic;
-    delete lic;
-    async->result_ptr = nullptr;
-    return async->status;
+    const int32_t status = __atomic_load_n(&async->status, __ATOMIC_ACQUIRE);
+    ReleaseAsyncResult(async, true);
+    return status;
 }
 
 KRAIT_MS_ABI int32_t XStoreEnumerateProductsAsync(KraitStoreContextHandle context, KraitAsyncBlock* async) {
@@ -822,7 +961,8 @@ KRAIT_MS_ABI int32_t XStoreEnumerateProductsAsync(KraitStoreContextHandle contex
             }
         }
     }
-    CompleteAsync(async, KRAIT_STATUS_SUCCESS, list);
+    CompleteAsync(async, KRAIT_STATUS_SUCCESS, list,
+                  [](void* p) { delete static_cast<std::vector<KraitStoreProductInfo>*>(p); });
     return KRAIT_STATUS_SUCCESS;
 }
 
@@ -833,13 +973,18 @@ KRAIT_MS_ABI int32_t XStoreEnumerateProductsResult(KraitAsyncBlock* async, Krait
     }
     auto* list = static_cast<std::vector<KraitStoreProductInfo>*>(async->result_ptr);
     *out_count = static_cast<uint32_t>(list->size());
-    if (out_items && max_items > 0) {
-        const size_t n = std::min<size_t>(list->size(), max_items);
-        std::memcpy(out_items, list->data(), n * sizeof(KraitStoreProductInfo));
+    if (!out_items && max_items == 0u) {
+        return __atomic_load_n(&async->status, __ATOMIC_ACQUIRE);
     }
-    delete list;
-    async->result_ptr = nullptr;
-    return async->status;
+    if (!out_items || max_items < list->size()) {
+        return KRAIT_STATUS_NO_MEMORY;
+    }
+    if (!list->empty()) {
+        std::memcpy(out_items, list->data(), list->size() * sizeof(KraitStoreProductInfo));
+    }
+    const int32_t status = __atomic_load_n(&async->status, __ATOMIC_ACQUIRE);
+    ReleaseAsyncResult(async, true);
+    return status;
 }
 
 KRAIT_MS_ABI int32_t XNetworkingGetConnectivityHint(KraitConnectivityHint* out_hint) {

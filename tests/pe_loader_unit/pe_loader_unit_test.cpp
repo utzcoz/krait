@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "krait_test_assert.hpp"
+#include <atomic>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "krait/crash_handler.hpp"
@@ -160,7 +167,54 @@ std::vector<uint8_t> BuildSyntheticPeWithTlsAndMissingImport() {
 
 } // namespace
 
-int main() {
+int RunCrashChildMode(const char* mode) {
+    if (std::strcmp(mode, "--crash-test-recover") == 0) {
+        static std::atomic<int> g_rec_count{0};
+        static uint8_t* g_guard_page = nullptr;
+        g_guard_page = static_cast<uint8_t*>(::mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (g_guard_page == MAP_FAILED) {
+            return 90;
+        }
+        struct sigaction rec{};
+        rec.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sigemptyset(&rec.sa_mask);
+        rec.sa_sigaction = [](int, siginfo_t* info, void*) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(info ? info->si_addr : nullptr);
+            const uintptr_t page = reinterpret_cast<uintptr_t>(g_guard_page);
+            if (g_guard_page && addr >= page && addr < page + 4096u) {
+                ::mprotect(g_guard_page, 4096, PROT_READ | PROT_WRITE);
+                g_rec_count.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            struct sigaction dfl{};
+            dfl.sa_handler = SIG_DFL;
+            sigemptyset(&dfl.sa_mask);
+            ::sigaction(SIGSEGV, &dfl, nullptr);
+        };
+        ::sigaction(SIGSEGV, &rec, nullptr);
+        krait::InstallCrashHandler();
+        std::thread t1([&]() { g_guard_page[0] = 1; });
+        std::thread t2([&]() { g_guard_page[1] = 2; });
+        t1.join();
+        t2.join();
+        if (g_rec_count.load() < 1 || g_guard_page[0] != 1 || g_guard_page[1] != 2) {
+            return 91;
+        }
+        return 0;
+    }
+    if (std::strcmp(mode, "--crash-test-fatal") == 0) {
+        krait::InstallCrashHandler();
+        volatile int* bad = nullptr;
+        *bad = 1;
+        return 92;
+    }
+    return 93;
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::strncmp(argv[1], "--crash-test-", 13) == 0) {
+        return RunCrashChildMode(argv[1]);
+    }
     const auto pe_bytes = BuildSyntheticPeWithTlsAndMissingImport();
     krait::SymbolTable symbols;
     krait::LoadedPe image;
@@ -356,6 +410,172 @@ int main() {
     wrap_ctx.backtrace_addrs = {0x10u};
     const std::string wrap_report = krait::FormatCrashReport(wrap_ctx);
     KRAIT_CHECK(wrap_report.find("<pe_image>") == std::string::npos);
+
+    // Regression: reject num_sections == 0.
+    {
+        auto bad = BuildSyntheticPeWithTlsAndMissingImport();
+        WriteU16(bad, 0x40u + 4u + 2u, 0u);
+        krait::LoadedPe out_img;
+        std::string err;
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad.data(), bad.size(), symbols, out_img, err));
+    }
+
+    // Regression: reject non-executable and OOB TLS callback targets.
+    {
+        auto bad_nonexec = BuildSyntheticPeWithTlsAndMissingImport();
+        WriteU64(bad_nonexec, 0x2000u + 0x140u, 0x140000000ULL + 0x2000u + 0x200u);
+        krait::LoadedPe out_img;
+        std::string err;
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_nonexec.data(), bad_nonexec.size(), symbols, out_img, err));
+
+        auto bad_oob = BuildSyntheticPeWithTlsAndMissingImport();
+        WriteU64(bad_oob, 0x2000u + 0x140u, 0x140000000ULL + 0x5000u);
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_oob.data(), bad_oob.size(), symbols, out_img, err));
+    }
+
+    // Regression: reject W|X section and merged W+X page.
+    {
+        auto bad_wx = BuildSyntheticPeWithTlsAndMissingImport();
+        const size_t sec0 = 0x40u + 4u + 20u + 240u;
+        WriteU32(bad_wx, sec0 + 36u, 0xE0000020u); // RWX
+        krait::LoadedPe out_img;
+        std::string err;
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_wx.data(), bad_wx.size(), symbols, out_img, err));
+
+        auto bad_merge = BuildSyntheticPeWithTlsAndMissingImport();
+        // Move section 2 (.reloc) onto the same page as .text with RW permissions.
+        WriteU32(bad_merge, sec0 + 40u * 2u + 8u, 0x100u);
+        WriteU32(bad_merge, sec0 + 40u * 2u + 12u, 0x1800u);
+        WriteU32(bad_merge, sec0 + 40u * 2u + 16u, 0x100u);
+        WriteU32(bad_merge, sec0 + 40u * 2u + 20u, 0x3000u);
+        WriteU32(bad_merge, sec0 + 40u * 2u + 36u, 0xC0000040u); // RW sharing page 0x1000 with RX
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(bad_merge.data(), bad_merge.size(), symbols, out_img, err));
+    }
+
+    // Regression: verify PE header (r--), gap (---), .text (r-x), and .data (rw-) page protections.
+    {
+        constexpr uint64_t kBase = 0x140000000ULL;
+        constexpr uint32_t kImgSz = 0x4000u;
+        std::vector<uint8_t> pe(kImgSz, 0);
+        pe[0] = 'M';
+        pe[1] = 'Z';
+        WriteU32(pe, 0x3C, 0x40);
+        std::memcpy(pe.data() + 0x40, "PE\0\0", 4);
+        const size_t coff = 0x44;
+        WriteU16(pe, coff + 0, 0x8664);
+        WriteU16(pe, coff + 2, 2);
+        WriteU16(pe, coff + 16, 240);
+        const size_t opt = coff + 20;
+        WriteU16(pe, opt + 0, 0x020B);
+        WriteU32(pe, opt + 16, 0x1000u);
+        WriteU64(pe, opt + 24, kBase);
+        WriteU32(pe, opt + 56, kImgSz);
+        WriteU32(pe, opt + 60, 0x400u);
+        WriteU16(pe, opt + 68, 14);
+        WriteU32(pe, opt + 108, 16);
+        auto wsec = [&](size_t idx, const char* name, uint32_t rva, uint32_t sz, uint32_t ch) {
+            const size_t s = opt + 240 + idx * 40;
+            std::memcpy(pe.data() + s, name, std::strlen(name));
+            WriteU32(pe, s + 8, sz);
+            WriteU32(pe, s + 12, rva);
+            WriteU32(pe, s + 16, sz);
+            WriteU32(pe, s + 20, rva);
+            WriteU32(pe, s + 36, ch);
+        };
+        wsec(0, ".text", 0x1000u, 0x1000u, 0x60000020u); // RX; page 0x2000 is an unmapped gap
+        wsec(1, ".data", 0x3000u, 0x1000u, 0xC0000040u); // RW
+        pe[0x1000u] = 0xC3u;
+
+        krait::LoadedPe prot_img;
+        std::string err;
+        KRAIT_CHECK(krait::PeLoader::LoadBuffer(pe.data(), pe.size(), symbols, prot_img, err));
+
+        auto get_perm = [](uintptr_t addr) -> std::string {
+            std::ifstream maps("/proc/self/maps");
+            std::string line;
+            while (std::getline(maps, line)) {
+                std::istringstream iss(line);
+                std::string range, perms;
+                if (!(iss >> range >> perms)) {
+                    continue;
+                }
+                const size_t dash = range.find('-');
+                if (dash == std::string::npos) {
+                    continue;
+                }
+                const uintptr_t lo = static_cast<uintptr_t>(std::stoull(range.substr(0, dash), nullptr, 16));
+                const uintptr_t hi = static_cast<uintptr_t>(std::stoull(range.substr(dash + 1), nullptr, 16));
+                if (addr >= lo && addr < hi) {
+                    return perms.substr(0, 3);
+                }
+            }
+            return "";
+        };
+        const uintptr_t base = reinterpret_cast<uintptr_t>(prot_img.mapped_base);
+        KRAIT_CHECK(get_perm(base + 0x0000u) == "r--");
+        KRAIT_CHECK(get_perm(base + 0x1000u) == "r-x");
+        KRAIT_CHECK(get_perm(base + 0x2000u) == "---");
+        KRAIT_CHECK(get_perm(base + 0x3000u) == "rw-");
+    }
+
+    // Regression: legacy VA delay-import (grAttrs = 0) rejects mismatched preferred-base VA when relocated.
+    {
+        auto va_pe = BuildSyntheticPeWithTlsAndMissingImport();
+        constexpr uint64_t kRelocBase = 0x7FFF00000000ULL;
+        WriteU64(va_pe, kOptOff + 24, kRelocBase);
+        WriteU32(va_pe, kOptOff + 112 + 13 * 8, kDataRva + 0x400);
+        WriteU32(va_pe, kOptOff + 112 + 13 * 8 + 4, 64);
+        WriteU32(va_pe, kDataRva + 0x400 + 0, 0u); // legacy VA attrs
+        WriteU32(va_pe, kDataRva + 0x400 + 4, 0x40002480u);
+        WriteU32(va_pe, kDataRva + 0x400 + 12, 0x40002460u);
+        WriteU32(va_pe, kDataRva + 0x400 + 16, 0x40002440u);
+        krait::LoadedPe out_img;
+        std::string err;
+        KRAIT_CHECK(!krait::PeLoader::LoadBuffer(va_pe.data(), va_pe.size(), alias_syms, out_img, err));
+    }
+
+    // Regression: CrashHandler chains concurrent recoverable SIGSEGVs silently and reports fatal SIGSEGV.
+    auto run_child = [&](const char* flag, int& out_status, std::string& out_stderr) {
+        int pipefd[2]{-1, -1};
+        KRAIT_CHECK(::pipe(pipefd) == 0);
+        const pid_t pid = ::fork();
+        KRAIT_CHECK(pid >= 0);
+        if (pid == 0) {
+            ::close(pipefd[0]);
+            ::dup2(pipefd[1], STDERR_FILENO);
+            ::close(pipefd[1]);
+            ::execl(argv[0], argv[0], flag, nullptr);
+            ::_exit(99);
+        }
+        ::close(pipefd[1]);
+        out_stderr.clear();
+        char buf[256];
+        for (;;) {
+            const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+            if (n <= 0) {
+                break;
+            }
+            out_stderr.append(buf, static_cast<size_t>(n));
+        }
+        ::close(pipefd[0]);
+        KRAIT_CHECK(::waitpid(pid, &out_status, 0) == pid);
+    };
+
+    {
+        int status = 0;
+        std::string stderr_out;
+        run_child("--crash-test-recover", status, stderr_out);
+        KRAIT_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        KRAIT_CHECK(stderr_out.find("=== Krait Crash ===") == std::string::npos);
+    }
+
+    {
+        int status = 0;
+        std::string stderr_out;
+        run_child("--crash-test-fatal", status, stderr_out);
+        KRAIT_CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+        KRAIT_CHECK(stderr_out.find("=== Krait Crash ===") != std::string::npos);
+    }
 
     std::puts("pe_loader_unit_test passed");
     return 0;

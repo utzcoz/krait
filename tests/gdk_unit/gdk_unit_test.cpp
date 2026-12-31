@@ -175,6 +175,91 @@ void TestGameRuntime() {
 
     XUserCloseHandle(user);
     XGameRuntimeUninitialize();
+
+    // Regression: self-close XTaskQueueCloseHandle from inside its own threadpool callback.
+    {
+        struct SelfCloseCtx {
+            KraitTaskQueueHandle q = nullptr;
+            std::atomic<int> ran{0};
+        };
+        auto self_close_cb = [](void* ctx, uint32_t canceled) KRAIT_MS_ABI {
+            auto* sc = static_cast<SelfCloseCtx*>(ctx);
+            if (!canceled) {
+                XTaskQueueCloseHandle(sc->q);
+                sc->ran.store(1, std::memory_order_release);
+            }
+        };
+        SelfCloseCtx sc{};
+        KRAIT_CHECK(XTaskQueueCreate(KRAIT_TASK_QUEUE_DISPATCH_THREADPOOL, KRAIT_TASK_QUEUE_DISPATCH_MANUAL, &sc.q) ==
+                    KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(XTaskQueueSubmitCallback(sc.q, KRAIT_TASK_QUEUE_PORT_WORK, &sc, +self_close_cb) ==
+                    KRAIT_STATUS_SUCCESS);
+        for (int i = 0; i < 200 && sc.ran.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        KRAIT_CHECK(sc.ran.load(std::memory_order_acquire) == 1);
+    }
+
+    // Regression: XGameSaveInitializeProvider before XGameRuntimeInitialize uses env/temp root (not CWD).
+    {
+        KraitGameSaveProviderHandle pre_prov = nullptr;
+        KRAIT_CHECK(XGameSaveInitializeProvider(nullptr, "00000000-0000-0000-0000-000000000002", 0, &pre_prov) ==
+                    KRAIT_STATUS_SUCCESS);
+        KraitGameSaveContainerHandle pre_cont = nullptr;
+        KRAIT_CHECK(XGameSaveCreateContainer(pre_prov, ".", &pre_cont) == KRAIT_STATUS_INVALID_PARAMETER);
+        KRAIT_CHECK(XGameSaveCreateContainer(pre_prov, "..", &pre_cont) == KRAIT_STATUS_INVALID_PARAMETER);
+        KRAIT_CHECK(XGameSaveCreateContainer(pre_prov, "safe_slot", &pre_cont) == KRAIT_STATUS_SUCCESS);
+        KraitGameSaveUpdateHandle pre_upd = nullptr;
+        KRAIT_CHECK(XGameSaveCreateUpdate(pre_cont, "Safe", &pre_upd) == KRAIT_STATUS_SUCCESS);
+        const uint8_t b = 1;
+        KRAIT_CHECK(XGameSaveSubmitBlobWrite(pre_upd, ".", &b, 1) == KRAIT_STATUS_INVALID_PARAMETER);
+        KRAIT_CHECK(XGameSaveSubmitBlobDelete(pre_upd, ".") == KRAIT_STATUS_INVALID_PARAMETER);
+        uint64_t rbytes = 0;
+        uint8_t rb = 0;
+        KRAIT_CHECK(XGameSaveReadBlobData(pre_cont, ".", &rb, 1, &rbytes) == KRAIT_STATUS_INVALID_PARAMETER);
+        XGameSaveCloseUpdate(pre_upd);
+        XGameSaveCloseContainer(pre_cont);
+        XGameSaveCloseProvider(pre_prov);
+    }
+
+    // Regression: two-step size-query + fetch and blocking XAsyncGetStatus(wait = 1).
+    {
+        KRAIT_CHECK(XGameRuntimeInitialize() == KRAIT_STATUS_SUCCESS);
+        KraitAsyncBlock wait_async{};
+        std::thread completer([&wait_async]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            KRAIT_CHECK(XUserAddAsync(0, &wait_async) == KRAIT_STATUS_SUCCESS);
+        });
+        KRAIT_CHECK(XAsyncGetStatus(&wait_async, 1) == KRAIT_STATUS_SUCCESS);
+        completer.join();
+        KraitUserHandle u2 = nullptr;
+        KRAIT_CHECK(XUserAddResult(&wait_async, &u2) == KRAIT_STATUS_SUCCESS);
+
+        KraitAsyncBlock tok2{};
+        KRAIT_CHECK(XUserGetTokenAndSignatureAsync(u2, "GET", "https://example.org", &tok2) == KRAIT_STATUS_SUCCESS);
+        uint64_t req_len = 0;
+        KRAIT_CHECK(XUserGetTokenAndSignatureResult(&tok2, nullptr, 0, &req_len) == KRAIT_STATUS_NO_MEMORY);
+        KRAIT_CHECK(req_len > 1);
+        std::string tok_str(req_len, '\0');
+        uint64_t got_len = 0;
+        KRAIT_CHECK(XUserGetTokenAndSignatureResult(&tok2, tok_str.data(), req_len, &got_len) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(got_len == req_len);
+
+        KraitStoreContextHandle s2 = nullptr;
+        KRAIT_CHECK(XStoreCreateContext(u2, &s2) == KRAIT_STATUS_SUCCESS);
+        KraitAsyncBlock p2{};
+        KRAIT_CHECK(XStoreEnumerateProductsAsync(s2, &p2) == KRAIT_STATUS_SUCCESS);
+        uint32_t cnt = 0;
+        KRAIT_CHECK(XStoreEnumerateProductsResult(&p2, nullptr, 0, &cnt) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(cnt == 2);
+        std::vector<KraitStoreProductInfo> items(cnt);
+        KRAIT_CHECK(XStoreEnumerateProductsResult(&p2, items.data(), cnt, &cnt) == KRAIT_STATUS_SUCCESS);
+        KRAIT_CHECK(cnt == 2 && items[0].is_base_game == 1);
+        XStoreCloseContext(s2);
+        XUserCloseHandle(u2);
+        XGameRuntimeUninitialize();
+    }
+
     fs::remove_all(tmp);
 }
 

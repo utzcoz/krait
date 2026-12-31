@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <set>
 #include <thread>
 
@@ -43,11 +44,13 @@ uint64_t NowNs() {
     return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-std::atomic<D3D12GraphicsCommandListXProxy*> g_pix_active_cmd{nullptr};
+std::mutex g_pix_cmd_mutex;
+D3D12GraphicsCommandListXProxy* g_pix_active_cmd = nullptr;
 
 void PixLabelTrampoline(int kind, const char* label, uint32_t color) {
-    if (auto* cmd = g_pix_active_cmd.load(std::memory_order_acquire)) {
-        cmd->SetDebugLabel(kind, label, color);
+    std::lock_guard<std::mutex> lock(g_pix_cmd_mutex);
+    if (g_pix_active_cmd) {
+        g_pix_active_cmd->SetDebugLabel(kind, label, color);
     }
 }
 
@@ -242,7 +245,11 @@ int32_t ComProxyBase::QueryInterface(const KraitGuid& iid, void** out_iface) {
 }
 
 D3D12ResourceXProxy::D3D12ResourceXProxy(D3D12DeviceXProxy* device, uint64_t gpu_va, const KraitResourceDescX& desc)
-    : ComProxyBase(ComProxyKind::Resource), device_(device), gpu_va_(gpu_va), desc_(desc) {}
+    : ComProxyBase(ComProxyKind::Resource), device_(device), gpu_va_(gpu_va), desc_(desc) {
+    if (device_) {
+        device_->AddRef();
+    }
+}
 
 D3D12ResourceXProxy::~D3D12ResourceXProxy() {
     if (device_ && device_->Device() != VK_NULL_HANDLE) {
@@ -256,6 +263,10 @@ D3D12ResourceXProxy::~D3D12ResourceXProxy() {
         if (vk_image_mem_ != VK_NULL_HANDLE) {
             vkFreeMemory(dev, vk_image_mem_, nullptr);
         }
+    }
+    if (device_) {
+        device_->Release();
+        device_ = nullptr;
     }
 }
 
@@ -285,15 +296,24 @@ void D3D12ResourceXProxy::BindImage(VkImage img, VkDeviceMemory mem, VkImageView
 D3D12FenceXProxy::D3D12FenceXProxy(D3D12DeviceXProxy* device, uint64_t initial_value)
     : ComProxyBase(ComProxyKind::Fence), device_(device), completed_value_(initial_value),
       pending_value_(initial_value) {
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    vkCreateFence(device_->Device(), &fci, nullptr, &vk_fence_);
+    if (device_) {
+        device_->AddRef();
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (vkCreateFence(device_->Device(), &fci, nullptr, &vk_fence_) != VK_SUCCESS) {
+            vk_fence_ = VK_NULL_HANDLE;
+        }
+    }
 }
 
 D3D12FenceXProxy::~D3D12FenceXProxy() {
     if (device_ && device_->Device() != VK_NULL_HANDLE && vk_fence_ != VK_NULL_HANDLE) {
         vkDestroyFence(device_->Device(), vk_fence_, nullptr);
+    }
+    if (device_) {
+        device_->Release();
+        device_ = nullptr;
     }
 }
 
@@ -361,7 +381,11 @@ D3D12PipelineStateXProxy::D3D12PipelineStateXProxy(D3D12DeviceXProxy* device, bo
                                                    uint32_t push_constant_bytes)
     : ComProxyBase(ComProxyKind::PipelineState), device_(device), is_compute_(is_compute), pipeline_(pipeline),
       layout_(layout), dsl_(dsl), pool_(pool), binding_count_(binding_count),
-      push_constant_bytes_(push_constant_bytes) {}
+      push_constant_bytes_(push_constant_bytes) {
+    if (device_) {
+        device_->AddRef();
+    }
+}
 
 D3D12PipelineStateXProxy::~D3D12PipelineStateXProxy() {
     if (device_ && device_->Device() != VK_NULL_HANDLE) {
@@ -375,6 +399,10 @@ D3D12PipelineStateXProxy::~D3D12PipelineStateXProxy() {
         if (dsl_ != VK_NULL_HANDLE)
             vkDestroyDescriptorSetLayout(dev, dsl_, nullptr);
     }
+    if (device_) {
+        device_->Release();
+        device_ = nullptr;
+    }
 }
 
 int32_t D3D12PipelineStateXProxy::QueryInterface(const KraitGuid& iid, void** out_iface) {
@@ -387,15 +415,38 @@ int32_t D3D12PipelineStateXProxy::QueryInterface(const KraitGuid& iid, void** ou
 }
 
 D3D12GraphicsCommandListXProxy::D3D12GraphicsCommandListXProxy(D3D12DeviceXProxy* device)
-    : ComProxyBase(ComProxyKind::CommandList), device_(device) {}
+    : ComProxyBase(ComProxyKind::CommandList), device_(device) {
+    if (device_) {
+        device_->AddRef();
+    }
+}
 
 D3D12GraphicsCommandListXProxy::~D3D12GraphicsCommandListXProxy() {
-    if (g_pix_active_cmd.load(std::memory_order_relaxed) == this) {
-        g_pix_active_cmd.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_pix_cmd_mutex);
+        if (g_pix_active_cmd == this) {
+            g_pix_active_cmd = nullptr;
+        }
+    }
+    if (bound_pso_) {
+        bound_pso_->Release();
+        bound_pso_ = nullptr;
     }
     ReleaseTempAllocations();
-    if (device_ && device_->Device() != VK_NULL_HANDLE && pool_ != VK_NULL_HANDLE) {
-        vkDestroyCommandPool(device_->Device(), pool_, nullptr);
+    if (device_ && device_->Device() != VK_NULL_HANDLE) {
+        for (VkDescriptorPool dp : desc_pools_) {
+            if (dp != VK_NULL_HANDLE) {
+                vkDestroyDescriptorPool(device_->Device(), dp, nullptr);
+            }
+        }
+        desc_pools_.clear();
+        if (pool_ != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(device_->Device(), pool_, nullptr);
+        }
+    }
+    if (device_) {
+        device_->Release();
+        device_ = nullptr;
     }
 }
 
@@ -443,14 +494,67 @@ void D3D12GraphicsCommandListXProxy::ReleaseTempAllocations() {
     temp_allocs_.clear();
 }
 
+bool D3D12GraphicsCommandListXProxy::AllocateDescriptorSet(VkDescriptorSetLayout dsl, VkDescriptorSet& out_set) {
+    out_set = VK_NULL_HANDLE;
+    if (!device_ || device_->Device() == VK_NULL_HANDLE || dsl == VK_NULL_HANDLE) {
+        return false;
+    }
+    auto create_pool = [&]() -> VkDescriptorPool {
+        VkDescriptorPoolSize sizes[2]{
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64u * 8u},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64u},
+        };
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 64u;
+        dpci.poolSizeCount = 2u;
+        dpci.pPoolSizes = sizes;
+        VkDescriptorPool dp = VK_NULL_HANDLE;
+        if (vkCreateDescriptorPool(device_->Device(), &dpci, nullptr, &dp) != VK_SUCCESS) {
+            return VK_NULL_HANDLE;
+        }
+        return dp;
+    };
+
+    for (;;) {
+        if (active_desc_pool_ >= desc_pools_.size()) {
+            VkDescriptorPool dp = create_pool();
+            if (dp == VK_NULL_HANDLE) {
+                return false;
+            }
+            desc_pools_.push_back(dp);
+        }
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = desc_pools_[active_desc_pool_];
+        dsai.descriptorSetCount = 1u;
+        dsai.pSetLayouts = &dsl;
+        const VkResult r = vkAllocateDescriptorSets(device_->Device(), &dsai, &out_set);
+        if (r == VK_SUCCESS) {
+            return true;
+        }
+        if (r == VK_ERROR_OUT_OF_POOL_MEMORY || r == VK_ERROR_FRAGMENTED_POOL) {
+            active_desc_pool_ += 1u;
+            continue;
+        }
+        return false;
+    }
+}
+
 bool D3D12GraphicsCommandListXProxy::AllocateStagingBuffer(uint64_t size, VkBufferUsageFlags usage, VkBuffer& out_buf,
                                                            VkDeviceMemory& out_mem, void** out_mapped) {
+    out_buf = VK_NULL_HANDLE;
+    out_mem = VK_NULL_HANDLE;
+    if (out_mapped) {
+        *out_mapped = nullptr;
+    }
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = size;
     bci.usage = usage;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer(device_->Device(), &bci, nullptr, &out_buf) != VK_SUCCESS) {
+        out_buf = VK_NULL_HANDLE;
         return false;
     }
     VkMemoryRequirements req{};
@@ -469,11 +573,25 @@ bool D3D12GraphicsCommandListXProxy::AllocateStagingBuffer(uint64_t size, VkBuff
     if (vkAllocateMemory(device_->Device(), &mai, nullptr, &out_mem) != VK_SUCCESS) {
         vkDestroyBuffer(device_->Device(), out_buf, nullptr);
         out_buf = VK_NULL_HANDLE;
+        out_mem = VK_NULL_HANDLE;
         return false;
     }
-    vkBindBufferMemory(device_->Device(), out_buf, out_mem, 0);
+    if (vkBindBufferMemory(device_->Device(), out_buf, out_mem, 0) != VK_SUCCESS) {
+        vkFreeMemory(device_->Device(), out_mem, nullptr);
+        vkDestroyBuffer(device_->Device(), out_buf, nullptr);
+        out_buf = VK_NULL_HANDLE;
+        out_mem = VK_NULL_HANDLE;
+        return false;
+    }
     if (out_mapped) {
-        vkMapMemory(device_->Device(), out_mem, 0, size, 0, out_mapped);
+        if (vkMapMemory(device_->Device(), out_mem, 0, size, 0, out_mapped) != VK_SUCCESS || !*out_mapped) {
+            *out_mapped = nullptr;
+            vkFreeMemory(device_->Device(), out_mem, nullptr);
+            vkDestroyBuffer(device_->Device(), out_buf, nullptr);
+            out_buf = VK_NULL_HANDLE;
+            out_mem = VK_NULL_HANDLE;
+            return false;
+        }
     }
     temp_allocs_.push_back(TempAllocation{out_buf, out_mem});
     return true;
@@ -532,14 +650,31 @@ void D3D12GraphicsCommandListXProxy::TransitionImage(VkImage image, VkImageLayou
 }
 
 bool D3D12GraphicsCommandListXProxy::Reset() {
+    {
+        std::lock_guard<std::mutex> lock(g_pix_cmd_mutex);
+        if (g_pix_active_cmd == this) {
+            g_pix_active_cmd = nullptr;
+        }
+    }
+    if (bound_pso_) {
+        bound_pso_->Release();
+        bound_pso_ = nullptr;
+    }
     ReleaseTempAllocations();
+    for (VkDescriptorPool dp : desc_pools_) {
+        if (dp != VK_NULL_HANDLE) {
+            vkResetDescriptorPool(device_->Device(), dp, 0);
+        }
+    }
+    active_desc_pool_ = 0;
     vkResetCommandBuffer(cmd_, 0);
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     open_ = (vkBeginCommandBuffer(cmd_, &bi) == VK_SUCCESS);
     if (open_ && device_->PixLabelsEnabled()) {
-        g_pix_active_cmd.store(this, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(g_pix_cmd_mutex);
+        g_pix_active_cmd = this;
     }
     return open_;
 }
@@ -548,8 +683,11 @@ bool D3D12GraphicsCommandListXProxy::Close() {
     if (!open_) {
         return false;
     }
-    if (g_pix_active_cmd.load(std::memory_order_relaxed) == this) {
-        g_pix_active_cmd.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_pix_cmd_mutex);
+        if (g_pix_active_cmd == this) {
+            g_pix_active_cmd = nullptr;
+        }
     }
     open_ = false;
     return vkEndCommandBuffer(cmd_) == VK_SUCCESS;
@@ -677,13 +815,7 @@ bool D3D12GraphicsCommandListXProxy::CompositeTexturedQuad(D3D12ResourceXProxy* 
     }
 
     VkDescriptorSet set = VK_NULL_HANDLE;
-    VkDescriptorSetLayout dsl = device_->PresentDescLayout();
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool = device_->PresentDescPool();
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &dsl;
-    if (vkAllocateDescriptorSets(device_->Device(), &dsai, &set) != VK_SUCCESS) {
+    if (!AllocateDescriptorSet(device_->PresentDescLayout(), set)) {
         return false;
     }
     VkDescriptorImageInfo img_info{};
@@ -832,7 +964,13 @@ bool D3D12GraphicsCommandListXProxy::SetPipelineState(D3D12PipelineStateXProxy* 
     if (!open_ || !pso) {
         return false;
     }
-    bound_pso_ = pso;
+    if (bound_pso_ != pso) {
+        pso->AddRef();
+        if (bound_pso_) {
+            bound_pso_->Release();
+        }
+        bound_pso_ = pso;
+    }
     vkCmdBindPipeline(cmd_, pso->IsCompute() ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
                       pso->Pipeline());
     return true;
@@ -840,7 +978,7 @@ bool D3D12GraphicsCommandListXProxy::SetPipelineState(D3D12PipelineStateXProxy* 
 
 bool D3D12GraphicsCommandListXProxy::SetRoot32BitConstants(bool compute, uint32_t dword_offset, uint32_t num_dwords,
                                                            const uint32_t* data) {
-    if (!data || dword_offset + num_dwords > 64u) {
+    if (!data || dword_offset > 64u || num_dwords > 64u - dword_offset) {
         return false;
     }
     uint32_t* dst = compute ? compute_constants_ : graphics_constants_;
@@ -866,15 +1004,9 @@ void D3D12GraphicsCommandListXProxy::BindRootState(bool compute) {
     }
     const VkPipelineBindPoint bp = compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
     const uint32_t bcount = std::min(bound_pso_->BindingCount(), 8u);
-    if (bcount > 0 && bound_pso_->DescPool() != VK_NULL_HANDLE && bound_pso_->DescLayout() != VK_NULL_HANDLE) {
-        VkDescriptorSetLayout dsl = bound_pso_->DescLayout();
-        VkDescriptorSetAllocateInfo dsai{};
-        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        dsai.descriptorPool = bound_pso_->DescPool();
-        dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &dsl;
+    if (bcount > 0 && bound_pso_->DescLayout() != VK_NULL_HANDLE) {
         VkDescriptorSet set = VK_NULL_HANDLE;
-        if (vkAllocateDescriptorSets(device_->Device(), &dsai, &set) == VK_SUCCESS) {
+        if (AllocateDescriptorSet(bound_pso_->DescLayout(), set)) {
             RootBufferBinding* slots = compute ? compute_buffers_ : graphics_buffers_;
             VkDescriptorBufferInfo binfo[8]{};
             VkWriteDescriptorSet writes[8]{};
@@ -898,11 +1030,12 @@ void D3D12GraphicsCommandListXProxy::BindRootState(bool compute) {
             vkCmdBindDescriptorSets(cmd_, bp, bound_pso_->Layout(), 0, 1, &set, 0, nullptr);
         }
     }
-    if (bound_pso_->PushConstantBytes() > 0) {
+    const uint32_t pc_bytes = std::min<uint32_t>(bound_pso_->PushConstantBytes(), 256u);
+    if (pc_bytes > 0) {
         const VkShaderStageFlags sf =
             compute ? VK_SHADER_STAGE_COMPUTE_BIT : (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
         const uint32_t* src = compute ? compute_constants_ : graphics_constants_;
-        vkCmdPushConstants(cmd_, bound_pso_->Layout(), sf, 0, bound_pso_->PushConstantBytes(), src);
+        vkCmdPushConstants(cmd_, bound_pso_->Layout(), sf, 0, pc_bytes, src);
     }
 }
 
@@ -926,7 +1059,11 @@ bool D3D12GraphicsCommandListXProxy::DrawInstanced(uint32_t vertex_count, uint32
 }
 
 D3D12CommandQueueXProxy::D3D12CommandQueueXProxy(D3D12DeviceXProxy* device)
-    : ComProxyBase(ComProxyKind::CommandQueue), device_(device), queue_(device->GraphicsQueue()) {}
+    : ComProxyBase(ComProxyKind::CommandQueue), device_(device), queue_(device->GraphicsQueue()) {
+    if (device_) {
+        device_->AddRef();
+    }
+}
 
 D3D12CommandQueueXProxy::~D3D12CommandQueueXProxy() {
     if (present_list_) {
@@ -934,6 +1071,10 @@ D3D12CommandQueueXProxy::~D3D12CommandQueueXProxy() {
         present_list_ = nullptr;
     }
     DestroySwapchainTarget();
+    if (device_) {
+        device_->Release();
+        device_ = nullptr;
+    }
 }
 
 int32_t D3D12CommandQueueXProxy::QueryInterface(const KraitGuid& iid, void** out_iface) {
@@ -978,8 +1119,12 @@ bool D3D12CommandQueueXProxy::ExecuteCommandLists(uint32_t count, D3D12GraphicsC
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = static_cast<uint32_t>(cbs.size());
     si.pCommandBuffers = cbs.data();
-    const VkResult res = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(queue_);
+    VkResult res = VK_ERROR_DEVICE_LOST;
+    {
+        std::lock_guard<std::mutex> qlock(device_->QueueMutex());
+        res = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue_);
+    }
     const UmaManagerStats us = device_->UmaManager().GetStats();
     KraitRuntimeStats::Instance().SetUmaSnapshot(us.upload_bytes, us.readback_bytes, us.fault_count);
     return res == VK_SUCCESS;
@@ -992,8 +1137,15 @@ bool D3D12CommandQueueXProxy::Signal(D3D12FenceXProxy* fence, uint64_t value) {
     std::lock_guard<std::mutex> lock(submit_mutex_);
     fence->RecordPendingValue(value);
     VkFence vk_f = fence->Handle();
-    vkResetFences(device_->Device(), 1, &vk_f);
-    const VkResult res = vkQueueSubmit(queue_, 0, nullptr, vk_f);
+    if (vk_f == VK_NULL_HANDLE) {
+        return false;
+    }
+    VkResult res = VK_ERROR_DEVICE_LOST;
+    {
+        std::lock_guard<std::mutex> qlock(device_->QueueMutex());
+        vkResetFences(device_->Device(), 1, &vk_f);
+        res = vkQueueSubmit(queue_, 0, nullptr, vk_f);
+    }
     if (res != VK_SUCCESS) {
         return false;
     }
@@ -1046,7 +1198,14 @@ bool D3D12CommandQueueXProxy::EnsureSwapchainTarget(uint32_t width, uint32_t hei
     }
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(device_->Device(), swap_image_, &req);
-    const uint32_t mt = device_->FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    uint32_t mt = device_->FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt == UINT32_MAX) {
+        mt = device_->FindMemoryType(req.memoryTypeBits, 0);
+    }
+    if (mt == UINT32_MAX) {
+        DestroySwapchainTarget();
+        return false;
+    }
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = req.size;
@@ -1055,7 +1214,10 @@ bool D3D12CommandQueueXProxy::EnsureSwapchainTarget(uint32_t width, uint32_t hei
         DestroySwapchainTarget();
         return false;
     }
-    vkBindImageMemory(device_->Device(), swap_image_, swap_mem_, 0);
+    if (vkBindImageMemory(device_->Device(), swap_image_, swap_mem_, 0) != VK_SUCCESS) {
+        DestroySwapchainTarget();
+        return false;
+    }
 
     VkImageViewCreateInfo ivci{};
     ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -1156,6 +1318,10 @@ bool D3D12CommandQueueXProxy::ReadbackPresentedFrame(std::vector<uint8_t>& out_r
     vkGetBufferMemoryRequirements(device_->Device(), staging, &req);
     const uint32_t mt = device_->FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mt == UINT32_MAX) {
+        vkDestroyBuffer(device_->Device(), staging, nullptr);
+        return false;
+    }
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = req.size;
@@ -1164,9 +1330,13 @@ bool D3D12CommandQueueXProxy::ReadbackPresentedFrame(std::vector<uint8_t>& out_r
         vkDestroyBuffer(device_->Device(), staging, nullptr);
         return false;
     }
-    vkBindBufferMemory(device_->Device(), staging, mem, 0);
+    if (vkBindBufferMemory(device_->Device(), staging, mem, 0) != VK_SUCCESS) {
+        vkDestroyBuffer(device_->Device(), staging, nullptr);
+        vkFreeMemory(device_->Device(), mem, nullptr);
+        return false;
+    }
 
-    device_->RunImmediate([&](VkCommandBuffer cmd) {
+    const bool imm_ok = device_->RunImmediate([&](VkCommandBuffer cmd) {
         VkImageMemoryBarrier b{};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1192,9 +1362,18 @@ bool D3D12CommandQueueXProxy::ReadbackPresentedFrame(std::vector<uint8_t>& out_r
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
                              nullptr, 0, nullptr, 1, &b);
     });
+    if (!imm_ok) {
+        vkDestroyBuffer(device_->Device(), staging, nullptr);
+        vkFreeMemory(device_->Device(), mem, nullptr);
+        return false;
+    }
 
     void* mapped = nullptr;
-    vkMapMemory(device_->Device(), mem, 0, byte_size, 0, &mapped);
+    if (vkMapMemory(device_->Device(), mem, 0, byte_size, 0, &mapped) != VK_SUCCESS || !mapped) {
+        vkDestroyBuffer(device_->Device(), staging, nullptr);
+        vkFreeMemory(device_->Device(), mem, nullptr);
+        return false;
+    }
     out_rgba.resize(byte_size);
     std::memcpy(out_rgba.data(), mapped, byte_size);
     vkUnmapMemory(device_->Device(), mem);
@@ -1434,7 +1613,7 @@ bool D3D12DeviceXProxy::Initialize(uint32_t gpu_index) {
 
     if (!uma_manager_.Initialize(instance_, phys_dev_, device_, graphics_queue_, graphics_queue_family_,
                                  caps_.has_external_host_mem != 0, caps_.has_buffer_device_address != 0,
-                                 host_mem_props.minImportedHostPointerAlignment)) {
+                                 host_mem_props.minImportedHostPointerAlignment, &queue_mutex_)) {
         Shutdown();
         return false;
     }
@@ -1631,6 +1810,11 @@ D3D12ResourceXProxy* D3D12DeviceXProxy::CreatePlacedResource(uint64_t gpu_va, co
         if (mt == UINT32_MAX) {
             mt = FindMemoryType(req.memoryTypeBits, 0);
         }
+        if (mt == UINT32_MAX) {
+            vkDestroyImage(device_, img, nullptr);
+            res->Release();
+            return nullptr;
+        }
         VkMemoryAllocateInfo mai{};
         mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         mai.allocationSize = req.size;
@@ -1641,7 +1825,12 @@ D3D12ResourceXProxy* D3D12DeviceXProxy::CreatePlacedResource(uint64_t gpu_va, co
             res->Release();
             return nullptr;
         }
-        vkBindImageMemory(device_, img, mem, 0);
+        if (vkBindImageMemory(device_, img, mem, 0) != VK_SUCCESS) {
+            vkFreeMemory(device_, mem, nullptr);
+            vkDestroyImage(device_, img, nullptr);
+            res->Release();
+            return nullptr;
+        }
         VkImageViewCreateInfo ivci{};
         ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         ivci.image = img;
@@ -1659,7 +1848,8 @@ D3D12ResourceXProxy* D3D12DeviceXProxy::CreatePlacedResource(uint64_t gpu_va, co
         res->SetTextureLayout(layout);
     }
 
-    if (offset + range_size > binding.size) {
+    if (offset > binding.size || range_size > binding.size - offset ||
+        gpu_va > std::numeric_limits<uint64_t>::max() - range_size) {
         res->Release();
         return nullptr;
     }
@@ -1704,7 +1894,8 @@ D3D12FenceXProxy* D3D12DeviceXProxy::CreateFence(uint64_t initial_value) {
 bool D3D12DeviceXProxy::CreateComputePipelineSpirv(const uint32_t* spirv_words, size_t word_count,
                                                    const char* entry_point, VkPipelineLayout layout,
                                                    VkPipeline* out_pipeline) const {
-    if (!spirv_words || word_count == 0 || !out_pipeline) {
+    if (!spirv_words || word_count == 0 || word_count > (std::numeric_limits<size_t>::max() / sizeof(uint32_t)) ||
+        !out_pipeline) {
         return false;
     }
     VkShaderModuleCreateInfo smci{};
@@ -1731,7 +1922,9 @@ bool D3D12DeviceXProxy::CreateGraphicsPipelineSpirv(const uint32_t* vs_words, si
                                                     const uint32_t* fs_words, size_t fs_word_count,
                                                     const char* entry_point, VkFormat color_format,
                                                     VkPipelineLayout layout, VkPipeline* out_pipeline) const {
-    if (!vs_words || !fs_words || !out_pipeline) {
+    if (!vs_words || !fs_words || vs_word_count == 0 || fs_word_count == 0 ||
+        vs_word_count > (std::numeric_limits<size_t>::max() / sizeof(uint32_t)) ||
+        fs_word_count > (std::numeric_limits<size_t>::max() / sizeof(uint32_t)) || !out_pipeline) {
         return false;
     }
     VkShaderModule vs_mod = VK_NULL_HANDLE;
@@ -1893,7 +2086,11 @@ bool D3D12DeviceXProxy::RunImmediate(const std::function<void(VkCommandBuffer)>&
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    const VkResult res = vkQueueSubmit(graphics_queue_, 1, &si, fence);
+    VkResult res = VK_ERROR_DEVICE_LOST;
+    {
+        std::lock_guard<std::mutex> qlock(queue_mutex_);
+        res = vkQueueSubmit(graphics_queue_, 1, &si, fence);
+    }
     if (res == VK_SUCCESS) {
         vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
     }
@@ -2009,13 +2206,14 @@ KRAIT_MS_ABI int32_t D3D12XCreateComputePipelineStateSpirv(KraitD3D12DeviceXHand
                                                            uint32_t storage_buffer_bindings,
                                                            uint32_t push_constant_bytes,
                                                            KraitD3D12PipelineStateXHandle* out_pso) {
-    if (!device || !spirv_words || word_count == 0 || !out_pso) {
+    if (!device || !spirv_words || word_count == 0 ||
+        word_count > (std::numeric_limits<size_t>::max() / sizeof(uint32_t)) || push_constant_bytes > 256u ||
+        (push_constant_bytes & 3u) != 0u || !out_pso) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     auto* dev = static_cast<krait::D3D12DeviceXProxy*>(device);
     const uint32_t bcount = std::min(storage_buffer_bindings, 8u);
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
-    VkDescriptorPool pool = VK_NULL_HANDLE;
     if (bcount > 0) {
         VkDescriptorSetLayoutBinding bindings[8]{};
         for (uint32_t i = 0; i < bcount; ++i) {
@@ -2031,16 +2229,6 @@ KRAIT_MS_ABI int32_t D3D12XCreateComputePipelineStateSpirv(KraitD3D12DeviceXHand
         if (vkCreateDescriptorSetLayout(dev->Device(), &dsl_ci, nullptr, &dsl) != VK_SUCCESS) {
             return KRAIT_STATUS_NO_MEMORY;
         }
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64u * bcount};
-        VkDescriptorPoolCreateInfo dp_ci{};
-        dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dp_ci.maxSets = 64u;
-        dp_ci.poolSizeCount = 1;
-        dp_ci.pPoolSizes = &ps;
-        if (vkCreateDescriptorPool(dev->Device(), &dp_ci, nullptr, &pool) != VK_SUCCESS) {
-            vkDestroyDescriptorSetLayout(dev->Device(), dsl, nullptr);
-            return KRAIT_STATUS_NO_MEMORY;
-        }
     }
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_constant_bytes};
     VkPipelineLayoutCreateInfo pl_ci{};
@@ -2051,8 +2239,6 @@ KRAIT_MS_ABI int32_t D3D12XCreateComputePipelineStateSpirv(KraitD3D12DeviceXHand
     pl_ci.pPushConstantRanges = (push_constant_bytes > 0) ? &pcr : nullptr;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     if (vkCreatePipelineLayout(dev->Device(), &pl_ci, nullptr, &layout) != VK_SUCCESS) {
-        if (pool != VK_NULL_HANDLE)
-            vkDestroyDescriptorPool(dev->Device(), pool, nullptr);
         if (dsl != VK_NULL_HANDLE)
             vkDestroyDescriptorSetLayout(dev->Device(), dsl, nullptr);
         return KRAIT_STATUS_NO_MEMORY;
@@ -2061,13 +2247,12 @@ KRAIT_MS_ABI int32_t D3D12XCreateComputePipelineStateSpirv(KraitD3D12DeviceXHand
     if (!dev->CreateComputePipelineSpirv(spirv_words, static_cast<size_t>(word_count), entry_point, layout,
                                          &pipeline)) {
         vkDestroyPipelineLayout(dev->Device(), layout, nullptr);
-        if (pool != VK_NULL_HANDLE)
-            vkDestroyDescriptorPool(dev->Device(), pool, nullptr);
         if (dsl != VK_NULL_HANDLE)
             vkDestroyDescriptorSetLayout(dev->Device(), dsl, nullptr);
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
-    *out_pso = new krait::D3D12PipelineStateXProxy(dev, true, pipeline, layout, dsl, pool, bcount, push_constant_bytes);
+    *out_pso = new krait::D3D12PipelineStateXProxy(dev, true, pipeline, layout, dsl, VK_NULL_HANDLE, bcount,
+                                                   push_constant_bytes);
     return KRAIT_STATUS_SUCCESS;
 }
 
@@ -2076,7 +2261,10 @@ KRAIT_MS_ABI int32_t D3D12XCreateGraphicsPipelineStateSpirv(KraitD3D12DeviceXHan
                                                             uint64_t fs_word_count, const char* entry_point,
                                                             uint32_t color_xg_format, uint32_t push_constant_bytes,
                                                             KraitD3D12PipelineStateXHandle* out_pso) {
-    if (!device || !vs_words || !fs_words || !out_pso) {
+    if (!device || !vs_words || !fs_words || vs_word_count == 0 || fs_word_count == 0 ||
+        vs_word_count > (std::numeric_limits<size_t>::max() / sizeof(uint32_t)) ||
+        fs_word_count > (std::numeric_limits<size_t>::max() / sizeof(uint32_t)) || push_constant_bytes > 256u ||
+        (push_constant_bytes & 3u) != 0u || !out_pso) {
         return KRAIT_STATUS_INVALID_PARAMETER;
     }
     auto* dev = static_cast<krait::D3D12DeviceXProxy*>(device);

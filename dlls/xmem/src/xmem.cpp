@@ -7,17 +7,25 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
+#include <new>
 
 namespace krait {
 
 namespace {
 
-uint64_t AlignUp(uint64_t value, uint64_t alignment) {
-    if (alignment == 0) {
-        return value;
+bool AlignUpChecked(uint64_t value, uint64_t alignment, uint64_t& out) {
+    if (alignment == 0u) {
+        out = value;
+        return true;
     }
-    return (value + alignment - 1) & ~(alignment - 1);
+    const uint64_t mask = alignment - 1u;
+    if (value > std::numeric_limits<uint64_t>::max() - mask) {
+        return false;
+    }
+    out = (value + mask) & ~mask;
+    return true;
 }
 
 uint64_t AlignDown(uint64_t value, uint64_t alignment) {
@@ -50,6 +58,9 @@ UmaRegionSnapshot ToSnapshot(const UmaRegion& r) {
 } // namespace
 
 int WinProtectToPosix(uint32_t win_protect) {
+    if ((win_protect & KRAIT_PAGE_GUARD) != 0u) {
+        return PROT_NONE;
+    }
     const uint32_t base = win_protect & 0xFFu;
     switch (base) {
     case KRAIT_PAGE_NOACCESS:
@@ -57,13 +68,17 @@ int WinProtectToPosix(uint32_t win_protect) {
     case KRAIT_PAGE_READONLY:
         return PROT_READ;
     case KRAIT_PAGE_READWRITE:
+    case KRAIT_PAGE_WRITECOPY:
         return PROT_READ | PROT_WRITE;
+    case KRAIT_PAGE_EXECUTE:
+        return PROT_EXEC;
     case KRAIT_PAGE_EXECUTE_READ:
         return PROT_READ | PROT_EXEC;
     case KRAIT_PAGE_EXECUTE_READWRITE:
+    case KRAIT_PAGE_EXECUTE_WRITECOPY:
         return PROT_READ | PROT_WRITE | PROT_EXEC;
     default:
-        return PROT_READ | PROT_WRITE;
+        return PROT_NONE;
     }
 }
 
@@ -73,8 +88,11 @@ UmaRegionRegistry& UmaRegionRegistry::Instance() {
 }
 
 size_t UmaRegionRegistry::PageCountFor(uint64_t size, uint32_t page_size) {
+    if (size == 0u) {
+        return 0u;
+    }
     const uint64_t ps = page_size > 0 ? page_size : 4096u;
-    return static_cast<size_t>((size + ps - 1) / ps);
+    return static_cast<size_t>(((size - 1u) / ps) + 1u);
 }
 
 void UmaRegionRegistry::SetDirtyBits(UmaRegion& region, uint64_t start_va, uint64_t end_va) {
@@ -125,11 +143,16 @@ bool UmaRegionRegistry::Register(UmaRegion region) {
     if (region.size == 0 || region.page_size == 0) {
         return false;
     }
-    if (region.base_va + region.size < region.base_va) {
+    if (region.base_va > std::numeric_limits<uint64_t>::max() - region.size) {
         return false;
     }
     const size_t pages = PageCountFor(region.size, region.page_size);
-    region.dirty_bitmap.assign((pages + 63) / 64, 0);
+    const size_t words = pages == 0u ? 0u : ((pages - 1u) / 64u) + 1u;
+    try {
+        region.dirty_bitmap.assign(words, 0);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
 
     std::unique_lock lock(mutex_);
     auto next = regions_.lower_bound(region.base_va);
@@ -146,9 +169,19 @@ bool UmaRegionRegistry::Register(UmaRegion region) {
     return true;
 }
 
-bool UmaRegionRegistry::Unregister(uint64_t base_va) {
+std::optional<UmaRegionSnapshot> UmaRegionRegistry::UnregisterAndReturn(uint64_t base_va) {
     std::unique_lock lock(mutex_);
-    return regions_.erase(base_va) > 0;
+    auto it = regions_.find(base_va);
+    if (it == regions_.end()) {
+        return std::nullopt;
+    }
+    UmaRegionSnapshot snap = ToSnapshot(it->second);
+    regions_.erase(it);
+    return snap;
+}
+
+bool UmaRegionRegistry::Unregister(uint64_t base_va) {
+    return UnregisterAndReturn(base_va).has_value();
 }
 
 std::optional<UmaRegionSnapshot> UmaRegionRegistry::Lookup(uint64_t va) const {
@@ -166,15 +199,44 @@ bool UmaRegionRegistry::UpdateProtect(uint64_t va, uint64_t size, uint32_t win_p
     }
     std::unique_lock lock(mutex_);
     UmaRegion* r = FindContainingLocked(va);
-    if (!r) {
+    if (!r || size > r->size || (va - r->base_va) > (r->size - size)) {
         return false;
     }
     r->win_protect = win_protect;
     return true;
 }
 
-void UmaRegionRegistry::MarkCpuDirtyRange(uint64_t va, uint64_t size) {
+bool UmaRegionRegistry::ProtectRegionRange(uint64_t va, uint64_t size, uint32_t new_protect, uint32_t* old_protect) {
     if (size == 0) {
+        return false;
+    }
+    std::unique_lock lock(mutex_);
+    UmaRegion* r = FindContainingLocked(va);
+    if (!r || size > r->size || (va - r->base_va) > (r->size - size)) {
+        return false;
+    }
+    const uint64_t ps = HostPageSize();
+    const uint64_t aligned_start = AlignDown(va, ps);
+    uint64_t aligned_end = 0;
+    if (!AlignUpChecked(va + size, ps, aligned_end)) {
+        return false;
+    }
+    if (aligned_start < r->base_va || aligned_end > r->base_va + r->size) {
+        return false;
+    }
+    if (::mprotect(reinterpret_cast<void*>(aligned_start), aligned_end - aligned_start,
+                   WinProtectToPosix(new_protect)) != 0) {
+        return false;
+    }
+    if (old_protect) {
+        *old_protect = r->win_protect;
+    }
+    r->win_protect = new_protect;
+    return true;
+}
+
+void UmaRegionRegistry::MarkCpuDirtyRange(uint64_t va, uint64_t size) {
+    if (size == 0 || va > std::numeric_limits<uint64_t>::max() - size) {
         return;
     }
     const uint64_t end = va + size;
@@ -189,7 +251,7 @@ void UmaRegionRegistry::MarkCpuDirtyRange(uint64_t va, uint64_t size) {
 }
 
 bool UmaRegionRegistry::MarkCpuRangeWritableBeforeKernelIo(uint64_t va, uint64_t size) {
-    if (size == 0) {
+    if (size == 0 || va > std::numeric_limits<uint64_t>::max() - size) {
         return false;
     }
     const uint64_t end = va + size;
@@ -199,18 +261,27 @@ bool UmaRegionRegistry::MarkCpuRangeWritableBeforeKernelIo(uint64_t va, uint64_t
     if (it != regions_.begin()) {
         --it;
     }
+    const uint64_t ps = HostPageSize();
     for (; it != regions_.end() && it->second.base_va < end; ++it) {
         UmaRegion& r = it->second;
+        const uint64_t region_end = r.base_va + r.size;
         const uint64_t lo = std::max(va, r.base_va);
-        const uint64_t hi = std::min(end, r.base_va + r.size);
+        const uint64_t hi = std::min(end, region_end);
         if (lo >= hi) {
             continue;
         }
-        if (r.owned_mapping) {
-            const uint64_t ps = HostPageSize();
-            const uint64_t aligned_lo = AlignDown(lo, ps);
-            const uint64_t aligned_hi = AlignUp(hi, ps);
-            ::mprotect(reinterpret_cast<void*>(aligned_lo), aligned_hi - aligned_lo, PROT_READ | PROT_WRITE);
+        const uint64_t aligned_lo = std::max(AlignDown(lo, ps), AlignDown(r.base_va, ps));
+        uint64_t aligned_hi = 0;
+        if (AlignUpChecked(hi, ps, aligned_hi)) {
+            uint64_t region_aligned_hi = region_end;
+            if (AlignUpChecked(region_end, ps, region_aligned_hi)) {
+                aligned_hi = std::min(aligned_hi, region_aligned_hi);
+            } else {
+                aligned_hi = region_end;
+            }
+            if (aligned_hi > aligned_lo) {
+                ::mprotect(reinterpret_cast<void*>(aligned_lo), aligned_hi - aligned_lo, PROT_READ | PROT_WRITE);
+            }
         }
         SetDirtyBits(r, lo, hi);
         r.pre_io_writable_count += 1;
@@ -306,7 +377,10 @@ KRAIT_MS_ABI void* XMemVirtualAlloc(void* base, uint64_t size, uint32_t alloc_ty
     } else if (alloc_type & KRAIT_MEM_GRAPHICS) {
         logical_page = 65536u;
     }
-    const uint64_t aligned_size = (size + logical_page - 1) & ~(static_cast<uint64_t>(logical_page) - 1);
+    uint64_t aligned_size = 0;
+    if (!krait::AlignUpChecked(size, logical_page, aligned_size) || aligned_size == 0u) {
+        return nullptr;
+    }
     const int posix_prot = krait::WinProtectToPosix(protect);
 
     void* ptr = ::mmap(base, aligned_size, posix_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -351,11 +425,10 @@ KRAIT_MS_ABI int32_t XMemVirtualFree(void* base, uint64_t size, uint32_t free_ty
         return 0;
     }
     const uint64_t va = reinterpret_cast<uint64_t>(base);
-    auto snap = krait::UmaRegionRegistry::Instance().Lookup(va);
-    if (!snap || snap->base_va != va) {
+    auto snap = krait::UmaRegionRegistry::Instance().UnregisterAndReturn(va);
+    if (!snap) {
         return 0;
     }
-    krait::UmaRegionRegistry::Instance().Unregister(va);
     if (snap->owned_mapping) {
         return ::munmap(base, snap->size) == 0 ? 1 : 0;
     }
@@ -367,22 +440,7 @@ KRAIT_MS_ABI int32_t XMemVirtualProtect(void* base, uint64_t size, uint32_t new_
         return 0;
     }
     const uint64_t va = reinterpret_cast<uint64_t>(base);
-    auto snap = krait::UmaRegionRegistry::Instance().Lookup(va);
-    if (!snap) {
-        return 0;
-    }
-    if (old_protect) {
-        *old_protect = snap->win_protect;
-    }
-    const uint64_t ps = krait::HostPageSize();
-    const uint64_t aligned_start = va & ~(ps - 1);
-    const uint64_t aligned_end = (va + size + ps - 1) & ~(ps - 1);
-    if (::mprotect(reinterpret_cast<void*>(aligned_start), aligned_end - aligned_start,
-                   krait::WinProtectToPosix(new_protect)) != 0) {
-        return 0;
-    }
-    krait::UmaRegionRegistry::Instance().UpdateProtect(va, size, new_protect);
-    return 1;
+    return krait::UmaRegionRegistry::Instance().ProtectRegionRange(va, size, new_protect, old_protect) ? 1 : 0;
 }
 
 KRAIT_MS_ABI int32_t XMemVirtualQuery(const void* addr, struct krait_uma_query_params* out) {

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -52,7 +53,7 @@ class UmaMemoryManager {
 
     bool Initialize(VkInstance instance, VkPhysicalDevice phys_dev, VkDevice device, VkQueue queue,
                     uint32_t queue_family, bool has_external_host_mem, bool has_buffer_device_address,
-                    uint64_t min_host_ptr_alignment);
+                    uint64_t min_host_ptr_alignment, std::mutex* queue_mutex = nullptr);
     void Shutdown();
 
     UmaTier ActiveTier() const { return active_tier_; }
@@ -116,6 +117,8 @@ class UmaMemoryManager {
 
     int uffd_fd_ = -1;
     std::atomic<bool> uffd_stop_{false};
+    std::thread uffd_thread_;
+    std::mutex* queue_mutex_ = nullptr;
 
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, TrackedRegion> regions_;

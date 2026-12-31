@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "krait/uma_manager.hpp"
 
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <linux/userfaultfd.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <thread>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "krait/log.hpp"
@@ -20,10 +23,13 @@ namespace krait {
 
 namespace {
 
-constexpr size_t kMaxSignalRegions = 128;
+constexpr size_t kMaxSignalRegions = 1024;
 
 struct SignalRegionSlot {
+    std::atomic<uint64_t> seq{0};
+    std::atomic<uint32_t> readers{0};
     std::atomic<bool> active{false};
+    std::atomic<bool> write_armed{false};
     std::atomic<uint64_t> base_va{0};
     std::atomic<uint64_t> size{0};
     std::atomic<uint32_t> host_page_size{4096};
@@ -39,44 +45,79 @@ using SigAction = struct sigaction;
 SigAction g_prev_sigsegv{};
 
 void KraitUmaSigsegvHandler(int sig, siginfo_t* info, void* ucontext) {
-    if (info && info->si_addr) {
+    const int saved_errno = errno;
+    bool is_write_fault = (info && info->si_addr && info->si_code == SEGV_ACCERR);
+#if defined(__x86_64__)
+    if (is_write_fault) {
+        if (!ucontext) {
+            is_write_fault = false;
+        } else {
+            const auto* uc = static_cast<const ucontext_t*>(ucontext);
+            const uint64_t err = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_ERR]);
+            is_write_fault = (err & 0x2ULL) != 0u;
+        }
+    }
+#endif
+    if (is_write_fault) {
         const uint64_t fault_va = reinterpret_cast<uint64_t>(info->si_addr);
         for (size_t i = 0; i < kMaxSignalRegions; ++i) {
-            if (!g_slots[i].active.load(std::memory_order_acquire)) {
-                continue;
-            }
-            const uint64_t base = g_slots[i].base_va.load(std::memory_order_relaxed);
-            const uint64_t size = g_slots[i].size.load(std::memory_order_relaxed);
-            if (fault_va >= base && fault_va < base + size) {
+            g_slots[i].readers.fetch_add(1, std::memory_order_seq_cst);
+            const uint64_t s1 = g_slots[i].seq.load(std::memory_order_seq_cst);
+            if ((s1 & 1u) == 0u && g_slots[i].active.load(std::memory_order_acquire) &&
+                g_slots[i].write_armed.load(std::memory_order_acquire)) {
+                const uint64_t base = g_slots[i].base_va.load(std::memory_order_relaxed);
+                const uint64_t size = g_slots[i].size.load(std::memory_order_relaxed);
                 const uint32_t ps = g_slots[i].host_page_size.load(std::memory_order_relaxed);
-                const uint64_t page_idx = (fault_va - base) / ps;
-                const size_t word_idx = static_cast<size_t>(page_idx / 64u);
-                const uint64_t bit = 1ULL << (page_idx % 64u);
+                const size_t wc = g_slots[i].word_count.load(std::memory_order_relaxed);
                 std::atomic<uint64_t>* words = g_slots[i].dirty_words.load(std::memory_order_acquire);
-                if (words && word_idx < g_slots[i].word_count.load(std::memory_order_relaxed)) {
-                    words[word_idx].fetch_or(bit, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint64_t s2 = g_slots[i].seq.load(std::memory_order_acquire);
+                if (s1 == s2 && ps > 0u && words && size > 0u && fault_va >= base && (fault_va - base) < size) {
+                    const uint64_t page_idx = (fault_va - base) / ps;
+                    const size_t word_idx = static_cast<size_t>(page_idx / 64u);
+                    const uint64_t bit = 1ULL << (page_idx % 64u);
+                    if (word_idx < wc) {
+                        words[word_idx].fetch_or(bit, std::memory_order_release);
+                    }
+                    const uint64_t aligned_page = fault_va & ~(static_cast<uint64_t>(ps) - 1u);
+                    ::mprotect(reinterpret_cast<void*>(aligned_page), ps, PROT_READ | PROT_WRITE);
+                    g_signal_fault_count.fetch_add(1, std::memory_order_relaxed);
+                    g_slots[i].readers.fetch_sub(1, std::memory_order_release);
+                    errno = saved_errno;
+                    return;
                 }
-                const uint64_t aligned_page = fault_va & ~(static_cast<uint64_t>(ps) - 1u);
-                ::mprotect(reinterpret_cast<void*>(aligned_page), ps, PROT_READ | PROT_WRITE);
-                g_signal_fault_count.fetch_add(1, std::memory_order_relaxed);
-                return;
             }
+            g_slots[i].readers.fetch_sub(1, std::memory_order_release);
         }
     }
 
-    if ((g_prev_sigsegv.sa_flags & SA_SIGINFO) && g_prev_sigsegv.sa_sigaction) {
+    if ((g_prev_sigsegv.sa_flags & SA_SIGINFO) && g_prev_sigsegv.sa_sigaction &&
+        g_prev_sigsegv.sa_sigaction != &KraitUmaSigsegvHandler) {
+        errno = saved_errno;
         g_prev_sigsegv.sa_sigaction(sig, info, ucontext);
         return;
     }
     if (g_prev_sigsegv.sa_handler == SIG_IGN) {
+        errno = saved_errno;
         return;
     }
     if (g_prev_sigsegv.sa_handler != SIG_DFL && g_prev_sigsegv.sa_handler != nullptr) {
+        errno = saved_errno;
         g_prev_sigsegv.sa_handler(sig);
         return;
     }
-    ::signal(SIGSEGV, SIG_DFL);
-    ::raise(SIGSEGV);
+    SigAction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    ::sigaction(SIGSEGV, &dfl, nullptr);
+    errno = saved_errno;
+    if (info && info->si_code <= 0) {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGSEGV);
+        ::sigprocmask(SIG_UNBLOCK, &set, nullptr);
+        ::raise(SIGSEGV);
+    }
 }
 
 void EnsureSigsegvHandlerInstalled() {
@@ -94,8 +135,14 @@ void EnsureSigsegvHandlerInstalled() {
 }
 
 int AllocateSignalSlot(uint64_t base_va, uint64_t size, uint32_t host_page_size) {
-    const size_t pages = static_cast<size_t>((size + host_page_size - 1u) / host_page_size);
-    const size_t word_count = (pages + 63u) / 64u;
+    if (size == 0u || host_page_size == 0u) {
+        return -1;
+    }
+    const uint64_t pages = ((size - 1u) / host_page_size) + 1u;
+    if (pages > (std::numeric_limits<size_t>::max() / 64u)) {
+        return -1;
+    }
+    const size_t word_count = static_cast<size_t>(((pages - 1u) / 64u) + 1u);
     auto* words = new std::atomic<uint64_t>[word_count];
     for (size_t i = 0; i < word_count; ++i) {
         words[i].store(0, std::memory_order_relaxed);
@@ -104,12 +151,15 @@ int AllocateSignalSlot(uint64_t base_va, uint64_t size, uint32_t host_page_size)
     std::lock_guard<std::mutex> lock(g_sig_mutex);
     for (size_t i = 0; i < kMaxSignalRegions; ++i) {
         if (!g_slots[i].active.load(std::memory_order_relaxed)) {
+            g_slots[i].seq.fetch_add(1, std::memory_order_seq_cst);
             g_slots[i].base_va.store(base_va, std::memory_order_relaxed);
             g_slots[i].size.store(size, std::memory_order_relaxed);
             g_slots[i].host_page_size.store(host_page_size, std::memory_order_relaxed);
             g_slots[i].word_count.store(word_count, std::memory_order_relaxed);
             g_slots[i].dirty_words.store(words, std::memory_order_release);
+            g_slots[i].write_armed.store(false, std::memory_order_release);
             g_slots[i].active.store(true, std::memory_order_release);
+            g_slots[i].seq.fetch_add(1, std::memory_order_seq_cst);
             return static_cast<int>(i);
         }
     }
@@ -124,11 +174,17 @@ void ReleaseSignalSlot(int slot) {
     std::atomic<uint64_t>* words = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_sig_mutex);
+        g_slots[slot].seq.fetch_add(1, std::memory_order_seq_cst);
+        g_slots[slot].write_armed.store(false, std::memory_order_release);
         g_slots[slot].active.store(false, std::memory_order_release);
         words = g_slots[slot].dirty_words.exchange(nullptr, std::memory_order_acq_rel);
         g_slots[slot].word_count.store(0, std::memory_order_relaxed);
         g_slots[slot].base_va.store(0, std::memory_order_relaxed);
         g_slots[slot].size.store(0, std::memory_order_relaxed);
+        g_slots[slot].seq.fetch_add(1, std::memory_order_seq_cst);
+    }
+    while (g_slots[slot].readers.load(std::memory_order_seq_cst) != 0u) {
+        std::this_thread::yield();
     }
     delete[] words;
 }
@@ -137,9 +193,6 @@ uint32_t HostPageSize() {
     static const uint32_t ps = static_cast<uint32_t>(::sysconf(_SC_PAGESIZE));
     return ps > 0 ? ps : 4096u;
 }
-
-std::thread g_uffd_thread;
-std::mutex g_uffd_thread_mutex;
 
 } // namespace
 
@@ -167,15 +220,14 @@ bool UmaMemoryManager::TryEnableUserfaultfd() {
     uffdio_api api{};
     api.api = UFFD_API;
     api.features = UFFD_FEATURE_PAGEFAULT_FLAG_WP;
-    if (::ioctl(static_cast<int>(fd), UFFDIO_API, &api) != 0) {
+    if (::ioctl(static_cast<int>(fd), UFFDIO_API, &api) != 0 || (api.features & UFFD_FEATURE_PAGEFAULT_FLAG_WP) == 0) {
         ::close(static_cast<int>(fd));
         return false;
     }
     uffd_fd_ = static_cast<int>(fd);
     uffd_stop_.store(false, std::memory_order_relaxed);
 
-    std::lock_guard<std::mutex> lock(g_uffd_thread_mutex);
-    g_uffd_thread = std::thread([this]() {
+    uffd_thread_ = std::thread([this]() {
         while (!uffd_stop_.load(std::memory_order_acquire)) {
             pollfd pfd{};
             pfd.fd = uffd_fd_;
@@ -187,6 +239,9 @@ bool UmaMemoryManager::TryEnableUserfaultfd() {
             uffd_msg msg{};
             const ssize_t n = ::read(uffd_fd_, &msg, sizeof(msg));
             if (n != static_cast<ssize_t>(sizeof(msg)) || msg.event != UFFD_EVENT_PAGEFAULT) {
+                continue;
+            }
+            if ((msg.arg.pagefault.flags & UFFD_PAGEFAULT_FLAG_WP) == 0) {
                 continue;
             }
             const uint64_t addr = msg.arg.pagefault.address;
@@ -210,11 +265,8 @@ void UmaMemoryManager::StopUserfaultfd() {
         return;
     }
     uffd_stop_.store(true, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(g_uffd_thread_mutex);
-        if (g_uffd_thread.joinable()) {
-            g_uffd_thread.join();
-        }
+    if (uffd_thread_.joinable()) {
+        uffd_thread_.join();
     }
     ::close(uffd_fd_);
     uffd_fd_ = -1;
@@ -222,13 +274,14 @@ void UmaMemoryManager::StopUserfaultfd() {
 
 bool UmaMemoryManager::Initialize(VkInstance instance, VkPhysicalDevice phys_dev, VkDevice device, VkQueue queue,
                                   uint32_t queue_family, bool has_external_host_mem, bool has_buffer_device_address,
-                                  uint64_t min_host_ptr_alignment) {
+                                  uint64_t min_host_ptr_alignment, std::mutex* queue_mutex) {
     Shutdown();
     instance_ = instance;
     phys_dev_ = phys_dev;
     device_ = device;
     queue_ = queue;
     queue_family_ = queue_family;
+    queue_mutex_ = queue_mutex;
     has_external_host_mem_ = has_external_host_mem;
     has_bda_ = has_buffer_device_address;
     min_host_ptr_alignment_ = min_host_ptr_alignment > 0 ? min_host_ptr_alignment : 4096u;
@@ -289,6 +342,7 @@ void UmaMemoryManager::Shutdown() {
     phys_dev_ = VK_NULL_HANDLE;
     instance_ = VK_NULL_HANDLE;
     queue_ = VK_NULL_HANDLE;
+    queue_mutex_ = nullptr;
     fn_get_host_ptr_props_ = nullptr;
 }
 
@@ -386,6 +440,11 @@ bool UmaMemoryManager::TryMapTier1HostPointer(uint64_t base_va, uint64_t size, T
 
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device_, out_reg.gpu_buffer, &req);
+    if (req.size > size || (req.alignment > 0u && (base_va % req.alignment) != 0u)) {
+        vkDestroyBuffer(device_, out_reg.gpu_buffer, nullptr);
+        out_reg.gpu_buffer = VK_NULL_HANDLE;
+        return false;
+    }
     const uint32_t type_mask = req.memoryTypeBits & host_props.memoryTypeBits;
     const uint32_t mem_type =
         FindMemoryType(type_mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -479,7 +538,7 @@ bool UmaMemoryManager::MapTier2Shadow(uint64_t base_va, uint64_t size, TrackedRe
 
     /* Mark all pages initially dirty so initial host contents upload on first submit. */
     if (out_reg.signal_slot >= 0) {
-        const size_t pages = static_cast<size_t>((size + out_reg.host_page_size - 1u) / out_reg.host_page_size);
+        const size_t pages = static_cast<size_t>(((size - 1u) / out_reg.host_page_size) + 1u);
         std::atomic<uint64_t>* words = g_slots[out_reg.signal_slot].dirty_words.load(std::memory_order_acquire);
         const size_t wc = g_slots[out_reg.signal_slot].word_count.load(std::memory_order_relaxed);
         for (size_t i = 0; i < wc; ++i) {
@@ -500,6 +559,10 @@ bool UmaMemoryManager::MapTier2Shadow(uint64_t base_va, uint64_t size, TrackedRe
             out_reg.uffd_registered = true;
         }
     }
+    if (out_reg.signal_slot < 0 && !out_reg.uffd_registered) {
+        DestroyRegion(out_reg);
+        return false;
+    }
     return true;
 }
 
@@ -512,12 +575,19 @@ void UmaMemoryManager::ArmWriteProtect(TrackedRegion& reg) {
         wp.range.start = reg.base_va;
         wp.range.len = reg.size;
         wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
-        ::ioctl(uffd_fd_, UFFDIO_WRITEPROTECT, &wp);
-        reg.write_protected = true;
+        if (::ioctl(uffd_fd_, UFFDIO_WRITEPROTECT, &wp) == 0) {
+            reg.write_protected = true;
+        }
         return;
     }
+    if (reg.signal_slot < 0) {
+        return;
+    }
+    g_slots[reg.signal_slot].write_armed.store(true, std::memory_order_release);
     if (::mprotect(reinterpret_cast<void*>(reg.base_va), reg.size, PROT_READ) == 0) {
         reg.write_protected = true;
+    } else {
+        g_slots[reg.signal_slot].write_armed.store(false, std::memory_order_release);
     }
 }
 
@@ -533,6 +603,9 @@ void UmaMemoryManager::DisarmWriteProtect(TrackedRegion& reg) {
         ::ioctl(uffd_fd_, UFFDIO_WRITEPROTECT, &wp);
     } else {
         ::mprotect(reinterpret_cast<void*>(reg.base_va), reg.size, PROT_READ | PROT_WRITE);
+        if (reg.signal_slot >= 0) {
+            g_slots[reg.signal_slot].write_armed.store(false, std::memory_order_release);
+        }
     }
     reg.write_protected = false;
 }
@@ -625,23 +698,27 @@ bool UmaMemoryManager::FlushDirtyUploads(VkCommandBuffer cmd) {
         copies.clear();
         registry_ranges.clear();
 
+        /* Arm write-protect before draining dirty bits and copying so concurrent CPU writes fault. */
+        ArmWriteProtect(reg);
+        const uint64_t faults_after_arm = SignalFaultCount();
+
         /* Merge dirty bits raised via UmaRegionRegistry (e.g. MarkCpuRangeWritableBeforeKernelIo). */
         UmaRegionRegistry::Instance().DrainDirtyRanges(reg.base_va, registry_ranges);
         for (const PageRange& pr : registry_ranges) {
-            if (pr.size == 0) {
+            if (pr.size == 0 || pr.offset >= reg.size) {
                 continue;
             }
-            const uint64_t end = std::min(pr.offset + pr.size, reg.size);
+            const uint64_t copy_len = std::min(pr.size, reg.size - pr.offset);
             std::memcpy(static_cast<uint8_t*>(reg.staging_mapped) + pr.offset,
-                        reinterpret_cast<const uint8_t*>(reg.base_va) + pr.offset, end - pr.offset);
-            copies.push_back(VkBufferCopy{pr.offset, pr.offset, end - pr.offset});
-            upload_bytes_.fetch_add(end - pr.offset, std::memory_order_relaxed);
+                        reinterpret_cast<const uint8_t*>(reg.base_va) + pr.offset, copy_len);
+            copies.push_back(VkBufferCopy{pr.offset, pr.offset, copy_len});
+            upload_bytes_.fetch_add(copy_len, std::memory_order_relaxed);
         }
 
-        if (reg.signal_slot >= 0) {
+        if (reg.signal_slot >= 0 && reg.size > 0u) {
             const size_t wc = g_slots[reg.signal_slot].word_count.load(std::memory_order_relaxed);
             std::atomic<uint64_t>* words = g_slots[reg.signal_slot].dirty_words.load(std::memory_order_acquire);
-            const size_t total_pages = static_cast<size_t>((reg.size + reg.host_page_size - 1u) / reg.host_page_size);
+            const size_t total_pages = static_cast<size_t>(((reg.size - 1u) / reg.host_page_size) + 1u);
             bool in_run = false;
             uint64_t run_start = 0;
             for (size_t wi = 0; wi < wc && words; ++wi) {
@@ -689,7 +766,9 @@ bool UmaMemoryManager::FlushDirtyUploads(VkCommandBuffer cmd) {
             flush_batches_.fetch_add(1, std::memory_order_relaxed);
         }
 
-        ArmWriteProtect(reg);
+        if (SignalFaultCount() != faults_after_arm) {
+            ArmWriteProtect(reg);
+        }
     }
     return any_uploaded;
 }
@@ -701,7 +780,7 @@ bool UmaMemoryManager::ReadbackGpuToHost(uint64_t va, uint64_t size) {
     std::lock_guard<std::mutex> lock(mutex_);
     TrackedRegion* target = nullptr;
     for (auto& [_, reg] : regions_) {
-        if (va >= reg.base_va && va + size <= reg.base_va + reg.size) {
+        if (va >= reg.base_va && size <= reg.size && (va - reg.base_va) <= (reg.size - size)) {
             target = &reg;
             break;
         }
@@ -715,6 +794,13 @@ bool UmaMemoryManager::ReadbackGpuToHost(uint64_t va, uint64_t size) {
         return true;
     }
 
+    VkBuffer rb_buf = VK_NULL_HANDLE;
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    if (!CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, rb_buf, rb_mem)) {
+        return false;
+    }
+
     VkCommandBufferAllocateInfo cbai{};
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cbai.commandPool = internal_cmd_pool_;
@@ -722,13 +808,20 @@ bool UmaMemoryManager::ReadbackGpuToHost(uint64_t va, uint64_t size) {
     cbai.commandBufferCount = 1;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     if (vkAllocateCommandBuffers(device_, &cbai, &cmd) != VK_SUCCESS) {
+        vkFreeMemory(device_, rb_mem, nullptr);
+        vkDestroyBuffer(device_, rb_buf, nullptr);
         return false;
     }
 
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
+    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+        vkFreeCommandBuffers(device_, internal_cmd_pool_, 1, &cmd);
+        vkFreeMemory(device_, rb_mem, nullptr);
+        vkDestroyBuffer(device_, rb_buf, nullptr);
+        return false;
+    }
 
     VkMemoryBarrier pre{};
     pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -738,8 +831,8 @@ bool UmaMemoryManager::ReadbackGpuToHost(uint64_t va, uint64_t size) {
                          nullptr, 0, nullptr);
 
     const uint64_t offset = va - target->base_va;
-    VkBufferCopy copy{offset, offset, size};
-    vkCmdCopyBuffer(cmd, target->gpu_buffer, target->staging_buffer, 1, &copy);
+    VkBufferCopy copy{offset, 0, size};
+    vkCmdCopyBuffer(cmd, target->gpu_buffer, rb_buf, 1, &copy);
 
     VkMemoryBarrier post{};
     post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -748,24 +841,49 @@ bool UmaMemoryManager::ReadbackGpuToHost(uint64_t va, uint64_t size) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &post, 0, nullptr, 0,
                          nullptr);
 
-    vkEndCommandBuffer(cmd);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        vkFreeCommandBuffers(device_, internal_cmd_pool_, 1, &cmd);
+        vkFreeMemory(device_, rb_mem, nullptr);
+        vkDestroyBuffer(device_, rb_buf, nullptr);
+        return false;
+    }
 
     VkFenceCreateInfo fci{};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence = VK_NULL_HANDLE;
-    vkCreateFence(device_, &fci, nullptr, &fence);
+    if (vkCreateFence(device_, &fci, nullptr, &fence) != VK_SUCCESS) {
+        vkFreeCommandBuffers(device_, internal_cmd_pool_, 1, &cmd);
+        vkFreeMemory(device_, rb_mem, nullptr);
+        vkDestroyBuffer(device_, rb_buf, nullptr);
+        return false;
+    }
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    const VkResult sr = vkQueueSubmit(queue_, 1, &si, fence);
+    VkResult sr = VK_ERROR_DEVICE_LOST;
+    if (queue_mutex_) {
+        std::lock_guard<std::mutex> qlock(*queue_mutex_);
+        sr = vkQueueSubmit(queue_, 1, &si, fence);
+    } else {
+        sr = vkQueueSubmit(queue_, 1, &si, fence);
+    }
     if (sr == VK_SUCCESS) {
-        vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        sr = vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
     }
     vkDestroyFence(device_, fence, nullptr);
     vkFreeCommandBuffers(device_, internal_cmd_pool_, 1, &cmd);
     if (sr != VK_SUCCESS) {
+        vkFreeMemory(device_, rb_mem, nullptr);
+        vkDestroyBuffer(device_, rb_buf, nullptr);
+        return false;
+    }
+
+    void* rb_mapped = nullptr;
+    if (vkMapMemory(device_, rb_mem, 0, size, 0, &rb_mapped) != VK_SUCCESS || !rb_mapped) {
+        vkFreeMemory(device_, rb_mem, nullptr);
+        vkDestroyBuffer(device_, rb_buf, nullptr);
         return false;
     }
 
@@ -773,10 +891,13 @@ bool UmaMemoryManager::ReadbackGpuToHost(uint64_t va, uint64_t size) {
     if (was_protected) {
         DisarmWriteProtect(*target);
     }
-    std::memcpy(reinterpret_cast<uint8_t*>(va), static_cast<const uint8_t*>(target->staging_mapped) + offset, size);
+    std::memcpy(reinterpret_cast<uint8_t*>(va), rb_mapped, size);
     if (was_protected) {
         ArmWriteProtect(*target);
     }
+    vkUnmapMemory(device_, rb_mem);
+    vkFreeMemory(device_, rb_mem, nullptr);
+    vkDestroyBuffer(device_, rb_buf, nullptr);
     readback_bytes_.fetch_add(size, std::memory_order_relaxed);
     return true;
 }

@@ -451,6 +451,7 @@ class D3D12GraphicsCommandListXProxy : public ComProxyBase {
         uint64_t range = 0;
     };
     void ReleaseTempAllocations();
+    bool AllocateDescriptorSet(VkDescriptorSetLayout dsl, VkDescriptorSet& out_set);
     bool AllocateStagingBuffer(uint64_t size, VkBufferUsageFlags usage, VkBuffer& out_buf, VkDeviceMemory& out_mem,
                                void** out_mapped);
     void TransitionImage(VkImage image, VkImageLayout old_layout, VkImageLayout new_layout);
@@ -461,6 +462,8 @@ class D3D12GraphicsCommandListXProxy : public ComProxyBase {
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     bool open_ = false;
     std::vector<TempAllocation> temp_allocs_;
+    std::vector<VkDescriptorPool> desc_pools_;
+    size_t active_desc_pool_ = 0;
     D3D12PipelineStateXProxy* bound_pso_ = nullptr;
     uint32_t compute_constants_[64]{};
     uint32_t graphics_constants_[64]{};
@@ -525,6 +528,7 @@ class D3D12DeviceXProxy : public ComProxyBase {
     VkPhysicalDevice PhysicalDevice() const { return phys_dev_; }
     VkDevice Device() const { return device_; }
     VkQueue GraphicsQueue() const { return graphics_queue_; }
+    std::mutex& QueueMutex() { return queue_mutex_; }
     uint32_t GraphicsQueueFamily() const { return graphics_queue_family_; }
     uint32_t ConsoleDeviceType() const { return device_type_; }
     const KraitD3D12XCaps& Caps() const { return caps_; }
@@ -578,6 +582,7 @@ class D3D12DeviceXProxy : public ComProxyBase {
     uint32_t graphics_queue_family_ = 0;
     VkCommandPool immediate_pool_ = VK_NULL_HANDLE;
     std::mutex immediate_mutex_;
+    std::mutex queue_mutex_;
     VkPhysicalDeviceMemoryProperties mem_props_{};
     KraitD3D12XCaps caps_{};
 

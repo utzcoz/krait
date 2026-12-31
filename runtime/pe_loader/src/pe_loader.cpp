@@ -417,6 +417,11 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
         return false;
     }
 
+    if (num_sections == 0) {
+        error = "PE image has no sections";
+        return false;
+    }
+
     std::vector<SectionHeader> sections;
     sections.reserve(num_sections);
     bool entry_in_exec_section = false;
@@ -447,7 +452,7 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
         }
         sections.push_back(sec);
     }
-    if (!sections.empty() && !entry_in_exec_section) {
+    if (!entry_in_exec_section) {
         error = "entry point RVA is not within an executable section";
         return false;
     }
@@ -544,8 +549,9 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
     }
 
     std::vector<std::pair<uint32_t, uint32_t>> pending_stubs; /* (iat_rva, unresolved_idx) */
-    auto resolve_import_table = [&](const std::string& dll_name, uint32_t lookup_rva, uint32_t iat_rva,
-                                    bool is_delay) -> bool {
+    auto resolve_import_table = [&](const std::string& dll_name, uint32_t lookup_rva, uint32_t iat_rva, bool is_delay,
+                                    bool entry_is_va) -> bool {
+        const uint64_t mapped_base = reinterpret_cast<uintptr_t>(image.mapped_base);
         size_t idx = 0;
         bool terminated = false;
         while (static_cast<uint64_t>(lookup_rva) + (idx + 1) * 8 <= size_of_image &&
@@ -565,11 +571,21 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                     pending_stubs.emplace_back(static_cast<uint32_t>(iat_rva + idx * 8), slot);
                 }
             } else {
-                if ((entry >> 32) != 0 || entry + 2 >= size_of_image) {
-                    error = "import-by-name RVA out of bounds";
-                    return false;
+                uint32_t ibn_rva = 0;
+                if (entry_is_va) {
+                    if (entry < mapped_base || (entry - mapped_base) >= size_of_image ||
+                        (size_of_image - (entry - mapped_base)) <= 2u) {
+                        error = "import-by-name VA out of bounds";
+                        return false;
+                    }
+                    ibn_rva = static_cast<uint32_t>(entry - mapped_base);
+                } else {
+                    if ((entry >> 32) != 0 || entry + 2 >= size_of_image) {
+                        error = "import-by-name RVA out of bounds";
+                        return false;
+                    }
+                    ibn_rva = static_cast<uint32_t>(entry);
                 }
-                const uint32_t ibn_rva = static_cast<uint32_t>(entry);
                 std::string sym_name;
                 if (!ReadCStringBounded(image.mapped_base, size_of_image, ibn_rva + 2u, sym_name)) {
                     error = "unterminated import symbol name";
@@ -628,7 +644,7 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                 return false;
             }
             const uint32_t lookup_rva = orig_thunk_rva != 0 ? orig_thunk_rva : iat_rva;
-            if (!resolve_import_table(dll_name, lookup_rva, iat_rva, false)) {
+            if (!resolve_import_table(dll_name, lookup_rva, iat_rva, false, false)) {
                 return false;
             }
         }
@@ -651,17 +667,20 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
             if (raw_name == 0 && raw_iat == 0 && raw_int == 0) {
                 break;
             }
+            const uint64_t mapped_base = reinterpret_cast<uintptr_t>(image.mapped_base);
+            const bool entry_is_va = (attrs & 1u) == 0u;
             auto to_rva = [&](uint32_t field, uint32_t& out_rva) -> bool {
                 if (field == 0) {
                     out_rva = 0;
                     return true;
                 }
-                if ((attrs & 1u) != 0) {
+                if (!entry_is_va) {
                     out_rva = field;
                     return true;
                 }
-                if (image_base <= 0xFFFFFFFFULL && field >= static_cast<uint32_t>(image_base)) {
-                    out_rva = field - static_cast<uint32_t>(image_base);
+                const uint64_t field_va = static_cast<uint64_t>(field);
+                if (field_va >= mapped_base && (field_va - mapped_base) < size_of_image) {
+                    out_rva = static_cast<uint32_t>(field_va - mapped_base);
                     return true;
                 }
                 return false;
@@ -684,7 +703,7 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                 return false;
             }
             const uint32_t lookup_rva = int_rva != 0 ? int_rva : iat_rva;
-            if (!resolve_import_table(dll_name, lookup_rva, iat_rva, true)) {
+            if (!resolve_import_table(dll_name, lookup_rva, iat_rva, true, entry_is_va)) {
                 return false;
             }
         }
@@ -733,6 +752,17 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
     }
 #endif
 
+    auto is_in_exec_section = [&](uint64_t rva) -> bool {
+        for (const SectionHeader& s : sections) {
+            const uint64_t span = std::max<uint64_t>(s.virtual_size, s.raw_size);
+            if (span > 0 && (s.characteristics & kScnMemExecute) != 0 && rva >= s.virtual_address &&
+                rva < static_cast<uint64_t>(s.virtual_address) + span) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     const ImageDataDirectory tls_dir = get_dir(kDirTls);
     if (tls_dir.rva != 0) {
         if (tls_dir.size < 40 || static_cast<uint64_t>(tls_dir.rva) + tls_dir.size > size_of_image) {
@@ -753,9 +783,16 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
                 if (fn_va == 0) {
                     break;
                 }
-                if (fn_va >= img_lo && fn_va < img_hi) {
-                    image.tls_callbacks.push_back(fn_va);
+                if (fn_va < img_lo || fn_va >= img_hi) {
+                    error = "TLS callback pointer out of bounds";
+                    return false;
                 }
+                const uint64_t fn_rva = fn_va - img_lo;
+                if (!is_in_exec_section(fn_rva)) {
+                    error = "TLS callback pointer is not within an executable section";
+                    return false;
+                }
+                image.tls_callbacks.push_back(fn_va);
             }
         }
     }
@@ -763,7 +800,12 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
     const long sys_page_size = ::sysconf(_SC_PAGESIZE);
     const size_t page_size = (sys_page_size > 0) ? static_cast<size_t>(sys_page_size) : 4096u;
     const size_t page_count = (static_cast<size_t>(size_of_image) + page_size - 1u) / page_size;
-    std::vector<int> page_prots(page_count, 0);
+    std::vector<int> page_prots(page_count, PROT_NONE);
+    const size_t header_pages =
+        std::min<size_t>(page_count, (static_cast<size_t>(size_of_headers) + page_size - 1u) / page_size);
+    for (size_t p = 0; p < header_pages; ++p) {
+        page_prots[p] = PROT_READ;
+    }
     for (const SectionHeader& s : sections) {
         const uint64_t span = std::max<uint64_t>(s.virtual_size, s.raw_size);
         if (span == 0) {
@@ -778,20 +820,25 @@ bool PeLoader::LoadBuffer(const uint8_t* data, size_t size, const SymbolTable& s
             prot |= PROT_EXEC;
         if (prot == 0)
             prot = PROT_READ;
+        if ((prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0) {
+            error = "PE section requests simultaneous write and execute permissions";
+            return false;
+        }
         const size_t first_page = static_cast<size_t>(s.virtual_address) / page_size;
         const size_t end_off = std::min<size_t>(static_cast<size_t>(size_of_image),
                                                 static_cast<size_t>(static_cast<uint64_t>(s.virtual_address) + span));
         const size_t last_page = std::min<size_t>(page_count, (end_off + page_size - 1u) / page_size);
         for (size_t p = first_page; p < last_page; ++p) {
-            page_prots[p] |= prot;
+            const int merged = page_prots[p] | prot;
+            if ((merged & PROT_WRITE) != 0 && (merged & PROT_EXEC) != 0) {
+                error = "PE sections merge write and execute permissions on the same page";
+                return false;
+            }
+            page_prots[p] = merged;
         }
     }
     size_t p = 0;
     while (p < page_count) {
-        if (page_prots[p] == 0) {
-            ++p;
-            continue;
-        }
         const int run_prot = page_prots[p];
         size_t q = p + 1;
         while (q < page_count && page_prots[q] == run_prot) {

@@ -6,7 +6,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <pthread.h>
 #include <string>
+#include <sys/mman.h>
 #include <thread>
 #include <vector>
 
@@ -27,6 +29,31 @@ KRAIT_MS_ABI void TestFiberProc(void* param) {
     KRAIT_CHECK(KraitGetFiberData() == ctx);
     ctx->value = 42;
     KraitSwitchToFiber(ctx->main_fiber);
+}
+
+struct WorkerFiberCtx {
+    void* self_fiber = nullptr;
+    bool self_delete = false;
+    std::atomic<int>* done = nullptr;
+};
+
+KRAIT_MS_ABI void WorkerFiberProc(void* param) {
+    auto* ctx = static_cast<WorkerFiberCtx*>(param);
+    if (ctx->done) {
+        ctx->done->fetch_add(1, std::memory_order_release);
+    }
+    if (ctx->self_delete) {
+        KraitDeleteFiber(ctx->self_fiber);
+    }
+}
+
+void* FiberWorkerThreadEntry(void* arg) {
+    auto* ctx = static_cast<WorkerFiberCtx*>(arg);
+    (void)KraitConvertThreadToFiber(nullptr);
+    ctx->self_fiber = KraitCreateFiber(65536, &WorkerFiberProc, ctx);
+    KRAIT_CHECK(ctx->self_fiber != nullptr);
+    KraitSwitchToFiber(ctx->self_fiber);
+    return nullptr;
 }
 
 } // namespace
@@ -247,7 +274,105 @@ int main() {
     std::ifstream lf(log_path);
     std::string log_content((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
     KRAIT_CHECK(log_content.find("file-mirror-test") != std::string::npos);
+
+    // Regression: path traversal rejection and normalized internal "..".
+    KRAIT_CHECK(KraitResolveGamePath("G:\\..\\..\\etc\\passwd", host_buf, sizeof(host_buf)) ==
+                KRAIT_STATUS_INVALID_PARAMETER);
+    KRAIT_CHECK(KraitResolveGamePath("G:\\Data\\..\\..\\escape", host_buf, sizeof(host_buf)) ==
+                KRAIT_STATUS_INVALID_PARAMETER);
+    KRAIT_CHECK(KraitResolveGamePath("G:\\Data\\SubDir\\..\\SubDir\\Asset.Bin", host_buf, sizeof(host_buf)) ==
+                KRAIT_STATUS_SUCCESS);
+    KRAIT_CHECK(std::filesystem::exists(host_buf));
     std::filesystem::remove_all(tmp_dir);
+
+    // Regression: KraitWaitOnAddress on 1-byte unaligned, 2-byte, 8-byte high-word mutation, and timeout.
+    {
+        uint8_t bytes4[4]{0xAA, 0x00, 0xBB, 0xCC};
+        std::atomic_ref<uint8_t> b1(bytes4[1]);
+        uint8_t cmp1 = 0;
+        std::thread w1([&]() {
+            KraitSleep(10);
+            b1.store(1, std::memory_order_release);
+            KraitWakeByAddressSingle(&bytes4[1]);
+        });
+        KRAIT_CHECK(KraitWaitOnAddress(&bytes4[1], &cmp1, 1, 1000) == 1);
+        w1.join();
+        KRAIT_CHECK(b1.load(std::memory_order_acquire) == 1);
+
+        alignas(2) std::atomic<uint16_t> w16{0};
+        uint16_t cmp16 = 0;
+        std::thread w2([&]() {
+            KraitSleep(10);
+            w16.store(0x1234u, std::memory_order_release);
+            KraitWakeByAddressAll(&w16);
+        });
+        KRAIT_CHECK(KraitWaitOnAddress(&w16, &cmp16, 2, 1000) == 1);
+        w2.join();
+        KRAIT_CHECK(w16.load(std::memory_order_acquire) == 0x1234u);
+
+        alignas(8) std::atomic<uint64_t> w64{0x0000000100000000ULL};
+        uint64_t cmp64 = 0x0000000100000000ULL;
+        std::thread w3([&]() {
+            KraitSleep(10);
+            w64.store(0x0000000200000000ULL, std::memory_order_release);
+            KraitWakeByAddressSingle(&w64);
+        });
+        KRAIT_CHECK(KraitWaitOnAddress(&w64, &cmp64, 8, 1000) == 1);
+        w3.join();
+        KRAIT_CHECK(w64.load(std::memory_order_acquire) == 0x0000000200000000ULL);
+
+        std::atomic<uint32_t> never{7};
+        uint32_t cmp_never = 7;
+        KRAIT_CHECK(KraitWaitOnAddress(&never, &cmp_never, 4, 25) == 0);
+    }
+
+    // Regression: fiber self-delete and normal fiber return on pthread_create threads.
+    {
+        std::atomic<int> done{0};
+        WorkerFiberCtx ret_ctx{nullptr, false, &done};
+        WorkerFiberCtx del_ctx{nullptr, true, &done};
+        pthread_t th1{};
+        pthread_t th2{};
+        KRAIT_CHECK(::pthread_create(&th1, nullptr, &FiberWorkerThreadEntry, &ret_ctx) == 0);
+        KRAIT_CHECK(::pthread_create(&th2, nullptr, &FiberWorkerThreadEntry, &del_ctx) == 0);
+        KRAIT_CHECK(::pthread_join(th1, nullptr) == 0);
+        KRAIT_CHECK(::pthread_join(th2, nullptr) == 0);
+        KRAIT_CHECK(done.load(std::memory_order_acquire) == 2);
+    }
+
+    // Regression: xmem overflow, OOB protect, WinProtectToPosix flags, non-owned pre-IO unprotect, concurrent free.
+    {
+        KRAIT_CHECK(XMemVirtualAlloc(nullptr, UINT64_MAX - 10u, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE,
+                                     KRAIT_PAGE_READWRITE) == nullptr);
+        KRAIT_CHECK(krait::WinProtectToPosix(KRAIT_PAGE_GUARD | KRAIT_PAGE_READWRITE) == PROT_NONE);
+        KRAIT_CHECK(krait::WinProtectToPosix(KRAIT_PAGE_EXECUTE) == PROT_EXEC);
+        KRAIT_CHECK(krait::WinProtectToPosix(KRAIT_PAGE_WRITECOPY) == (PROT_READ | PROT_WRITE));
+        KRAIT_CHECK(krait::WinProtectToPosix(0xFFu) == PROT_NONE);
+
+        void* p = XMemVirtualAlloc(nullptr, 65536ULL, KRAIT_MEM_COMMIT | KRAIT_MEM_RESERVE, KRAIT_PAGE_READWRITE);
+        KRAIT_CHECK(p != nullptr);
+        KRAIT_CHECK(XMemVirtualProtect(p, 131072ULL, KRAIT_PAGE_READONLY, nullptr) == 0);
+
+        std::atomic<int> freed_count{0};
+        std::thread f1([&]() { freed_count.fetch_add(XMemVirtualFree(p, 0, KRAIT_MEM_RELEASE)); });
+        std::thread f2([&]() { freed_count.fetch_add(XMemVirtualFree(p, 0, KRAIT_MEM_RELEASE)); });
+        f1.join();
+        f2.join();
+        KRAIT_CHECK(freed_count.load() == 1);
+
+        void* ext = ::mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        KRAIT_CHECK(ext != MAP_FAILED);
+        krait::UmaRegion ext_reg{};
+        ext_reg.base_va = reinterpret_cast<uint64_t>(ext);
+        ext_reg.size = 4096;
+        ext_reg.page_size = 4096;
+        ext_reg.owned_mapping = false;
+        KRAIT_CHECK(reg.Register(std::move(ext_reg)));
+        KRAIT_CHECK(reg.MarkCpuRangeWritableBeforeKernelIo(reinterpret_cast<uint64_t>(ext), 4096));
+        *static_cast<uint8_t*>(ext) = 0x42;
+        KRAIT_CHECK(reg.Unregister(reinterpret_cast<uint64_t>(ext)));
+        ::munmap(ext, 4096);
+    }
 
     std::puts("kernelx_unit_test passed");
     return 0;
