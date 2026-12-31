@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "krait-shader"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "krait-shader-bake"
+path = "src/bin/krait_shader_bake.rs"
+
+[dependencies]
+krait-d3d12 = { path = "../krait-d3d12" }
+libc = "0.2"
+sha2 = "0.10"
+
+[dev-dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }
+krait-abi = { path = "../krait-abi" }
+krait-kernelx = { path = "../krait-kernelx" }

@@ -2863,6 +2863,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "krait-shader"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "krait-abi",
+ "krait-d3d12",
+ "krait-kernelx",
+ "libc",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "krait-telemetry"
 version = "0.1.0"
 
