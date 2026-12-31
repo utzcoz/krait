@@ -296,13 +296,21 @@ pub fn parse_display_catalog_json(raw: &str) -> Result<Vec<GameEntry>, String> {
 }
 
 pub fn fetch_titlehub_library(xuid: u64, auth_header: &str) -> Result<Vec<GameEntry>, String> {
+    fetch_titlehub_library_with_lang(xuid, auth_header, "en-US")
+}
+
+pub fn fetch_titlehub_library_with_lang(
+    xuid: u64,
+    auth_header: &str,
+    accept_language: &str,
+) -> Result<Vec<GameEntry>, String> {
     let url = format!(
         "https://titlehub.xboxlive.com/users/xuid({xuid})/titles/titlehistory/decoration/achievement,image,scid,detail"
     );
     let req = HttpRequest::new("GET", url)
         .header("Authorization", auth_header)
         .header("x-xbl-contract-version", "2")
-        .header("Accept-Language", "en-US")
+        .header("Accept-Language", accept_language)
         .header("Accept", "application/json");
     let resp = send(&req)?;
     if !(200..300).contains(&resp.status) {

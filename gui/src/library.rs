@@ -208,17 +208,27 @@ pub fn discover_partial_archives(games_dir: &Path) -> Vec<(String, u64)> {
     let Ok(entries) = fs::read_dir(games_dir) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut grouped = std::collections::BTreeMap::<String, u64>::new();
     for entry in entries.flatten() {
         let fname = entry.file_name().to_string_lossy().into_owned();
         if let Some(stem) = fname.strip_suffix(".msixvc.st") {
             let pkg = games_dir.join(format!("{stem}.msixvc"));
             let size = fs::metadata(&pkg).map(|m| m.len()).unwrap_or(0);
-            out.push((stem.to_owned(), size));
+            let normalized = match stem.rsplit_once('_') {
+                Some((base, suffix))
+                    if !base.is_empty()
+                        && !suffix.is_empty()
+                        && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    base
+                }
+                _ => stem,
+            };
+            let entry = grouped.entry(normalized.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(size);
         }
     }
-    out.sort();
-    out
+    grouped.into_iter().collect()
 }
 
 fn norm_title(s: &str) -> String {
@@ -665,6 +675,32 @@ mod tests {
         let scanned = scan_local_games(std::slice::from_ref(&root));
         assert_eq!(scanned.len(), 2);
         assert_ne!(scanned[0].id, scanned[1].id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_partial_archives_groups_multipart_packages() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_gui_partial_{nanos}"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("9SAMPLE00001.msixvc"), vec![0u8; 100]).unwrap();
+        fs::write(root.join("9SAMPLE00001.msixvc.st"), b"st").unwrap();
+        fs::write(root.join("9SAMPLE00002_1.msixvc"), vec![0u8; 200]).unwrap();
+        fs::write(root.join("9SAMPLE00002_1.msixvc.st"), b"st").unwrap();
+        fs::write(root.join("9SAMPLE00002_2.msixvc"), vec![0u8; 300]).unwrap();
+        fs::write(root.join("9SAMPLE00002_2.msixvc.st"), b"st").unwrap();
+
+        let partials = discover_partial_archives(&root);
+        assert_eq!(
+            partials,
+            vec![
+                ("9SAMPLE00001".to_owned(), 100),
+                ("9SAMPLE00002".to_owned(), 500),
+            ]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

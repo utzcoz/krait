@@ -292,8 +292,8 @@ pub fn probe_account(data_dir: &Path) -> AccountState {
             xodus_has_xsts,
             xodus_path: xodus.clone(),
             building_xodus: false,
-            last_error: expired
-                .then(|| "Saved XSTS token expired; refresh to reconnect".to_owned()),
+            last_error: None,
+            token_expired: expired,
             syncing: false,
             ..Default::default()
         }
@@ -503,6 +503,9 @@ pub fn spawn_download(
     }
     let script = find_download_script().ok_or("scripts/download_game.sh not found")?;
     let mut cmd = Command::new("bash");
+    if let Some(krait_run) = find_krait_run_bin() {
+        cmd.env("KRAIT_RUN_BIN", krait_run);
+    }
     cmd.arg(&script)
         .arg(pid)
         .arg(mkt)
@@ -620,33 +623,35 @@ pub fn spawn_game(
 pub fn stop_game(pid: u32, title_id: &str, data_dir: &Path, runtime: &str, proton_dir: &str) {
     kill_process_group(pid);
     let prefix_dir = sanitize_title_id(title_id).map(|safe| data_dir.join("prefixes").join(safe));
-    if runtime == "proton" && prefix_dir.as_ref().is_some_and(|p| p.is_dir()) {
-        let pdir_val = prefix_dir.as_ref().unwrap();
-        let explicit = (!proton_dir.trim().is_empty()).then(|| Path::new(proton_dir.trim()));
-        if let Some(pdir) = find_proton_dir(explicit) {
-            let ws = pdir.join("files/bin/wineserver");
-            if ws.is_file() {
-                for flag in ["-k", "-k9"] {
-                    let _ = Command::new(&ws)
-                        .arg(flag)
-                        .env("WINEPREFIX", pdir_val.join("pfx"))
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+    if runtime == "proton" {
+        if let Some(pdir_val) = prefix_dir.as_ref().filter(|p| p.is_dir()) {
+            let explicit = (!proton_dir.trim().is_empty()).then(|| Path::new(proton_dir.trim()));
+            if let Some(pdir) = find_proton_dir(explicit) {
+                let ws = pdir.join("files/bin/wineserver");
+                if ws.is_file() {
+                    for flag in ["-k", "-k9"] {
+                        let _ = Command::new(&ws)
+                            .arg(flag)
+                            .env("WINEPREFIX", pdir_val.join("pfx"))
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
                 }
             }
         }
-    } else if runtime == "wine" && prefix_dir.as_ref().is_some_and(|p| p.is_dir()) {
-        let pdir_val = prefix_dir.as_ref().unwrap();
-        for flag in ["-k", "-k9"] {
-            let _ = Command::new("wineserver")
-                .arg(flag)
-                .env("WINEPREFIX", pdir_val)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+    } else if runtime == "wine" {
+        if let Some(pdir_val) = prefix_dir.as_ref().filter(|p| p.is_dir()) {
+            for flag in ["-k", "-k9"] {
+                let _ = Command::new("wineserver")
+                    .arg(flag)
+                    .env("WINEPREFIX", pdir_val)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
     }
     cleanup_stale_mem_overlays();
@@ -824,20 +829,43 @@ pub fn uninstall_game(
     })
 }
 
+fn dir_save_stats(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    fn walk(d: &Path, files: &mut usize, bytes: &mut u64) {
+        let Ok(entries) = fs::read_dir(d) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".krait_") {
+                continue;
+            }
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&p, files, bytes);
+            } else if meta.is_file() {
+                *files += 1;
+                *bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    walk(dir, &mut files, &mut bytes);
+    (files, bytes)
+}
+
 pub fn summarize_local_saves(title_id: &str, data_dir: &Path) -> LocalSaveSummary {
     let Some(safe_tid) = sanitize_title_id(title_id) else {
         return LocalSaveSummary::default();
     };
     let save_dir = data_dir.join("saves").join(safe_tid);
-    let (file_count, total_bytes) = krait_cloud::scan_local_saves(&save_dir)
-        .map(|blobs| {
-            let count = blobs.len();
-            let bytes = blobs
-                .values()
-                .fold(0u64, |acc, b| acc.saturating_add(b.size));
-            (count, bytes)
-        })
-        .unwrap_or((0, 0));
+    let (file_count, total_bytes) = dir_save_stats(&save_dir);
     let sync_state = krait_cloud::SyncState::load(&save_dir);
     LocalSaveSummary {
         file_count,
@@ -953,8 +981,8 @@ pub fn list_save_backups(title_id: &str, data_dir: &Path) -> Vec<SaveBackupEntry
     let save_dir = data_dir.join("saves").join(safe_tid);
     let mut out = Vec::new();
     for (folder, kind) in [
-        (".krait_backups", "Pre-Push Backup"),
-        (".krait_conflicts", "Conflict Backup"),
+        (".krait_backups", "pre_push"),
+        (".krait_conflicts", "conflict"),
     ] {
         let base = save_dir.join(folder);
         let Ok(entries) = fs::read_dir(&base) else {
@@ -971,7 +999,7 @@ pub fn list_save_backups(title_id: &str, data_dir: &Path) -> Vec<SaveBackupEntry
                 continue;
             }
             let label = if name.starts_with("pre_restore_") {
-                "Pre-Restore Backup"
+                "pre_restore"
             } else {
                 kind
             };
@@ -1559,7 +1587,7 @@ mod tests {
             .iter()
             .find(|e| e.name.starts_with("pre_restore_"))
             .expect("pre_restore snapshot missing");
-        assert_eq!(pre_restore.kind, "Pre-Restore Backup");
+        assert_eq!(pre_restore.kind, "pre_restore");
         assert_eq!(
             fs::read(pre_restore.path.join("World1/Data")).unwrap(),
             b"current"

@@ -9,7 +9,9 @@ use krait_gui::i18n::ResolvedLanguage;
 use krait_gui::storage::{load_settings, GuiPaths};
 
 fn main() {
-    krait_gui::lifecycle::install_user_desktop_icon_best_effort();
+    std::thread::spawn(|| {
+        krait_gui::lifecycle::install_user_desktop_icon_best_effort();
+    });
     let paths = GuiPaths::from_env();
     let settings = load_settings(&paths);
     let title = ResolvedLanguage::resolve(settings.language)

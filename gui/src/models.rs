@@ -208,6 +208,7 @@ pub struct AccountState {
     pub xodus_path: Option<PathBuf>,
     pub building_xodus: bool,
     pub last_error: Option<String>,
+    pub token_expired: bool,
     pub syncing: bool,
     #[serde(skip)]
     pub social_summary: Option<krait_cloud::XboxSocialSummary>,

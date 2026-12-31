@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -321,6 +322,10 @@ impl DirectionalRepeater {
         (dx, dy)
     }
 
+    fn is_active(&self) -> bool {
+        self.held != (0, 0)
+    }
+
     fn poll(&mut self, now: Instant) -> Vec<ControllerAction> {
         let dir = self.current_dir();
         let mut out = Vec::new();
@@ -570,9 +575,10 @@ fn try_open_jsdev(path: &Path) -> Option<OpenJsdev> {
 fn read_raw_structs<T: Copy>(fd: libc::c_int) -> Result<Vec<T>, bool> {
     let mut out = Vec::new();
     let elem_size = std::mem::size_of::<T>();
-    let mut buf = vec![0u8; elem_size * 32];
+    let mut buf = [std::mem::MaybeUninit::<T>::uninit(); 32];
+    let byte_cap = std::mem::size_of_val(&buf);
     loop {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), byte_cap) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
             match err.raw_os_error() {
@@ -586,18 +592,11 @@ fn read_raw_structs<T: Copy>(fd: libc::c_int) -> Result<Vec<T>, bool> {
             break;
         }
         let count = (n as usize) / elem_size;
-        for i in 0..count {
-            let mut val = std::mem::MaybeUninit::<T>::uninit();
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    buf.as_ptr().add(i * elem_size),
-                    val.as_mut_ptr().cast::<u8>(),
-                    elem_size,
-                );
-                out.push(val.assume_init());
-            }
+        for slot in &buf[..count] {
+            // SAFETY: kernel wrote count complete T elements into buf.
+            out.push(unsafe { slot.assume_init() });
         }
-        if (n as usize) < buf.len() {
+        if (n as usize) < byte_cap {
             break;
         }
     }
@@ -608,27 +607,43 @@ fn read_raw_structs<T: Copy>(fd: libc::c_int) -> Result<Vec<T>, bool> {
 fn scan_devices(
     evdevs: &mut HashMap<PathBuf, OpenEvdev>,
     jsdevs: &mut HashMap<PathBuf, OpenJsdev>,
+    rejected_evdevs: &mut HashSet<PathBuf>,
+    last_dir_mtime: &mut Option<std::time::SystemTime>,
 ) -> Option<String> {
     let mut first_new_name = None;
+    let cur_mtime = fs::metadata("/dev/input")
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let dir_changed = cur_mtime != *last_dir_mtime || last_dir_mtime.is_none();
+    if dir_changed {
+        rejected_evdevs.clear();
+        *last_dir_mtime = cur_mtime;
+    } else if !evdevs.is_empty() && !rejected_evdevs.is_empty() {
+        return None;
+    }
     let Ok(entries) = fs::read_dir("/dev/input") else {
         return None;
     };
     let mut ev_paths = Vec::new();
     let mut js_paths = Vec::new();
+    let mut present_ev = HashSet::new();
     for entry in entries.flatten() {
         let fname = entry.file_name();
         let s = fname.to_string_lossy();
+        let path = entry.path();
         if s.starts_with("event") {
-            ev_paths.push(entry.path());
+            present_ev.insert(path.clone());
+            ev_paths.push(path);
         } else if s.starts_with("js") {
-            js_paths.push(entry.path());
+            js_paths.push(path);
         }
     }
+    rejected_evdevs.retain(|p| present_ev.contains(p));
     ev_paths.sort();
     js_paths.sort();
 
     for path in ev_paths {
-        if evdevs.contains_key(&path) {
+        if evdevs.contains_key(&path) || rejected_evdevs.contains(&path) {
             continue;
         }
         if let Some(dev) = try_open_evdev(&path) {
@@ -636,6 +651,8 @@ fn scan_devices(
                 first_new_name = Some(dev.name.clone());
             }
             evdevs.insert(path, dev);
+        } else {
+            rejected_evdevs.insert(path);
         }
     }
     if evdevs.is_empty() {
@@ -669,7 +686,10 @@ where
     let worker = thread::spawn(move || {
         let mut evdevs: HashMap<PathBuf, OpenEvdev> = HashMap::new();
         let mut jsdevs: HashMap<PathBuf, OpenJsdev> = HashMap::new();
+        let mut rejected_evdevs: HashSet<PathBuf> = HashSet::new();
+        let mut last_dir_mtime: Option<std::time::SystemTime> = None;
         let mut kpg = KpgVirtualState::default();
+        let mut kpg_file: Option<fs::File> = None;
         let mut last_scan: Option<Instant> = None;
         let mut last_count = 0usize;
         let mut last_name = String::new();
@@ -678,7 +698,12 @@ where
             let now = Instant::now();
             #[cfg(target_os = "linux")]
             if last_scan.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(1500)) {
-                if let Some(name) = scan_devices(&mut evdevs, &mut jsdevs) {
+                if let Some(name) = scan_devices(
+                    &mut evdevs,
+                    &mut jsdevs,
+                    &mut rejected_evdevs,
+                    &mut last_dir_mtime,
+                ) {
                     last_name = name;
                 }
                 last_scan = Some(now);
@@ -832,9 +857,21 @@ where
             }
 
             if let Some(ref kp) = kpg_path {
-                if let Ok(buf) = fs::read(kp) {
-                    actions.extend(kpg.ingest(&buf, now));
-                } else {
+                let mut read_ok = false;
+                if kpg_file.is_none() {
+                    kpg_file = fs::File::open(kp).ok();
+                }
+                if let Some(ref mut f) = kpg_file {
+                    let mut buf = [0u8; KPG_FILE_SIZE];
+                    if f.seek(SeekFrom::Start(0)).is_ok() {
+                        if let Ok(n) = f.read(&mut buf) {
+                            actions.extend(kpg.ingest(&buf[..n], now));
+                            read_ok = true;
+                        }
+                    }
+                }
+                if !read_ok {
+                    kpg_file = None;
                     kpg.record_read_miss();
                 }
             }
@@ -863,12 +900,43 @@ where
                 emit(ControllerEvent::Action(act));
             }
 
-            let sleep_ms = if count > 0 || kpg_path.is_some() {
-                16
-            } else {
-                200
-            };
-            thread::sleep(Duration::from_millis(sleep_ms));
+            #[cfg(target_os = "linux")]
+            {
+                if (!evdevs.is_empty() || !jsdevs.is_empty()) && kpg_path.is_none() {
+                    let any_active = evdevs.values().any(|d| d.repeater.is_active())
+                        || jsdevs.values().any(|d| d.repeater.is_active());
+                    let timeout_ms = if any_active { 16 } else { 250 };
+                    let mut fds: Vec<libc::pollfd> = evdevs
+                        .values()
+                        .map(|d| libc::pollfd {
+                            fd: d.file.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        })
+                        .chain(jsdevs.values().map(|d| libc::pollfd {
+                            fd: d.file.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        }))
+                        .collect();
+                    // SAFETY: fds points to a valid slice of pollfd structs for the duration of the call.
+                    unsafe {
+                        let _ = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+                    }
+                } else {
+                    let sleep_ms = if kpg_path.is_some() { 16 } else { 200 };
+                    thread::sleep(Duration::from_millis(sleep_ms));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let sleep_ms = if count > 0 || kpg_path.is_some() {
+                    16
+                } else {
+                    200
+                };
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
         }
     });
 

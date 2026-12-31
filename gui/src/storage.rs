@@ -94,7 +94,16 @@ fn write_json_file<T: serde::Serialize>(path: &Path, val: &T) -> Result<(), Stri
 
 fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    match serde_json::from_str(&raw) {
+        Ok(val) => Some(val),
+        Err(e) => {
+            eprintln!(
+                "krait-gui: warning: ignoring invalid JSON in {}: {e}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 pub fn load_settings(paths: &GuiPaths) -> GlobalSettings {
@@ -263,21 +272,33 @@ mod tests {
 
     #[test]
     fn relative_xdg_env_vars_are_ignored() {
-        let prev_cfg = std::env::var_os("XDG_CONFIG_HOME");
-        let prev_cache = std::env::var_os("XDG_CACHE_HOME");
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvGuard {
+            prev_cfg: Option<std::ffi::OsString>,
+            prev_cache: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.prev_cfg.take() {
+                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+                match self.prev_cache.take() {
+                    Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+                    None => std::env::remove_var("XDG_CACHE_HOME"),
+                }
+            }
+        }
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard {
+            prev_cfg: std::env::var_os("XDG_CONFIG_HOME"),
+            prev_cache: std::env::var_os("XDG_CACHE_HOME"),
+        };
         std::env::set_var("XDG_CONFIG_HOME", "relative/cfg");
         std::env::set_var("XDG_CACHE_HOME", "");
         let paths = GuiPaths::from_env();
         assert!(paths.config_dir.ends_with(".config/krait-gui"));
         assert!(paths.cache_dir.ends_with(".cache/krait-gui"));
-        match prev_cfg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        match prev_cache {
-            Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
-            None => std::env::remove_var("XDG_CACHE_HOME"),
-        }
     }
 
     #[test]
