@@ -1,7 +1,7 @@
 # 07 — Native GPUI Desktop Launcher (`krait-gui`)
 
-> **Back to:** [Design Index](./README.md)
-> **Modules:** `gui/` (`krait-gui`)
+> **Back to:** [Design Index](./README.md) · [Interactive HTML Mock](./gui-design-mock.html)
+> **Modules:** `gui/` (`krait-gui`), `crates/krait-cloud/src/multiplayer.rs`
 
 ## 1. Architecture
 
@@ -12,7 +12,10 @@
 - **Controllers (`gui/src/controller.rs`):** Zero-permission Linux monitor reading `evdev`, `jsdev` fallback, and optional `KPG1` files (`KRAIT_GAMEPAD_STATE_FILE`). Handles hot-plugging, deadzone hysteresis, directional repeat, and auto-pause during gameplay.
 - **Localization (`gui/src/i18n.rs`):** Supports **English (`en`)**, **Simplified Chinese (`zh-CN`)**, and **Traditional Chinese (`zh-TW`)**, with system-locale `Auto` mode and `KRAIT_GUI_LANG` override.
 - **Console shell:** Top pill bar, dynamic Home hero and recent strip, slide-over Xbox Guide (`G`/`F1`), keyboard/controller navigation, and optional `KRAIT_GUI_START_VIEW`.
-- **Background work:** Account probing, library scans, downloads, cover fetches, launches, and lifecycle tasks run on worker threads communicating via `std::sync::mpsc`.
+- **Support classification:** Replaces unconditional `PC` assumptions with deterministic badges (`Supported`, `Console · Ready`, `Console · Needs CIK`, `Not Supported`) and filters (`All`, `Supported`, `Installed`, `Owned`, `Games`, `Apps`, `Console`, `Favorites`, `Running`).
+- **Retail console packages:** Imports user-owned `.xvc`/`.xvd` images using user-supplied `.cik` keys via `krait-run inspect-pkg`/`unpack-pkg` and routes console packages to `--target=scarlett`. Keys stay outside the repository.
+- **Live multiplayer:** Integrates MPSD, SmartMatch, RTA reachability checks, ES256 request signing, incoming invites, active session management, and joinable friends inside the Guide `People` tab.
+- **Background work:** Silent startup XSTS refresh (KDE KWallet / GNOME Secret Service), library scans, persistent downloads (`~/.config/krait-gui/downloads.json`), cover fetches, launches, and lifecycle tasks run on worker threads communicating via `std::sync::mpsc`.
 
 ## 2. Backend Modules
 
@@ -22,24 +25,24 @@ All non-UI modules compile and test without GPUI:
 | :--- | :--- |
 | `controller.rs` | `evdev`, `jsdev`, and `KPG1` virtual gamepad monitor and action mapping |
 | `i18n.rs` | Locale resolution, DisplayCatalog language tags, and `en`/`zh-CN`/`zh-TW` string tables |
-| `models.rs` | Core state structs (`GameEntry`, `PerGameConfig`, `GlobalSettings`, `AccountState`, `DownloadJob`, UI tabs/filters) |
-| `storage.rs` | XDG JSON persistence under `~/.config/krait-gui/` and cover cache under `~/.cache/krait-gui/covers/` |
-| `library.rs` | Local package scanner, account merge, sorting/filtering, Home strip ordering, Gamerscore totals |
-| `xbox_api.rs` | HTTPS client for TitleHub, Store Inventory, DisplayCatalog metadata, and cached covers |
-| `lifecycle.rs` | `xodus-cli` auth/probing (`XODUS_LOG` scrubbed), social/presence fetches, `axel` download runner, `krait-run` launcher, checkpoints, achievements, and cleanup |
+| `models.rs` | Core state structs (`GameEntry`, `ItemKind`, `PackageKind`, `SupportStatus`, `PersistedDownloadJob`, `PerGameConfig`, `GlobalSettings`, `AccountState`, `DownloadJob`, UI tabs/filters) |
+| `storage.rs` | XDG JSON persistence under `~/.config/krait-gui/` (`settings.json`, `favorites.json`, `playtime.json`, `downloads.json`, per-game configs) and cover cache under `~/.cache/krait-gui/covers/` |
+| `library.rs` | Local package scanner (`MicrosoftGame.config` and `AppxManifest.xml`), `.cik` counter, account merge, sorting/filtering, Home strip ordering, Gamerscore totals |
+| `xbox_api.rs` | HTTPS client for TitleHub (`detail.availabilities[].ProductId`), paginated Store Inventory (`itemType=Game` / `App`), Collections v7, DisplayCatalog platform enrichment, support classification, and Xbox Store Image API resized HTTPS thumbnails (`store-images.s-microsoft.com`, `images-eds-ssl.xboxlive.com`) |
+| `lifecycle.rs` | `xodus-cli` auth & silent startup refresh (`XODUS_LOG` scrubbed), social/presence/multiplayer fetches, console package inspection/unpacking, `axel` download runner, `krait-run` launcher, checkpoints, achievements, and cleanup |
 
 ## 3. Views
 
 | View | Capabilities |
 | :--- | :--- |
-| **Home** | Hero panel synced to focused tile, recent titles strip, active download banner, favorites row, and hub tiles |
-| **Xbox Guide** | Left-docked overlay (`Home`, `People`, `Achievements`, `Queue`, `System`) toggled via `G` / `F1` |
-| **My Games & Apps** | Grid/list toggle, search (`Y`), filters (`All`, `Installed`, `Owned`, `Favorites`, `Running`), sorting, manual `+ Add Game` |
-| **Game Detail** | Tabs for `Overview`, `Settings` (runtime, profile, online/offline, NVAPI, request signing), `Saves` (pull, status, 2-step confirmed push, checkpoints, backup/conflict restore), `Achievements`, `Audit`, and `Live Log` |
-| **Store & Owned** | Account library sync, DisplayCatalog lookup, and download queueing |
-| **Queue** | Parallel `scripts/download_game.sh` jobs with progress, speed/ETA, `Pause`/`Resume`/`Retry`/`Remove`, and logs |
+| **Home** | Hero panel synced to focused tile with kind/support/multiplayer badges, recent titles strip, active download banner, favorites row, and hub tiles |
+| **Xbox Guide** | Left-docked overlay (`Home`, `People` with RTA status/invites/active session, `Achievements`, `Queue`, `System`) toggled via `G` / `F1` |
+| **My Games & Apps** | Grid/list toggle, search (`Y`), filters (`All`, `Supported`, `Installed`, `Owned`, `Games`, `Apps`, `Console`, `Favorites`, `Running`), sorting, and `+ Add Game` modal (Store ID, local folder, or `.xvc`/`.xvd` + `.cik` import) |
+| **Game Detail** | Tabs for `Overview` (package kind & support reason), `Settings` (runtime, profile, Smart Delivery target, CIK key path, live multiplayer, online/offline, NVAPI, request signing), `Saves` (pull, status, 2-step confirmed push, checkpoints, backup/conflict restore), `Achievements`, `Audit`, and `Live Log` |
+| **Store & Owned** | Account Games & Applications sync, DisplayCatalog lookup, support badges, and download queueing |
+| **Queue** | Persistent parallel `scripts/download_game.sh` jobs (`downloads.json`) with progress, speed/ETA, `Pause`/`Resume`/`Retry`/`Play`/`Remove`, and logs |
 | **Accounts** | Gamerpic, gamertags, `xodus-cli` / `xsts` status, sign-in/refresh/sign-out, and Social/Presence summary |
-| **Settings** | Default dirs, runtime, profile, NVAPI, download threads, market, Proton detection, and Steam/Heroic/Lutris installers |
+| **Settings** | Default dirs, runtime, profile, NVAPI, Retail Console Packages (CIK dir, count, default target), Live Multiplayer (RTA + MPSD), download threads, market, Proton detection, and Steam/Heroic/Lutris installers |
 | **Logs** | Rolling log viewer for sync, downloads, launches, and lifecycle tasks |
 
 ## 4. Building & Running

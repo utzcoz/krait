@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::models::{FilterMode, GameEntry, GameSource, GameStatus, PlaytimeMap, SortMode};
+use crate::models::{
+    FilterMode, GameEntry, GameSource, GameStatus, ItemKind, PackageKind, PlaytimeMap, SortMode,
+    SupportStatus,
+};
 use krait_inspect::manifest::{find_game_config, parse_microsoft_game_config};
 use krait_run::config::select_executable;
 use krait_run::xodus_bridge::is_encrypted_xodus_exe;
@@ -104,6 +107,73 @@ fn looks_like_product_id(name: &str) -> bool {
     name.len() == 12 && name.starts_with('9') && name.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+fn extract_xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("<{tag}");
+    let mut offset = 0usize;
+    while let Some(rel_start) = xml[offset..].find(&needle) {
+        let start = offset + rel_start;
+        let after = start + needle.len();
+        let next_ch = xml[after..].chars().next();
+        if !matches!(next_ch, Some(c) if c.is_ascii_whitespace() || c == '>' || c == '/') {
+            offset = after;
+            continue;
+        }
+        let rest = &xml[start..];
+        let end = rest.find('>')?;
+        let header = &rest[..end];
+        let attr_needle = format!("{attr}=\"");
+        if let Some(aidx) = header.find(&attr_needle) {
+            let aval = &header[aidx + attr_needle.len()..];
+            let aend = aval.find('"')?;
+            let val = aval[..aend].trim();
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+        offset = start + end + 1;
+    }
+    None
+}
+
+fn extract_xml_elem_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_owned())
+}
+
+pub fn count_cik_files(path: &Path) -> usize {
+    if path.is_file() {
+        let is_cik = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cik"));
+        let len_ok = fs::metadata(path)
+            .map(|m| matches!(m.len(), 32 | 48))
+            .unwrap_or(false);
+        return usize::from(is_cik && len_ok);
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("cik"))
+                && fs::metadata(&p)
+                    .map(|m| matches!(m.len(), 32 | 48))
+                    .unwrap_or(false)
+        })
+        .count()
+}
+
 pub fn scan_local_games(scan_dirs: &[PathBuf]) -> Vec<GameEntry> {
     let mut found = Vec::new();
     let mut seen_paths = HashSet::new();
@@ -123,81 +193,157 @@ pub fn scan_local_games(scan_dirs: &[PathBuf]) -> Vec<GameEntry> {
                 continue;
             }
             let folder_name = entry.file_name().to_string_lossy().into_owned();
-            let Some(cfg_path) = find_game_config(&path) else {
-                continue;
-            };
-            let xml = fs::read_to_string(&cfg_path).unwrap_or_default();
-            let manifest = parse_microsoft_game_config(&xml);
-            let title_id = manifest
-                .title_id
-                .clone()
-                .unwrap_or_else(|| "00000000".to_owned());
-            let selected = select_executable(&manifest, None);
-            let exe_name = selected.map(|s| s.name.clone());
-            let is_encrypted = exe_name
-                .as_deref()
-                .is_some_and(|e| is_encrypted_xodus_exe(&path, &path.join(e)));
-            let product_id = manifest
-                .store_id
-                .clone()
-                .filter(|s| looks_like_product_id(s))
-                .or_else(|| looks_like_product_id(&folder_name).then_some(folder_name.clone()));
-            let title = manifest
-                .display_name
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| manifest.msa_app_id.as_deref().map(|_| folder_name.clone()))
-                .unwrap_or_else(|| folder_name.clone());
-            let cover_path = find_cover_image(&path, &manifest);
-            let disk_size_bytes = dir_size_bytes(&path, 5);
-            let base_id = product_id.clone().unwrap_or_else(|| {
-                if title_id != "00000000" {
-                    title_id.clone()
+            if let Some(cfg_path) = find_game_config(&path) {
+                let xml = fs::read_to_string(&cfg_path).unwrap_or_default();
+                let manifest = parse_microsoft_game_config(&xml);
+                let title_id = manifest
+                    .title_id
+                    .clone()
+                    .unwrap_or_else(|| "00000000".to_owned());
+                let selected = select_executable(&manifest, None);
+                let exe_name = selected.map(|s| s.name.clone());
+                let is_encrypted = exe_name
+                    .as_deref()
+                    .is_some_and(|e| is_encrypted_xodus_exe(&path, &path.join(e)));
+                let product_id = manifest
+                    .store_id
+                    .clone()
+                    .filter(|s| looks_like_product_id(s))
+                    .or_else(|| looks_like_product_id(&folder_name).then_some(folder_name.clone()));
+                let title = manifest
+                    .display_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| manifest.msa_app_id.as_deref().map(|_| folder_name.clone()))
+                    .unwrap_or_else(|| folder_name.clone());
+                let cover_path = find_cover_image(&path, &manifest);
+                let disk_size_bytes = dir_size_bytes(&path, 5);
+                let base_id = product_id.clone().unwrap_or_else(|| {
+                    if title_id != "00000000" {
+                        title_id.clone()
+                    } else {
+                        folder_name.clone()
+                    }
+                });
+                let id = if used_ids.insert(base_id.to_ascii_lowercase()) {
+                    base_id
                 } else {
-                    folder_name.clone()
-                }
-            });
-            let id = if used_ids.insert(base_id.to_ascii_lowercase()) {
-                base_id
-            } else {
-                let path_hash = &krait_cloud::sha256_hex(path.to_string_lossy().as_bytes())[..8];
-                let mut cand = format!("{base_id}-{path_hash}");
-                let mut n = 2u32;
-                while !used_ids.insert(cand.to_ascii_lowercase()) {
-                    cand = format!("{base_id}-{path_hash}-{n}");
-                    n += 1;
-                }
-                cand
-            };
-            let publisher = manifest
-                .identity
-                .as_ref()
-                .map(|i| i.publisher.clone())
-                .filter(|s| !s.trim().is_empty());
+                    let path_hash =
+                        &krait_cloud::sha256_hex(path.to_string_lossy().as_bytes())[..8];
+                    let mut cand = format!("{base_id}-{path_hash}");
+                    let mut n = 2u32;
+                    while !used_ids.insert(cand.to_ascii_lowercase()) {
+                        cand = format!("{base_id}-{path_hash}-{n}");
+                        n += 1;
+                    }
+                    cand
+                };
+                let publisher = manifest
+                    .identity
+                    .as_ref()
+                    .map(|i| i.publisher.clone())
+                    .filter(|s| !s.trim().is_empty());
+                let console_only_exec = !manifest.executables.is_empty()
+                    && manifest.executables.iter().all(|ex| {
+                        let f = ex.target_device_family.to_ascii_lowercase();
+                        f.contains("scarlett") || f.contains("xbox")
+                    });
+                let (package_kind, support_status, support_reason, devices) = if console_only_exec {
+                    (
+                        PackageKind::ConsoleXvc,
+                        SupportStatus::ConsoleReady,
+                        Some(
+                            "Unpacked console package ready for Scarlett/native runtime."
+                                .to_owned(),
+                        ),
+                        vec!["XboxSeries".to_owned()],
+                    )
+                } else {
+                    (
+                        PackageKind::PcGdk,
+                        SupportStatus::Supported,
+                        Some("Installed local PC GDK/desktop package.".to_owned()),
+                        vec!["PC".to_owned()],
+                    )
+                };
 
-            found.push(GameEntry {
-                id,
-                title,
-                title_id,
-                product_id,
-                publisher,
-                description: None,
-                install_dir: Some(path),
-                exe_name,
-                cover_path,
-                cover_url: None,
-                source: GameSource::Local,
-                status: GameStatus::Installed,
-                disk_size_bytes,
-                playtime_secs: 0,
-                last_played_epoch: None,
-                favorite: false,
-                achievements_unlocked: 0,
-                achievements_total: 0,
-                gamerscore: 0,
-                is_encrypted_msixvc: is_encrypted,
-                devices: vec!["PC".to_owned()],
-            });
+                found.push(GameEntry {
+                    id,
+                    title,
+                    title_id,
+                    product_id,
+                    publisher,
+                    description: None,
+                    install_dir: Some(path),
+                    exe_name,
+                    cover_path,
+                    cover_url: None,
+                    source: GameSource::Local,
+                    status: GameStatus::Installed,
+                    disk_size_bytes,
+                    playtime_secs: 0,
+                    last_played_epoch: None,
+                    favorite: false,
+                    achievements_unlocked: 0,
+                    achievements_total: 0,
+                    gamerscore: 0,
+                    is_encrypted_msixvc: is_encrypted,
+                    devices,
+                    item_kind: ItemKind::Game,
+                    package_kind,
+                    support_status,
+                    support_reason,
+                    multiplayer_capable: false,
+                });
+            } else if path.join("AppxManifest.xml").is_file() {
+                let xml = fs::read_to_string(path.join("AppxManifest.xml")).unwrap_or_default();
+                let title = extract_xml_elem_text(&xml, "DisplayName")
+                    .or_else(|| extract_xml_attr(&xml, "uap:VisualElements", "DisplayName"))
+                    .or_else(|| extract_xml_attr(&xml, "Identity", "Name"))
+                    .filter(|s| !s.starts_with("ms-resource:"))
+                    .unwrap_or_else(|| folder_name.clone());
+                let publisher = extract_xml_elem_text(&xml, "PublisherDisplayName")
+                    .or_else(|| extract_xml_attr(&xml, "Identity", "Publisher"));
+                let exe_name = extract_xml_attr(&xml, "Application", "Executable");
+                let product_id = looks_like_product_id(&folder_name).then_some(folder_name.clone());
+                let disk_size_bytes = dir_size_bytes(&path, 5);
+                let base_id = product_id.clone().unwrap_or_else(|| folder_name.clone());
+                let id = if used_ids.insert(base_id.to_ascii_lowercase()) {
+                    base_id
+                } else {
+                    let path_hash =
+                        &krait_cloud::sha256_hex(path.to_string_lossy().as_bytes())[..8];
+                    format!("{base_id}-{path_hash}")
+                };
+                found.push(GameEntry {
+                    id,
+                    title,
+                    title_id: "00000000".to_owned(),
+                    product_id,
+                    publisher,
+                    description: None,
+                    install_dir: Some(path),
+                    exe_name,
+                    cover_path: None,
+                    cover_url: None,
+                    source: GameSource::Local,
+                    status: GameStatus::Installed,
+                    disk_size_bytes,
+                    playtime_secs: 0,
+                    last_played_epoch: None,
+                    favorite: false,
+                    achievements_unlocked: 0,
+                    achievements_total: 0,
+                    gamerscore: 0,
+                    is_encrypted_msixvc: false,
+                    devices: vec!["PC".to_owned()],
+                    item_kind: ItemKind::Application,
+                    package_kind: PackageKind::PcGdk,
+                    support_status: SupportStatus::Supported,
+                    support_reason: Some("Installed local AppxManifest.xml package.".to_owned()),
+                    multiplayer_capable: false,
+                });
+            }
         }
     }
 
@@ -324,8 +470,24 @@ pub fn merge_libraries(
             if rem.source == GameSource::XboxAccount {
                 loc.source = GameSource::XboxAccount;
             }
-            if !rem.devices.is_empty() {
-                loc.devices = rem.devices;
+            if rem.item_kind == ItemKind::Application {
+                loc.item_kind = ItemKind::Application;
+            }
+            loc.multiplayer_capable |= rem.multiplayer_capable;
+            for dev in rem.devices {
+                if !loc.devices.iter().any(|d| d.eq_ignore_ascii_case(&dev)) {
+                    loc.devices.push(dev);
+                }
+            }
+            if loc.is_installed()
+                && matches!(
+                    loc.package_kind,
+                    PackageKind::ConsoleXvc | PackageKind::ConsoleXvd
+                )
+            {
+                loc.support_status = SupportStatus::ConsoleReady;
+            } else if loc.is_installed() {
+                loc.support_status = SupportStatus::Supported;
             }
         } else {
             merged.push(rem);
@@ -367,8 +529,15 @@ pub fn filter_and_sort<'a>(
         .iter()
         .filter(|e| match filter {
             FilterMode::All => true,
+            FilterMode::Supported => matches!(
+                e.support_status,
+                SupportStatus::Supported | SupportStatus::ConsoleReady
+            ),
             FilterMode::Installed => e.is_installed(),
             FilterMode::Owned => matches!(e.source, GameSource::XboxAccount) || e.is_installed(),
+            FilterMode::Games => e.item_kind == ItemKind::Game,
+            FilterMode::Apps => e.item_kind == ItemKind::Application,
+            FilterMode::Console => e.is_console_package(),
             FilterMode::Favorites => e.favorite,
             FilterMode::Running => e.status == GameStatus::Running,
         })
@@ -700,6 +869,73 @@ mod tests {
                 ("9SAMPLE00001".to_owned(), 100),
                 ("9SAMPLE00002".to_owned(), 500),
             ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scans_appx_manifest_counts_ciks_and_filters_new_modes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_gui_appx_cik_{nanos}"));
+        let app_dir = root.join("9SAMPLEAPP01");
+        let keys_dir = root.join("keys");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&keys_dir).unwrap();
+        fs::write(
+            app_dir.join("AppxManifest.xml"),
+            r#"<Package><Identity Name="Sample.App" Publisher="CN=Sample"/><Properties><DisplayName>SampleApp</DisplayName><PublisherDisplayName>SamplePub</PublisherDisplayName></Properties><Applications><Application Id="App" Executable="SampleApp.exe"/></Applications></Package>"#,
+        )
+        .unwrap();
+        fs::write(keys_dir.join("a.cik"), vec![0u8; 48]).unwrap();
+        fs::write(keys_dir.join("b.cik"), vec![1u8; 32]).unwrap();
+        fs::write(keys_dir.join("bad.cik"), vec![2u8; 10]).unwrap();
+
+        assert_eq!(count_cik_files(&keys_dir), 2);
+        let local = scan_local_games(std::slice::from_ref(&root));
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].title, "SampleApp");
+        assert_eq!(local[0].item_kind, ItemKind::Application);
+        assert_eq!(local[0].support_status, SupportStatus::Supported);
+        assert_eq!(local[0].exe_name.as_deref(), Some("SampleApp.exe"));
+
+        let entries = vec![
+            local[0].clone(),
+            GameEntry {
+                id: "xvc1".to_owned(),
+                title: "ConsoleReady".to_owned(),
+                package_kind: PackageKind::ConsoleXvc,
+                support_status: SupportStatus::ConsoleReady,
+                status: GameStatus::Installed,
+                install_dir: Some(root.join("xvc1")),
+                ..Default::default()
+            },
+            GameEntry {
+                id: "mob1".to_owned(),
+                title: "MobileOnly".to_owned(),
+                item_kind: ItemKind::Application,
+                package_kind: PackageKind::Mobile,
+                support_status: SupportStatus::NotSupported,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            filter_and_sort(&entries, "", FilterMode::Supported, SortMode::TitleAsc).len(),
+            2
+        );
+        assert_eq!(
+            filter_and_sort(&entries, "", FilterMode::Apps, SortMode::TitleAsc).len(),
+            2
+        );
+        assert_eq!(
+            filter_and_sort(&entries, "", FilterMode::Games, SortMode::TitleAsc).len(),
+            1
+        );
+        assert_eq!(
+            filter_and_sort(&entries, "", FilterMode::Console, SortMode::TitleAsc).len(),
+            1
         );
         let _ = fs::remove_dir_all(&root);
     }

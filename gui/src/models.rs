@@ -36,7 +36,56 @@ impl GameStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ItemKind {
+    #[default]
+    Game,
+    Application,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PackageKind {
+    #[default]
+    Unknown,
+    PcGdk,
+    ConsoleXvc,
+    ConsoleXvd,
+    Msixvc2,
+    Mobile,
+}
+
+impl PackageKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::PcGdk => "PC GDK",
+            Self::ConsoleXvc => "Retail Console .xvc",
+            Self::ConsoleXvd => "Console .xvd",
+            Self::Msixvc2 => "MSIXVC2",
+            Self::Mobile => "Mobile",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SupportStatus {
+    #[default]
+    Supported,
+    ConsoleReady,
+    ConsoleNeedsKey,
+    NotSupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RtaConnectionState {
+    #[default]
+    Offline,
+    Connecting,
+    Connected,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct GameEntry {
     pub id: String,
     pub title: String,
@@ -59,12 +108,35 @@ pub struct GameEntry {
     pub gamerscore: u32,
     pub is_encrypted_msixvc: bool,
     pub devices: Vec<String>,
+    pub item_kind: ItemKind,
+    pub package_kind: PackageKind,
+    pub support_status: SupportStatus,
+    pub support_reason: Option<String>,
+    pub multiplayer_capable: bool,
 }
 
 impl GameEntry {
     pub fn is_installed(&self) -> bool {
         matches!(self.status, GameStatus::Installed | GameStatus::Running)
             && self.install_dir.is_some()
+    }
+
+    pub fn is_downloadable(&self) -> bool {
+        self.support_status == SupportStatus::Supported
+            && self
+                .product_id
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+    }
+
+    pub fn is_console_package(&self) -> bool {
+        matches!(
+            self.package_kind,
+            PackageKind::ConsoleXvc | PackageKind::ConsoleXvd | PackageKind::Msixvc2
+        ) || matches!(
+            self.support_status,
+            SupportStatus::ConsoleReady | SupportStatus::ConsoleNeedsKey
+        )
     }
 
     pub fn format_size(&self) -> String {
@@ -124,6 +196,9 @@ pub struct PerGameConfig {
     pub no_notifications: bool,
     pub nvapi: bool,
     pub auth_sign: bool,
+    pub live_multiplayer: bool,
+    pub target_override: String,
+    pub cik_path: String,
     pub proton_dir: String,
     pub extra_args: String,
     pub env_vars: String,
@@ -144,6 +219,9 @@ impl Default for PerGameConfig {
             no_notifications: false,
             nvapi: false,
             auth_sign: false,
+            live_multiplayer: false,
+            target_override: "auto".to_owned(),
+            cik_path: String::new(),
             proton_dir: String::new(),
             extra_args: String::new(),
             env_vars: String::new(),
@@ -156,9 +234,12 @@ impl Default for PerGameConfig {
 pub struct GlobalSettings {
     pub games_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub cik_dir: PathBuf,
     pub default_runtime: String,
     pub default_profile: String,
+    pub default_target: String,
     pub default_nvapi: bool,
+    pub enable_rta_multiplayer: bool,
     pub proton_dir: String,
     pub download_threads: u32,
     pub default_market: String,
@@ -175,15 +256,22 @@ impl Default for GlobalSettings {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".local/share"));
+        let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 32) as u32)
             .unwrap_or(4);
         Self {
             games_dir: xdg_data.join("krait-games"),
             data_dir: xdg_data.join("krait"),
+            cik_dir: xdg_config.join("krait-gui/keys"),
             default_runtime: "proton".to_owned(),
             default_profile: "series-x".to_owned(),
+            default_target: "auto".to_owned(),
             default_nvapi: false,
+            enable_rta_multiplayer: true,
             proton_dir: String::new(),
             download_threads: threads,
             default_market: "US".to_owned(),
@@ -218,6 +306,14 @@ pub struct AccountState {
     pub friends: Vec<krait_cloud::XboxFriendEntry>,
     #[serde(skip)]
     pub loading_social: bool,
+    #[serde(skip)]
+    pub rta_state: RtaConnectionState,
+    #[serde(skip)]
+    pub pending_invites: Vec<krait_cloud::XboxMultiplayerInvite>,
+    #[serde(skip)]
+    pub active_session: Option<krait_cloud::XboxActiveSession>,
+    #[serde(skip)]
+    pub joinable_handles: Vec<krait_cloud::XboxMultiplayerHandle>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -277,6 +373,95 @@ pub struct DownloadJob {
     pub active_run_id: u64,
     pub logs: Vec<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedDownloadJob {
+    pub id: String,
+    pub product_id: String,
+    pub title: String,
+    pub market: String,
+    pub dest_dir: PathBuf,
+    pub threads: u32,
+    pub state: DownloadState,
+    pub percent: f32,
+    pub eta_text: String,
+    pub error: Option<String>,
+    pub updated_epoch: u64,
+}
+
+impl Default for PersistedDownloadJob {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            product_id: String::new(),
+            title: String::new(),
+            market: "US".to_owned(),
+            dest_dir: PathBuf::new(),
+            threads: 4,
+            state: DownloadState::Paused,
+            percent: 0.0,
+            eta_text: String::new(),
+            error: None,
+            updated_epoch: 0,
+        }
+    }
+}
+
+impl PersistedDownloadJob {
+    pub fn from_job(job: &DownloadJob, updated_epoch: u64) -> Self {
+        Self {
+            id: job.id.clone(),
+            product_id: job.product_id.clone(),
+            title: job.title.clone(),
+            market: job.market.clone(),
+            dest_dir: job.dest_dir.clone(),
+            threads: job.threads,
+            state: job.state,
+            percent: job.percent,
+            eta_text: job.eta_text.clone(),
+            error: job.error.clone(),
+            updated_epoch,
+        }
+    }
+
+    pub fn into_download_job(self) -> DownloadJob {
+        let state = if self.state.is_active() {
+            DownloadState::Paused
+        } else {
+            self.state
+        };
+        let note = match state {
+            DownloadState::Paused if self.state.is_active() => {
+                "Restored after restart; resume to continue from .msixvc.st.".to_owned()
+            }
+            DownloadState::Paused => "Paused (preserved in downloads.json).".to_owned(),
+            DownloadState::Completed => format!("Installed at {}", self.dest_dir.display()),
+            DownloadState::Failed => "Previous download failed; retry when ready.".to_owned(),
+            _ => String::new(),
+        };
+        DownloadJob {
+            id: self.id,
+            product_id: self.product_id,
+            title: self.title,
+            market: self.market,
+            dest_dir: self.dest_dir,
+            threads: self.threads.clamp(1, 32),
+            state,
+            percent: self.percent.clamp(0.0, 100.0),
+            speed_text: String::new(),
+            eta_text: self.eta_text,
+            pid: None,
+            active_run_id: 0,
+            logs: if note.is_empty() {
+                Vec::new()
+            } else {
+                vec![note]
+            },
+            error: self.error,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,18 +594,40 @@ impl DetailTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterMode {
     All,
+    Supported,
     Installed,
     Owned,
+    Games,
+    Apps,
+    Console,
     Favorites,
     Running,
 }
 
 impl FilterMode {
+    pub const fn all() -> [Self; 9] {
+        [
+            Self::All,
+            Self::Supported,
+            Self::Installed,
+            Self::Owned,
+            Self::Games,
+            Self::Apps,
+            Self::Console,
+            Self::Favorites,
+            Self::Running,
+        ]
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::Supported => "Supported",
             Self::Installed => "Installed",
             Self::Owned => "Owned",
+            Self::Games => "Games",
+            Self::Apps => "Apps",
+            Self::Console => "Console",
             Self::Favorites => "Favorites",
             Self::Running => "Running",
         }
@@ -428,9 +635,13 @@ impl FilterMode {
 
     pub fn next(self) -> Self {
         match self {
-            Self::All => Self::Installed,
+            Self::All => Self::Supported,
+            Self::Supported => Self::Installed,
             Self::Installed => Self::Owned,
-            Self::Owned => Self::Favorites,
+            Self::Owned => Self::Games,
+            Self::Games => Self::Apps,
+            Self::Apps => Self::Console,
+            Self::Console => Self::Favorites,
             Self::Favorites => Self::Running,
             Self::Running => Self::All,
         }
@@ -547,7 +758,10 @@ mod tests {
     fn detail_tab_and_filter_mode_cycle() {
         assert_eq!(DetailTab::Overview.prev(), DetailTab::Logs);
         assert_eq!(DetailTab::Logs.next(), DetailTab::Overview);
-        assert_eq!(FilterMode::All.next(), FilterMode::Installed);
+        assert_eq!(FilterMode::All.next(), FilterMode::Supported);
+        assert_eq!(FilterMode::Supported.next(), FilterMode::Installed);
+        assert_eq!(FilterMode::Games.next(), FilterMode::Apps);
+        assert_eq!(FilterMode::Apps.next(), FilterMode::Console);
         assert_eq!(FilterMode::Running.next(), FilterMode::All);
     }
 }

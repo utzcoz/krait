@@ -235,6 +235,8 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 
 ### `krait-gui`
 
+Native GPUI launcher with silent KDE KWallet / GNOME Secret Service sign-in, full Games & Applications sync, support badges (`Supported`, `Console · Ready`, `Console · Needs CIK`, `Not Supported`), persistent download queue (`downloads.json`), retail `.xvc`/`.xvd` + user `.cik` import, and live Xbox Live multiplayer (MPSD, SmartMatch, RTA). See [07-gpui-launcher.md](./docs/07-gpui-launcher.md) and the [interactive HTML mock](./docs/gui-design-mock.html).
+
 ```bash
 cargo build -p krait-gui            # Wayland (default)
 cargo build -p krait-gui --features x11
@@ -295,6 +297,11 @@ cargo build -p krait-gui --features x11
 | `KRAIT_XODUS_TOKEN` | *(unset)* | Online session token from `xodus-cli` |
 | `KRAIT_AUTH_DIR` | *(ephemeral)* | `0700` IPC dir for the per-URL XSTS auth broker |
 | `KRAIT_AUTH_SIGN` | `0` / `1` | Enable Policy v1 ECDSA P-256 request signing |
+| `KRAIT_LIVE_MULTIPLAYER` | `0` / `1` | Enable live multiplayer session and RTA flags when launching from `krait-gui` |
+| `KRAIT_CIK_PATH` | *(unset)* | Optional user-supplied `.cik` file or directory passed when launching console packages |
+| `KRAIT_XBL_MPSD_URL` | `https://sessiondirectory.xboxlive.com` | Override MPSD endpoint base URL |
+| `KRAIT_XBL_SMARTMATCH_URL` | `https://smartmatch.xboxlive.com` | Override SmartMatch endpoint base URL |
+| `KRAIT_XBL_RTA_URL` | `wss://rta.xboxlive.com/connect` | Override Xbox Live RTA WebSocket URL |
 | `KRAIT_XODUS_BIN` | *(auto)* | Path to `xodus-cli` |
 | `KRAIT_XODUS_SERVICE_BIN` | *(auto)* | Path to `xodus-service` for `--start-xodus-service` |
 | `KRAIT_ALLOW_XODUS_LOG` | `0` / `1` | Preserve `XODUS_LOG` when calling `xodus-cli` |

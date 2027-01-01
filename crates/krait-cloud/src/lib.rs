@@ -2,6 +2,7 @@
 
 pub mod achievements;
 pub mod http;
+pub mod multiplayer;
 pub mod notify;
 pub mod nsal;
 pub mod profile;
@@ -19,6 +20,15 @@ pub use achievements::{
 };
 pub use http::{
     base64_encode, connect_tls, percent_encode_segment, send, HttpRequest, HttpResponse, TlsStream,
+};
+pub use multiplayer::{
+    fetch_joinable_friend_handles, fetch_joinable_friend_handles_with_base, fetch_pending_invites,
+    fetch_pending_invites_with_base, leave_mpsd_session_with_base, mpsd_base_url,
+    parse_mpsd_handles_json, parse_smartmatch_ticket_json, probe_rta_endpoint_reachable,
+    query_mpsd_handles, query_mpsd_handles_with_base, rta_ws_url, send_mpsd_invite_with_base,
+    smartmatch_base_url, MpsdSessionRef, SmartMatchTicket, XboxActiveSession,
+    XboxMultiplayerHandle, XboxMultiplayerInvite, DEFAULT_MPSD_URL, DEFAULT_RTA_WS_URL,
+    DEFAULT_SMARTMATCH_URL,
 };
 pub use notify::{notify_achievement_unlocked, notify_achievements_summary, NotificationConfig};
 pub use nsal::{NsalDocument, NsalEndpoint, NsalTable};

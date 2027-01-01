@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::models::{DetailTab, DownloadState, FilterMode, GameStatus, GuideTab, NavTab, SortMode};
+use crate::models::{
+    DetailTab, DownloadState, FilterMode, GameStatus, GuideTab, ItemKind, NavTab, SortMode,
+    SupportStatus,
+};
 use serde::{Deserialize, Serialize};
 use std::env;
 
@@ -209,10 +212,54 @@ pub struct Strings {
 
     // Filters & sort
     pub filter_all: &'static str,
+    pub filter_supported: &'static str,
     pub filter_installed: &'static str,
     pub filter_owned: &'static str,
+    pub filter_games: &'static str,
+    pub filter_apps: &'static str,
+    pub filter_console: &'static str,
     pub filter_favorites: &'static str,
     pub filter_running: &'static str,
+
+    // Support classification & item kinds
+    pub support_supported: &'static str,
+    pub support_console_ready: &'static str,
+    pub support_console_needs_cik: &'static str,
+    pub support_not_supported: &'static str,
+    pub kind_game: &'static str,
+    pub kind_app: &'static str,
+
+    // Retail console packages & live multiplayer
+    pub view_queue: &'static str,
+    pub add_cik: &'static str,
+    pub import_console_pkg: &'static str,
+    pub inspect_pkg: &'static str,
+    pub extract_add: &'static str,
+    pub cik_key_dir: &'static str,
+    pub cik_keys_loaded: &'static str,
+    pub reload_keys: &'static str,
+    pub smart_delivery_target: &'static str,
+    pub cik_key_path: &'static str,
+    pub console_clean_room_note: &'static str,
+    pub retail_console_packages: &'static str,
+    pub live_multiplayer: &'static str,
+    pub live_multiplayer_desc: &'static str,
+    pub rta_connected: &'static str,
+    pub rta_offline: &'static str,
+    pub incoming_invites: &'static str,
+    pub active_session_mp: &'static str,
+    pub accept_and_launch: &'static str,
+    pub decline: &'static str,
+    pub join_word: &'static str,
+    pub invite_word: &'static str,
+    pub leave_session: &'static str,
+    pub invite_sent: &'static str,
+    pub invites_word: &'static str,
+    pub persisted_downloads_note: &'static str,
+    pub tab_store_folder: &'static str,
+    pub tab_console_xvc: &'static str,
+    pub ph_pkg_path: &'static str,
+    pub ph_cik_path: &'static str,
     pub sort_prefix: &'static str,
     pub sort_title_asc: &'static str,
     pub sort_recent: &'static str,
@@ -569,10 +616,30 @@ impl Strings {
     pub const fn filter_mode(&self, mode: FilterMode) -> &'static str {
         match mode {
             FilterMode::All => self.filter_all,
+            FilterMode::Supported => self.filter_supported,
             FilterMode::Installed => self.filter_installed,
             FilterMode::Owned => self.filter_owned,
+            FilterMode::Games => self.filter_games,
+            FilterMode::Apps => self.filter_apps,
+            FilterMode::Console => self.filter_console,
             FilterMode::Favorites => self.filter_favorites,
             FilterMode::Running => self.filter_running,
+        }
+    }
+
+    pub const fn support_status(&self, status: SupportStatus) -> &'static str {
+        match status {
+            SupportStatus::Supported => self.support_supported,
+            SupportStatus::ConsoleReady => self.support_console_ready,
+            SupportStatus::ConsoleNeedsKey => self.support_console_needs_cik,
+            SupportStatus::NotSupported => self.support_not_supported,
+        }
+    }
+
+    pub const fn item_kind(&self, kind: ItemKind) -> &'static str {
+        match kind {
+            ItemKind::Game => self.kind_game,
+            ItemKind::Application => self.kind_app,
         }
     }
 
@@ -648,10 +715,50 @@ pub const EN: Strings = Strings {
     dl_failed: "Failed",
 
     filter_all: "All",
+    filter_supported: "Supported",
     filter_installed: "Installed",
     filter_owned: "Owned",
+    filter_games: "Games",
+    filter_apps: "Apps",
+    filter_console: "Console",
     filter_favorites: "Favorites",
     filter_running: "Running",
+    support_supported: "Supported",
+    support_console_ready: "Console · Ready",
+    support_console_needs_cik: "Console · Needs CIK",
+    support_not_supported: "Not Supported",
+    kind_game: "Game",
+    kind_app: "App",
+    view_queue: "View Queue",
+    add_cik: "Add CIK",
+    import_console_pkg: "Import Console Package",
+    inspect_pkg: "Inspect Package",
+    extract_add: "Extract & Add to Library",
+    cik_key_dir: "CIK Key Directory",
+    cik_keys_loaded: ".cik key(s) loaded",
+    reload_keys: "Reload Keys",
+    smart_delivery_target: "Smart Delivery Target",
+    cik_key_path: "Console CIK Key Path",
+    console_clean_room_note: "Clean-room rule: Krait never ships, fetches, or logs retail keys. Store user-supplied .cik files outside the repository.",
+    retail_console_packages: "Retail Console Packages (.xvc / .xvd / .cik)",
+    live_multiplayer: "Live Multiplayer",
+    live_multiplayer_desc: "Uses signed-in XSTS tokens and ES256 request signing for MPSD sessions, invites, SmartMatch, and RTA presence.",
+    rta_connected: "RTA: Connected",
+    rta_offline: "RTA: Offline",
+    incoming_invites: "Incoming Invites",
+    active_session_mp: "Active Session",
+    accept_and_launch: "Accept & Launch",
+    decline: "Decline",
+    join_word: "Join",
+    invite_word: "Invite",
+    leave_session: "Leave Session",
+    invite_sent: "Sent invite to",
+    invites_word: "Invite(s)",
+    persisted_downloads_note: "Persisted in ~/.config/krait-gui/downloads.json",
+    tab_store_folder: "Store ID / Local Folder",
+    tab_console_xvc: "Retail Console (.xvc / .xvd + CIK)",
+    ph_pkg_path: "/path/to/package.xvc",
+    ph_cik_path: "Optional .cik file (auto-matches CikStore)",
     sort_prefix: "Sort",
     sort_title_asc: "Title A–Z",
     sort_recent: "Recent",
@@ -962,10 +1069,52 @@ pub const ZH_CN: Strings = Strings {
     dl_failed: "失败",
 
     filter_all: "全部",
+    filter_supported: "已支持",
     filter_installed: "已安装",
     filter_owned: "已拥有",
+    filter_games: "游戏",
+    filter_apps: "应用",
+    filter_console: "主机包",
     filter_favorites: "收藏",
     filter_running: "运行中",
+    support_supported: "已支持",
+    support_console_ready: "主机 · 就绪",
+    support_console_needs_cik: "主机 · 需 CIK",
+    support_not_supported: "暂不支持",
+    kind_game: "游戏",
+    kind_app: "应用",
+    view_queue: "查看队列",
+    add_cik: "添加 CIK",
+    import_console_pkg: "导入主机包",
+    inspect_pkg: "检查包信息",
+    extract_add: "解包并加入库",
+    cik_key_dir: "CIK 密钥目录",
+    cik_keys_loaded: "个 .cik 密钥已加载",
+    reload_keys: "重载密钥",
+    smart_delivery_target: "智能分发目标",
+    cik_key_path: "主机 CIK 密钥路径",
+    console_clean_room_note:
+        "洁净室规则：Krait 不会内置、下载或记录零售密钥。请将自备 .cik 文件放在仓库外。",
+    retail_console_packages: "零售主机包 (.xvc / .xvd / .cik)",
+    live_multiplayer: "在线多人",
+    live_multiplayer_desc:
+        "使用已登录的 XSTS 令牌与 ES256 请求签名支持 MPSD 会话、邀请、SmartMatch 与 RTA 在线状态。",
+    rta_connected: "RTA：已连接",
+    rta_offline: "RTA：离线",
+    incoming_invites: "收到的邀请",
+    active_session_mp: "当前会话",
+    accept_and_launch: "接受并启动",
+    decline: "拒绝",
+    join_word: "加入",
+    invite_word: "邀请",
+    leave_session: "离开会话",
+    invite_sent: "已发送邀请给",
+    invites_word: "条邀请",
+    persisted_downloads_note: "持久化保存于 ~/.config/krait-gui/downloads.json",
+    tab_store_folder: "商店 ID / 本地目录",
+    tab_console_xvc: "零售主机包 (.xvc / .xvd + CIK)",
+    ph_pkg_path: "/path/to/package.xvc",
+    ph_cik_path: "可选 .cik 文件（留空则自动匹配密钥目录）",
     sort_prefix: "排序",
     sort_title_asc: "名称 A–Z",
     sort_recent: "最近游玩",
@@ -1276,10 +1425,52 @@ pub const ZH_TW: Strings = Strings {
     dl_failed: "失敗",
 
     filter_all: "全部",
+    filter_supported: "已支援",
     filter_installed: "已安裝",
     filter_owned: "已擁有",
+    filter_games: "遊戲",
+    filter_apps: "應用",
+    filter_console: "主機套件",
     filter_favorites: "最愛",
     filter_running: "執行中",
+    support_supported: "已支援",
+    support_console_ready: "主機 · 就緒",
+    support_console_needs_cik: "主機 · 需 CIK",
+    support_not_supported: "暫不支援",
+    kind_game: "遊戲",
+    kind_app: "應用",
+    view_queue: "查看佇列",
+    add_cik: "新增 CIK",
+    import_console_pkg: "匯入主機套件",
+    inspect_pkg: "檢查套件資訊",
+    extract_add: "解包並加入庫",
+    cik_key_dir: "CIK 金鑰目錄",
+    cik_keys_loaded: "個 .cik 金鑰已載入",
+    reload_keys: "重載金鑰",
+    smart_delivery_target: "智慧分發目標",
+    cik_key_path: "主機 CIK 金鑰路徑",
+    console_clean_room_note:
+        "潔淨室規則：Krait 不會內建、下載或記錄零售金鑰。請將自備 .cik 檔案放在倉庫外。",
+    retail_console_packages: "零售主機套件 (.xvc / .xvd / .cik)",
+    live_multiplayer: "線上多人",
+    live_multiplayer_desc:
+        "使用已登入的 XSTS 權杖與 ES256 請求簽章支援 MPSD 工作階段、邀請、SmartMatch 與 RTA 狀態。",
+    rta_connected: "RTA：已連線",
+    rta_offline: "RTA：離線",
+    incoming_invites: "收到的邀請",
+    active_session_mp: "目前工作階段",
+    accept_and_launch: "接受並啟動",
+    decline: "拒絕",
+    join_word: "加入",
+    invite_word: "邀請",
+    leave_session: "離開工作階段",
+    invite_sent: "已發送邀請給",
+    invites_word: "則邀請",
+    persisted_downloads_note: "持久化儲存於 ~/.config/krait-gui/downloads.json",
+    tab_store_folder: "商店 ID / 本地目錄",
+    tab_console_xvc: "零售主機套件 (.xvc / .xvd + CIK)",
+    ph_pkg_path: "/path/to/package.xvc",
+    ph_cik_path: "可選 .cik 檔案（留空則自動匹配金鑰目錄）",
     sort_prefix: "排序",
     sort_title_asc: "名稱 A–Z",
     sort_recent: "最近遊玩",
@@ -1600,6 +1791,16 @@ mod tests {
             assert!(!t.game_status(GameStatus::Installed).is_empty());
             assert!(!t.download_state(DownloadState::Downloading).is_empty());
             assert!(!t.filter_mode(FilterMode::Favorites).is_empty());
+            assert!(!t.filter_mode(FilterMode::Supported).is_empty());
+            assert!(!t.filter_mode(FilterMode::Games).is_empty());
+            assert!(!t.filter_mode(FilterMode::Apps).is_empty());
+            assert!(!t.filter_mode(FilterMode::Console).is_empty());
+            assert!(!t.support_status(SupportStatus::Supported).is_empty());
+            assert!(!t.support_status(SupportStatus::ConsoleReady).is_empty());
+            assert!(!t.support_status(SupportStatus::ConsoleNeedsKey).is_empty());
+            assert!(!t.support_status(SupportStatus::NotSupported).is_empty());
+            assert!(!t.item_kind(ItemKind::Game).is_empty());
+            assert!(!t.item_kind(ItemKind::Application).is_empty());
             assert!(!t.sort_mode(SortMode::RecentlyPlayed).is_empty());
             assert!(!t.detail_tab(DetailTab::Achievements).is_empty());
             assert!(!t.guide_tab(GuideTab::People).is_empty());

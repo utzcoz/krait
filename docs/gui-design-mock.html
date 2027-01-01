@@ -1,0 +1,2845 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Krait — GUI Design Review (Mock)</title>
+<style>
+  :root {
+    --bg-base: #0c0d10;
+    --bg-sidebar: #12141a;
+    --bg-surface: #161920;
+    --bg-card: #1d212b;
+    --bg-card-hover: #272d3b;
+    --bg-input: #101319;
+    --border: #2e3442;
+    --border-subtle: rgba(255, 255, 255, 0.08);
+    --focus-ring: #f3f6fa;
+    --text-primary: #eef2f7;
+    --text-secondary: #b0bdd0;
+    --text-muted: #7b889e;
+    --xbox-green: #107c10;
+    --xbox-green-bright: #16a34a;
+    --xbox-green-glow: #22c55e;
+    --cyan: #38bdf8;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --red-hover: #dc2626;
+    --indigo: #818cf8;
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --radius-xl: 18px;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg-base);
+    color: var(--text-primary);
+    font-family: "Inter", "Segoe UI", "Noto Sans", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    overflow: hidden;
+  }
+
+  button, input, select {
+    font-family: inherit;
+    font-size: inherit;
+    color: inherit;
+  }
+
+  .app-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    position: relative;
+    background:
+      radial-gradient(ellipse 900px 420px at 18% 0%, rgba(16, 124, 16, 0.14), transparent 70%),
+      radial-gradient(ellipse 700px 380px at 90% 10%, rgba(56, 189, 248, 0.08), transparent 70%),
+      var(--bg-base);
+  }
+
+  /* Top Console Bar */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    height: 54px;
+    padding: 0 18px;
+    background: rgba(18, 20, 26, 0.94);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    z-index: 20;
+  }
+
+  .topbar-left, .topbar-center, .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .brand-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 11px 5px 6px;
+    background: rgba(34, 197, 94, 0.12);
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    border-radius: 999px;
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--text-primary);
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .brand-btn:hover {
+    background: rgba(34, 197, 94, 0.22);
+    border-color: var(--xbox-green-glow);
+  }
+  .brand-dot {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, #22c55e, #107c10);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 800;
+    color: #06130a;
+    box-shadow: 0 0 12px rgba(34, 197, 94, 0.35);
+  }
+
+  .nav-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .nav-pill:hover {
+    background: var(--bg-card);
+    color: var(--text-primary);
+  }
+  .nav-pill.active {
+    background: var(--bg-card-hover);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #fff;
+  }
+  .nav-count {
+    background: var(--amber);
+    color: #111;
+    font-size: 10px;
+    font-weight: 800;
+    padding: 1px 6px;
+    border-radius: 999px;
+  }
+
+  .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .icon-btn:hover {
+    background: var(--bg-card-hover);
+    color: var(--text-primary);
+  }
+
+  .presence-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(34, 197, 94, 0.4);
+    background: rgba(34, 197, 94, 0.12);
+    color: var(--xbox-green-glow);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .presence-pill.offline {
+    border-color: var(--border);
+    background: var(--bg-card);
+    color: var(--text-muted);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .dot-green { background: var(--xbox-green-glow); }
+  .dot-cyan { background: var(--cyan); }
+  .dot-amber { background: var(--amber); }
+  .dot-red { background: var(--red); }
+  .dot-muted { background: var(--text-muted); }
+
+  .acct-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 10px 3px 4px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .acct-pill:hover { border-color: rgba(255,255,255,0.28); }
+  .avatar {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    background: rgba(34, 197, 94, 0.22);
+    border: 1px solid rgba(34, 197, 94, 0.6);
+    color: var(--xbox-green-glow);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .avatar.lg { width: 52px; height: 52px; font-size: 20px; }
+
+  .lang-select {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 4px 8px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .clock {
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+    color: var(--text-secondary);
+    min-width: 40px;
+    text-align: right;
+  }
+
+  /* Toast Banner */
+  .toast-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 18px;
+    background: rgba(16, 124, 16, 0.2);
+    border-bottom: 1px solid rgba(34, 197, 94, 0.45);
+    color: #dcfce7;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .toast-bar.hidden { display: none; }
+
+  /* Main Scroll Canvas */
+  .main-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 22px 26px;
+  }
+  .view-wrap {
+    max-width: 1320px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  /* Common Components */
+  .section-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: var(--radius-sm);
+    font-weight: 600;
+    font-size: 12px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background 0.14s, border-color 0.14s, transform 0.08s;
+    white-space: nowrap;
+  }
+  .btn:active { transform: translateY(1px); }
+  .btn-primary {
+    background: var(--xbox-green);
+    border-color: rgba(34, 197, 94, 0.5);
+    color: #fff;
+  }
+  .btn-primary:hover { background: var(--xbox-green-bright); }
+  .btn-secondary {
+    background: var(--bg-card);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+  .btn-secondary:hover { background: var(--bg-card-hover); }
+  .btn-amber {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.55);
+    color: #fcd34d;
+  }
+  .btn-amber:hover { background: rgba(245, 158, 11, 0.25); }
+  .btn-danger {
+    background: rgba(239, 68, 68, 0.18);
+    border-color: rgba(239, 68, 68, 0.6);
+    color: #fecaca;
+  }
+  .btn-danger:hover { background: var(--red-hover); color: #fff; }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    background: var(--bg-card);
+    border-color: var(--border);
+    color: var(--text-muted);
+  }
+  .btn-block { width: 100%; }
+
+  .pill-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.14s;
+  }
+  .pill-toggle:hover { background: var(--bg-card-hover); color: var(--text-primary); }
+  .pill-toggle.active {
+    background: rgba(34, 197, 94, 0.18);
+    border-color: var(--xbox-green-glow);
+    color: #fff;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    border: 1px solid transparent;
+  }
+  .badge-green  { color: #4ade80; background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.4); }
+  .badge-cyan   { color: #7dd3fc; background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.4); }
+  .badge-amber  { color: #fcd34d; background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45); }
+  .badge-red    { color: #fca5a5; background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.45); }
+  .badge-indigo { color: #c7d2fe; background: rgba(129, 140, 248, 0.15); border-color: rgba(129, 140, 248, 0.45); }
+  .badge-muted  { color: var(--text-secondary); background: rgba(123, 136, 158, 0.16); border-color: rgba(123, 136, 158, 0.35); }
+
+  .input {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 7px 11px;
+    color: var(--text-primary);
+    outline: none;
+    min-width: 180px;
+  }
+  .input:focus { border-color: var(--xbox-green-glow); }
+
+  .progress-track {
+    width: 100%;
+    height: 8px;
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--xbox-green-glow);
+    transition: width 0.25s ease;
+  }
+  .progress-fill.cyan { background: var(--cyan); }
+  .progress-fill.amber { background: var(--amber); }
+  .progress-fill.red { background: var(--red); }
+
+  .row { display: flex; align-items: center; gap: 10px; }
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .row-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .col { display: flex; flex-direction: column; gap: 6px; }
+  .muted { color: var(--text-muted); }
+  .secondary { color: var(--text-secondary); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .text-xs { font-size: 11px; }
+  .text-sm { font-size: 12px; }
+  .text-lg { font-size: 16px; font-weight: 700; }
+  .text-xl { font-size: 20px; font-weight: 700; }
+  .text-2xl { font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
+
+  /* Hero */
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 360px;
+    gap: 20px;
+    align-items: stretch;
+    padding: 22px 24px;
+    border-radius: var(--radius-xl);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: linear-gradient(125deg, #16202a 0%, #141820 55%, #111318 100%);
+    min-height: 218px;
+    position: relative;
+    overflow: hidden;
+  }
+  .hero-content {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 14px;
+    z-index: 1;
+  }
+  .hero-art {
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: #101520;
+    min-height: 170px;
+  }
+  .hero-art svg { width: 100%; height: 100%; display: block; }
+
+  /* Recent Strip */
+  .recent-strip {
+    display: flex;
+    align-items: flex-end;
+    gap: 12px;
+    overflow-x: auto;
+    padding: 4px 2px 6px;
+  }
+  .recent-tile {
+    position: relative;
+    flex-shrink: 0;
+    width: 158px;
+    height: 150px;
+    border-radius: var(--radius-lg);
+    background: var(--bg-card);
+    border: 2px solid rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+    cursor: pointer;
+    transition: transform 0.12s, border-color 0.12s;
+  }
+  .recent-tile:hover { transform: translateY(-2px); border-color: rgba(255, 255, 255, 0.35); }
+  .recent-tile.focused {
+    width: 204px;
+    height: 186px;
+    border-color: var(--focus-ring);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  }
+  .recent-tile svg { width: 100%; height: 100%; display: block; }
+  .tile-dot {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(0,0,0,0.7);
+  }
+  .tile-caption {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    padding: 8px 10px;
+    background: linear-gradient(transparent, rgba(9, 11, 15, 0.94) 38%);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .tile-caption-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #fff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tile-caption-sub {
+    font-size: 10px;
+    color: var(--text-secondary);
+  }
+  .my-games-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    text-align: center;
+    padding: 12px;
+  }
+
+  /* Hub Tiles */
+  .hub-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .hub-tile {
+    background: var(--bg-card);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: var(--radius-lg);
+    padding: 14px 16px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: background 0.14s, border-color 0.14s;
+  }
+  .hub-tile:hover { background: var(--bg-card-hover); border-color: rgba(255, 255, 255, 0.28); }
+  .hub-tile-title { font-size: 13px; font-weight: 600; color: #fff; }
+  .hub-tile-sub { font-size: 11px; color: var(--text-muted); }
+
+  /* Pinned Row */
+  .pinned-strip { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 2px; }
+  .pinned-tile {
+    position: relative;
+    width: 170px;
+    height: 102px;
+    border-radius: var(--radius-md);
+    border: 1px solid rgba(255,255,255,0.12);
+    overflow: hidden;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .pinned-tile svg { width: 100%; height: 100%; display: block; }
+
+  /* Library Grid & List */
+  .cards-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(238px, 1fr));
+    gap: 16px;
+  }
+  .game-card {
+    background: var(--bg-card);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    cursor: pointer;
+    transition: background 0.14s, border-color 0.14s, transform 0.12s;
+  }
+  .game-card:hover {
+    background: var(--bg-card-hover);
+    border-color: rgba(255, 255, 255, 0.28);
+    transform: translateY(-2px);
+  }
+  .card-cover {
+    height: 132px;
+    width: 100%;
+    position: relative;
+    overflow: hidden;
+    background: #101520;
+  }
+  .card-cover svg { width: 100%; height: 100%; display: block; }
+  .card-body {
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex: 1;
+  }
+  .card-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .fav-btn {
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    font-size: 15px;
+    padding: 0 2px;
+    color: var(--text-muted);
+  }
+  .fav-btn.on { color: var(--amber); }
+
+  .list-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    background: var(--bg-card);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: var(--radius-md);
+    cursor: pointer;
+  }
+  .list-row:hover { background: var(--bg-card-hover); }
+
+  /* Detail Header */
+  .detail-header {
+    display: grid;
+    grid-template-columns: 270px minmax(0, 1fr);
+    gap: 20px;
+    align-items: center;
+  }
+  .detail-cover {
+    height: 154px;
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }
+  .detail-cover svg { width: 100%; height: 100%; display: block; }
+
+  .settings-row {
+    display: grid;
+    grid-template-columns: 185px minmax(0, 1fr);
+    gap: 12px;
+    align-items: center;
+  }
+
+  .code-box {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    line-height: 1.55;
+    max-height: 360px;
+    overflow-y: auto;
+  }
+
+  /* Guide Overlay */
+  .guide-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.62);
+    z-index: 60;
+    display: flex;
+    padding: 12px;
+  }
+  .guide-backdrop.hidden { display: none; }
+  .guide-panel {
+    width: 446px;
+    max-width: calc(100vw - 24px);
+    height: 100%;
+    background: rgba(18, 20, 26, 0.97);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: var(--radius-xl);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7);
+  }
+  .guide-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .guide-tabs {
+    display: flex;
+    gap: 4px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    overflow-x: auto;
+  }
+  .guide-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .guide-item {
+    background: var(--bg-card);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: var(--radius-md);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  /* Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.68);
+    z-index: 70;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .modal-backdrop.hidden { display: none; }
+  .modal-card {
+    width: 620px;
+    max-width: 100%;
+    background: var(--bg-surface);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: var(--radius-xl);
+    padding: 20px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+  }
+
+  /* Bottom Hint Bar */
+  .hint-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 36px;
+    padding: 0 18px;
+    background: #080a0d;
+    border-top: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .hint-group { display: flex; align-items: center; gap: 16px; }
+  .hint-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 4px;
+  }
+  .hint-btn:hover { background: var(--bg-card); color: #fff; }
+  .glyph {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 800;
+    border: 1px solid currentColor;
+  }
+  .g-green { color: var(--xbox-green-glow); background: rgba(34,197,94,0.16); }
+  .g-cyan  { color: var(--cyan); background: rgba(56,189,248,0.16); }
+  .g-amber { color: var(--amber); background: rgba(245,158,11,0.16); }
+  .g-red   { color: var(--red); background: rgba(239,68,68,0.16); }
+  .g-muted { color: var(--text-secondary); background: rgba(176,189,208,0.14); }
+
+  .mock-watermark {
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px dashed rgba(245, 158, 11, 0.55);
+    color: #fcd34d;
+    background: rgba(245, 158, 11, 0.08);
+    letter-spacing: 0.03em;
+  }
+
+  .ach-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 800;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 980px) {
+    .hero { grid-template-columns: 1fr; }
+    .hub-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .detail-header { grid-template-columns: 1fr; }
+    .settings-row { grid-template-columns: 1fr; gap: 6px; }
+    .topbar { height: auto; flex-wrap: wrap; padding: 8px 12px; }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar" id="topbar"></header>
+  <div class="toast-bar hidden" id="toast-bar">
+    <span id="toast-text"></span>
+    <button class="btn btn-secondary" style="padding:3px 9px;font-size:11px" onclick="dismissToast()">Dismiss</button>
+  </div>
+  <main class="main-scroll">
+    <div class="view-wrap" id="main-view"></div>
+  </main>
+  <footer class="hint-bar" id="hint-bar"></footer>
+</div>
+
+<div class="guide-backdrop hidden" id="guide-backdrop" onclick="toggleGuide(false)">
+  <aside class="guide-panel" id="guide-panel" onclick="event.stopPropagation()"></aside>
+</div>
+
+<div class="modal-backdrop hidden" id="add-modal-backdrop" onclick="toggleAddModal(false)">
+  <div class="modal-card" id="add-modal-card" onclick="event.stopPropagation()"></div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const I18N = {
+    en: {
+      guide: "Guide",
+      nav_home: "Home",
+      nav_games: "Games",
+      nav_store: "Store",
+      nav_queue: "Queue",
+      nav_profile: "Profile",
+      nav_settings: "Settings",
+      nav_logs: "Logs",
+      search: "Search",
+      online: "Online",
+      offline: "Offline",
+      play: "Play",
+      play_game: "Play Game",
+      stop: "Stop",
+      stop_game: "Stop Game",
+      download: "Download",
+      view_queue: "View Queue",
+      add_cik: "Add CIK",
+      import_xvc: "Import .xvc + CIK",
+      not_supported_btn: "Not Supported",
+      game_card: "Game Card",
+      saves_cloud: "Saves & Cloud",
+      pin: "Pin",
+      pinned: "Pinned",
+      recently_played: "Recently played & ready",
+      my_games_apps: "My games & apps",
+      installed_word: "installed",
+      total_word: "total",
+      ready_word: "ready",
+      installing: "Installing",
+      open_queue: "Open Queue",
+      pinned_favorites: "Pinned favorites",
+      store_owned: "Store & Owned",
+      store_sub: "Sync Games & Apps",
+      people_party: "People & Party",
+      console_settings: "Console Settings",
+      support_supported: "Supported",
+      support_console_ready: "Console · Ready",
+      support_console_needs_cik: "Console · Needs CIK",
+      support_not_supported: "Not Supported",
+      kind_game: "Game",
+      kind_app: "App",
+      status_installed: "Installed",
+      status_running: "Running",
+      status_downloading: "Downloading",
+      status_queued: "Queued",
+      status_paused: "Paused",
+      status_not_installed: "Not Installed",
+      status_completed: "Completed",
+      filter_all: "All",
+      filter_supported: "Supported",
+      filter_installed: "Installed",
+      filter_owned: "Owned",
+      filter_games: "Games",
+      filter_apps: "Apps",
+      filter_console: "Console",
+      filter_favorites: "Favorites",
+      filter_running: "Running",
+      add_game: "+ Add Game / .xvc",
+      refresh: "Refresh",
+      sort: "Sort",
+      grid: "Grid",
+      list: "List",
+      back: "← Back",
+      tab_overview: "Overview",
+      tab_settings: "Game Settings",
+      tab_saves: "Saves & Checkpoints",
+      tab_achievements: "Achievements",
+      tab_audit: "Audit & Verify",
+      tab_logs: "Live Log",
+      live_multiplayer: "Live Multiplayer",
+      incoming_invites: "Incoming Invites",
+      active_session: "Active Session",
+      friends: "Friends",
+      join: "Join",
+      invite: "Invite",
+      accept_launch: "Accept & Launch",
+      decline: "Decline",
+      leave_session: "Leave Session",
+      sync_account: "Sync Games & Apps",
+      pause: "Pause",
+      resume: "Resume",
+      remove: "Remove",
+      sign_in: "Sign In with Xbox",
+      sign_out: "Sign Out",
+      refresh_token: "Refresh Token",
+      import_console_pkg: "Import Console Package",
+      inspect_pkg: "Inspect Package",
+      extract_add: "Extract & Add to Library",
+      save_settings: "Save Settings",
+      clear: "Clear",
+      close: "Close",
+      mock_badge: "MOCK DESIGN",
+      rta_connected: "RTA: Connected",
+      rta_offline: "RTA: Offline",
+      invite_tag: "Invite",
+      invites_tag: "Invites",
+      hint_play: "Play / Select",
+      hint_card: "Game Card",
+      hint_search: "Search",
+      hint_tabs: "Tabs",
+      hint_back: "Back",
+    },
+    "zh-CN": {
+      guide: "导航",
+      nav_home: "主页",
+      nav_games: "游戏与应用",
+      nav_store: "商店",
+      nav_queue: "队列",
+      nav_profile: "账户",
+      nav_settings: "设置",
+      nav_logs: "日志",
+      search: "搜索",
+      online: "在线",
+      offline: "离线",
+      play: "开始",
+      play_game: "启动游戏",
+      stop: "停止",
+      stop_game: "停止游戏",
+      download: "下载",
+      view_queue: "查看队列",
+      add_cik: "添加 CIK",
+      import_xvc: "导入 .xvc + CIK",
+      not_supported_btn: "暂不支持",
+      game_card: "详情卡",
+      saves_cloud: "存档与云",
+      pin: "置顶",
+      pinned: "已置顶",
+      recently_played: "最近游玩与就绪",
+      my_games_apps: "我的游戏与应用",
+      installed_word: "已安装",
+      total_word: "总计",
+      ready_word: "就绪",
+      installing: "正在安装",
+      open_queue: "打开队列",
+      pinned_favorites: "置顶收藏",
+      store_owned: "商店与已拥有",
+      store_sub: "同步游戏与应用",
+      people_party: "好友与联机",
+      console_settings: "主机设置",
+      support_supported: "已支持",
+      support_console_ready: "主机 · 就绪",
+      support_console_needs_cik: "主机 · 需 CIK",
+      support_not_supported: "暂不支持",
+      kind_game: "游戏",
+      kind_app: "应用",
+      status_installed: "已安装",
+      status_running: "运行中",
+      status_downloading: "下载中",
+      status_queued: "队列中",
+      status_paused: "已暂停",
+      status_not_installed: "未安装",
+      status_completed: "已完成",
+      filter_all: "全部",
+      filter_supported: "已支持",
+      filter_installed: "已安装",
+      filter_owned: "已拥有",
+      filter_games: "游戏",
+      filter_apps: "应用",
+      filter_console: "主机包",
+      filter_favorites: "收藏",
+      filter_running: "运行中",
+      add_game: "+ 添加游戏 / .xvc",
+      refresh: "刷新",
+      sort: "排序",
+      grid: "网格",
+      list: "列表",
+      back: "← 返回",
+      tab_overview: "概览",
+      tab_settings: "游戏设置",
+      tab_saves: "存档与快照",
+      tab_achievements: "成就",
+      tab_audit: "审计与校验",
+      tab_logs: "实时日志",
+      live_multiplayer: "在线多人",
+      incoming_invites: "收到的邀请",
+      active_session: "当前会话",
+      friends: "好友",
+      join: "加入",
+      invite: "邀请",
+      accept_launch: "接受并启动",
+      decline: "拒绝",
+      leave_session: "离开会话",
+      sync_account: "同步游戏与应用",
+      pause: "暂停",
+      resume: "继续",
+      remove: "移除",
+      sign_in: "登录 Xbox",
+      sign_out: "退出登录",
+      refresh_token: "刷新令牌",
+      import_console_pkg: "导入主机包",
+      inspect_pkg: "检查包信息",
+      extract_add: "解包并加入库",
+      save_settings: "保存设置",
+      clear: "清空",
+      close: "关闭",
+      mock_badge: "模拟设计稿",
+      rta_connected: "RTA：已连接",
+      rta_offline: "RTA：离线",
+      invite_tag: "条邀请",
+      invites_tag: "条邀请",
+      hint_play: "游玩 / 选择",
+      hint_card: "详情卡",
+      hint_search: "搜索",
+      hint_tabs: "切换标签",
+      hint_back: "返回",
+    },
+    "zh-TW": {
+      guide: "導覽",
+      nav_home: "首頁",
+      nav_games: "遊戲與應用",
+      nav_store: "商店",
+      nav_queue: "佇列",
+      nav_profile: "帳戶",
+      nav_settings: "設定",
+      nav_logs: "日誌",
+      search: "搜尋",
+      online: "線上",
+      offline: "離線",
+      play: "開始",
+      play_game: "啟動遊戲",
+      stop: "停止",
+      stop_game: "停止遊戲",
+      download: "下載",
+      view_queue: "查看佇列",
+      add_cik: "新增 CIK",
+      import_xvc: "匯入 .xvc + CIK",
+      not_supported_btn: "暫不支援",
+      game_card: "詳情卡",
+      saves_cloud: "存檔與雲端",
+      pin: "釘選",
+      pinned: "已釘選",
+      recently_played: "最近遊玩與就緒",
+      my_games_apps: "我的遊戲與應用",
+      installed_word: "已安裝",
+      total_word: "總計",
+      ready_word: "就緒",
+      installing: "正在安裝",
+      open_queue: "開啟佇列",
+      pinned_favorites: "釘選收藏",
+      store_owned: "商店與已擁有",
+      store_sub: "同步遊戲與應用",
+      people_party: "好友與連線",
+      console_settings: "主機設定",
+      support_supported: "已支援",
+      support_console_ready: "主機 · 就緒",
+      support_console_needs_cik: "主機 · 需 CIK",
+      support_not_supported: "暫不支援",
+      kind_game: "遊戲",
+      kind_app: "應用",
+      status_installed: "已安裝",
+      status_running: "執行中",
+      status_downloading: "下載中",
+      status_queued: "佇列中",
+      status_paused: "已暫停",
+      status_not_installed: "未安裝",
+      status_completed: "已完成",
+      filter_all: "全部",
+      filter_supported: "已支援",
+      filter_installed: "已安裝",
+      filter_owned: "已擁有",
+      filter_games: "遊戲",
+      filter_apps: "應用",
+      filter_console: "主機套件",
+      filter_favorites: "收藏",
+      filter_running: "執行中",
+      add_game: "+ 新增遊戲 / .xvc",
+      refresh: "重新整理",
+      sort: "排序",
+      grid: "網格",
+      list: "清單",
+      back: "← 返回",
+      tab_overview: "總覽",
+      tab_settings: "遊戲設定",
+      tab_saves: "存檔與快照",
+      tab_achievements: "成就",
+      tab_audit: "稽核與驗證",
+      tab_logs: "即時日誌",
+      live_multiplayer: "線上多人",
+      incoming_invites: "收到的邀請",
+      active_session: "目前工作階段",
+      friends: "好友",
+      join: "加入",
+      invite: "邀請",
+      accept_launch: "接受並啟動",
+      decline: "拒絕",
+      leave_session: "離開工作階段",
+      sync_account: "同步遊戲與應用",
+      pause: "暫停",
+      resume: "繼續",
+      remove: "移除",
+      sign_in: "登入 Xbox",
+      sign_out: "登出",
+      refresh_token: "重新整理權杖",
+      import_console_pkg: "匯入主機套件",
+      inspect_pkg: "檢查套件資訊",
+      extract_add: "解包並加入庫",
+      save_settings: "儲存設定",
+      clear: "清除",
+      close: "關閉",
+      mock_badge: "模擬設計稿",
+      rta_connected: "RTA：已連線",
+      rta_offline: "RTA：離線",
+      invite_tag: "則邀請",
+      invites_tag: "則邀請",
+      hint_play: "遊玩 / 選擇",
+      hint_card: "詳情卡",
+      hint_search: "搜尋",
+      hint_tabs: "切換分頁",
+      hint_back: "返回",
+    },
+  };
+
+  function makeCoverSvg(c1, c2, c3, label, glyph) {
+    const safeLabel = escapeHtml(label);
+    const safeGlyph = escapeHtml(glyph);
+    const uid = "g" + Math.abs(label.split("").reduce((a, b) => (a * 31 + b.charCodeAt(0)) | 0, 7));
+    return `<svg viewBox="0 0 360 200" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <linearGradient id="${uid}" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="${c1}"/>
+          <stop offset="55%" stop-color="${c2}"/>
+          <stop offset="100%" stop-color="${c3}"/>
+        </linearGradient>
+        <radialGradient id="${uid}r" cx="76%" cy="22%" r="65%">
+          <stop offset="0%" stop-color="rgba(255,255,255,0.22)"/>
+          <stop offset="100%" stop-color="rgba(255,255,255,0)"/>
+        </radialGradient>
+      </defs>
+      <rect width="360" height="200" fill="url(#${uid})"/>
+      <rect width="360" height="200" fill="url(#${uid}r)"/>
+      <circle cx="290" cy="48" r="68" fill="rgba(255,255,255,0.06)"/>
+      <path d="M-10 155 Q95 105 190 148 T380 120 L380 210 L-10 210 Z" fill="rgba(0,0,0,0.34)"/>
+      <rect x="20" y="20" width="44" height="44" rx="12" fill="rgba(0,0,0,0.35)" stroke="rgba(255,255,255,0.28)"/>
+      <text x="42" y="48" text-anchor="middle" fill="#eef2f7" font-family="system-ui, sans-serif" font-weight="800" font-size="18">${safeGlyph}</text>
+      <text x="20" y="176" fill="rgba(255,255,255,0.88)" font-family="system-ui, sans-serif" font-weight="700" font-size="15" letter-spacing="0.5">${safeLabel}</text>
+    </svg>`;
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, ch => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[ch]));
+  }
+
+  const state = {
+    lang: "en",
+    nav: "home",
+    guideOpen: false,
+    guideTab: "people",
+    addModalOpen: false,
+    addModalTab: "xvc",
+    selectedGameId: null,
+    detailTab: "overview",
+    homeFocusIdx: 0,
+    filter: "all",
+    sort: "title",
+    viewMode: "grid",
+    search: "",
+    toast: null,
+    signedIn: true,
+    rtaEnabled: true,
+    defaultTarget: "auto",
+    defaultRuntime: "proton",
+    defaultProfile: "series-x",
+    cikDir: "~/.config/krait-gui/keys/",
+    cikCount: 2,
+    downloadThreads: 16,
+    market: "US",
+    xvcPackagePath: "~/packages/SampleArena.xvc",
+    xvcCikPath: "",
+    xvcInspectDone: false,
+    confirmUninstallId: null,
+    confirmPushId: null,
+    activeSession: null,
+    invites: [
+      {
+        id: "inv-1",
+        from: "AllyOne",
+        gameId: "9MOCKGAME0001",
+        gameTitle: "SampleDungeon",
+        mode: "Co-op Dungeon · 1/4",
+      },
+    ],
+    friends: [
+      { name: "AllyOne", state: "Online", text: "In SampleDungeon (Joinable)", joinable: true, gameId: "9MOCKGAME0001" },
+      { name: "CoopTwo", state: "Online", text: "Dashboard", joinable: false },
+      { name: "SquadThree", state: "Offline", text: "Last seen 2h ago", joinable: false },
+    ],
+    logs: [
+      "Krait GUI mock dashboard initialized.",
+      "Silent XSTS refresh succeeded via KDE KWallet (scoped keyring).",
+      "Synced 8 account entries (5 games, 3 apps) with DisplayCatalog platform metadata.",
+      "Loaded 2 user-supplied .cik key(s) from ~/.config/krait-gui/keys/.",
+      "RTA WebSocket connected (presence, session deltas, multiplayer invites).",
+    ],
+    games: [
+      {
+        id: "9MOCKGAME0001",
+        title: "SampleDungeon",
+        titleId: "10000001",
+        productId: "9MOCKGAME0001",
+        publisher: "SampleStudio",
+        kind: "game",
+        packageKind: "PC GDK",
+        support: "supported",
+        supportReason: "Windows.Desktop package verified via DisplayCatalog.",
+        status: "installed",
+        platforms: ["PC", "Xbox Series X|S"],
+        multiplayer: true,
+        sizeBytes: 4509715660,
+        sizeLabel: "4.2 GiB",
+        playtimeLabel: "12h 30m",
+        lastPlayed: 1798350000,
+        favorite: true,
+        installDir: "~/.local/share/krait-games/9MOCKGAME0001",
+        exeName: "SampleDungeon.exe",
+        achUnlocked: 14,
+        achTotal: 24,
+        gamerscore: 540,
+        description: "Mock co-op roguelite supporting Xbox Live cloud saves, achievements, and live MPSD multiplayer sessions.",
+        cfg: { runtime: "proton", profile: "series-x", target: "auto", cikPath: "", liveMultiplayer: true, authSign: true, cloudSync: true, offline: false, overrideBundled: false, nvapi: false, cloudRemote: "xbox-wgs", extraArgs: "" },
+        cover: makeCoverSvg("#0f3d2e", "#134e4a", "#0b1720", "SAMPLE DUNGEON", "SD"),
+        logs: ["[xbl] Signed in as MockPlayer (XUID 0000000000000001).", "[wgs] Pulled 3 cloud save container(s).", "[rta] Subscribed to MPSD session handle."],
+      },
+      {
+        id: "9MOCKGAME0002",
+        title: "SampleFrontier",
+        titleId: "10000002",
+        productId: "9MOCKGAME0002",
+        publisher: "MockWorks",
+        kind: "game",
+        packageKind: "PC GDK",
+        support: "supported",
+        supportReason: "Play Anywhere package (Windows.Desktop + Windows.Xbox).",
+        status: "downloading",
+        platforms: ["PC", "Xbox Series X|S"],
+        multiplayer: true,
+        sizeBytes: 24803436134,
+        sizeLabel: "23.1 GiB",
+        playtimeLabel: "3h 15m",
+        lastPlayed: 1798320000,
+        favorite: false,
+        installDir: null,
+        exeName: null,
+        achUnlocked: 6,
+        achTotal: 30,
+        gamerscore: 180,
+        description: "Mock open-world survival title currently downloading from CDN with resumable .msixvc.st state.",
+        cfg: { runtime: "proton", profile: "series-x", target: "pc", cikPath: "", liveMultiplayer: true, authSign: true, cloudSync: true, offline: false, overrideBundled: false, nvapi: true, cloudRemote: "", extraArgs: "" },
+        cover: makeCoverSvg("#1d4ed8", "#0e7490", "#0f172a", "SAMPLE FRONTIER", "SF"),
+        logs: ["[dl] Resolving CDN URL for 9MOCKGAME0002 (US)...", "[dl] Streaming 16 connections -> ~/.local/share/krait-games/9MOCKGAME0002.msixvc"],
+      },
+      {
+        id: "9MOCKGAME0003",
+        title: "SampleRacer",
+        titleId: "10000003",
+        productId: "9MOCKGAME0003",
+        publisher: "VelocityMock",
+        kind: "game",
+        packageKind: "PC GDK",
+        support: "supported",
+        supportReason: "Windows.Desktop package available for download.",
+        status: "not_installed",
+        platforms: ["PC", "Xbox One", "Xbox Series X|S"],
+        multiplayer: true,
+        sizeBytes: 51539607552,
+        sizeLabel: "48.0 GiB",
+        playtimeLabel: "Never played",
+        lastPlayed: 0,
+        favorite: false,
+        installDir: null,
+        exeName: null,
+        achUnlocked: 0,
+        achTotal: 40,
+        gamerscore: 0,
+        description: "Owned PC GDK racer with a paused partial .msixvc.st archive ready to resume from the Queue.",
+        cfg: { runtime: "proton", profile: "series-x", target: "auto", cikPath: "", liveMultiplayer: true, authSign: true, cloudSync: true, offline: false, overrideBundled: false, nvapi: false, cloudRemote: "", extraArgs: "" },
+        cover: makeCoverSvg("#7c2d12", "#b45309", "#17141f", "SAMPLE RACER", "SR"),
+        logs: [],
+      },
+      {
+        id: "9MOCKGAME0004",
+        title: "SampleArena",
+        titleId: "10000004",
+        productId: "9MOCKGAME0004",
+        publisher: "ConsoleMock",
+        kind: "game",
+        packageKind: "Retail Console .xvc",
+        support: "console_ready",
+        supportReason: "Matched user-supplied .cik key in CikStore; extracted for Scarlett/native runtime.",
+        status: "installed",
+        platforms: ["Xbox Series X|S"],
+        multiplayer: true,
+        sizeBytes: 30494267801,
+        sizeLabel: "28.4 GiB",
+        playtimeLabel: "1h 45m",
+        lastPlayed: 1798290000,
+        favorite: true,
+        installDir: "~/.local/share/krait-games/9MOCKGAME0004",
+        exeName: "SampleArena.exe",
+        achUnlocked: 4,
+        achTotal: 20,
+        gamerscore: 120,
+        description: "Mock retail console .xvc package unpacked with a user-supplied .cik key. Runs via --target=scarlett.",
+        cfg: { runtime: "native", profile: "series-x", target: "scarlett", cikPath: "~/.config/krait-gui/keys/sample_arena.cik", liveMultiplayer: true, authSign: true, cloudSync: true, offline: false, overrideBundled: false, nvapi: false, cloudRemote: "", extraArgs: "" },
+        cover: makeCoverSvg("#4c1d95", "#312e81", "#0e101c", "SAMPLE ARENA", "SA"),
+        logs: ["[xvc] Key GUID matched in CikStore.", "[xvc] Extracted 12 regions via AES-128-XTS XvdDriveReader."],
+      },
+      {
+        id: "9MOCKGAME0005",
+        title: "SampleConsoleOnly",
+        titleId: "10000005",
+        productId: "9MOCKGAME0005",
+        publisher: "ConsoleMock",
+        kind: "game",
+        packageKind: "Retail Console .xvc",
+        support: "console_needs_cik",
+        supportReason: "Console-only title (Windows.Xbox). Supply a matching .cik key or import your .xvc package.",
+        status: "not_installed",
+        platforms: ["Xbox One", "Xbox Series X|S"],
+        multiplayer: false,
+        sizeBytes: 0,
+        sizeLabel: "—",
+        playtimeLabel: "Never played",
+        lastPlayed: 0,
+        favorite: false,
+        installDir: null,
+        exeName: null,
+        achUnlocked: 2,
+        achTotal: 25,
+        gamerscore: 40,
+        description: "Owned console-only title without a local .cik key. Krait never ships or fetches retail keys.",
+        cfg: { runtime: "native", profile: "series-x", target: "scarlett", cikPath: "", liveMultiplayer: false, authSign: false, cloudSync: false, offline: true, overrideBundled: false, nvapi: false, cloudRemote: "", extraArgs: "" },
+        cover: makeCoverSvg("#78350f", "#451a03", "#121318", "CONSOLE ONLY", "CO"),
+        logs: [],
+      },
+      {
+        id: "9MOCKAPP00001",
+        title: "SampleCompanion",
+        titleId: "20000001",
+        productId: "9MOCKAPP00001",
+        publisher: "MockTools",
+        kind: "app",
+        packageKind: "PC GDK",
+        support: "supported",
+        supportReason: "Application includes a Windows.Desktop MSIXVC/APPX package.",
+        status: "not_installed",
+        platforms: ["PC", "Xbox Series X|S"],
+        multiplayer: false,
+        sizeBytes: 0,
+        sizeLabel: "—",
+        playtimeLabel: "Never played",
+        lastPlayed: 0,
+        favorite: false,
+        installDir: null,
+        exeName: null,
+        achUnlocked: 0,
+        achTotal: 0,
+        gamerscore: 0,
+        description: "Mock companion application synced via itemType=App and enriched by DisplayCatalog.",
+        cfg: { runtime: "proton", profile: "pc-gdk", target: "pc", cikPath: "", liveMultiplayer: false, authSign: true, cloudSync: false, offline: false, overrideBundled: false, nvapi: false, cloudRemote: "", extraArgs: "" },
+        cover: makeCoverSvg("#0369a1", "#1e3a8a", "#0c1220", "COMPANION APP", "CA"),
+        logs: [],
+      },
+      {
+        id: "9MOCKAPP00002",
+        title: "SampleStudioApp",
+        titleId: "20000002",
+        productId: "9MOCKAPP00002",
+        publisher: "MockTools",
+        kind: "app",
+        packageKind: "PC GDK",
+        support: "supported",
+        supportReason: "Local AppxManifest.xml / desktop app detected.",
+        status: "installed",
+        platforms: ["PC"],
+        multiplayer: false,
+        sizeBytes: 440401920,
+        sizeLabel: "420 MiB",
+        playtimeLabel: "0h 45m",
+        lastPlayed: 1798250000,
+        favorite: false,
+        installDir: "~/.local/share/krait-games/9MOCKAPP00002",
+        exeName: "SampleStudioApp.exe",
+        achUnlocked: 0,
+        achTotal: 0,
+        gamerscore: 0,
+        description: "Installed desktop companion app discovered by the local package scanner.",
+        cfg: { runtime: "proton", profile: "pc-gdk", target: "pc", cikPath: "", liveMultiplayer: false, authSign: false, cloudSync: false, offline: true, overrideBundled: false, nvapi: false, cloudRemote: "", extraArgs: "" },
+        cover: makeCoverSvg("#155e75", "#0f766e", "#0c1418", "STUDIO APP", "ST"),
+        logs: ["[scan] Detected AppxManifest.xml in ~/.local/share/krait-games/9MOCKAPP00002."],
+      },
+      {
+        id: "9MOCKAPP00003",
+        title: "SampleMobileApp",
+        titleId: "20000003",
+        productId: "9MOCKAPP00003",
+        publisher: "MobileMock",
+        kind: "app",
+        packageKind: "Mobile",
+        support: "not_supported",
+        supportReason: "Mobile-only package; no Windows.Desktop or Xbox package available.",
+        status: "not_installed",
+        platforms: ["Mobile"],
+        multiplayer: false,
+        sizeBytes: 0,
+        sizeLabel: "—",
+        playtimeLabel: "Never played",
+        lastPlayed: 0,
+        favorite: false,
+        installDir: null,
+        exeName: null,
+        achUnlocked: 0,
+        achTotal: 0,
+        gamerscore: 0,
+        description: "Mock mobile-only entry from TitleHub demonstrating the disabled Not Supported badge.",
+        cfg: { runtime: "proton", profile: "pc-gdk", target: "auto", cikPath: "", liveMultiplayer: false, authSign: false, cloudSync: false, offline: true, overrideBundled: false, nvapi: false, cloudRemote: "", extraArgs: "" },
+        cover: makeCoverSvg("#3f3f46", "#27272a", "#111216", "MOBILE ONLY", "MO"),
+        logs: [],
+      },
+    ],
+    downloads: [
+      {
+        id: "job-1",
+        productId: "9MOCKGAME0002",
+        title: "SampleFrontier",
+        state: "downloading",
+        percent: 62.4,
+        speed: "48.2 MB/s",
+        eta: "ETA 01:12",
+        market: "US",
+        threads: 16,
+        note: "Streaming package 1/1 -> ~/.local/share/krait-games/9MOCKGAME0002.msixvc",
+      },
+      {
+        id: "job-2",
+        productId: "9MOCKGAME0003",
+        title: "SampleRacer",
+        state: "paused",
+        percent: 24.0,
+        speed: "",
+        eta: "1.2 GiB saved (.msixvc.st)",
+        market: "US",
+        threads: 16,
+        note: "Resumable .msixvc.st state file preserved across restart.",
+      },
+      {
+        id: "job-3",
+        productId: "9MOCKAPP00002",
+        title: "SampleStudioApp",
+        state: "completed",
+        percent: 100.0,
+        speed: "",
+        eta: "Installed",
+        market: "US",
+        threads: 16,
+        note: "Extracted to ~/.local/share/krait-games/9MOCKAPP00002",
+      },
+    ],
+  };
+
+  const t = (k) => (I18N[state.lang] && I18N[state.lang][k]) || I18N.en[k] || k;
+
+  function log(msg) {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    const ss = String(now.getSeconds()).padStart(2, "0");
+    state.logs.push(`[${hh}:${mm}:${ss}] ${msg}`);
+    if (state.logs.length > 80) state.logs.shift();
+  }
+
+  function showToast(msg) {
+    state.toast = msg;
+    const bar = document.getElementById("toast-bar");
+    document.getElementById("toast-text").textContent = msg;
+    bar.classList.remove("hidden");
+  }
+
+  window.dismissToast = function () {
+    state.toast = null;
+    document.getElementById("toast-bar").classList.add("hidden");
+  };
+
+  function supportBadge(support) {
+    switch (support) {
+      case "supported": return `<span class="badge badge-green">● ${t("support_supported")}</span>`;
+      case "console_ready": return `<span class="badge badge-cyan">◆ ${t("support_console_ready")}</span>`;
+      case "console_needs_cik": return `<span class="badge badge-amber">▲ ${t("support_console_needs_cik")}</span>`;
+      default: return `<span class="badge badge-red">✕ ${t("support_not_supported")}</span>`;
+    }
+  }
+
+  function kindBadge(kind) {
+    return kind === "app"
+      ? `<span class="badge badge-indigo">${t("kind_app")}</span>`
+      : `<span class="badge badge-muted">${t("kind_game")}</span>`;
+  }
+
+  function statusBadge(status) {
+    const map = {
+      running: ["badge-green", t("status_running")],
+      installed: ["badge-cyan", t("status_installed")],
+      downloading: ["badge-amber", t("status_downloading")],
+      queued: ["badge-amber", t("status_queued")],
+      not_installed: ["badge-indigo", t("status_not_installed")],
+    };
+    const [cls, lbl] = map[status] || ["badge-muted", status];
+    return `<span class="badge ${cls}">${lbl}</span>`;
+  }
+
+  function dotColor(status) {
+    if (status === "running") return "var(--xbox-green-glow)";
+    if (status === "installed") return "var(--cyan)";
+    if (status === "downloading" || status === "queued") return "var(--amber)";
+    return "var(--indigo)";
+  }
+
+  function isInstalled(g) {
+    return g.status === "installed" || g.status === "running";
+  }
+
+  function totalGamerscore() {
+    return state.games.reduce((acc, g) => acc + g.gamerscore, 0);
+  }
+
+  function activeDlCount() {
+    return state.downloads.filter(d => d.state === "downloading" || d.state === "queued").length;
+  }
+
+  function filteredGames() {
+    const q = state.search.trim().toLowerCase();
+    const list = state.games.filter(g => {
+      if (state.filter === "supported" && g.support !== "supported" && g.support !== "console_ready") return false;
+      if (state.filter === "installed" && !isInstalled(g)) return false;
+      if (state.filter === "owned" && g.support === "not_supported") return false;
+      if (state.filter === "games" && g.kind !== "game") return false;
+      if (state.filter === "apps" && g.kind !== "app") return false;
+      if (state.filter === "console" && !g.packageKind.includes("Console")) return false;
+      if (state.filter === "favorites" && !g.favorite) return false;
+      if (state.filter === "running" && g.status !== "running") return false;
+      if (q) {
+        return g.title.toLowerCase().includes(q)
+          || g.titleId.toLowerCase().includes(q)
+          || g.productId.toLowerCase().includes(q)
+          || g.publisher.toLowerCase().includes(q);
+      }
+      return true;
+    });
+    if (state.sort === "title") list.sort((a, b) => a.title.localeCompare(b.title));
+    else if (state.sort === "recent") list.sort((a, b) => b.lastPlayed - a.lastPlayed);
+    else if (state.sort === "size") list.sort((a, b) => b.sizeBytes - a.sizeBytes);
+    return list;
+  }
+
+  function recentStrip() {
+    return [...state.games].sort((a, b) => {
+      const ar = a.status === "running" ? 1 : 0;
+      const br = b.status === "running" ? 1 : 0;
+      if (ar !== br) return br - ar;
+      if (a.lastPlayed !== b.lastPlayed) return b.lastPlayed - a.lastPlayed;
+      return (isInstalled(b) ? 1 : 0) - (isInstalled(a) ? 1 : 0);
+    }).slice(0, 6);
+  }
+
+  function actionButtonHtml(g, block = false) {
+    const cls = block ? "btn-block" : "";
+    if (g.status === "running") {
+      return `<button class="btn btn-danger ${cls}" onclick="event.stopPropagation(); stopGame('${g.id}')">${t("stop")}</button>`;
+    }
+    if (isInstalled(g)) {
+      return `<button class="btn btn-primary ${cls}" onclick="event.stopPropagation(); launchGame('${g.id}')">▶ ${t("play")}</button>`;
+    }
+    if (g.status === "downloading" || g.status === "queued") {
+      return `<button class="btn btn-secondary ${cls}" onclick="event.stopPropagation(); setNav('queue')">${t("view_queue")}</button>`;
+    }
+    if (g.support === "console_needs_cik") {
+      return `<button class="btn btn-amber ${cls}" onclick="event.stopPropagation(); openXvcModal('${g.id}')">${t("add_cik")}</button>`;
+    }
+    if (g.support === "not_supported") {
+      return `<button class="btn ${cls}" disabled title="${escapeHtml(g.supportReason)}">${t("not_supported_btn")}</button>`;
+    }
+    return `<button class="btn btn-secondary ${cls}" onclick="event.stopPropagation(); startDownload('${g.id}')">${t("download")}</button>`;
+  }
+
+  // ---- Actions ----
+  window.setNav = function (nav) {
+    state.nav = nav;
+    state.selectedGameId = null;
+    state.guideOpen = false;
+    render();
+  };
+
+  window.setLang = function (lang) {
+    state.lang = lang;
+    render();
+  };
+
+  window.toggleGuide = function (open, tab) {
+    state.guideOpen = typeof open === "boolean" ? open : !state.guideOpen;
+    if (tab) state.guideTab = tab;
+    render();
+  };
+
+  window.setGuideTab = function (tab) {
+    state.guideTab = tab;
+    render();
+  };
+
+  window.openDetail = function (id, tab) {
+    state.selectedGameId = id;
+    state.detailTab = tab || "overview";
+    state.guideOpen = false;
+    state.confirmUninstallId = null;
+    state.confirmPushId = null;
+    render();
+  };
+
+  window.setDetailTab = function (tab) {
+    state.detailTab = tab;
+    render();
+  };
+
+  window.focusHomeTile = function (idx, id) {
+    if (state.homeFocusIdx === idx) {
+      openDetail(id);
+      return;
+    }
+    state.homeFocusIdx = idx;
+    render();
+  };
+
+  window.toggleFav = function (id) {
+    const g = state.games.find(x => x.id === id);
+    if (!g) return;
+    g.favorite = !g.favorite;
+    log(`${g.favorite ? "Pinned" : "Unpinned"} ${g.title}.`);
+    render();
+  };
+
+  window.setFilter = function (f) {
+    state.filter = f;
+    render();
+  };
+
+  window.cycleSort = function () {
+    const order = ["title", "recent", "size"];
+    state.sort = order[(order.indexOf(state.sort) + 1) % order.length];
+    render();
+  };
+
+  window.toggleViewMode = function () {
+    state.viewMode = state.viewMode === "grid" ? "list" : "grid";
+    render();
+  };
+
+  window.onSearchInput = function (val) {
+    state.search = val;
+    render();
+    const inp = document.getElementById("lib-search");
+    if (inp) { inp.focus(); inp.setSelectionRange(val.length, val.length); }
+  };
+
+  window.launchGame = function (id) {
+    const running = state.games.find(g => g.status === "running");
+    if (running) {
+      showToast(`Stop ${running.title} before launching another title.`);
+      return;
+    }
+    const g = state.games.find(x => x.id === id);
+    if (!g) return;
+    g.status = "running";
+    g.lastPlayed = Math.floor(Date.now() / 1000);
+    const mode = g.cfg.target === "scarlett" || g.packageKind.includes("Console") ? "scarlett/native" : `${g.cfg.runtime}/pc`;
+    log(`Launched ${g.title} (${mode}, live_multiplayer=${g.cfg.liveMultiplayer}).`);
+    g.logs.push(`[run] Launched via ${mode} (auth_sign=${g.cfg.authSign}, cloud_sync=${g.cfg.cloudSync}).`);
+    if (g.multiplayer && state.signedIn && g.cfg.liveMultiplayer) {
+      state.activeSession = {
+        gameId: g.id,
+        gameTitle: g.title,
+        players: 2,
+        maxPlayers: 4,
+        visibility: "Open",
+      };
+      log(`MPSD session active for ${g.title} (2/4 players, Open).`);
+    }
+    showToast(`Launched ${g.title} (${mode}).`);
+    render();
+  };
+
+  window.stopGame = function (id) {
+    const g = state.games.find(x => x.id === id);
+    if (!g) return;
+    g.status = "installed";
+    if (state.activeSession && state.activeSession.gameId === id) {
+      state.activeSession = null;
+    }
+    log(`Stopped ${g.title}; cleaned stale krait-mem-* overlays.`);
+    g.logs.push("[run] Process exited cleanly (0); overlays removed.");
+    showToast(`Stopped ${g.title}.`);
+    render();
+  };
+
+  window.startDownload = function (id) {
+    const g = state.games.find(x => x.id === id);
+    if (!g || g.support === "not_supported") return;
+    let job = state.downloads.find(d => d.productId === g.productId);
+    if (job) {
+      if (job.state === "completed") {
+        showToast(`${g.title} is already installed.`);
+        return;
+      }
+      job.state = "downloading";
+      job.speed = "41.5 MB/s";
+      job.eta = "ETA 02:30";
+      job.note = `Resumed from .msixvc.st for ${g.productId} (${state.market}).`;
+    } else {
+      job = {
+        id: "job-" + (state.downloads.length + 1),
+        productId: g.productId,
+        title: g.title,
+        state: "downloading",
+        percent: 4.5,
+        speed: "36.8 MB/s",
+        eta: "ETA 00:42",
+        market: state.market,
+        threads: state.downloadThreads,
+        note: `Queued & persisted to ~/.config/krait-gui/downloads.json`,
+      };
+      state.downloads.unshift(job);
+    }
+    g.status = "downloading";
+    state.nav = "queue";
+    state.selectedGameId = null;
+    log(`Started download for ${g.title} (${g.productId}); persisted to downloads.json.`);
+    showToast(`Downloading ${g.title} — saved to Queue.`);
+    render();
+  };
+
+  window.pauseJob = function (jobId) {
+    const job = state.downloads.find(d => d.id === jobId);
+    if (!job) return;
+    job.state = "paused";
+    job.speed = "";
+    job.eta = "Saved (.msixvc.st)";
+    job.note = "Paused; partial archive preserved across GUI restarts.";
+    const g = state.games.find(x => x.productId === job.productId);
+    if (g && !isInstalled(g)) g.status = "not_installed";
+    log(`Paused ${job.title} (${job.percent.toFixed(1)}%).`);
+    render();
+  };
+
+  window.resumeJob = function (jobId) {
+    const job = state.downloads.find(d => d.id === jobId);
+    if (!job) return;
+    job.state = "downloading";
+    job.speed = "46.1 MB/s";
+    job.eta = "ETA 01:05";
+    job.note = "Resumed using existing .msixvc.st state.";
+    const g = state.games.find(x => x.productId === job.productId);
+    if (g && !isInstalled(g)) g.status = "downloading";
+    log(`Resumed ${job.title}.`);
+    render();
+  };
+
+  window.removeJob = function (jobId) {
+    const idx = state.downloads.findIndex(d => d.id === jobId);
+    if (idx < 0) return;
+    const job = state.downloads[idx];
+    const g = state.games.find(x => x.productId === job.productId);
+    if (g && g.status === "downloading") g.status = "not_installed";
+    state.downloads.splice(idx, 1);
+    log(`Removed ${job.title} from downloads.json.`);
+    render();
+  };
+
+  window.syncAccount = function () {
+    if (!state.signedIn) {
+      showToast("Sign in with Xbox first to sync Games & Apps.");
+      return;
+    }
+    log("Synced TitleHub (availabilities[].ProductId), Inventory (itemType=Game,App), Collections v7, and DisplayCatalog.");
+    showToast("Synced 8 account entries (5 games, 3 apps) — platform support refreshed.");
+    render();
+  };
+
+  window.toggleSignIn = function () {
+    state.signedIn = !state.signedIn;
+    if (state.signedIn) {
+      log("Signed in as MockPlayer#1234 via scoped KDE KWallet / Secret Service keyring.");
+      showToast("Signed in as MockPlayer — auto-syncing library.");
+    } else {
+      state.activeSession = null;
+      log("Signed out; cleared cached remote session.");
+      showToast("Signed out.");
+    }
+    render();
+  };
+
+  window.acceptInvite = function (invId) {
+    const idx = state.invites.findIndex(i => i.id === invId);
+    if (idx < 0) return;
+    const inv = state.invites.splice(idx, 1)[0];
+    log(`Accepted invite from ${inv.from} for ${inv.gameTitle}.`);
+    launchGame(inv.gameId);
+  };
+
+  window.declineInvite = function (invId) {
+    const idx = state.invites.findIndex(i => i.id === invId);
+    if (idx < 0) return;
+    const inv = state.invites.splice(idx, 1)[0];
+    log(`Declined invite from ${inv.from}.`);
+    showToast(`Declined invite from ${inv.from}.`);
+    render();
+  };
+
+  window.joinFriend = function (friendName, gameId) {
+    log(`Joining ${friendName}'s MPSD session handle...`);
+    launchGame(gameId);
+  };
+
+  window.inviteFriend = function (friendName) {
+    log(`Sent MPSD invite to ${friendName}.`);
+    showToast(`Sent invite to ${friendName}.`);
+  };
+
+  window.leaveSession = function () {
+    if (!state.activeSession) return;
+    log(`Left MPSD session for ${state.activeSession.gameTitle}.`);
+    state.activeSession = null;
+    showToast("Left multiplayer session.");
+    render();
+  };
+
+  window.toggleAddModal = function (open, tab) {
+    state.addModalOpen = typeof open === "boolean" ? open : !state.addModalOpen;
+    if (tab) state.addModalTab = tab;
+    if (!state.addModalOpen) state.xvcInspectDone = false;
+    render();
+  };
+
+  window.openXvcModal = function (gameId) {
+    const g = state.games.find(x => x.id === gameId);
+    if (g) {
+      state.xvcPackagePath = `~/packages/${g.title}.xvc`;
+    }
+    state.xvcInspectDone = false;
+    toggleAddModal(true, "xvc");
+  };
+
+  window.inspectXvc = function () {
+    state.xvcInspectDone = true;
+    log(`xvc-inspect ${state.xvcPackagePath}: 12 regions, AES-128-XTS, Key GUID matched in CikStore.`);
+    render();
+  };
+
+  window.extractXvc = function () {
+    const target = state.games.find(g => g.support === "console_needs_cik");
+    if (target) {
+      target.support = "console_ready";
+      target.status = "installed";
+      target.sizeLabel = "18.6 GiB";
+      target.sizeBytes = 19971597926;
+      target.installDir = `~/.local/share/krait-games/${target.productId}`;
+      target.exeName = `${target.title}.exe`;
+      target.supportReason = "Matched user-supplied .cik key in CikStore; extracted for Scarlett/native runtime.";
+      state.cikCount += 1;
+      log(`Extracted ${target.title} via XvdDriveReader -> ${target.installDir}.`);
+      showToast(`${target.title} is now Console · Ready and installed!`);
+    } else {
+      showToast("Package extracted and added to Library.");
+    }
+    toggleAddModal(false);
+    state.nav = "library";
+    render();
+  };
+
+  window.updateGameCfg = function (id, key, val) {
+    const g = state.games.find(x => x.id === id);
+    if (!g) return;
+    g.cfg[key] = val;
+    render();
+  };
+
+  window.saveGameCfg = function (id) {
+    const g = state.games.find(x => x.id === id);
+    if (!g) return;
+    log(`Saved per-game config for ${g.title} (~/.config/krait-gui/games/${g.id}.json).`);
+    showToast(`Saved settings for ${g.title}.`);
+  };
+
+  window.runTool = function (id, tool) {
+    const g = state.games.find(x => x.id === id);
+    if (!g) return;
+    log(`[${tool}] Completed for ${g.title}.`);
+    showToast(`${tool} completed for ${g.title}.`);
+    if (tool === "Pull Cloud Saves") state.detailTab = "saves";
+    if (tool === "Audit" || tool === "Verify") state.detailTab = "audit";
+    render();
+  };
+
+  window.clearLogs = function () {
+    state.logs = [];
+    render();
+  };
+
+  window.triggerSearch = function () {
+    state.guideOpen = false;
+    state.selectedGameId = null;
+    state.nav = "library";
+    render();
+    const inp = document.getElementById("lib-search");
+    if (inp) inp.focus();
+  };
+
+  // Simulated gentle download progress ticker
+  setInterval(() => {
+    let changed = false;
+    for (const job of state.downloads) {
+      if (job.state === "downloading") {
+        job.percent = Math.min(99.6, job.percent + 0.15);
+        changed = true;
+      }
+    }
+    if (changed && (state.nav === "queue" || state.nav === "home" || state.guideOpen)) {
+      render();
+    } else {
+      const clk = document.getElementById("clock-el");
+      if (clk) clk.textContent = formatClock();
+    }
+  }, 1200);
+
+  function formatClock() {
+    const d = new Date();
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+
+  // ---- Renderers ----
+  function renderTopbar() {
+    const dlCount = activeDlCount();
+    const invCount = state.invites.length;
+    const navItems = [
+      ["home", t("nav_home")],
+      ["library", t("nav_games")],
+      ["store", t("nav_store")],
+      ["queue", t("nav_queue")],
+      ["profile", t("nav_profile")],
+      ["settings", t("nav_settings")],
+      ["logs", t("nav_logs")],
+    ];
+    document.getElementById("topbar").innerHTML = `
+      <div class="topbar-left">
+        <button class="brand-btn" onclick="toggleGuide()">
+          <span class="brand-dot">K</span>
+          <span>${t("guide")}</span>
+        </button>
+        <span class="mock-watermark">${t("mock_badge")}</span>
+      </div>
+      <nav class="topbar-center">
+        ${navItems.map(([key, label]) => `
+          <button class="nav-pill ${state.nav === key && !state.selectedGameId ? "active" : ""}" onclick="setNav('${key}')">
+            <span>${label}</span>
+            ${key === "queue" && dlCount > 0 ? `<span class="nav-count">${dlCount}</span>` : ""}
+          </button>
+        `).join("")}
+      </nav>
+      <div class="topbar-right">
+        <button class="icon-btn" onclick="triggerSearch()">⌕ ${t("search")}</button>
+        <button class="presence-pill ${state.signedIn && state.rtaEnabled ? "" : "offline"}" onclick="toggleGuide(true, 'people')">
+          <span class="dot ${state.signedIn && state.rtaEnabled ? "dot-green" : "dot-muted"}"></span>
+          <span>${state.signedIn ? t("online") : t("offline")}${state.signedIn && invCount > 0 ? ` · ${invCount} ${invCount === 1 ? t("invite_tag") : t("invites_tag")}` : ""}</span>
+        </button>
+        <button class="acct-pill" onclick="setNav('profile')">
+          <span class="avatar">${state.signedIn ? "M" : "?"}</span>
+          <span class="text-sm">${state.signedIn ? "MockPlayer" : "Guest"}</span>
+        </button>
+        <select class="lang-select" onchange="setLang(this.value)" aria-label="Language">
+          <option value="en" ${state.lang === "en" ? "selected" : ""}>EN</option>
+          <option value="zh-CN" ${state.lang === "zh-CN" ? "selected" : ""}>简中</option>
+          <option value="zh-TW" ${state.lang === "zh-TW" ? "selected" : ""}>繁中</option>
+        </select>
+        <span class="clock" id="clock-el">${formatClock()}</span>
+      </div>
+    `;
+  }
+
+  function renderHome() {
+    const strip = recentStrip();
+    const focused = strip[state.homeFocusIdx] || strip[0];
+    const installedCount = state.games.filter(isInstalled).length;
+    const appsCount = state.games.filter(g => g.kind === "app").length;
+    const activeJob = state.downloads.find(d => d.state === "downloading" || d.state === "queued");
+    const pinned = state.games.filter(g => g.favorite);
+
+    return `
+      <section class="hero">
+        <div class="hero-content">
+          <div class="col" style="gap:8px">
+            <div class="row-wrap">
+              ${kindBadge(focused.kind)}
+              ${supportBadge(focused.support)}
+              ${statusBadge(focused.status)}
+              ${focused.multiplayer ? `<span class="badge badge-green">⇄ ${t("live_multiplayer")}</span>` : ""}
+            </div>
+            <div class="text-2xl">${escapeHtml(focused.title)}</div>
+            <div class="secondary text-sm">
+              ${escapeHtml(focused.publisher)} · ${escapeHtml(focused.packageKind)} · ${escapeHtml(focused.platforms.join(", "))} · ${escapeHtml(focused.sizeLabel)} · ${escapeHtml(focused.playtimeLabel)}
+            </div>
+            <div class="muted text-xs">${escapeHtml(focused.supportReason)}</div>
+          </div>
+          <div class="row-wrap">
+            ${actionButtonHtml(focused)}
+            <button class="btn btn-secondary" onclick="openDetail('${focused.id}')">${t("game_card")}</button>
+            <button class="btn btn-secondary" onclick="openDetail('${focused.id}', 'saves')">${t("saves_cloud")}</button>
+            <button class="btn btn-secondary" onclick="toggleFav('${focused.id}')">${focused.favorite ? "★ " + t("pinned") : "☆ " + t("pin")}</button>
+          </div>
+        </div>
+        <div class="hero-art">${focused.cover}</div>
+      </section>
+
+      <section class="col" style="gap:8px">
+        <div class="row-between">
+          <span class="secondary text-sm" style="font-weight:600">${t("recently_played")}</span>
+          <span class="muted text-xs">${installedCount} ${t("installed_word")} · ${state.games.length} ${t("total_word")} (${appsCount} ${t("kind_app")})</span>
+        </div>
+        <div class="recent-strip">
+          ${strip.map((g, idx) => `
+            <div class="recent-tile ${idx === state.homeFocusIdx ? "focused" : ""}" onclick="focusHomeTile(${idx}, '${g.id}')">
+              ${g.cover}
+              <span class="tile-dot" style="background:${dotColor(g.status)}"></span>
+              <div class="tile-caption">
+                <span class="tile-caption-title">${escapeHtml(g.title)}</span>
+                <span class="tile-caption-sub">${g.kind === "app" ? t("kind_app") + " · " : ""}${g.support === "console_ready" ? t("support_console_ready") : g.support === "console_needs_cik" ? t("support_console_needs_cik") : g.support === "not_supported" ? t("support_not_supported") : t("status_" + g.status)}</span>
+              </div>
+            </div>
+          `).join("")}
+          <div class="recent-tile my-games-tile" onclick="setNav('library')">
+            <div style="font-size:28px;color:var(--xbox-green-glow)">⊞</div>
+            <div class="text-sm" style="font-weight:700;color:#fff">${t("my_games_apps")}</div>
+            <div class="text-xs muted">${installedCount} ${t("ready_word")}</div>
+          </div>
+        </div>
+      </section>
+
+      ${activeJob ? `
+        <section class="section-card">
+          <div class="row-between">
+            <div class="col" style="flex:1;gap:6px">
+              <div class="row-between">
+                <span class="text-sm" style="font-weight:700">${t("installing")}: ${escapeHtml(activeJob.title)} (${activeJob.percent.toFixed(1)}%)</span>
+                <span class="muted text-xs">${escapeHtml(activeJob.speed)} · ${escapeHtml(activeJob.eta)}</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill" style="width:${activeJob.percent}%"></div></div>
+            </div>
+            <button class="btn btn-secondary" onclick="setNav('queue')">${t("open_queue")}</button>
+          </div>
+        </section>
+      ` : ""}
+
+      ${pinned.length ? `
+        <section class="col" style="gap:8px">
+          <span class="secondary text-sm" style="font-weight:600">${t("pinned_favorites")}</span>
+          <div class="pinned-strip">
+            ${pinned.map(g => `
+              <div class="pinned-tile" onclick="openDetail('${g.id}')">
+                ${g.cover}
+                <div class="tile-caption">
+                  <span class="tile-caption-title">${escapeHtml(g.title)}</span>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </section>
+      ` : ""}
+
+      <section class="hub-grid">
+        <div class="hub-tile" onclick="setNav('library')">
+          <span class="hub-tile-title">${t("my_games_apps")}</span>
+          <span class="hub-tile-sub">${installedCount} ${t("installed_word")} · ${state.games.length} ${t("total_word")}</span>
+        </div>
+        <div class="hub-tile" onclick="setNav('store')">
+          <span class="hub-tile-title">${t("store_owned")}</span>
+          <span class="hub-tile-sub">${t("store_sub")}</span>
+        </div>
+        <div class="hub-tile" onclick="toggleGuide(true, 'people')">
+          <span class="hub-tile-title">${t("people_party")}</span>
+          <span class="hub-tile-sub">${state.signedIn ? t("online") : t("offline")} · ${state.invites.length} ${t("invite_tag")}</span>
+        </div>
+        <div class="hub-tile" onclick="setNav('queue')">
+          <span class="hub-tile-title">${t("nav_queue")}</span>
+          <span class="hub-tile-sub">${activeDlCount()} active · ${state.downloads.length} total</span>
+        </div>
+        <div class="hub-tile" onclick="setNav('settings')">
+          <span class="hub-tile-title">${t("console_settings")}</span>
+          <span class="hub-tile-sub">${state.defaultProfile} · ${state.defaultRuntime} · ${state.cikCount} CIK</span>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderLibrary() {
+    const items = filteredGames();
+    const filters = [
+      ["all", t("filter_all")],
+      ["supported", t("filter_supported")],
+      ["installed", t("filter_installed")],
+      ["owned", t("filter_owned")],
+      ["games", t("filter_games")],
+      ["apps", t("filter_apps")],
+      ["console", t("filter_console")],
+      ["favorites", t("filter_favorites")],
+      ["running", t("filter_running")],
+    ];
+    const sortLabel = { title: "A–Z", recent: "Recent", size: "Size" }[state.sort];
+    return `
+      <div class="row-between" style="flex-wrap:wrap">
+        <div class="row" style="flex-wrap:wrap">
+          <span class="text-xl">${t("my_games_apps")} (${items.length})</span>
+          <input id="lib-search" class="input" style="width:260px" placeholder="Search titles, Title ID, Product ID..." value="${escapeHtml(state.search)}" oninput="onSearchInput(this.value)">
+        </div>
+        <div class="row-wrap">
+          <button class="btn btn-secondary" onclick="cycleSort()">${t("sort")}: ${sortLabel}</button>
+          <button class="btn btn-secondary" onclick="toggleViewMode()">${state.viewMode === "grid" ? t("list") : t("grid")}</button>
+          <button class="btn btn-secondary" onclick="syncAccount()">${t("refresh")}</button>
+          <button class="btn btn-primary" onclick="toggleAddModal(true, 'xvc')">${t("add_game")}</button>
+        </div>
+      </div>
+
+      <div class="row-wrap">
+        ${filters.map(([k, lbl]) => `
+          <button class="pill-toggle ${state.filter === k ? "active" : ""}" onclick="setFilter('${k}')">${lbl}</button>
+        `).join("")}
+      </div>
+
+      ${items.length === 0 ? `
+        <div class="section-card" style="align-items:center;padding:42px">
+          <div class="text-lg secondary">No matching games or apps</div>
+          <div class="text-xs muted">Adjust filters or click "${t("add_game")}" to import a retail console package.</div>
+        </div>
+      ` : state.viewMode === "grid" ? `
+        <div class="cards-grid">
+          ${items.map(g => `
+            <article class="game-card" onclick="openDetail('${g.id}')">
+              <div class="card-cover">
+                ${g.cover}
+                <span class="tile-dot" style="background:${dotColor(g.status)}"></span>
+              </div>
+              <div class="card-body">
+                <div class="row-between">
+                  <span class="card-title">${escapeHtml(g.title)}</span>
+                  <button class="fav-btn ${g.favorite ? "on" : ""}" onclick="event.stopPropagation(); toggleFav('${g.id}')">${g.favorite ? "★" : "☆"}</button>
+                </div>
+                <div class="row-wrap" style="gap:5px">
+                  ${kindBadge(g.kind)}
+                  ${supportBadge(g.support)}
+                </div>
+                <div class="row-between">
+                  ${statusBadge(g.status)}
+                  <span class="text-xs muted">${escapeHtml(g.sizeLabel)}</span>
+                </div>
+                <div style="margin-top:auto">${actionButtonHtml(g, true)}</div>
+              </div>
+            </article>
+          `).join("")}
+        </div>
+      ` : `
+        <div class="col" style="gap:8px">
+          ${items.map(g => `
+            <div class="list-row" onclick="openDetail('${g.id}')">
+              <div class="row-wrap" style="gap:8px">
+                <button class="fav-btn ${g.favorite ? "on" : ""}" onclick="event.stopPropagation(); toggleFav('${g.id}')">${g.favorite ? "★" : "☆"}</button>
+                <span class="text-sm" style="font-weight:700;min-width:155px">${escapeHtml(g.title)}</span>
+                ${kindBadge(g.kind)}
+                ${supportBadge(g.support)}
+                ${statusBadge(g.status)}
+              </div>
+              <div class="row">
+                <span class="text-xs muted" style="min-width:70px;text-align:right">${escapeHtml(g.sizeLabel)}</span>
+                <span class="text-xs muted" style="min-width:85px;text-align:right">${escapeHtml(g.playtimeLabel)}</span>
+                ${actionButtonHtml(g)}
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      `}
+    `;
+  }
+
+  function renderDetail() {
+    const g = state.games.find(x => x.id === state.selectedGameId);
+    if (!g) { state.selectedGameId = null; return renderLibrary(); }
+    const tabs = [
+      ["overview", t("tab_overview")],
+      ["settings", t("tab_settings")],
+      ["saves", t("tab_saves")],
+      ["achievements", t("tab_achievements")],
+      ["audit", t("tab_audit")],
+      ["logs", t("tab_logs")],
+    ];
+
+    let tabBody = "";
+    if (state.detailTab === "overview") {
+      tabBody = `
+        <div class="section-card">
+          <div class="text-sm" style="font-weight:700">Title Summary</div>
+          <div class="secondary">${escapeHtml(g.description)}</div>
+          <div class="row-wrap text-xs muted">
+            <span>Package: <strong class="secondary">${escapeHtml(g.packageKind)}</strong></span>
+            <span>· Support: <strong class="secondary">${escapeHtml(g.supportReason)}</strong></span>
+          </div>
+          ${g.installDir ? `<div class="text-xs muted mono">Install Path: ${escapeHtml(g.installDir)}</div>` : ""}
+          ${g.exeName ? `<div class="text-xs muted mono">Executable: ${escapeHtml(g.exeName)}</div>` : ""}
+        </div>
+      `;
+    } else if (state.detailTab === "settings") {
+      tabBody = `
+        <div class="section-card">
+          <div class="settings-row">
+            <span class="secondary">Runtime Backend</span>
+            <div class="row-wrap">${["proton", "wine", "native"].map(v => `<button class="pill-toggle ${g.cfg.runtime === v ? "active" : ""}" onclick="updateGameCfg('${g.id}','runtime','${v}')">${v}</button>`).join("")}</div>
+          </div>
+          <div class="settings-row">
+            <span class="secondary">Hardware Profile</span>
+            <div class="row-wrap">${["series-x", "series-s", "pc-gdk"].map(v => `<button class="pill-toggle ${g.cfg.profile === v ? "active" : ""}" onclick="updateGameCfg('${g.id}','profile','${v}')">${v}</button>`).join("")}</div>
+          </div>
+          <div class="settings-row">
+            <span class="secondary">Smart Delivery Target</span>
+            <div class="row-wrap">${["auto", "pc", "scarlett", "xboxone"].map(v => `<button class="pill-toggle ${g.cfg.target === v ? "active" : ""}" onclick="updateGameCfg('${g.id}','target','${v}')">${v}</button>`).join("")}</div>
+          </div>
+          <div class="settings-row">
+            <span class="secondary">Console CIK Key Path</span>
+            <input class="input mono" value="${escapeHtml(g.cfg.cikPath)}" placeholder="Auto-match from CikStore (${state.cikDir})" onchange="updateGameCfg('${g.id}','cikPath',this.value)">
+          </div>
+          <div class="settings-row">
+            <span class="secondary">Runtime Toggles</span>
+            <div class="row-wrap">
+              <button class="pill-toggle ${g.cfg.liveMultiplayer ? "active" : ""}" onclick="updateGameCfg('${g.id}','liveMultiplayer',${!g.cfg.liveMultiplayer})">${t("live_multiplayer")}</button>
+              <button class="pill-toggle ${g.cfg.authSign ? "active" : ""}" onclick="updateGameCfg('${g.id}','authSign',${!g.cfg.authSign})">Sign XBL Requests</button>
+              <button class="pill-toggle ${g.cfg.cloudSync ? "active" : ""}" onclick="updateGameCfg('${g.id}','cloudSync',${!g.cfg.cloudSync})">Cloud Sync</button>
+              <button class="pill-toggle ${g.cfg.offline ? "active" : ""}" onclick="updateGameCfg('${g.id}','offline',${!g.cfg.offline})">Offline Mode</button>
+              <button class="pill-toggle ${g.cfg.overrideBundled ? "active" : ""}" onclick="updateGameCfg('${g.id}','overrideBundled',${!g.cfg.overrideBundled})">Override Bundled DLLs</button>
+              <button class="pill-toggle ${g.cfg.nvapi ? "active" : ""}" onclick="updateGameCfg('${g.id}','nvapi',${!g.cfg.nvapi})">NVIDIA NVAPI</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <span class="secondary">Cloud Remote</span>
+            <input class="input mono" value="${escapeHtml(g.cfg.cloudRemote)}" placeholder="xbox-wgs (default)">
+          </div>
+          <div class="settings-row">
+            <span class="secondary">Extra Args</span>
+            <input class="input mono" value="${escapeHtml(g.cfg.extraArgs)}" placeholder="--windowed">
+          </div>
+          <div class="row" style="justify-content:flex-end">
+            <button class="btn btn-primary" onclick="saveGameCfg('${g.id}')">${t("save_settings")}</button>
+          </div>
+        </div>
+      `;
+    } else if (state.detailTab === "saves") {
+      tabBody = `
+        <div class="section-card">
+          <div class="text-sm" style="font-weight:700">Cloud Saves</div>
+          <div class="row-wrap">
+            <span class="badge badge-cyan">3 local save file(s)</span>
+            <span class="badge badge-indigo">1.4 MiB</span>
+            <span class="badge badge-green">Synced (3)</span>
+          </div>
+          <div class="row-wrap">
+            <button class="btn btn-primary" onclick="runTool('${g.id}','Pull Cloud Saves')">Pull Cloud Saves</button>
+            <button class="btn btn-secondary" onclick="runTool('${g.id}','Cloud Status')">Check Cloud Status</button>
+            <button class="btn btn-secondary" onclick="runTool('${g.id}','Checkpoint')">Create Checkpoint</button>
+            <button class="btn btn-amber" onclick="runTool('${g.id}','Push Cloud Saves')">Push Local Saves</button>
+          </div>
+        </div>
+        <div class="section-card">
+          <div class="text-sm" style="font-weight:700">Checkpoints (1)</div>
+          <div class="row-between" style="padding:8px 10px;background:var(--bg-card);border-radius:8px">
+            <span class="mono text-sm">snap_mock_01</span>
+            <div class="row"><span class="text-xs muted">1.4 MiB</span><button class="btn btn-secondary" onclick="runTool('${g.id}','Restore Checkpoint')">Restore</button></div>
+          </div>
+        </div>
+      `;
+    } else if (state.detailTab === "achievements") {
+      const mockAchs = [
+        { name: "First Expedition", desc: "Complete the opening mock stage.", gs: 20, unlocked: true, pct: 100 },
+        { name: "Squad Ready", desc: "Join a live MPSD multiplayer session.", gs: 50, unlocked: g.multiplayer, pct: g.multiplayer ? 100 : 0 },
+        { name: "Collector", desc: "Discover 10 mock relics.", gs: 100, unlocked: false, pct: 60 },
+      ];
+      tabBody = `
+        <div class="section-card">
+          <div class="row-between">
+            <span class="text-sm" style="font-weight:700">${t("tab_achievements")} (${g.achUnlocked} / ${g.achTotal}, ${g.gamerscore} G)</span>
+            <button class="btn btn-primary" onclick="runTool('${g.id}','Achievement Sync')">Sync Xbox Achievements</button>
+          </div>
+          ${mockAchs.map(a => `
+            <div class="row-between" style="padding:8px 10px;background:var(--bg-card);border-radius:8px">
+              <div class="row">
+                <span class="ach-icon" style="background:${a.unlocked ? "rgba(34,197,94,0.2)" : "rgba(129,140,248,0.18)"};color:${a.unlocked ? "var(--xbox-green-glow)" : "var(--indigo)"}">${a.gs}G</span>
+                <div class="col" style="gap:2px">
+                  <span class="text-sm" style="font-weight:600">${a.name}</span>
+                  <span class="text-xs muted">${a.desc}</span>
+                </div>
+              </div>
+              <span class="badge ${a.unlocked ? "badge-green" : "badge-indigo"}">${a.unlocked ? "Unlocked " + a.gs + "G" : a.pct + "%"}</span>
+            </div>
+          `).join("")}
+        </div>
+      `;
+    } else if (state.detailTab === "audit") {
+      tabBody = `
+        <div class="section-card">
+          <div class="text-sm" style="font-weight:700">Audit / Verify Output</div>
+          <div class="code-box">Title:          ${escapeHtml(g.title)} (${g.titleId})
+Product ID:     ${g.productId}
+Package Kind:   ${g.packageKind}
+Support Status: ${g.support}
+Platforms:      ${g.platforms.join(", ")}
+Multiplayer:    ${g.multiplayer ? "MPSD + RTA ready" : "Single-player"}
+Missing Imports: 0
+Status:         OK</div>
+        </div>
+      `;
+    } else {
+      tabBody = `
+        <div class="section-card">
+          <div class="text-sm" style="font-weight:700">Runtime Log</div>
+          <div class="code-box">${g.logs.length ? g.logs.map(escapeHtml).join("\n") : "No runtime output captured yet."}</div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="row-between">
+        <button class="btn btn-secondary" onclick="state.selectedGameId=null; render()">${t("back")}</button>
+        <div class="row-wrap">${supportBadge(g.support)} ${statusBadge(g.status)}</div>
+      </div>
+      <section class="section-card">
+        <div class="detail-header">
+          <div class="detail-cover">${g.cover}</div>
+          <div class="col" style="gap:10px">
+            <div class="text-2xl">${escapeHtml(g.title)}</div>
+            <div class="secondary">${escapeHtml(g.publisher)}</div>
+            <div class="row-wrap">
+              ${kindBadge(g.kind)}
+              <span class="badge badge-cyan">Title ID: ${g.titleId}</span>
+              <span class="badge badge-indigo">Product: ${g.productId}</span>
+              <span class="badge badge-muted">${escapeHtml(g.platforms.join(", "))}</span>
+              ${g.multiplayer ? `<span class="badge badge-green">⇄ ${t("live_multiplayer")}</span>` : ""}
+              <span class="badge badge-amber">${escapeHtml(g.sizeLabel)}</span>
+            </div>
+            <div class="row-wrap" style="padding-top:4px">
+              ${actionButtonHtml(g)}
+              ${isInstalled(g) ? `
+                <button class="btn btn-secondary" onclick="runTool('${g.id}','Pull Cloud Saves')">Pull Cloud Saves</button>
+                <button class="btn btn-secondary" onclick="runTool('${g.id}','Audit')">Audit</button>
+                <button class="btn btn-secondary" onclick="runTool('${g.id}','Verify')">Verify</button>
+                <button class="btn btn-secondary" onclick="runTool('${g.id}','Bake Shaders')">Bake Shaders</button>
+              ` : ""}
+            </div>
+          </div>
+        </div>
+      </section>
+      <div class="row-wrap">
+        ${tabs.map(([k, lbl]) => `<button class="pill-toggle ${state.detailTab === k ? "active" : ""}" onclick="setDetailTab('${k}')">${lbl}</button>`).join("")}
+      </div>
+      ${tabBody}
+    `;
+  }
+
+  function renderStore() {
+    return `
+      <div class="row-between" style="flex-wrap:wrap">
+        <span class="text-xl">Xbox Store & Owned Library</span>
+        <button class="btn btn-primary" onclick="syncAccount()">${t("sync_account")}</button>
+      </div>
+      <section class="section-card">
+        <div class="text-sm" style="font-weight:700">Lookup & Download by Microsoft Store Product ID</div>
+        <div class="row-wrap">
+          <input class="input mono" style="width:240px" placeholder="9MOCKGAME0003" value="9MOCKGAME0003">
+          <button class="btn btn-secondary" onclick="showToast('DisplayCatalog lookup returned SampleRacer (Windows.Desktop, Xbox).')">Lookup</button>
+          <button class="btn btn-primary" onclick="startDownload('9MOCKGAME0003')">${t("download")}</button>
+        </div>
+      </section>
+      <div class="row-between">
+        <span class="secondary text-sm">Account Games & Applications (${state.games.length})</span>
+        <span class="muted text-xs">Sources: TitleHub · Inventory (itemType=Game/App) · Collections v7 · DisplayCatalog</span>
+      </div>
+      <div class="cards-grid">
+        ${state.games.map(g => `
+          <div class="game-card" onclick="openDetail('${g.id}')">
+            <div class="card-body">
+              <div class="row-between">
+                <span class="card-title">${escapeHtml(g.title)}</span>
+                ${kindBadge(g.kind)}
+              </div>
+              <div class="text-xs muted mono">${g.productId} · ${escapeHtml(g.platforms.join(", "))}</div>
+              <div class="row-wrap" style="gap:5px">
+                ${supportBadge(g.support)}
+                ${statusBadge(g.status)}
+              </div>
+              <div style="margin-top:auto">${actionButtonHtml(g, true)}</div>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  function renderQueue() {
+    return `
+      <div class="row-between" style="flex-wrap:wrap">
+        <span class="text-xl">${t("nav_queue")} (${state.downloads.length})</span>
+        <span class="muted text-xs mono">Persisted: ~/.config/krait-gui/downloads.json</span>
+      </div>
+      ${state.downloads.length === 0 ? `
+        <div class="section-card"><span class="muted">No active or queued downloads.</span></div>
+      ` : state.downloads.map(job => {
+        const badgeCls = job.state === "completed" ? "badge-green" : job.state === "paused" ? "badge-amber" : "badge-cyan";
+        const barCls = job.state === "completed" ? "" : job.state === "paused" ? "amber" : "cyan";
+        return `
+          <section class="section-card">
+            <div class="row-between" style="flex-wrap:wrap">
+              <div class="row">
+                <span class="text-lg">${escapeHtml(job.title)}</span>
+                <span class="badge badge-muted mono">${job.productId}</span>
+                <span class="badge ${badgeCls}">${t("status_" + job.state)}</span>
+              </div>
+              <div class="row">
+                ${job.state === "downloading" ? `<button class="btn btn-secondary" onclick="pauseJob('${job.id}')">${t("pause")}</button>` : ""}
+                ${job.state === "paused" ? `<button class="btn btn-primary" onclick="resumeJob('${job.id}')">${t("resume")}</button>` : ""}
+                ${job.state === "completed" ? `<button class="btn btn-primary" onclick="launchGame('${job.productId}')">▶ ${t("play")}</button>` : ""}
+                <button class="btn btn-secondary" onclick="removeJob('${job.id}')">${t("remove")}</button>
+              </div>
+            </div>
+            <div class="progress-track"><div class="progress-fill ${barCls}" style="width:${job.percent}%"></div></div>
+            <div class="row-between text-xs muted">
+              <span>${job.percent.toFixed(1)}% &nbsp; ${escapeHtml(job.speed)} &nbsp; ${escapeHtml(job.eta)}</span>
+              <span>${job.market} | ${job.threads} threads</span>
+            </div>
+            <div class="text-xs secondary mono">${escapeHtml(job.note)}</div>
+          </section>
+        `;
+      }).join("")}
+    `;
+  }
+
+  function renderProfile() {
+    return `
+      <span class="text-xl">${t("nav_profile")}</span>
+      <section class="section-card">
+        <div class="row-between" style="flex-wrap:wrap">
+          <div class="row">
+            <span class="avatar lg">${state.signedIn ? "M" : "?"}</span>
+            <div class="col" style="gap:2px">
+              <span class="text-lg">${state.signedIn ? "MockPlayer" : "Local Offline Profile"}</span>
+              <span class="secondary text-xs">${state.signedIn ? "MockPlayer#1234 · XUID 0000000000000001" : "Sign in to sync Games, Apps, Cloud Saves & Multiplayer"}</span>
+            </div>
+          </div>
+          <span class="badge ${state.signedIn ? "badge-green" : "badge-amber"}">${state.signedIn ? "Signed In" : "Not Signed In"}</span>
+        </div>
+        <div class="row-wrap">
+          <span class="badge badge-green">xodus-cli: ready</span>
+          <span class="badge badge-cyan">keyring: KDE KWallet / Secret Service (scoped)</span>
+          <span class="badge ${state.signedIn ? "badge-green" : "badge-muted"}">xsts token: ${state.signedIn ? "ready" : "none"}</span>
+          <span class="badge ${state.signedIn && state.rtaEnabled ? "badge-green" : "badge-muted"}">${state.signedIn && state.rtaEnabled ? t("rta_connected") : t("rta_offline")}</span>
+        </div>
+        <div class="row-wrap">
+          <button class="btn btn-primary" onclick="toggleSignIn()">${state.signedIn ? t("sign_out") : t("sign_in")}</button>
+          ${state.signedIn ? `
+            <button class="btn btn-secondary" onclick="showToast('Silent XSTS refresh succeeded.'); log('Refreshed XSTS token.')">${t("refresh_token")}</button>
+            <button class="btn btn-secondary" onclick="syncAccount()">${t("sync_account")}</button>
+          ` : ""}
+        </div>
+      </section>
+      <section class="section-card">
+        <div class="row-between">
+          <span class="text-sm" style="font-weight:700">Social & Live Multiplayer Presence</span>
+          <button class="btn btn-secondary" onclick="toggleGuide(true, 'people')">Open Guide People Tab</button>
+        </div>
+        <div class="row-wrap text-sm secondary">
+          <span>Following: 18</span><span>·</span><span>Followers: 12</span><span>·</span><span>Friends: ${state.friends.length}</span><span>·</span><span>Gamerscore: ${totalGamerscore()} G</span>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderSettings() {
+    return `
+      <span class="text-xl">${t("nav_settings")}</span>
+      <section class="section-card">
+        <div class="text-sm" style="font-weight:700">General & Runtime</div>
+        <div class="settings-row">
+          <span class="secondary">Default Games Directory</span>
+          <input class="input mono" value="~/.local/share/krait-games">
+        </div>
+        <div class="settings-row">
+          <span class="secondary">Default Runtime</span>
+          <div class="row-wrap">${["proton", "wine", "native"].map(v => `<button class="pill-toggle ${state.defaultRuntime === v ? "active" : ""}" onclick="state.defaultRuntime='${v}'; render()">${v}</button>`).join("")}</div>
+        </div>
+        <div class="settings-row">
+          <span class="secondary">Hardware Profile</span>
+          <div class="row-wrap">${["series-x", "series-s", "pc-gdk"].map(v => `<button class="pill-toggle ${state.defaultProfile === v ? "active" : ""}" onclick="state.defaultProfile='${v}'; render()">${v}</button>`).join("")}</div>
+        </div>
+        <div class="settings-row">
+          <span class="secondary">Language</span>
+          <div class="row-wrap">
+            <button class="pill-toggle ${state.lang === "en" ? "active" : ""}" onclick="setLang('en')">English</button>
+            <button class="pill-toggle ${state.lang === "zh-CN" ? "active" : ""}" onclick="setLang('zh-CN')">简体中文</button>
+            <button class="pill-toggle ${state.lang === "zh-TW" ? "active" : ""}" onclick="setLang('zh-TW')">繁體中文</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-card">
+        <div class="row-between">
+          <span class="text-sm" style="font-weight:700">Retail Console Packages (.xvc / .xvd / .cik)</span>
+          <span class="badge badge-cyan">${state.cikCount} .cik key(s) loaded</span>
+        </div>
+        <div class="settings-row">
+          <span class="secondary">CIK Key Directory</span>
+          <div class="row" style="flex-wrap:wrap">
+            <input class="input mono" style="flex:1" value="${escapeHtml(state.cikDir)}" onchange="state.cikDir=this.value">
+            <button class="btn btn-secondary" onclick="showToast('Reloaded CikStore (${state.cikCount} key(s)).')">Reload Keys</button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <span class="secondary">Default Package Target</span>
+          <div class="row-wrap">${["auto", "pc", "scarlett", "xboxone"].map(v => `<button class="pill-toggle ${state.defaultTarget === v ? "active" : ""}" onclick="state.defaultTarget='${v}'; render()">${v}</button>`).join("")}</div>
+        </div>
+        <div class="text-xs muted">Clean-room rule: Krait never ships, fetches, or logs retail keys. User-supplied .cik files stay outside the repository.</div>
+      </section>
+
+      <section class="section-card">
+        <div class="row-between">
+          <span class="text-sm" style="font-weight:700">Live Multiplayer (MPSD · SmartMatch · RTA · PlayFab)</span>
+          <button class="pill-toggle ${state.rtaEnabled ? "active" : ""}" onclick="state.rtaEnabled=!state.rtaEnabled; log('RTA multiplayer ' + (state.rtaEnabled ? 'enabled' : 'disabled') + '.'); render()">${state.rtaEnabled ? "Enabled" : "Disabled"}</button>
+        </div>
+        <div class="text-xs muted">Uses signed-in XSTS tokens and ES256 request signing for real-time presence, session invites, and matchmaking.</div>
+      </section>
+    `;
+  }
+
+  function renderLogs() {
+    return `
+      <div class="row-between">
+        <span class="text-xl">${t("nav_logs")}</span>
+        <button class="btn btn-secondary" onclick="clearLogs()">${t("clear")}</button>
+      </div>
+      <section class="section-card">
+        <div class="code-box" style="max-height:62vh">${state.logs.length ? state.logs.map(escapeHtml).join("\n") : "No log entries."}</div>
+      </section>
+    `;
+  }
+
+  function renderGuide() {
+    const panel = document.getElementById("guide-panel");
+    const tabs = [
+      ["home", "Home"],
+      ["people", "People"],
+      ["achievements", "Achv"],
+      ["queue", "Queue"],
+      ["system", "System"],
+    ];
+    let body = "";
+    if (state.guideTab === "people") {
+      body = `
+        <div class="row-between">
+          <span class="badge ${state.signedIn && state.rtaEnabled ? "badge-green" : "badge-muted"}">● ${state.signedIn && state.rtaEnabled ? t("rta_connected") : t("rta_offline")}</span>
+          <button class="btn btn-secondary" style="padding:4px 9px" onclick="showToast('Refreshed presence & invites.')">${t("refresh")}</button>
+        </div>
+
+        ${state.signedIn && state.invites.length ? `
+          <div class="text-xs muted" style="font-weight:700;letter-spacing:0.04em">${t("incoming_invites").toUpperCase()} (${state.invites.length})</div>
+          ${state.invites.map(inv => `
+            <div class="guide-item" style="border-color:rgba(34,197,94,0.45)">
+              <div class="row-between">
+                <strong class="text-sm">${escapeHtml(inv.from)}</strong>
+                <span class="badge badge-green">${escapeHtml(inv.mode)}</span>
+              </div>
+              <div class="text-xs secondary">Invited you to <strong>${escapeHtml(inv.gameTitle)}</strong></div>
+              <div class="row" style="margin-top:4px">
+                <button class="btn btn-primary" style="flex:1" onclick="acceptInvite('${inv.id}')">${t("accept_launch")}</button>
+                <button class="btn btn-secondary" onclick="declineInvite('${inv.id}')">${t("decline")}</button>
+              </div>
+            </div>
+          `).join("")}
+        ` : ""}
+
+        ${state.activeSession ? `
+          <div class="text-xs muted" style="font-weight:700;letter-spacing:0.04em">${t("active_session").toUpperCase()}</div>
+          <div class="guide-item" style="border-color:rgba(56,189,248,0.45)">
+            <div class="row-between">
+              <strong class="text-sm">${escapeHtml(state.activeSession.gameTitle)}</strong>
+              <span class="badge badge-cyan">${state.activeSession.players}/${state.activeSession.maxPlayers} · ${state.activeSession.visibility}</span>
+            </div>
+            <div class="row">
+              <button class="btn btn-secondary" style="flex:1" onclick="inviteFriend('CoopTwo')">${t("invite")} CoopTwo</button>
+              <button class="btn btn-danger" onclick="leaveSession()">${t("leave_session")}</button>
+            </div>
+          </div>
+        ` : ""}
+
+        <div class="text-xs muted" style="font-weight:700;letter-spacing:0.04em">${t("friends").toUpperCase()}</div>
+        ${state.friends.map(f => `
+          <div class="guide-item">
+            <div class="row-between">
+              <div class="col" style="gap:2px">
+                <span class="text-sm" style="font-weight:600">${escapeHtml(f.name)}</span>
+                <span class="text-xs muted">${escapeHtml(f.text)}</span>
+              </div>
+              <div class="row">
+                ${f.joinable && state.signedIn ? `<button class="btn btn-primary" style="padding:4px 10px" onclick="joinFriend('${f.name}','${f.gameId}')">${t("join")}</button>` : f.state === "Online" && state.signedIn ? `<button class="btn btn-secondary" style="padding:4px 10px" onclick="inviteFriend('${f.name}')">${t("invite")}</button>` : `<span class="badge badge-muted">Offline</span>`}
+              </div>
+            </div>
+          </div>
+        `).join("")}
+      `;
+    } else if (state.guideTab === "home") {
+      body = `
+        <div class="row-wrap">
+          <button class="btn btn-primary" onclick="setNav('home')">${t("nav_home")}</button>
+          <button class="btn btn-secondary" onclick="setNav('library')">${t("my_games_apps")}</button>
+          <button class="btn btn-secondary" onclick="setNav('store')">${t("nav_store")}</button>
+        </div>
+        ${state.games.filter(isInstalled).map(g => `
+          <div class="guide-item">
+            <div class="row-between">
+              <div class="col" style="gap:1px">
+                <span class="text-sm" style="font-weight:600">${escapeHtml(g.title)}</span>
+                <span class="text-xs muted">${escapeHtml(g.packageKind)}</span>
+              </div>
+              ${actionButtonHtml(g)}
+            </div>
+          </div>
+        `).join("")}
+      `;
+    } else if (state.guideTab === "achievements") {
+      body = `
+        <div class="guide-item">
+          <span class="text-xs muted">Total Gamerscore</span>
+          <span class="text-2xl" style="color:var(--xbox-green-glow)">G ${totalGamerscore()}</span>
+        </div>
+        ${state.games.filter(g => g.achTotal > 0).map(g => {
+          const pct = Math.round((g.achUnlocked / g.achTotal) * 100);
+          return `
+            <div class="guide-item" style="cursor:pointer" onclick="openDetail('${g.id}','achievements')">
+              <div class="row-between text-xs"><strong>${escapeHtml(g.title)}</strong><span style="color:var(--xbox-green-glow)">${g.achUnlocked}/${g.achTotal} · G ${g.gamerscore}</span></div>
+              <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+            </div>
+          `;
+        }).join("")}
+      `;
+    } else if (state.guideTab === "queue") {
+      body = `
+        <button class="btn btn-secondary" onclick="setNav('queue')">Open Full Queue</button>
+        ${state.downloads.map(j => `
+          <div class="guide-item">
+            <div class="row-between text-xs"><strong>${escapeHtml(j.title)}</strong><span>${j.percent.toFixed(1)}%</span></div>
+            <div class="progress-track"><div class="progress-fill ${j.state === "paused" ? "amber" : j.state === "completed" ? "" : "cyan"}" style="width:${j.percent}%"></div></div>
+          </div>
+        `).join("")}
+      `;
+    } else {
+      body = `
+        <div class="guide-item">
+          <span class="text-xs muted">Language</span>
+          <div class="row-wrap">
+            <button class="pill-toggle ${state.lang === "en" ? "active" : ""}" onclick="setLang('en')">English</button>
+            <button class="pill-toggle ${state.lang === "zh-CN" ? "active" : ""}" onclick="setLang('zh-CN')">简体中文</button>
+            <button class="pill-toggle ${state.lang === "zh-TW" ? "active" : ""}" onclick="setLang('zh-TW')">繁體中文</button>
+          </div>
+        </div>
+        <div class="row-wrap">
+          <button class="btn btn-secondary" onclick="setNav('settings')">${t("nav_settings")}</button>
+          <button class="btn btn-secondary" onclick="setNav('logs')">${t("nav_logs")}</button>
+          <button class="btn btn-danger" onclick="toggleSignIn()">${state.signedIn ? t("sign_out") : t("sign_in")}</button>
+        </div>
+      `;
+    }
+
+    panel.innerHTML = `
+      <div class="guide-head">
+        <div class="row">
+          <span class="avatar" style="width:36px;height:36px;font-size:15px">${state.signedIn ? "M" : "?"}</span>
+          <div class="col" style="gap:1px">
+            <strong class="text-sm">${state.signedIn ? "MockPlayer#1234" : "Offline"}</strong>
+            <span class="text-xs muted">G ${totalGamerscore()} · ${state.signedIn ? t("online") : t("offline")}</span>
+          </div>
+        </div>
+        <button class="btn btn-secondary" style="padding:4px 10px" onclick="toggleGuide(false)">${t("close")}</button>
+      </div>
+      <div class="guide-tabs">
+        ${tabs.map(([k, lbl]) => `<button class="pill-toggle ${state.guideTab === k ? "active" : ""}" onclick="setGuideTab('${k}')">${lbl}</button>`).join("")}
+      </div>
+      <div class="guide-body">${body}</div>
+    `;
+    document.getElementById("guide-backdrop").classList.toggle("hidden", !state.guideOpen);
+  }
+
+  function renderAddModal() {
+    const card = document.getElementById("add-modal-card");
+    const isXvc = state.addModalTab === "xvc";
+    card.innerHTML = `
+      <div class="row-between">
+        <span class="text-lg">${isXvc ? t("import_console_pkg") : "Add Game or Folder"}</span>
+        <button class="btn btn-secondary" style="padding:4px 10px" onclick="toggleAddModal(false)">${t("close")}</button>
+      </div>
+      <div class="row-wrap">
+        <button class="pill-toggle ${!isXvc ? "active" : ""}" onclick="toggleAddModal(true, 'store')">Store ID / Local Folder</button>
+        <button class="pill-toggle ${isXvc ? "active" : ""}" onclick="toggleAddModal(true, 'xvc')">Retail Console (.xvc / .xvd + CIK)</button>
+      </div>
+      ${isXvc ? `
+        <div class="col" style="gap:10px">
+          <div class="col" style="gap:4px">
+            <label class="text-xs secondary">Package File (.xvc / .xvd)</label>
+            <input class="input mono" value="${escapeHtml(state.xvcPackagePath)}" onchange="state.xvcPackagePath=this.value">
+          </div>
+          <div class="col" style="gap:4px">
+            <label class="text-xs secondary">CIK Key File (optional — auto-matches by Key GUID from ${escapeHtml(state.cikDir)})</label>
+            <input class="input mono" value="${escapeHtml(state.xvcCikPath)}" placeholder="auto-match from CikStore" onchange="state.xvcCikPath=this.value">
+          </div>
+          ${state.xvcInspectDone ? `
+            <div class="code-box">Format:      XVC (fixed AES-128-XTS)
+Content ID:  00000000-0000-0000-0000-000000000005
+Regions:     12
+Key GUID:    MATCHED (user-supplied CikStore)
+Target:      Scarlett / native runtime</div>
+          ` : ""}
+          <div class="row" style="justify-content:flex-end">
+            <button class="btn btn-secondary" onclick="inspectXvc()">${t("inspect_pkg")}</button>
+            <button class="btn btn-primary" onclick="extractXvc()">${t("extract_add")}</button>
+          </div>
+        </div>
+      ` : `
+        <div class="col" style="gap:10px">
+          <div class="row">
+            <input class="input mono" style="flex:1" placeholder="9MOCKGAME0003" value="9MOCKGAME0003">
+            <button class="btn btn-primary" onclick="toggleAddModal(false); startDownload('9MOCKGAME0003')">Download ID</button>
+          </div>
+          <div class="row">
+            <input class="input mono" style="flex:1" placeholder="~/.local/share/krait-games/MyTitle">
+            <button class="btn btn-secondary" onclick="toggleAddModal(false); showToast('Added local scan directory.')">Add Folder</button>
+          </div>
+        </div>
+      `}
+    `;
+    document.getElementById("add-modal-backdrop").classList.toggle("hidden", !state.addModalOpen);
+  }
+
+  function renderHintBar() {
+    document.getElementById("hint-bar").innerHTML = `
+      <div class="hint-group">
+        <button class="hint-btn" onclick="openDetail(recentStrip()[state.homeFocusIdx].id)"><span class="glyph g-green">A</span>${t("hint_play")}</button>
+        <button class="hint-btn" onclick="openDetail(recentStrip()[state.homeFocusIdx].id)"><span class="glyph g-cyan">X</span>${t("hint_card")}</button>
+        <button class="hint-btn" onclick="triggerSearch()"><span class="glyph g-amber">Y</span>${t("hint_search")}</button>
+      </div>
+      <div class="hint-group">
+        <span class="hint-btn"><span class="glyph g-muted">[/]</span>${t("hint_tabs")}</span>
+        <button class="hint-btn" onclick="toggleGuide()"><span class="glyph g-green">G</span>${t("guide")}</button>
+        <button class="hint-btn" onclick="if(state.addModalOpen)toggleAddModal(false);else if(state.guideOpen)toggleGuide(false);else if(state.selectedGameId){state.selectedGameId=null;render();}else setNav('home')"><span class="glyph g-red">B</span>${t("hint_back")}</button>
+      </div>
+    `;
+  }
+
+  window.render = function () {
+    renderTopbar();
+    const main = document.getElementById("main-view");
+    if (state.selectedGameId) {
+      main.innerHTML = renderDetail();
+    } else if (state.nav === "home") {
+      main.innerHTML = renderHome();
+    } else if (state.nav === "library") {
+      main.innerHTML = renderLibrary();
+    } else if (state.nav === "store") {
+      main.innerHTML = renderStore();
+    } else if (state.nav === "queue") {
+      main.innerHTML = renderQueue();
+    } else if (state.nav === "profile") {
+      main.innerHTML = renderProfile();
+    } else if (state.nav === "settings") {
+      main.innerHTML = renderSettings();
+    } else {
+      main.innerHTML = renderLogs();
+    }
+    renderGuide();
+    renderAddModal();
+    renderHintBar();
+  };
+
+  // Keyboard shortcuts matching krait-gui
+  document.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") {
+      if (e.key === "Escape") e.target.blur();
+      return;
+    }
+    if (e.key === "g" || e.key === "G" || e.key === "F1") {
+      e.preventDefault();
+      toggleGuide();
+    } else if (e.key === "Escape") {
+      if (state.addModalOpen) toggleAddModal(false);
+      else if (state.guideOpen) toggleGuide(false);
+      else if (state.selectedGameId) { state.selectedGameId = null; render(); }
+    } else if (e.key === "[" || e.key === "]") {
+      const order = ["home", "library", "store", "queue", "profile", "settings", "logs"];
+      const idx = order.indexOf(state.nav);
+      const next = e.key === "]" ? (idx + 1) % order.length : (idx + order.length - 1) % order.length;
+      setNav(order[next]);
+    } else if (e.key === "y" || e.key === "Y") {
+      triggerSearch();
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

@@ -2,7 +2,7 @@
 
 use crate::models::{
     AccountState, AchievementView, CheckpointInfo, GameEntry, GlobalSettings, LocalSaveSummary,
-    PerGameConfig, SaveBackupEntry,
+    PerGameConfig, RtaConnectionState, SaveBackupEntry,
 };
 use krait_run::msixvc::{
     find_xodus_binary, load_xodus_session, parse_xodus_xsts_json, save_xodus_session, XodusSession,
@@ -391,6 +391,95 @@ pub fn refresh_account_session(data_dir: &Path) -> Result<XodusSession, String> 
     Ok(sess)
 }
 
+pub fn probe_or_refresh_account(data_dir: &Path) -> AccountState {
+    let acc = probe_account(data_dir);
+    if !acc.signed_in
+        && acc.xodus_available
+        && acc.xodus_has_xsts
+        && refresh_account_session(data_dir).is_ok()
+    {
+        return probe_account(data_dir);
+    }
+    acc
+}
+
+pub struct AccountMultiplayerSnapshot {
+    pub rta_state: RtaConnectionState,
+    pub pending_invites: Vec<krait_cloud::XboxMultiplayerInvite>,
+    pub joinable_handles: Vec<krait_cloud::XboxMultiplayerHandle>,
+}
+
+pub fn fetch_account_multiplayer(
+    data_dir: &Path,
+    rta_enabled: bool,
+) -> Result<AccountMultiplayerSnapshot, String> {
+    let sess = load_xodus_session(data_dir)
+        .ok_or_else(|| "No saved Xbox session found; sign in first.".to_owned())?;
+    if sess.is_expired(unix_now()) {
+        return Err("Saved Xbox XSTS token expired; refresh to reconnect.".to_owned());
+    }
+    if sess.xuid == 0 || sess.token.is_empty() {
+        return Err("Saved Xbox session is missing XUID or token.".to_owned());
+    }
+    let auth_header = sess.token.clone();
+    let rta_state = if rta_enabled {
+        if krait_cloud::probe_rta_endpoint_reachable(&krait_cloud::rta_ws_url()) {
+            RtaConnectionState::Connected
+        } else {
+            RtaConnectionState::Offline
+        }
+    } else {
+        RtaConnectionState::Offline
+    };
+    let pending_invites =
+        krait_cloud::fetch_pending_invites(sess.xuid, &auth_header).unwrap_or_default();
+    let joinable_handles =
+        krait_cloud::fetch_joinable_friend_handles(sess.xuid, &auth_header).unwrap_or_default();
+    Ok(AccountMultiplayerSnapshot {
+        rta_state,
+        pending_invites,
+        joinable_handles,
+    })
+}
+
+pub fn send_friend_invite(
+    data_dir: &Path,
+    session: &krait_cloud::XboxActiveSession,
+    target_xuid: u64,
+) -> Result<String, String> {
+    let sess = load_xodus_session(data_dir)
+        .ok_or_else(|| "No saved Xbox session found; sign in first.".to_owned())?;
+    if sess.is_expired(unix_now()) {
+        return Err("Saved Xbox XSTS token expired; refresh to reconnect.".to_owned());
+    }
+    krait_cloud::send_mpsd_invite_with_base(
+        &krait_cloud::mpsd_base_url(),
+        &sess.token,
+        &session.session_ref,
+        target_xuid,
+        &session.title_id,
+        None,
+    )
+}
+
+pub fn leave_active_session(
+    data_dir: &Path,
+    session: &krait_cloud::XboxActiveSession,
+) -> Result<(), String> {
+    let sess = load_xodus_session(data_dir)
+        .ok_or_else(|| "No saved Xbox session found; sign in first.".to_owned())?;
+    if sess.is_expired(unix_now()) {
+        return Ok(());
+    }
+    krait_cloud::leave_mpsd_session_with_base(
+        &krait_cloud::mpsd_base_url(),
+        &sess.token,
+        &session.session_ref,
+        sess.xuid,
+        None,
+    )
+}
+
 pub type AccountSocialSnapshot = (
     krait_cloud::XboxSocialSummary,
     krait_cloud::XboxPresenceRecord,
@@ -553,6 +642,16 @@ pub fn build_launch_args(
         "--data-dir".to_owned(),
         global_cfg.data_dir.to_string_lossy().into_owned(),
     ];
+    let target_eff = match per_cfg.target_override.trim().to_ascii_lowercase().as_str() {
+        "pc" => Some("pc"),
+        "scarlett" => Some("scarlett"),
+        "xboxone" => Some("xboxone"),
+        _ if entry.is_console_package() => Some("scarlett"),
+        _ => None,
+    };
+    if let Some(target) = target_eff {
+        args.push(format!("--target={target}"));
+    }
     if per_cfg.offline {
         args.push("--offline".to_owned());
     } else {
@@ -606,8 +705,14 @@ pub fn spawn_game(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    if per_cfg.auth_sign && !per_cfg.offline {
+    if (per_cfg.auth_sign || per_cfg.live_multiplayer) && !per_cfg.offline {
         cmd.env("KRAIT_AUTH_SIGN", "1");
+    }
+    if per_cfg.live_multiplayer && !per_cfg.offline {
+        cmd.env("KRAIT_LIVE_MULTIPLAYER", "1");
+    }
+    if !per_cfg.cik_path.trim().is_empty() {
+        cmd.env("KRAIT_CIK_PATH", per_cfg.cik_path.trim());
     }
     for pair in per_cfg.env_vars.split_whitespace() {
         if let Some((k, v)) = pair.split_once('=') {
@@ -687,6 +792,66 @@ pub fn cleanup_stale_mem_overlays() {
     }
 }
 
+pub fn inspect_console_package(
+    pkg_path: &Path,
+    cik_path: Option<&Path>,
+    fallback_cik_dir: &Path,
+) -> Result<String, String> {
+    if !pkg_path.is_file() {
+        return Err(format!("package file not found: {}", pkg_path.display()));
+    }
+    let mut out = run_krait_subcommand(&[
+        "inspect-pkg".to_owned(),
+        pkg_path.to_string_lossy().into_owned(),
+    ])?;
+    let cik_count = cik_path
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(crate::library::count_cik_files)
+        .filter(|&c| c > 0)
+        .unwrap_or_else(|| crate::library::count_cik_files(fallback_cik_dir));
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("User CIK keys detected: {cik_count}\n"));
+    Ok(out)
+}
+
+pub fn unpack_console_package(
+    pkg_path: &Path,
+    games_dir: &Path,
+    cik_path: Option<&Path>,
+    fallback_cik_dir: &Path,
+) -> Result<PathBuf, String> {
+    if !pkg_path.is_file() {
+        return Err(format!("package file not found: {}", pkg_path.display()));
+    }
+    let stem = pkg_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("console_pkg");
+    let safe_stem = sanitize_title_id(stem).unwrap_or_else(|| "console_pkg".to_owned());
+    let dest = games_dir.join(safe_stem);
+    fs::create_dir_all(&dest)
+        .map_err(|e| format!("failed to create output directory {}: {e}", dest.display()))?;
+    let mut args = vec![
+        "unpack-pkg".to_owned(),
+        pkg_path.to_string_lossy().into_owned(),
+        "--out".to_owned(),
+        dest.to_string_lossy().into_owned(),
+    ];
+    let explicit_cik =
+        cik_path.filter(|p| !p.as_os_str().is_empty() && crate::library::count_cik_files(p) > 0);
+    if let Some(p) = explicit_cik {
+        args.push("--cik".to_owned());
+        args.push(p.to_string_lossy().into_owned());
+    } else if crate::library::count_cik_files(fallback_cik_dir) > 0 {
+        args.push("--cik".to_owned());
+        args.push(fallback_cik_dir.to_string_lossy().into_owned());
+    }
+    let _ = run_krait_subcommand(&args)?;
+    Ok(dest)
+}
+
 pub fn run_krait_subcommand(args: &[String]) -> Result<String, String> {
     let bin = find_krait_run_bin().ok_or("krait-run binary not found")?;
     let out = Command::new(&bin)
@@ -740,7 +905,7 @@ pub fn verify_game_files(install_dir: &Path) -> Result<String, String> {
                 *files += 1;
                 *bytes = bytes.saturating_add(meta.len());
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if name == "microsoftgame.config" {
+                if name == "microsoftgame.config" || name == "appxmanifest.xml" {
                     *manifest = true;
                 }
                 if name.ends_with(".exe") {
@@ -805,9 +970,11 @@ pub fn uninstall_game(
     if canon.parent().is_none() {
         return Err("refusing to uninstall filesystem root".to_owned());
     }
-    if krait_inspect::manifest::find_game_config(&canon).is_none() {
+    if krait_inspect::manifest::find_game_config(&canon).is_none()
+        && !canon.join("AppxManifest.xml").is_file()
+    {
         return Err(format!(
-            "refusing to remove directory without MicrosoftGame.config: {}",
+            "refusing to remove directory without MicrosoftGame.config or AppxManifest.xml: {}",
             canon.display()
         ));
     }
@@ -1775,5 +1942,36 @@ mod tests {
         assert_ne!(sanitize_path_token("a/b"), sanitize_path_token("ab"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_launch_args_routes_console_target_and_live_multiplayer() {
+        let entry = GameEntry {
+            id: "xvc1".to_owned(),
+            title: "SampleArena".to_owned(),
+            title_id: "10000004".to_owned(),
+            install_dir: Some(PathBuf::from("/tmp/sample-xvc")),
+            package_kind: crate::models::PackageKind::ConsoleXvc,
+            support_status: crate::models::SupportStatus::ConsoleReady,
+            status: crate::models::GameStatus::Installed,
+            ..Default::default()
+        };
+        let globals = GlobalSettings::default();
+        let cfg = PerGameConfig {
+            offline: false,
+            live_multiplayer: true,
+            target_override: "auto".to_owned(),
+            ..Default::default()
+        };
+        let args = build_launch_args(&entry, &cfg, &globals).unwrap();
+        assert!(args.iter().any(|a| a == "--target=scarlett"));
+        assert!(args.iter().any(|a| a == "--online"));
+
+        let pc_override = PerGameConfig {
+            target_override: "pc".to_owned(),
+            ..cfg
+        };
+        let args_pc = build_launch_args(&entry, &pc_override, &globals).unwrap();
+        assert!(args_pc.iter().any(|a| a == "--target=pc"));
     }
 }
