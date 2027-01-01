@@ -187,6 +187,43 @@ pub fn secondary_button(id: impl Into<gpui::ElementId>, label: impl Into<String>
         .child(label.into())
 }
 
+pub fn progress_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    percent: f32,
+    color_hex: u32,
+) -> Stateful<Div> {
+    let pct = percent.clamp(0.0, 100.0);
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .px_3()
+        .py(px(6.0))
+        .rounded_md()
+        .overflow_hidden()
+        .bg(bg_card())
+        .hover(|s| s.bg(bg_card_hover()))
+        .border_1()
+        .border_color(rgba((color_hex << 8) | 0xaa))
+        .text_sm()
+        .text_color(rgb(0xffffff))
+        .cursor_pointer()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .h_full()
+                .w(gpui::relative(pct / 100.0))
+                .bg(rgba((color_hex << 8) | 0x44)),
+        )
+        .child(div().relative().child(label.into()))
+}
+
 pub fn toggle_pill(
     id: impl Into<gpui::ElementId>,
     label: impl Into<String>,

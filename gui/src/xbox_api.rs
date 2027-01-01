@@ -549,12 +549,12 @@ pub fn parse_display_catalog_json(raw: &str) -> Result<Vec<GameEntry>, String> {
             .and_then(|l| l.get("Images"))
             .and_then(Value::as_array)
             .and_then(|imgs| {
-                imgs.iter()
-                    .find(|i| {
-                        matches!(
-                            i.get("ImagePurpose").and_then(Value::as_str),
-                            Some("TitledHeroArt" | "SuperHeroArt" | "BoxArt" | "Tile" | "Poster")
-                        )
+                ["BoxArt", "TitledHeroArt", "Poster", "SuperHeroArt", "Tile"]
+                    .iter()
+                    .find_map(|purpose| {
+                        imgs.iter().find(|i| {
+                            i.get("ImagePurpose").and_then(Value::as_str) == Some(*purpose)
+                        })
                     })
                     .or_else(|| imgs.first())
                     .and_then(|i| i.get("Uri").and_then(Value::as_str))
@@ -741,7 +741,7 @@ pub fn fetch_store_entitlements(licensing_auth_header: &str) -> Result<Vec<Strin
     let mut all_ids = Vec::new();
     let mut last_err: Option<String> = None;
 
-    for item_type in ["Game", "App"] {
+    for item_type in ["Game"] {
         let mut token: Option<String> = None;
         for _page in 0..25 {
             let url = match token.as_deref() {
@@ -1452,5 +1452,63 @@ mod tests {
         ]"#;
         let ids = parse_gamepass_sigl_json(raw).unwrap();
         assert_eq!(ids, vec!["9SAMPLEGP001", "9SAMPLEGP002"]);
+    }
+
+    #[test]
+    fn display_catalog_picks_cover_url_by_deterministic_purpose_priority() {
+        let dc_json = r#"{
+            "Products": [
+                {
+                    "ProductId": "9IMGPRIO0001",
+                    "ProductKind": "Game",
+                    "LocalizedProperties": [{
+                        "ProductTitle": "PriorityBoxArt",
+                        "Images": [
+                            { "ImagePurpose": "Tile", "Uri": "//example.org/tile.png" },
+                            { "ImagePurpose": "SuperHeroArt", "Uri": "//example.org/super.png" },
+                            { "ImagePurpose": "Poster", "Uri": "//example.org/poster.png" },
+                            { "ImagePurpose": "TitledHeroArt", "Uri": "//example.org/hero.png" },
+                            { "ImagePurpose": "BoxArt", "Uri": "//example.org/boxart.png" }
+                        ]
+                    }]
+                },
+                {
+                    "ProductId": "9IMGPRIO0002",
+                    "ProductKind": "Game",
+                    "LocalizedProperties": [{
+                        "ProductTitle": "PriorityHero",
+                        "Images": [
+                            { "ImagePurpose": "Tile", "Uri": "//example.org/tile.png" },
+                            { "ImagePurpose": "Poster", "Uri": "//example.org/poster.png" },
+                            { "ImagePurpose": "TitledHeroArt", "Uri": "//example.org/hero.png" }
+                        ]
+                    }]
+                },
+                {
+                    "ProductId": "9IMGPRIO0003",
+                    "ProductKind": "Game",
+                    "LocalizedProperties": [{
+                        "ProductTitle": "PriorityFallback",
+                        "Images": [
+                            { "ImagePurpose": "Screenshot", "Uri": "//example.org/shot.png" }
+                        ]
+                    }]
+                }
+            ]
+        }"#;
+        let dc = parse_display_catalog_json(dc_json).unwrap();
+        assert_eq!(dc.len(), 3);
+        assert_eq!(
+            dc[0].cover_url.as_deref(),
+            Some("https://example.org/boxart.png")
+        );
+        assert_eq!(
+            dc[1].cover_url.as_deref(),
+            Some("https://example.org/hero.png")
+        );
+        assert_eq!(
+            dc[2].cover_url.as_deref(),
+            Some("https://example.org/shot.png")
+        );
     }
 }

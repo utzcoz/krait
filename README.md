@@ -235,7 +235,7 @@ bash scripts/download_game.sh --list /path/to/products.txt [--threads N]
 
 ### `krait-gui`
 
-Native GPUI launcher with silent KDE KWallet / GNOME Secret Service sign-in, full Games & Applications sync (`TitleHub` + `xodus-cli collection` MSA Store entitlements), **PC Game Pass** catalog browsing, support badges (`Supported`, `Console · Ready`, `Console · Needs CIK`, `Not Supported`), persistent download queue (`downloads.json`), retail `.xvc`/`.xvd` + user `.cik` import, and live Xbox Live multiplayer (MPSD, SmartMatch, RTA). See [07-gpui-launcher.md](./docs/07-gpui-launcher.md) and the [interactive HTML mock](./docs/gui-design-mock.html).
+Native GPUI launcher with silent KDE KWallet / GNOME Secret Service sign-in, owned games sync (`TitleHub` + `xodus-cli collection` MSA Store game entitlements, excluding common Store apps), **PC Game Pass** catalog browsing, uncropped cover thumbnails, inline download queue progress buttons, support badges (`Supported`, `Console · Ready`, `Console · Needs CIK`, `Not Supported`), persistent download queue (`downloads.json`), retail `.xvc`/`.xvd` + user `.cik` import, and live Xbox Live multiplayer (MPSD, SmartMatch, RTA). See [07-gpui-launcher.md](./docs/07-gpui-launcher.md) and the [interactive HTML mock](./docs/gui-design-mock.html).
 
 ```bash
 cargo build -p krait-gui            # Wayland (default)

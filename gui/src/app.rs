@@ -21,8 +21,8 @@ use crate::lifecycle::{
 use crate::models::{
     format_bytes, AccountState, AchievementView, CheckpointInfo, DetailTab, DownloadJob,
     DownloadState, FilterMode, GameEntry, GameSource, GameStatus, GlobalSettings, GuideTab,
-    LocalSaveSummary, NavTab, PerGameConfig, PlaytimeMap, PlaytimeRecord, RtaConnectionState,
-    SaveBackupEntry, SortMode, SupportStatus, ViewMode,
+    ItemKind, LocalSaveSummary, NavTab, PerGameConfig, PlaytimeMap, PlaytimeRecord,
+    RtaConnectionState, SaveBackupEntry, SortMode, SupportStatus, ViewMode,
 };
 use crate::storage::{
     load_downloads, load_favorites, load_game_config_for_session, load_library_cache,
@@ -51,6 +51,41 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const THREAD_STEPS: [u32; 10] = [1, 2, 4, 8, 12, 16, 20, 24, 28, 32];
+
+fn format_queue_button_label(job: &DownloadJob, t: &crate::i18n::Strings) -> String {
+    match job.state {
+        DownloadState::Queued => t.dl_queued.to_owned(),
+        DownloadState::Resolving => t.dl_resolving.to_owned(),
+        DownloadState::Downloading => {
+            if job.percent > 0.0 && !job.speed_text.is_empty() {
+                format!(
+                    "{} {:.0}% · {}",
+                    t.dl_downloading, job.percent, job.speed_text
+                )
+            } else if job.percent > 0.0 {
+                format!("{} {:.0}%", t.dl_downloading, job.percent)
+            } else {
+                format!("{}...", t.dl_downloading)
+            }
+        }
+        DownloadState::Extracting => {
+            if job.percent > 0.0 && job.percent < 100.0 {
+                format!("{} {:.0}%", t.dl_extracting, job.percent)
+            } else {
+                format!("{}...", t.dl_extracting)
+            }
+        }
+        DownloadState::Paused => {
+            if job.percent > 0.0 {
+                format!("{} ({:.0}%)", t.resume, job.percent)
+            } else {
+                t.resume.to_owned()
+            }
+        }
+        DownloadState::Failed => t.retry.to_owned(),
+        DownloadState::Completed => t.dl_completed.to_owned(),
+    }
+}
 
 fn step_download_threads(current: u32, forward: bool) -> u32 {
     if forward {
@@ -316,7 +351,10 @@ impl KraitGuiApp {
         let t = ResolvedLanguage::resolve(settings.language).strings();
         let favorites = load_favorites(&paths);
         let playtime = load_playtime(&paths);
-        let remote_games = load_library_cache(&paths);
+        let mut remote_games = load_library_cache(&paths);
+        let remote_before = remote_games.len();
+        remote_games.retain(|g| g.item_kind == ItemKind::Game);
+        let library_cache_dirty = remote_games.len() != remote_before;
         let account = AccountState::default();
         let proton_detected = find_proton_dir(
             (!settings.proton_dir.trim().is_empty())
@@ -451,7 +489,7 @@ impl KraitGuiApp {
             clock_text,
             app_icon,
             scan_seq: 0,
-            library_cache_dirty: false,
+            library_cache_dirty,
             last_cache_flush: Instant::now(),
             tx,
             rx,
@@ -889,6 +927,9 @@ impl KraitGuiApp {
                                 })
                                 .collect();
                             for e in entries {
+                                if e.item_kind != ItemKind::Game {
+                                    continue;
+                                }
                                 if !self
                                     .gamepass_entries
                                     .iter()
@@ -1812,7 +1853,7 @@ impl KraitGuiApp {
         let cik_count = self.cik_count;
         let tx = self.tx.clone();
         self.account.syncing = true;
-        self.push_log("Syncing Xbox account games & applications...");
+        self.push_log("Syncing Xbox account games...");
         thread::spawn(move || {
             let xbl = match krait_run::msixvc::load_xodus_session(&data_dir)
                 .filter(|s| !s.is_expired(unix_now()) && s.xuid != 0 && !s.token.is_empty())
@@ -1835,12 +1876,12 @@ impl KraitGuiApp {
                         return;
                     }
                 };
-            // Best-effort MSA Store collection (xodus-cli collection) for all owned games & apps.
+            // Best-effort MSA Store collection (xodus-cli collection) for all owned games.
             let mut extra_pids: Vec<String> = Vec::new();
             if let Ok(col_items) = fetch_xodus_collection(&market) {
                 for item in col_items {
                     let kind = item.product_kind.to_ascii_lowercase();
-                    if (kind.is_empty() || kind == "game" || kind == "application" || kind == "app")
+                    if (kind.is_empty() || kind == "game")
                         && !extra_pids
                             .iter()
                             .any(|x| x.eq_ignore_ascii_case(&item.product_id))
@@ -1887,7 +1928,8 @@ impl KraitGuiApp {
                     }
                 }
             }
-            let enriched = enrich_account_library(combined, &market, catalog_langs, cik_count);
+            let mut enriched = enrich_account_library(combined, &market, catalog_langs, cik_count);
+            enriched.retain(|e| e.item_kind == ItemKind::Game);
             let _ = tx.send(BgEvent::RemoteLibraryLoaded(Ok(enriched)));
         });
         cx.notify();
@@ -1977,7 +2019,9 @@ impl KraitGuiApp {
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel_flag);
-        self.nav_tab = NavTab::Downloads;
+        if self.nav_tab != NavTab::Store {
+            self.nav_tab = NavTab::Downloads;
+        }
         self.persist_downloads();
         self.rebuild_merged();
 
@@ -5074,12 +5118,17 @@ impl KraitGuiApp {
         if let Some(ref p) = entry.cover_path {
             if p.is_file() {
                 return div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .w_full()
                     .h(px(height))
                     .rounded_t_lg()
                     .overflow_hidden()
-                    .bg(rgb(0x101520))
-                    .child(img(p.clone()).size_full().object_fit(ObjectFit::Cover));
+                    .bg(rgb(0x0b0f18))
+                    .border_b_1()
+                    .border_color(theme::border_color())
+                    .child(img(p.clone()).size_full().object_fit(ObjectFit::Contain));
             }
         }
         let initials: String = entry
@@ -5419,7 +5468,7 @@ impl KraitGuiApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_game_detail(gid.clone(), cx);
                                     }))
-                                    .child(Self::render_cover(&entry, 136.0))
+                                    .child(Self::render_cover(&entry, 160.0))
                                     .child(
                                         div()
                                             .flex()
@@ -5515,12 +5564,33 @@ impl KraitGuiApp {
                                                     | GameStatus::Queued
                                                     | GameStatus::Extracting
                                             ) {
-                                                theme::secondary_button(act_id, t.view_queue)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.nav_tab = NavTab::Downloads;
-                                                        cx.notify();
-                                                    }))
+                                                let dl_job =
+                                                    self.find_download_for_product(&pid_dl);
+                                                let label = dl_job
+                                                    .map(|j| format_queue_button_label(j, t))
+                                                    .unwrap_or_else(|| t.view_queue.to_owned());
+                                                let fill_pct = dl_job
+                                                    .map(|j| {
+                                                        if j.state == DownloadState::Extracting
+                                                            && j.percent <= 0.0
+                                                        {
+                                                            100.0
+                                                        } else {
+                                                            j.percent
+                                                        }
+                                                    })
+                                                    .unwrap_or(0.0);
+                                                theme::progress_button(
+                                                    act_id,
+                                                    label,
+                                                    fill_pct,
+                                                    ACCENT_CYAN,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.nav_tab = NavTab::Downloads;
+                                                    cx.notify();
+                                                }))
                                             } else if entry.support_status
                                                 == SupportStatus::ConsoleNeedsKey
                                             {
@@ -6859,12 +6929,108 @@ impl KraitGuiApp {
             })
     }
 
+    fn find_download_for_product(&self, product_id: &str) -> Option<&DownloadJob> {
+        self.downloads
+            .iter()
+            .find(|j| j.state.is_active() && j.product_id.eq_ignore_ascii_case(product_id))
+            .or_else(|| {
+                self.downloads
+                    .iter()
+                    .rev()
+                    .find(|j| j.product_id.eq_ignore_ascii_case(product_id))
+            })
+    }
+
+    fn render_store_action_button(
+        &self,
+        btn_id: SharedString,
+        support_status: SupportStatus,
+        installed_gid: Option<String>,
+        pid: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = self.lang().strings();
+        if let Some(gid) = installed_gid {
+            if self.is_game_running(&gid) {
+                return theme::danger_button(btn_id, t.stop)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stop_running(cx);
+                    }))
+                    .into_any_element();
+            }
+            return theme::primary_button(btn_id, t.play)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.launch_selected(gid.clone(), cx);
+                }))
+                .into_any_element();
+        }
+        if let Some(job) = self.find_download_for_product(&pid) {
+            if job.state.is_active() {
+                let fill_pct = if job.state == DownloadState::Extracting && job.percent <= 0.0 {
+                    100.0
+                } else {
+                    job.percent
+                };
+                return theme::progress_button(
+                    btn_id,
+                    format_queue_button_label(job, t),
+                    fill_pct,
+                    ACCENT_CYAN,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.nav_tab = NavTab::Downloads;
+                    cx.notify();
+                }))
+                .into_any_element();
+            }
+            if job.state == DownloadState::Paused {
+                return theme::progress_button(
+                    btn_id,
+                    format_queue_button_label(job, t),
+                    job.percent,
+                    ACCENT_AMBER,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_download(pid.clone(), title.clone(), cx);
+                }))
+                .into_any_element();
+            }
+            if job.state == DownloadState::Failed {
+                return theme::secondary_button(btn_id, t.retry)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_download(pid.clone(), title.clone(), cx);
+                    }))
+                    .into_any_element();
+            }
+        }
+        if support_status == SupportStatus::ConsoleNeedsKey {
+            theme::secondary_button(btn_id, t.add_cik)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.nav_tab = NavTab::Library;
+                    this.show_add_modal = true;
+                    this.add_modal_xvc_tab = true;
+                    this.xvc_inspect_output = None;
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else if support_status == SupportStatus::NotSupported {
+            theme::secondary_button(btn_id, t.support_not_supported).into_any_element()
+        } else {
+            theme::secondary_button(btn_id, t.download)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_download(pid.clone(), title.clone(), cx);
+                }))
+                .into_any_element()
+        }
+    }
+
     fn render_store_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.lang().strings();
         let owned: Vec<GameEntry> = self
             .games
             .iter()
-            .filter(|g| g.source == GameSource::XboxAccount)
+            .filter(|g| g.source == GameSource::XboxAccount && g.item_kind == ItemKind::Game)
             .cloned()
             .collect();
 
@@ -6936,6 +7102,17 @@ impl KraitGuiApp {
                     self.catalog_results.iter().cloned().map(|c| {
                         let pid = c.product_id.clone().unwrap_or_else(|| c.id.clone());
                         let title = c.title.clone();
+                        let installed_match = self
+                            .games
+                            .iter()
+                            .find(|loc| {
+                                loc.is_installed()
+                                    && loc
+                                        .product_id
+                                        .as_deref()
+                                        .is_some_and(|p| p.eq_ignore_ascii_case(&pid))
+                            })
+                            .map(|loc| loc.id.clone());
                         let btn_id: SharedString = format!("cat-dl-{pid}").into();
                         theme::section_card().child(
                             div()
@@ -6963,11 +7140,14 @@ impl KraitGuiApp {
                                             ),
                                         ),
                                 )
-                                .child(theme::primary_button(btn_id, t.download).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.start_download(pid.clone(), title.clone(), cx);
-                                    }),
-                                )),
+                                .child(div().w(px(200.0)).child(self.render_store_action_button(
+                                    btn_id,
+                                    c.support_status,
+                                    installed_match,
+                                    pid,
+                                    title,
+                                    cx,
+                                ))),
                         )
                     }),
                 ))
@@ -7040,7 +7220,7 @@ impl KraitGuiApp {
                                 .bg(theme::bg_card())
                                 .border_1()
                                 .border_color(theme::border_color())
-                                .child(Self::render_cover(&g, 132.0))
+                                .child(Self::render_cover(&g, 180.0))
                                 .child(
                                     div()
                                         .flex()
@@ -7071,37 +7251,14 @@ impl KraitGuiApp {
                                                     Self::status_color(g.status),
                                                 )),
                                         )
-                                        .child(if g.is_installed() {
-                                            let gid = g.id.clone();
-                                            theme::primary_button(btn_id, t.play).on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.launch_selected(gid.clone(), cx);
-                                                }),
-                                            )
-                                        } else if g.support_status == SupportStatus::ConsoleNeedsKey
-                                        {
-                                            theme::secondary_button(btn_id, t.add_cik).on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.nav_tab = NavTab::Library;
-                                                    this.show_add_modal = true;
-                                                    this.add_modal_xvc_tab = true;
-                                                    this.xvc_inspect_output = None;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                        } else if g.support_status == SupportStatus::NotSupported {
-                                            theme::secondary_button(btn_id, t.support_not_supported)
-                                        } else {
-                                            theme::secondary_button(btn_id, t.download).on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.start_download(
-                                                        pid.clone(),
-                                                        title.clone(),
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        }),
+                                        .child(self.render_store_action_button(
+                                            btn_id,
+                                            g.support_status,
+                                            g.is_installed().then(|| g.id.clone()),
+                                            pid,
+                                            title,
+                                            cx,
+                                        )),
                                 )
                         }))
                 })
@@ -7164,6 +7321,25 @@ impl KraitGuiApp {
                                             .is_some_and(|p| p.eq_ignore_ascii_case(&pid))
                                 })
                                 .map(|loc| loc.id.clone());
+                            let gp_status = if installed_match
+                                .as_deref()
+                                .is_some_and(|gid| self.is_game_running(gid))
+                            {
+                                Some(GameStatus::Running)
+                            } else if installed_match.is_some() {
+                                Some(GameStatus::Installed)
+                            } else if let Some(job) = self.find_download_for_product(&pid) {
+                                match job.state {
+                                    DownloadState::Queued | DownloadState::Resolving => {
+                                        Some(GameStatus::Queued)
+                                    }
+                                    DownloadState::Downloading => Some(GameStatus::Downloading),
+                                    DownloadState::Extracting => Some(GameStatus::Extracting),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
                             let btn_id: SharedString = format!("gp-dl-{pid}").into();
                             div()
                                 .flex()
@@ -7175,7 +7351,7 @@ impl KraitGuiApp {
                                 .bg(theme::bg_card())
                                 .border_1()
                                 .border_color(theme::border_color())
-                                .child(Self::render_cover(g, 132.0))
+                                .child(Self::render_cover(g, 180.0))
                                 .child(
                                     div()
                                         .flex()
@@ -7200,25 +7376,22 @@ impl KraitGuiApp {
                                                 .child(theme::badge_pill(
                                                     t.support_status(g.support_status),
                                                     Self::support_color(g.support_status),
-                                                )),
+                                                ))
+                                                .when_some(gp_status, |row, st| {
+                                                    row.child(theme::badge_pill(
+                                                        t.game_status(st),
+                                                        Self::status_color(st),
+                                                    ))
+                                                }),
                                         )
-                                        .child(if let Some(gid) = installed_match {
-                                            theme::primary_button(btn_id, t.play).on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.launch_selected(gid.clone(), cx);
-                                                }),
-                                            )
-                                        } else {
-                                            theme::secondary_button(btn_id, t.download).on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.start_download(
-                                                        pid.clone(),
-                                                        title.clone(),
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                        }),
+                                        .child(self.render_store_action_button(
+                                            btn_id,
+                                            g.support_status,
+                                            installed_match,
+                                            pid,
+                                            title,
+                                            cx,
+                                        )),
                                 )
                         }))
                 })
@@ -8461,7 +8634,84 @@ impl Render for KraitGuiApp {
 
 #[cfg(test)]
 mod tests {
-    use super::step_download_threads;
+    use super::{format_queue_button_label, step_download_threads};
+    use crate::i18n::EN;
+    use crate::models::{DownloadJob, DownloadState};
+    use std::path::PathBuf;
+
+    fn sample_job(state: DownloadState, percent: f32, speed_text: &str) -> DownloadJob {
+        DownloadJob {
+            id: "job-1".to_owned(),
+            product_id: "9SAMPLE00001".to_owned(),
+            title: "SampleTitle".to_owned(),
+            market: "US".to_owned(),
+            dest_dir: PathBuf::from("/tmp/sample"),
+            threads: 4,
+            state,
+            percent,
+            speed_text: speed_text.to_owned(),
+            eta_text: String::new(),
+            pid: None,
+            active_run_id: 1,
+            logs: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn queue_button_labels_reflect_all_download_states() {
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Queued, 0.0, ""), &EN),
+            EN.dl_queued
+        );
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Resolving, 0.0, ""), &EN),
+            EN.dl_resolving
+        );
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Downloading, 0.0, ""), &EN),
+            format!("{}...", EN.dl_downloading)
+        );
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Downloading, 42.4, ""), &EN),
+            format!("{} 42%", EN.dl_downloading)
+        );
+        assert_eq!(
+            format_queue_button_label(
+                &sample_job(DownloadState::Downloading, 67.8, "12.5 MiB/s"),
+                &EN
+            ),
+            format!("{} 68% · 12.5 MiB/s", EN.dl_downloading)
+        );
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Extracting, 0.0, ""), &EN),
+            format!("{}...", EN.dl_extracting)
+        );
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Extracting, 80.0, ""), &EN),
+            format!("{} 80%", EN.dl_extracting)
+        );
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Extracting, 100.0, ""), &EN),
+            format!("{}...", EN.dl_extracting)
+        );
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Paused, 0.0, ""), &EN),
+            EN.resume
+        );
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Paused, 35.0, ""), &EN),
+            format!("{} (35%)", EN.resume)
+        );
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Failed, 20.0, ""), &EN),
+            EN.retry
+        );
+        assert_eq!(
+            format_queue_button_label(&sample_job(DownloadState::Completed, 100.0, ""), &EN),
+            EN.dl_completed
+        );
+    }
 
     #[test]
     fn download_thread_steps_traverse_clean_powers_and_bounds() {
