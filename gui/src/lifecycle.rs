@@ -237,6 +237,96 @@ pub fn xodus_supports_xsts(bin: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XodusCollectionItem {
+    pub product_id: String,
+    pub product_kind: String,
+}
+
+pub fn xodus_supports_collection(bin: &Path) -> bool {
+    xodus_command(bin)
+        .args(["collection", "--help"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn parse_xodus_collection_json(raw: &str) -> Result<Vec<XodusCollectionItem>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid collection JSON: {e}"))?;
+    let items = val
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("collection JSON missing 'items' array")?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let Some(pid) = item
+            .get("product_id")
+            .or_else(|| item.get("productId"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        else {
+            continue;
+        };
+        if !seen.insert(pid.to_ascii_uppercase()) {
+            continue;
+        }
+        let kind = item
+            .get("product_kind")
+            .or_else(|| item.get("productKind"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let status = item
+            .get("status")
+            .or_else(|| item.get("Status"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !status.is_empty() && !status.eq_ignore_ascii_case("active") {
+            continue;
+        }
+        out.push(XodusCollectionItem {
+            product_id: pid.to_owned(),
+            product_kind: kind,
+        });
+    }
+    Ok(out)
+}
+
+pub fn fetch_xodus_collection(market: &str) -> Result<Vec<XodusCollectionItem>, String> {
+    let mkt = market.trim().to_ascii_uppercase();
+    if mkt.len() != 2 || !mkt.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(format!("invalid market code: {market}"));
+    }
+    let xodus =
+        find_xodus_binary().ok_or("xodus-cli not found (run scripts/build_xodus.sh --cli-only)")?;
+    if !xodus_supports_collection(&xodus) {
+        return Err(
+            "installed xodus-cli lacks 'collection' subcommand; rebuild with scripts/build_xodus.sh --cli-only"
+                .to_owned(),
+        );
+    }
+    let out = xodus_command(&xodus)
+        .args(["collection", "--market", &mkt, "--json"])
+        .output()
+        .map_err(|e| format!("failed to run xodus-cli collection: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            "xodus-cli collection failed".to_owned()
+        } else {
+            err
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_xodus_collection_json(&text)
+}
+
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1973,5 +2063,24 @@ mod tests {
         };
         let args_pc = build_launch_args(&entry, &pc_override, &globals).unwrap();
         assert!(args_pc.iter().any(|a| a == "--target=pc"));
+    }
+
+    #[test]
+    fn parses_xodus_collection_json_and_deduplicates() {
+        let raw = r#"{
+            "market": "US",
+            "items": [
+                { "product_id": "9SAMPLE00001", "product_kind": "Game" },
+                { "product_id": "9sample00001", "product_kind": "Game" },
+                { "product_id": "9SAMPLEAPP01", "product_kind": "Application" },
+                { "product_id": "bad", "product_kind": "Game" }
+            ]
+        }"#;
+        let parsed = parse_xodus_collection_json(raw).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].product_id, "9SAMPLE00001");
+        assert_eq!(parsed[0].product_kind, "Game");
+        assert_eq!(parsed[1].product_id, "9SAMPLEAPP01");
+        assert_eq!(parsed[1].product_kind, "Application");
     }
 }

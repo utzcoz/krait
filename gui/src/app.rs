@@ -10,13 +10,13 @@ use crate::library::{
 };
 use crate::lifecycle::{
     build_xodus_cli, clear_game_prefix, download_achievement_icon, fetch_account_multiplayer,
-    fetch_account_social, inspect_console_package, leave_active_session, list_checkpoints,
-    list_save_backups, load_local_achievements, open_path_in_file_manager, parse_axel_progress,
-    probe_account, probe_or_refresh_account, refresh_account_session, restore_save_backup,
-    run_krait_subcommand, run_xodus_login, run_xodus_logout, sanitize_title_id, send_friend_invite,
-    spawn_download, spawn_game, stop_game, summarize_local_achievements, summarize_local_saves,
-    uninstall_game, unix_now, unpack_console_package, verify_game_files,
-    AccountMultiplayerSnapshot, AccountSocialSnapshot,
+    fetch_account_social, fetch_xodus_collection, inspect_console_package, leave_active_session,
+    list_checkpoints, list_save_backups, load_local_achievements, open_path_in_file_manager,
+    parse_axel_progress, probe_account, probe_or_refresh_account, refresh_account_session,
+    restore_save_backup, run_krait_subcommand, run_xodus_login, run_xodus_logout,
+    sanitize_title_id, send_friend_invite, spawn_download, spawn_game, stop_game,
+    summarize_local_achievements, summarize_local_saves, uninstall_game, unix_now,
+    unpack_console_package, verify_game_files, AccountMultiplayerSnapshot, AccountSocialSnapshot,
 };
 use crate::models::{
     format_bytes, AccountState, AchievementView, CheckpointInfo, DetailTab, DownloadJob,
@@ -33,7 +33,7 @@ use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_INDIGO, ACCENT_RED};
 use crate::xbox_api::{
     download_cover_art, enrich_account_library, fetch_collections_product_ids,
-    fetch_display_catalog_with_languages, fetch_store_entitlements,
+    fetch_display_catalog_with_languages, fetch_gamepass_pc_product_ids, fetch_store_entitlements,
     fetch_titlehub_library_with_lang,
 };
 use gpui::{
@@ -79,6 +79,12 @@ enum BgEvent {
     MultiplayerLoaded(Result<AccountMultiplayerSnapshot, String>),
     XvcInspected(Result<String, String>),
     XvcUnpacked(Result<PathBuf, String>),
+    GamePassIdsLoaded(Result<Vec<String>, String>),
+    GamePassPageLoaded(Result<Vec<GameEntry>, String>),
+    GamePassCoverDownloaded {
+        product_id: String,
+        path: PathBuf,
+    },
     LocalLibraryScanned {
         scan_seq: u64,
         local_games: Vec<GameEntry>,
@@ -191,6 +197,10 @@ pub struct KraitGuiApp {
     achievements_cache: HashMap<String, Vec<AchievementView>>,
     game_configs: HashMap<String, PerGameConfig>,
     catalog_results: Vec<GameEntry>,
+    store_gamepass_tab: bool,
+    gamepass_all_ids: Vec<String>,
+    gamepass_entries: Vec<GameEntry>,
+    gamepass_loading: bool,
     nav_tab: NavTab,
     detail_tab: DetailTab,
     selected_game_id: Option<String>,
@@ -390,6 +400,10 @@ impl KraitGuiApp {
             achievements_cache: HashMap::new(),
             game_configs: HashMap::new(),
             catalog_results: Vec::new(),
+            store_gamepass_tab: false,
+            gamepass_all_ids: Vec::new(),
+            gamepass_entries: Vec::new(),
+            gamepass_loading: false,
             nav_tab: start_tab,
             detail_tab: DetailTab::Overview,
             selected_game_id: None,
@@ -848,6 +862,58 @@ impl KraitGuiApp {
                         self.push_log(format!("Console package unpack failed: {e}"));
                     }
                 },
+                BgEvent::GamePassIdsLoaded(res) => match res {
+                    Ok(ids) => {
+                        let total = ids.len();
+                        self.gamepass_all_ids = ids;
+                        self.push_log(format!("Loaded {total} PC Game Pass catalog ID(s)."));
+                        self.spawn_gamepass_page(0);
+                    }
+                    Err(e) => {
+                        self.gamepass_loading = false;
+                        self.toast = Some(format!("Game Pass load failed: {e}"));
+                        self.push_log(format!("Game Pass catalog failed: {e}"));
+                    }
+                },
+                BgEvent::GamePassPageLoaded(res) => {
+                    self.gamepass_loading = false;
+                    match res {
+                        Ok(entries) => {
+                            let covers: Vec<(String, String)> = entries
+                                .iter()
+                                .filter_map(|e| {
+                                    Some((
+                                        e.product_id.clone().unwrap_or_else(|| e.id.clone()),
+                                        e.cover_url.clone()?,
+                                    ))
+                                })
+                                .collect();
+                            for e in entries {
+                                if !self
+                                    .gamepass_entries
+                                    .iter()
+                                    .any(|x| x.product_id == e.product_id)
+                                {
+                                    self.gamepass_entries.push(e);
+                                }
+                            }
+                            self.spawn_gamepass_covers(covers);
+                        }
+                        Err(e) => {
+                            self.toast = Some(format!("Game Pass metadata failed: {e}"));
+                            self.push_log(format!("Game Pass metadata failed: {e}"));
+                        }
+                    }
+                }
+                BgEvent::GamePassCoverDownloaded { product_id, path } => {
+                    for e in &mut self.gamepass_entries {
+                        if e.product_id.as_deref() == Some(product_id.as_str())
+                            || e.id == product_id
+                        {
+                            e.cover_path = Some(path.clone());
+                        }
+                    }
+                }
                 BgEvent::LogoutFinished(acc) => {
                     self.account = acc;
                     self.remote_games.clear();
@@ -1344,6 +1410,88 @@ impl KraitGuiApp {
         cx.notify();
     }
 
+    fn spawn_gamepass_covers(&self, items: Vec<(String, String)>) {
+        if items.is_empty() {
+            return;
+        }
+        let worker_count = items.len().min(6);
+        let queue = Arc::new(Mutex::new(VecDeque::from(items)));
+        let covers_dir = self.paths.covers_dir.clone();
+        for _ in 0..worker_count {
+            let q = Arc::clone(&queue);
+            let dir_c = covers_dir.clone();
+            let tx = self.tx.clone();
+            thread::spawn(move || loop {
+                let next = match q.lock() {
+                    Ok(mut g) => g.pop_front(),
+                    Err(_) => None,
+                };
+                let Some((pid, url)) = next else {
+                    break;
+                };
+                if let Ok(path) = download_cover_art(&url, &dir_c, &pid) {
+                    let _ = tx.send(BgEvent::GamePassCoverDownloaded {
+                        product_id: pid,
+                        path,
+                    });
+                }
+            });
+        }
+    }
+
+    fn spawn_gamepass_page(&mut self, offset: usize) {
+        let slice: Vec<String> = self
+            .gamepass_all_ids
+            .iter()
+            .skip(offset)
+            .take(40)
+            .cloned()
+            .collect();
+        if slice.is_empty() {
+            self.gamepass_loading = false;
+            return;
+        }
+        self.gamepass_loading = true;
+        let market = self.settings.default_market.clone();
+        let catalog_langs = self.lang().display_catalog_languages();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = fetch_display_catalog_with_languages(&slice, &market, catalog_langs);
+            let _ = tx.send(BgEvent::GamePassPageLoaded(res));
+        });
+    }
+
+    fn load_gamepass_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.gamepass_loading {
+            return;
+        }
+        if !self.gamepass_all_ids.is_empty() {
+            if self.gamepass_entries.is_empty() {
+                self.spawn_gamepass_page(0);
+                cx.notify();
+            }
+            return;
+        }
+        self.gamepass_loading = true;
+        let market = self.settings.default_market.clone();
+        let bcp47 = self.lang().bcp47().to_ascii_lowercase();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = fetch_gamepass_pc_product_ids(&market, &bcp47);
+            let _ = tx.send(BgEvent::GamePassIdsLoaded(res));
+        });
+        cx.notify();
+    }
+
+    fn load_more_gamepass(&mut self, cx: &mut Context<Self>) {
+        if self.gamepass_loading || self.gamepass_entries.len() >= self.gamepass_all_ids.len() {
+            return;
+        }
+        let offset = self.gamepass_entries.len();
+        self.spawn_gamepass_page(offset);
+        cx.notify();
+    }
+
     fn trigger_unpack_xvc(&mut self, cx: &mut Context<Self>) {
         let pkg = self.xvc_pkg_input.read(cx).value().trim().to_owned();
         if pkg.is_empty() {
@@ -1687,10 +1835,30 @@ impl KraitGuiApp {
                         return;
                     }
                 };
+            // Best-effort MSA Store collection (xodus-cli collection) for all owned games & apps.
+            let mut extra_pids: Vec<String> = Vec::new();
+            if let Ok(col_items) = fetch_xodus_collection(&market) {
+                for item in col_items {
+                    let kind = item.product_kind.to_ascii_lowercase();
+                    if (kind.is_empty() || kind == "game" || kind == "application" || kind == "app")
+                        && !extra_pids
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&item.product_id))
+                    {
+                        extra_pids.push(item.product_id);
+                    }
+                }
+            }
             // Best-effort licensing inventory + Collections v7 lookup for unplayed owned games & apps.
             if let Ok(lic) = crate::lifecycle::fetch_xsts_for_party("http://licensing.xboxlive.com")
             {
-                let mut extra_pids = fetch_store_entitlements(&lic.token).unwrap_or_default();
+                if let Ok(inv_pids) = fetch_store_entitlements(&lic.token) {
+                    for p in inv_pids {
+                        if !extra_pids.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                            extra_pids.push(p);
+                        }
+                    }
+                }
                 if let Ok(col_pids) = fetch_collections_product_ids(xbl.xuid, &lic.token, &market) {
                     for p in col_pids {
                         if !extra_pids.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
@@ -1698,6 +1866,8 @@ impl KraitGuiApp {
                         }
                     }
                 }
+            }
+            if !extra_pids.is_empty() {
                 let missing: Vec<String> = extra_pids
                     .into_iter()
                     .filter(|p| {
@@ -6804,88 +6974,271 @@ impl KraitGuiApp {
             })
             .child(
                 div()
-                    .text_sm()
-                    .text_color(theme::text_secondary())
-                    .child(format!("{} ({})", t.account_titles, owned.len())),
-            )
-            .child(if owned.is_empty() {
-                theme::section_card().child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(t.store_empty_hint),
-                )
-            } else {
-                div()
                     .flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .children(owned.into_iter().map(|g| {
-                        let pid = g.product_id.clone().unwrap_or_else(|| g.id.clone());
-                        let title = g.title.clone();
-                        let btn_id: SharedString = format!("own-dl-{}", g.id).into();
-                        div()
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .gap_2()
-                            .w(px(260.0))
-                            .p_3()
-                            .rounded_lg()
-                            .bg(theme::bg_card())
-                            .border_1()
-                            .border_color(theme::border_color())
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme::text_primary())
-                                    .child(g.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(theme::badge_pill(
-                                        t.item_kind(g.item_kind),
-                                        ACCENT_INDIGO,
-                                    ))
-                                    .child(theme::badge_pill(
-                                        t.support_status(g.support_status),
-                                        Self::support_color(g.support_status),
-                                    ))
-                                    .child(theme::badge_pill(
-                                        t.game_status(g.status),
-                                        Self::status_color(g.status),
-                                    )),
-                            )
-                            .child(if g.is_installed() {
-                                let gid = g.id.clone();
-                                theme::primary_button(btn_id, t.play).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.launch_selected(gid.clone(), cx);
-                                    },
-                                ))
-                            } else if g.support_status == SupportStatus::ConsoleNeedsKey {
-                                theme::secondary_button(btn_id, t.add_cik).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.nav_tab = NavTab::Library;
-                                        this.show_add_modal = true;
-                                        this.add_modal_xvc_tab = true;
-                                        this.xvc_inspect_output = None;
-                                        cx.notify();
-                                    },
-                                ))
-                            } else if g.support_status == SupportStatus::NotSupported {
-                                theme::secondary_button(btn_id, t.support_not_supported)
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        theme::toggle_pill(
+                            "store-tab-owned",
+                            format!("{} ({})", t.store_tab_owned, owned.len()),
+                            !self.store_gamepass_tab,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store_gamepass_tab = false;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        theme::toggle_pill(
+                            "store-tab-gamepass",
+                            if self.gamepass_all_ids.is_empty() {
+                                t.store_tab_gamepass.to_owned()
                             } else {
-                                theme::secondary_button(btn_id, t.download).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.start_download(pid.clone(), title.clone(), cx);
-                                    },
-                                ))
-                            })
-                    }))
+                                format!(
+                                    "{} ({}/{})",
+                                    t.store_tab_gamepass,
+                                    self.gamepass_entries.len(),
+                                    self.gamepass_all_ids.len()
+                                )
+                            },
+                            self.store_gamepass_tab,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store_gamepass_tab = true;
+                            if this.gamepass_entries.is_empty() && !this.gamepass_loading {
+                                this.load_gamepass_catalog(cx);
+                            }
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .when(!self.store_gamepass_tab, |el| {
+                el.child(if owned.is_empty() {
+                    theme::section_card().child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(t.store_empty_hint),
+                    )
+                } else {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .children(owned.into_iter().map(|g| {
+                            let pid = g.product_id.clone().unwrap_or_else(|| g.id.clone());
+                            let title = g.title.clone();
+                            let btn_id: SharedString = format!("own-dl-{}", g.id).into();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .gap_2()
+                                .w(px(250.0))
+                                .rounded_lg()
+                                .overflow_hidden()
+                                .bg(theme::bg_card())
+                                .border_1()
+                                .border_color(theme::border_color())
+                                .child(Self::render_cover(&g, 132.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .p_3()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(theme::text_primary())
+                                                .child(g.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .child(theme::badge_pill(
+                                                    t.item_kind(g.item_kind),
+                                                    ACCENT_INDIGO,
+                                                ))
+                                                .child(theme::badge_pill(
+                                                    t.support_status(g.support_status),
+                                                    Self::support_color(g.support_status),
+                                                ))
+                                                .child(theme::badge_pill(
+                                                    t.game_status(g.status),
+                                                    Self::status_color(g.status),
+                                                )),
+                                        )
+                                        .child(if g.is_installed() {
+                                            let gid = g.id.clone();
+                                            theme::primary_button(btn_id, t.play).on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.launch_selected(gid.clone(), cx);
+                                                }),
+                                            )
+                                        } else if g.support_status == SupportStatus::ConsoleNeedsKey
+                                        {
+                                            theme::secondary_button(btn_id, t.add_cik).on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.nav_tab = NavTab::Library;
+                                                    this.show_add_modal = true;
+                                                    this.add_modal_xvc_tab = true;
+                                                    this.xvc_inspect_output = None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        } else if g.support_status == SupportStatus::NotSupported {
+                                            theme::secondary_button(btn_id, t.support_not_supported)
+                                        } else {
+                                            theme::secondary_button(btn_id, t.download).on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.start_download(
+                                                        pid.clone(),
+                                                        title.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                        }),
+                                )
+                        }))
+                })
+            })
+            .when(self.store_gamepass_tab, |el| {
+                let has_more = self.gamepass_entries.len() < self.gamepass_all_ids.len();
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(t.gamepass_hint),
+                        )
+                        .child(
+                            theme::secondary_button(
+                                "gp-refresh",
+                                if self.gamepass_loading {
+                                    t.loading_gamepass
+                                } else {
+                                    t.load_gamepass
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.gamepass_loading {
+                                    this.load_gamepass_catalog(cx);
+                                }
+                            })),
+                        ),
+                )
+                .child(if self.gamepass_entries.is_empty() {
+                    theme::section_card().child(
+                        div().text_xs().text_color(theme::text_muted()).child(
+                            if self.gamepass_loading {
+                                t.loading_gamepass
+                            } else {
+                                t.gamepass_hint
+                            },
+                        ),
+                    )
+                } else {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .children(self.gamepass_entries.iter().map(|g| {
+                            let pid = g.product_id.clone().unwrap_or_else(|| g.id.clone());
+                            let title = g.title.clone();
+                            let installed_match = self
+                                .games
+                                .iter()
+                                .find(|loc| {
+                                    loc.is_installed()
+                                        && loc
+                                            .product_id
+                                            .as_deref()
+                                            .is_some_and(|p| p.eq_ignore_ascii_case(&pid))
+                                })
+                                .map(|loc| loc.id.clone());
+                            let btn_id: SharedString = format!("gp-dl-{pid}").into();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .w(px(250.0))
+                                .rounded_lg()
+                                .overflow_hidden()
+                                .bg(theme::bg_card())
+                                .border_1()
+                                .border_color(theme::border_color())
+                                .child(Self::render_cover(g, 132.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .p_3()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(theme::text_primary())
+                                                .child(g.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .child(theme::badge_pill(
+                                                    t.gamepass_badge,
+                                                    theme::XBOX_GREEN_GLOW,
+                                                ))
+                                                .child(theme::badge_pill(
+                                                    t.support_status(g.support_status),
+                                                    Self::support_color(g.support_status),
+                                                )),
+                                        )
+                                        .child(if let Some(gid) = installed_match {
+                                            theme::primary_button(btn_id, t.play).on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.launch_selected(gid.clone(), cx);
+                                                }),
+                                            )
+                                        } else {
+                                            theme::secondary_button(btn_id, t.download).on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.start_download(
+                                                        pid.clone(),
+                                                        title.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                        }),
+                                )
+                        }))
+                })
+                .when(has_more, |d| {
+                    d.child(
+                        div().flex().justify_center().pt_2().child(
+                            theme::secondary_button(
+                                "gp-load-more",
+                                if self.gamepass_loading {
+                                    t.loading_gamepass
+                                } else {
+                                    t.load_more
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_gamepass(cx);
+                            })),
+                        ),
+                    )
+                })
             })
     }
 

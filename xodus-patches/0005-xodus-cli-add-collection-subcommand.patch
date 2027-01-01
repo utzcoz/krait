@@ -1,0 +1,301 @@
+From 1088fc391d18c5cc3a882ecac684f497711b4c5a Mon Sep 17 00:00:00 2001
+From: Krait Contributors <krait@example.org>
+Date: Fri, 1 Jan 2027 17:35:48 +0800
+Subject: [PATCH] xodus-cli: add collection subcommand for owned Store products
+
+---
+ crates/xodus-cli/src/commands.rs            |   1 +
+ crates/xodus-cli/src/commands/collection.rs | 242 ++++++++++++++++++++
+ crates/xodus-cli/src/main.rs                |  10 +
+ 3 files changed, 253 insertions(+)
+ create mode 100644 crates/xodus-cli/src/commands/collection.rs
+
+diff --git a/crates/xodus-cli/src/commands.rs b/crates/xodus-cli/src/commands.rs
+index be6842f..9fcae88 100644
+--- a/crates/xodus-cli/src/commands.rs
++++ b/crates/xodus-cli/src/commands.rs
+@@ -1,4 +1,5 @@
+ pub mod clep;
++pub mod collection;
+ pub mod download;
+ pub mod extract;
+ pub mod extract_eappx;
+diff --git a/crates/xodus-cli/src/commands/collection.rs b/crates/xodus-cli/src/commands/collection.rs
+new file mode 100644
+index 0000000..21e84d4
+--- /dev/null
++++ b/crates/xodus-cli/src/commands/collection.rs
+@@ -0,0 +1,242 @@
++// SPDX-License-Identifier: GPL-3.0-only
++use std::collections::HashSet;
++use std::process::ExitCode;
++
++use serde_json::{Value, json};
++use xodus::models::live::ExchangeUserTokenOutcome;
++use xodus::models::secrets::Token;
++use xodus::models::soap;
++use xodus::tokens::TokenManager;
++
++const LICENSING_HOSTING_APP: &str = "{d6d5a677-0872-4ab0-9442-bb792fce85c5}";
++const COLLECTIONS_QUERY_URL: &str = "https://collections.mp.microsoft.com/v7.0/collections/query";
++const STORE_USER_AGENT: &str = "XboxLm-PC/Microsoft.GamingServices_32.107.4002.0_x64__8wekyb3d8bbwe";
++
++fn licensing_scope() -> String {
++    format!(
++        "scope=service::www.microsoft.com::mbi_ssl&uaid={}&clientid={}",
++        uuid::Uuid::new_v4().to_string().to_uppercase(),
++        LICENSING_HOSTING_APP
++    )
++}
++
++fn compact_token_value(tok: Token) -> Result<String, &'static str> {
++    match tok {
++        Token::Compact(c) | Token::DelegatedCompact(c) => Ok(c),
++        Token::Legacy(_) => Err("unsupported legacy token returned by MSA broker"),
++    }
++}
++
++async fn exchange_store_tokens(
++    client: &reqwest::Client,
++    tokens: &TokenManager,
++) -> Result<(String, String, String), String> {
++    let Token::Legacy(dev_token) = tokens
++        .get_device_sts_token()
++        .map_err(|e| format!("missing device STS token: {e}"))?
++    else {
++        return Err("unsupported device STS token".to_owned());
++    };
++    let user = tokens
++        .get_user()
++        .map_err(|e| format!("missing signed-in user profile: {e}"))?;
++    let Token::Legacy(user_sts) = tokens
++        .get_user_sts_token()
++        .map_err(|e| format!("missing user STS token (run xodus-cli login): {e}"))?
++    else {
++        return Err("unsupported user STS token".to_owned());
++    };
++
++    let scope = licensing_scope();
++    let ms_dev_resp = xodus::api::live::exchange_device_token(
++        client,
++        dev_token.clone(),
++        LICENSING_HOSTING_APP,
++        &scope,
++        Some(soap::PolicyReference::token_broker()),
++    )
++    .await
++    .map_err(|e| format!("failed to exchange MSA device token: {e}"))?;
++    let ms_device_token = compact_token_value(ms_dev_resp.into())
++        .map_err(|e| e.to_owned())?;
++
++    let ms_user_resp = xodus::api::live::exchange_user_token(
++        client,
++        user_sts,
++        user.username,
++        dev_token,
++        None,
++        Some("Silent".to_owned()),
++        LICENSING_HOSTING_APP,
++        &[(scope, Some(soap::PolicyReference::token_broker()))],
++    )
++    .await
++    .map_err(|e| format!("failed to exchange MSA user token: {e}"))?;
++    let raw_user_tok: Token = match ms_user_resp {
++        ExchangeUserTokenOutcome::Fault(_) => {
++            return Err("MSA token broker rejected user token exchange".to_owned());
++        }
++        ExchangeUserTokenOutcome::Issued(
++            soap::BodyContent::RequestSecurityTokenResponseCollection(mut col),
++        ) => {
++            if col.security_tokens.is_empty() {
++                return Err("MSA token broker returned empty token collection".to_owned());
++            }
++            col.security_tokens.remove(0).into()
++        }
++        ExchangeUserTokenOutcome::Issued(soap::BodyContent::RequestSecurityTokenResponse(tok)) => {
++            (*tok).into()
++        }
++        _ => return Err("unexpected MSA token broker response".to_owned()),
++    };
++    let ms_user_token = compact_token_value(raw_user_tok).map_err(|e| e.to_owned())?;
++
++    Ok((ms_device_token, ms_user_token, user.puid))
++}
++
++pub async fn run(
++    client: &reqwest::Client,
++    tokens: &TokenManager,
++    market: String,
++    json_out: bool,
++) -> ExitCode {
++    let mkt = market.trim().to_ascii_uppercase();
++    if mkt.len() != 2 || !mkt.bytes().all(|b| b.is_ascii_alphabetic()) {
++        eprintln!("invalid market code '{market}' (expected 2-letter code such as US)");
++        return ExitCode::FAILURE;
++    }
++
++    let (ms_device_token, ms_user_token, puid) =
++        match exchange_store_tokens(client, tokens).await {
++            Ok(v) => v,
++            Err(e) => {
++                eprintln!("{e}");
++                return ExitCode::FAILURE;
++            }
++        };
++
++    let mut seen = HashSet::new();
++    let mut items: Vec<Value> = Vec::new();
++    let mut continuation: Option<String> = None;
++
++    for _page in 0..25 {
++        let mut body = json!({
++            "beneficiaries": [{
++                "identityType": "Msa",
++                "identityValue": ms_user_token,
++                "localTicketReference": puid,
++            }],
++            "market": mkt,
++            "languages": ["en-US"],
++            "excludeDuplicates": true,
++            "maxPageSize": 100,
++        });
++        if let Some(ref tok) = continuation {
++            body["continuationToken"] = Value::String(tok.clone());
++        }
++
++        let resp = match client
++            .post(COLLECTIONS_QUERY_URL)
++            .header("Authorization", &ms_device_token)
++            .header("User-Agent", STORE_USER_AGENT)
++            .header("Content-Type", "application/json")
++            .header("Accept", "application/json")
++            .json(&body)
++            .send()
++            .await
++        {
++            Ok(r) => r,
++            Err(e) => {
++                eprintln!("Collections query request failed: {e}");
++                return ExitCode::FAILURE;
++            }
++        };
++
++        let status = resp.status();
++        let text = match resp.text().await {
++            Ok(t) => t,
++            Err(e) => {
++                eprintln!("Failed to read collections response: {e}");
++                return ExitCode::FAILURE;
++            }
++        };
++        if !status.is_success() {
++            eprintln!("Collections API returned HTTP {status}: {}", &text[..text.len().min(200)]);
++            return ExitCode::FAILURE;
++        }
++
++        let parsed: Value = match serde_json::from_str(&text) {
++            Ok(v) => v,
++            Err(e) => {
++                eprintln!("Invalid collections JSON: {e}");
++                return ExitCode::FAILURE;
++            }
++        };
++
++        if let Some(arr) = parsed.get("items").and_then(Value::as_array) {
++            for item in arr {
++                let Some(pid) = item
++                    .get("productId")
++                    .or_else(|| item.get("ProductId"))
++                    .and_then(Value::as_str)
++                    .map(str::trim)
++                    .filter(|s| s.len() == 12)
++                else {
++                    continue;
++                };
++                if !seen.insert(pid.to_ascii_uppercase()) {
++                    continue;
++                }
++                let kind = item
++                    .get("productKind")
++                    .or_else(|| item.get("ProductKind"))
++                    .and_then(Value::as_str)
++                    .unwrap_or("");
++                let sku_id = item
++                    .get("skuId")
++                    .or_else(|| item.get("SkuId"))
++                    .and_then(Value::as_str)
++                    .unwrap_or("");
++                let item_status = item
++                    .get("status")
++                    .or_else(|| item.get("Status"))
++                    .and_then(Value::as_str)
++                    .unwrap_or("");
++                items.push(json!({
++                    "product_id": pid,
++                    "product_kind": kind,
++                    "sku_id": sku_id,
++                    "status": item_status,
++                }));
++            }
++        }
++
++        continuation = parsed
++            .get("continuationToken")
++            .or_else(|| parsed.get("ContinuationToken"))
++            .and_then(Value::as_str)
++            .map(str::trim)
++            .filter(|s| !s.is_empty())
++            .map(str::to_owned);
++        if continuation.is_none() {
++            break;
++        }
++    }
++
++    if json_out {
++        println!(
++            "{}",
++            json!({
++                "market": mkt,
++                "items": items,
++            })
++        );
++    } else {
++        for item in &items {
++            if let Some(pid) = item.get("product_id").and_then(Value::as_str) {
++                println!("{pid}");
++            }
++        }
++    }
++    ExitCode::SUCCESS
++}
+diff --git a/crates/xodus-cli/src/main.rs b/crates/xodus-cli/src/main.rs
+index 664481f..2d97e0c 100644
+--- a/crates/xodus-cli/src/main.rs
++++ b/crates/xodus-cli/src/main.rs
+@@ -89,6 +89,13 @@ enum SubCommand {
+     SpLicense {
+         block: String,
+     },
++    /// List owned Microsoft Store products via MSA Store collections
++    Collection {
++        #[arg(short, long, default_value = "US")]
++        market: String,
++        #[arg(long, default_value_t = false)]
++        json: bool,
++    },
+     /// Fetch an Xbox Live XSTS authorization token for a relying party
+     Xsts {
+         #[arg(long, default_value = "http://xboxlive.com")]
+@@ -253,6 +260,9 @@ async fn main() -> ExitCode {
+             ClepAction::Decrypt { data } => commands::clep::decrypt(data),
+         },
+         SubCommand::SpLicense { block } => commands::splicense::run(block),
++        SubCommand::Collection { market, json } => {
++            commands::collection::run(&client, &tokens, market, json).await
++        }
+         SubCommand::Xsts {
+             relying_party,
+             msa_app_id,
+-- 
+2.55.0
+

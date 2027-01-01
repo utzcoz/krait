@@ -1017,6 +1017,55 @@ pub fn enrich_account_library(
     entries
 }
 
+pub const GAMEPASS_PC_SIGL_ID: &str = "fdd9e2a7-0fee-49f6-ad69-4354098401ff";
+
+pub fn parse_gamepass_sigl_json(raw: &str) -> Result<Vec<String>, String> {
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid Game Pass SIGL JSON: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or("Game Pass SIGL response is not a JSON array")?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in arr {
+        let Some(pid) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        else {
+            continue;
+        };
+        if seen.insert(pid.to_ascii_uppercase()) {
+            out.push(pid.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+pub fn fetch_gamepass_pc_product_ids(market: &str, language: &str) -> Result<Vec<String>, String> {
+    let mkt = percent_encode_segment(if market.trim().is_empty() {
+        "US"
+    } else {
+        market.trim()
+    });
+    let lang = percent_encode_segment(if language.trim().is_empty() {
+        "en-us"
+    } else {
+        language.trim()
+    });
+    let url = format!(
+        "https://catalog.gamepass.com/sigls/v2?id={GAMEPASS_PC_SIGL_ID}&language={lang}&market={mkt}"
+    );
+    let req = HttpRequest::new("GET", url).header("Accept", "application/json");
+    let resp = send(&req)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("Game Pass catalog returned HTTP {}", resp.status));
+    }
+    let body = String::from_utf8_lossy(&resp.body);
+    parse_gamepass_sigl_json(&body)
+}
+
 pub fn download_cover_art(url: &str, covers_dir: &Path, key: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(covers_dir)
         .map_err(|e| format!("failed to create cover cache {}: {e}", covers_dir.display()))?;
@@ -1390,5 +1439,18 @@ mod tests {
             normalize_xbox_image_url("http://example.org/cover.png"),
             "http://example.org/cover.png"
         );
+    }
+
+    #[test]
+    fn parses_gamepass_sigl_json_skipping_header_and_dups() {
+        let raw = r#"[
+            { "siglId": "fdd9e2a7-0fee-49f6-ad69-4354098401ff", "title": "PC Game Pass" },
+            { "id": "9SAMPLEGP001" },
+            { "id": "9samplegp001" },
+            { "id": "9SAMPLEGP002" },
+            { "id": "short" }
+        ]"#;
+        let ids = parse_gamepass_sigl_json(raw).unwrap();
+        assert_eq!(ids, vec!["9SAMPLEGP001", "9SAMPLEGP002"]);
     }
 }

@@ -28,7 +28,7 @@ All non-UI modules compile and test without GPUI:
 | `models.rs` | Core state structs (`GameEntry`, `ItemKind`, `PackageKind`, `SupportStatus`, `PersistedDownloadJob`, `PerGameConfig`, `GlobalSettings`, `AccountState`, `DownloadJob`, UI tabs/filters) |
 | `storage.rs` | XDG JSON persistence under `~/.config/krait-gui/` (`settings.json`, `favorites.json`, `playtime.json`, `downloads.json`, per-game configs) and cover cache under `~/.cache/krait-gui/covers/` |
 | `library.rs` | Local package scanner (`MicrosoftGame.config` and `AppxManifest.xml`), `.cik` counter, account merge, sorting/filtering, Home strip ordering, Gamerscore totals |
-| `xbox_api.rs` | HTTPS client for TitleHub (`detail.availabilities[].ProductId`), paginated Store Inventory (`itemType=Game` / `App`), Collections v7, DisplayCatalog platform enrichment, support classification, and Xbox Store Image API resized HTTPS thumbnails (`store-images.s-microsoft.com`, `images-eds-ssl.xboxlive.com`) |
+| `xbox_api.rs` | HTTPS client for TitleHub (`detail.availabilities[].ProductId`), paginated Store Inventory (`itemType=Game` / `App`), Collections v7, PC Game Pass SIGL catalog, DisplayCatalog platform enrichment, support classification, and Xbox Store Image API resized HTTPS thumbnails (`store-images.s-microsoft.com`, `images-eds-ssl.xboxlive.com`) |
 | `lifecycle.rs` | `xodus-cli` auth & silent startup refresh (`XODUS_LOG` scrubbed), social/presence/multiplayer fetches, console package inspection/unpacking, `axel` download runner, `krait-run` launcher, checkpoints, achievements, and cleanup |
 
 ## 3. Views
@@ -39,7 +39,7 @@ All non-UI modules compile and test without GPUI:
 | **Xbox Guide** | Left-docked overlay (`Home`, `People` with RTA status/invites/active session, `Achievements`, `Queue`, `System`) toggled via `G` / `F1` |
 | **My Games & Apps** | Grid/list toggle, search (`Y`), filters (`All`, `Supported`, `Installed`, `Owned`, `Games`, `Apps`, `Console`, `Favorites`, `Running`), sorting, and `+ Add Game` modal (Store ID, local folder, or `.xvc`/`.xvd` + `.cik` import) |
 | **Game Detail** | Tabs for `Overview` (package kind & support reason), `Settings` (runtime, profile, Smart Delivery target, CIK key path, live multiplayer, online/offline, NVAPI, request signing), `Saves` (pull, status, 2-step confirmed push, checkpoints, backup/conflict restore), `Achievements`, `Audit`, and `Live Log` |
-| **Store & Owned** | Account Games & Applications sync, DisplayCatalog lookup, support badges, and download queueing |
+| **Store & Owned** | Account Games & Applications sync (`TitleHub` + `xodus-cli collection` MSA Store entitlements), DisplayCatalog lookup, **PC Game Pass** catalog browsing with `Load More`, support badges, and download queueing |
 | **Queue** | Persistent parallel `scripts/download_game.sh` jobs (`downloads.json`) with progress, speed/ETA, `Pause`/`Resume`/`Retry`/`Play`/`Remove`, and logs |
 | **Accounts** | Gamerpic, gamertags, `xodus-cli` / `xsts` status, sign-in/refresh/sign-out, and Social/Presence summary |
 | **Settings** | Default dirs, runtime, profile, NVAPI, Retail Console Packages (CIK dir, count, default target), Live Multiplayer (RTA + MPSD), download threads, market, Proton detection, and Steam/Heroic/Lutris installers |

@@ -394,6 +394,13 @@ pub struct Strings {
     pub lookup: &'static str,
     pub account_titles: &'static str,
     pub store_empty_hint: &'static str,
+    pub store_tab_owned: &'static str,
+    pub store_tab_gamepass: &'static str,
+    pub load_gamepass: &'static str,
+    pub loading_gamepass: &'static str,
+    pub load_more: &'static str,
+    pub gamepass_hint: &'static str,
+    pub gamepass_badge: &'static str,
 
     // Queue / downloads view
     pub pause: &'static str,
@@ -887,6 +894,13 @@ pub const EN: Strings = Strings {
     lookup: "Lookup",
     account_titles: "Account Titles",
     store_empty_hint: "Sign in on the Accounts tab and click 'Sync Account Library' to display your Xbox games here.",
+    store_tab_owned: "Owned Titles",
+    store_tab_gamepass: "PC Game Pass",
+    load_gamepass: "Load PC Game Pass",
+    loading_gamepass: "Loading Game Pass...",
+    load_more: "Load More",
+    gamepass_hint: "Browse PC Game Pass catalog titles and download supported Windows PC packages.",
+    gamepass_badge: "Game Pass",
 
     pause: "Pause",
     resume: "Resume",
@@ -1243,6 +1257,13 @@ pub const ZH_CN: Strings = Strings {
     lookup: "查询",
     account_titles: "账户游戏",
     store_empty_hint: "请在“账户”页登录并点击“同步账户游戏库”以在此显示你的 Xbox 游戏。",
+    store_tab_owned: "已拥有内容",
+    store_tab_gamepass: "PC Game Pass",
+    load_gamepass: "加载 PC Game Pass",
+    loading_gamepass: "正在加载 Game Pass...",
+    load_more: "加载更多",
+    gamepass_hint: "浏览 PC Game Pass 目录并直接下载受支持的 Windows PC 游戏包。",
+    gamepass_badge: "Game Pass",
 
     pause: "暂停",
     resume: "继续",
@@ -1599,6 +1620,13 @@ pub const ZH_TW: Strings = Strings {
     lookup: "查詢",
     account_titles: "帳戶遊戲",
     store_empty_hint: "請在「帳戶」頁登入並點擊「同步帳戶遊戲庫」以在此顯示你的 Xbox 遊戲。",
+    store_tab_owned: "已擁有內容",
+    store_tab_gamepass: "PC Game Pass",
+    load_gamepass: "載入 PC Game Pass",
+    loading_gamepass: "正在載入 Game Pass...",
+    load_more: "載入更多",
+    gamepass_hint: "瀏覽 PC Game Pass 目錄並直接下載受支援的 Windows PC 遊戲套件。",
+    gamepass_badge: "Game Pass",
 
     pause: "暫停",
     resume: "繼續",
@@ -1801,6 +1829,10 @@ mod tests {
             assert!(!t.support_status(SupportStatus::NotSupported).is_empty());
             assert!(!t.item_kind(ItemKind::Game).is_empty());
             assert!(!t.item_kind(ItemKind::Application).is_empty());
+            assert!(!t.store_tab_owned.is_empty());
+            assert!(!t.store_tab_gamepass.is_empty());
+            assert!(!t.load_gamepass.is_empty());
+            assert!(!t.load_more.is_empty());
             assert!(!t.sort_mode(SortMode::RecentlyPlayed).is_empty());
             assert!(!t.detail_tab(DetailTab::Achievements).is_empty());
             assert!(!t.guide_tab(GuideTab::People).is_empty());
