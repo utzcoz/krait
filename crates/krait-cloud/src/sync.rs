@@ -1535,6 +1535,7 @@ pub struct XboxConnectedStorageBackend {
     allow_retail_write: bool,
     container_etags: Mutex<HashMap<String, String>>,
     container_files: Mutex<HashMap<String, String>>,
+    container_display_names: Mutex<HashMap<String, String>>,
     container_atoms: Mutex<HashMap<String, BTreeMap<String, String>>>,
     pending_writes: Mutex<HashMap<String, BTreeMap<String, Option<String>>>>,
 }
@@ -1555,6 +1556,7 @@ impl XboxConnectedStorageBackend {
             allow_retail_write: false,
             container_etags: Mutex::new(HashMap::new()),
             container_files: Mutex::new(HashMap::new()),
+            container_display_names: Mutex::new(HashMap::new()),
             container_atoms: Mutex::new(HashMap::new()),
             pending_writes: Mutex::new(HashMap::new()),
         }
@@ -1694,18 +1696,34 @@ impl XboxConnectedStorageBackend {
                     if container_file.is_empty() || container_file.contains("..") {
                         continue;
                     }
-                    let container_name = item
+                    let file_stem = container_file
+                        .split(',')
+                        .next()
+                        .unwrap_or(container_file)
+                        .trim();
+                    let display_name_raw = item
                         .get("displayName")
                         .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            container_file.split(',').next().unwrap_or(container_file)
-                        });
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    // Xbox Connected Storage keys containers by fileName stem (matching
+                    // XGameSaveCreateContainer); displayName is only a display label.
+                    let container_name = if !file_stem.is_empty() {
+                        file_stem
+                    } else if let Some(disp) = display_name_raw {
+                        disp
+                    } else {
+                        continue;
+                    };
                     if container_name.contains(['/', '\\']) {
                         continue;
                     }
                     lock_unpoisoned(&self.container_files)
                         .insert(container_name.to_owned(), container_file.to_owned());
+                    if let Some(disp) = display_name_raw {
+                        lock_unpoisoned(&self.container_display_names)
+                            .insert(container_name.to_owned(), disp.to_owned());
+                    }
                     let container_etag = item
                         .get("etag")
                         .or_else(|| item.get("eTag"))
@@ -2184,11 +2202,15 @@ impl CloudSaveBackend for XboxConnectedStorageBackend {
             } else {
                 let body = serde_json::to_vec(&serde_json::json!({ "atoms": atoms }))
                     .map_err(|e| format!("failed to serialize container {container}: {e}"))?;
+                let display_name = lock_unpoisoned(&self.container_display_names)
+                    .get(&container)
+                    .cloned()
+                    .unwrap_or_else(|| container.clone());
                 let path = format!(
                     "{root}/{}?clientFileTime={}&displayName={}",
                     percent_encode_segment(&container_file),
                     percent_encode_segment(&client_time),
-                    percent_encode_segment(&container)
+                    percent_encode_segment(&display_name)
                 );
                 let mut req = self
                     .request("PUT", path)

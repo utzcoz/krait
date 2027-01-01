@@ -139,6 +139,7 @@ pub fn load_game_config_for_session(
         profile: globals.default_profile.clone(),
         proton_dir: globals.proton_dir.clone(),
         offline: !signed_in,
+        cloud_sync: signed_in,
         nvapi: globals.default_nvapi,
         live_multiplayer: signed_in && globals.enable_rta_multiplayer,
         auth_sign: signed_in && globals.enable_rta_multiplayer,
@@ -247,6 +248,7 @@ mod tests {
 
         let unsaved_signed_in = load_game_config_for_session(&paths, "unsaved1", &globals, true);
         assert!(!unsaved_signed_in.offline);
+        assert!(unsaved_signed_in.cloud_sync);
         assert!(unsaved_signed_in.nvapi);
         assert!(unsaved_signed_in.auth_sign);
         assert!(unsaved_signed_in.live_multiplayer);
@@ -254,6 +256,7 @@ mod tests {
 
         let unsaved_signed_out = load_game_config_for_session(&paths, "unsaved2", &globals, false);
         assert!(unsaved_signed_out.offline);
+        assert!(!unsaved_signed_out.cloud_sync);
         assert!(unsaved_signed_out.nvapi);
         assert!(!unsaved_signed_out.live_multiplayer);
 

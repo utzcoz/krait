@@ -841,6 +841,7 @@ impl KraitGuiApp {
                         for (id, cfg) in &mut self.game_configs {
                             if !self.paths.game_config_file(id).is_file() {
                                 cfg.offline = false;
+                                cfg.cloud_sync = true;
                             }
                         }
                     }
@@ -859,6 +860,7 @@ impl KraitGuiApp {
                         for (id, cfg) in &mut self.game_configs {
                             if !self.paths.game_config_file(id).is_file() {
                                 cfg.offline = false;
+                                cfg.cloud_sync = true;
                                 cfg.live_multiplayer = self.settings.enable_rta_multiplayer;
                                 cfg.auth_sign = self.settings.enable_rta_multiplayer;
                             }
@@ -876,6 +878,7 @@ impl KraitGuiApp {
                         for (id, cfg) in &mut self.game_configs {
                             if !self.paths.game_config_file(id).is_file() {
                                 cfg.offline = false;
+                                cfg.cloud_sync = true;
                                 cfg.live_multiplayer = self.settings.enable_rta_multiplayer;
                                 cfg.auth_sign = self.settings.enable_rta_multiplayer;
                             }

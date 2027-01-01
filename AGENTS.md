@@ -99,6 +99,7 @@ bash scripts/check_hygiene.sh
 - Launch an available unpacked title through `krait-run` and confirm the process stays alive past graphics, swapchain, and audio initialization with zero unhandled exceptions or missing GDK/Win32 exports.
 - Confirm the title creates a visible window and renders valid, non-blank, non-corrupted frames by capturing a live screenshot to a temporary path outside the repository (for example, `spectacle` on Wayland or `import`/`xwd` on X11/XWayland) and visually inspecting the captured image to confirm real game UI and graphics are rendered.
 - Confirm ephemeral RAM overlays (`$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*`) are removed after exit, and never commit raw unredacted captures, runtime logs, or game assets into the repository (curated, personally-redacted, metadata-stripped showcase PNGs under `assets/screenshots/` are permitted and enforced by `scripts/check_hygiene.sh`; their `README.md` captions may display the title name, while code, tests, design docs, filenames, and commit messages stay generic).
+- Whenever an Xbox session is active, check `krait-run sync <game-dir> --status` and launch title verification with `--online --cloud-sync`; never dismiss `E_GS_BLOB_NOT_FOUND` (`0x80830008`) as an expected first-run save without confirming whether remote cloud save containers exist and match the container names opened by the title.
 
 ## Library Coverage Policy (Mandatory)
 

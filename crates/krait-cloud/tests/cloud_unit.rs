@@ -956,6 +956,113 @@ fn xbox_connected_storage_parallel_batch_pull_multi_container() {
 }
 
 #[test]
+fn xbox_connected_storage_keys_by_filename_and_preserves_display_name() {
+    let put_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let put_paths_c = Arc::clone(&put_paths);
+    let (base_url, server) = spawn_mock_server(move |req| {
+        if req.method == "GET" && req.path.contains("/scids/scid-dn?maxItems=100") {
+            let body = serde_json::json!({
+                "blobs": [{
+                    "fileName": "GameSlot,savedgame",
+                    "displayName": "CustomDisplayLabel",
+                    "etag": "\"e-dn-1\"",
+                    "clientFileTime": "2026-12-30T12:00:00Z",
+                    "size": 10
+                }],
+                "pagingInfo": { "continuationToken": null }
+            });
+            return (200, vec![], serde_json::to_vec(&body).unwrap());
+        }
+        if req.method == "GET" && req.path.contains("/GameSlot%2Csavedgame?maxItems=100") {
+            let body = serde_json::json!({
+                "atoms": { "PlayerData": "11111111-2222-4333-8444-555555555555,binary" }
+            });
+            return (200, vec![], serde_json::to_vec(&body).unwrap());
+        }
+        if req.method == "GET" && req.path.ends_with(",binary") {
+            return (200, vec![], b"cloud-save".to_vec());
+        }
+        if req.method == "PUT" && req.path.ends_with(",binary") {
+            return (201, vec![], vec![]);
+        }
+        if req.method == "PUT" && req.path.contains("/GameSlot%2Csavedgame?") {
+            put_paths_c.lock().unwrap().push(req.path.clone());
+            return (
+                200,
+                vec![("etag".to_owned(), "\"e-dn-2\"".to_owned())],
+                vec![],
+            );
+        }
+        (404, vec![], vec![])
+    });
+
+    let root = temp_dir("xbl_cs_disp_name");
+    let auth = XboxAuthContext {
+        xuid: "2533276054864201".to_owned(),
+        gamertag: "SamplePlayer".to_owned(),
+        authorization: "XBL3.0 x=uhs;devtok".to_owned(),
+        scid: "scid-dn".to_owned(),
+        title_id: "12345678".to_owned(),
+        not_after_epoch: None,
+        pfn: Some("SamplePub.SampleTitle_abc123def4567".to_owned()),
+    };
+    let backend =
+        XboxConnectedStorageBackend::new(auth, Some(base_url.clone())).with_retail_write(true);
+
+    let r1 = sync_saves(
+        &root,
+        "12345678",
+        "scid-dn",
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert_eq!(r1.downloaded, vec!["GameSlot/PlayerData"]);
+    assert_eq!(
+        fs::read(root.join("GameSlot/PlayerData")).unwrap(),
+        b"cloud-save"
+    );
+    assert!(!root.join("CustomDisplayLabel").exists());
+
+    // Second pull hits etag baseline cache cleanly.
+    let r2 = sync_saves(
+        &root,
+        "12345678",
+        "scid-dn",
+        &backend,
+        SyncDirection::PullOnly,
+        ConflictPolicy::KeepRemote,
+    )
+    .unwrap();
+    assert!(r2.downloaded.is_empty());
+    assert_eq!(r2.unchanged, 1);
+
+    // Updating and committing must preserve displayName=CustomDisplayLabel.
+    fs::write(root.join("GameSlot/PlayerData"), b"cloud-save-v2").unwrap();
+    let r3 = sync_saves(
+        &root,
+        "12345678",
+        "scid-dn",
+        &backend,
+        SyncDirection::Bidirectional,
+        ConflictPolicy::KeepLocal,
+    )
+    .unwrap();
+    assert_eq!(r3.uploaded, vec!["GameSlot/PlayerData"]);
+    let puts = put_paths.lock().unwrap();
+    assert_eq!(puts.len(), 1);
+    assert!(
+        puts[0].contains("displayName=CustomDisplayLabel"),
+        "expected preserved displayName in {}",
+        puts[0]
+    );
+
+    stop_server(&base_url, server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn achievement_store_rules_and_cross_machine_sync() {
     let root = temp_dir("ach_store");
     let dir_a = root.join("a");
