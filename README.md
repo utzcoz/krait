@@ -40,15 +40,20 @@ Captured live on Linux with `--runtime=proton --online` and read-only Xbox Live 
 
 <table>
   <tr>
-    <td align="center" width="50%">
+    <td align="center" width="33%">
       <img src="assets/screenshots/showcase-2d-action-cloud-save.png" alt="Brotato with synced cloud save loaded" width="100%" />
       <br />
       <sub><strong>Brotato</strong> — synced cloud save loaded live via <code>XGameSave</code></sub>
     </td>
-    <td align="center" width="50%">
+    <td align="center" width="33%">
       <img src="assets/screenshots/showcase-3d-survival-cloud-save.png" alt="Palworld with synced cloud save worlds loaded" width="100%" />
       <br />
       <sub><strong>Palworld</strong> — cloud-synced save worlds (world names masked) loaded via Connected Storage</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="assets/screenshots/showcase-puzzle-cloud-save.png" alt="Not Not 2 - A Brain Challenge with synced cloud save loaded" width="100%" />
+      <br />
+      <sub><strong>Not Not 2 - A Brain Challenge</strong> — synced cloud save loaded live via <code>XGameSave</code></sub>
     </td>
   </tr>
 </table>
