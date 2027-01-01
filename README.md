@@ -311,6 +311,9 @@ cargo build -p krait-gui --features x11
 | `KRAIT_AUTH_SIGN` | `0` (default) / `1` | Enable Xbox Live Policy v1 ECDSA P-256 HTTP request signing in the auth broker for proof-key-bound sessions |
 | `KRAIT_XODUS_BIN` | *(optional)* | Explicit path to `xodus-cli` (otherwise searches `PATH`, `~/.local/bin/xodus-cli`, and `third_party/xodus/target/`) |
 | `KRAIT_ALLOW_XODUS_LOG` | `0` (default) / `1` | Preserve `XODUS_LOG` when `krait-run` or `krait-gui` invokes `xodus-cli` (stripped by default to avoid leaking tokens in trace logs) |
+| `XODUS_KEYRING_BACKEND` | `auto` (default) / `kwallet` / `secret-service` | Select Linux keyring backend for patched `xodus-cli` (auto-detects KDE KWallet or GNOME Secret Service; fails on unsupported desktops) |
+| `XODUS_KEYRING_WALLET` | *(auto: `xodus` or `networkWallet`)* | Target a specific KDE KWallet wallet for patched `xodus-cli` (entries are restricted to folder `"Xodus Service"` and four Xodus keys) |
+| `XODUS_KEYRING_COLLECTION` | *(default collection)* | Target a specific Secret Service collection for patched `xodus-cli` on GNOME |
 | `KRAIT_PROTON_DIR` | *(optional)* | Explicit Proton directory containing `proton` (otherwise searches Steam `Proton - Experimental`, `Proton*`, and `GE-Proton*`) |
 | `KRAIT_ENABLE_NVAPI` | `0` (default) / `1` | Enable Proton/DXVK NVAPI, DLSS, and Reflex passthrough (`PROTON_ENABLE_NVAPI=1`, `DXVK_ENABLE_NVAPI=1`, `PROTON_HIDE_NVIDIA_GPU=0`; same as `--nvapi`) |
 | `KRAIT_SHADER_CACHE_DIR` | `~/.local/share/krait/shaders/<TitleId>` | Persistent per-title shader cache root (`dxvk/`, `vkd3d/`, and `mesa/` subdirectories are created automatically; explicit `DXVK_STATE_CACHE_PATH`, `VKD3D_SHADER_CACHE_PATH`, and `MESA_SHADER_CACHE_DIR` host overrides are preserved) |
