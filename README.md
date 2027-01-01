@@ -21,7 +21,7 @@
 
 **Krait** is an experimental (pre-alpha) open-source Linux project with two distinct execution paths:
 
-1. **Xbox PC (GDK / MSIXVC) via Proton (`--runtime=proton`):** Launches user-owned Xbox PC titles on Valve Proton with DXVK/`vkd3d-proton`, isolated copy-on-write and ephemeral RAM overlays, freestanding GDK PE32+ overrides, a 10-codec host-FFmpeg GStreamer video decoder plugin, host-side Xbox Live Connected Storage / Achievements v2 / Social sync, a native GPUI desktop launcher (`krait-gui`), and zero-permission gameplay automation (`krait-play`).
+1. **Xbox PC (GDK / MSIXVC) via Proton (`--runtime=proton`):** Launches user-owned Xbox PC titles on Valve Proton with DXVK/`vkd3d-proton`, isolated copy-on-write and ephemeral RAM overlays, freestanding GDK PE32+ overrides, a 20-decoder host-FFmpeg GStreamer audio/video decoder plugin, host-side Xbox Live Connected Storage / Achievements v2 / Social sync, a native GPUI desktop launcher (`krait-gui`), and zero-permission gameplay automation (`krait-play`).
 2. **Clean-Room Native Testbed (`--runtime=native` / `krait-host`):** An experimental headless Vulkan 1.3, `io_uring`, audio, shader, and PE32+ prototype suite under `crates/` validated exclusively against Krait's synthetic C/PE32+ harnesses under `tests/`.
 
 Krait operates strictly within clean-room boundaries: it contains **zero** Microsoft SDK headers, copyrighted DLLs, firmware blobs, retail keys, or game assets, and does not decrypt retail `.xvc` console hypervisor packages.
@@ -33,6 +33,25 @@ Krait operates strictly within clean-room boundaries: it contains **zero** Micro
 | **Working today** | **Xbox PC (GDK / MSIXVC) via `--runtime=proton`** | Runs unpacked or Xodus-encrypted Xbox PC GDK titles through Valve Proton + DXVK/`vkd3d-proton`. Includes CoW/symlink overlays, ephemeral Xodus RAM decryption overlays, recursive bundled-DLL preservation, `libgstkraitavdec.so` (20-decoder host-FFmpeg GStreamer audio/video plugin) + MP4 Decodebin routing, host-side `krait-cloud` (Connected Storage, Policy v1 ECDSA P-256 signing, Achievements v2, Social/PeopleHub/Presence, NSAL, WebDAV, notifications), freestanding PE32+ GDK shims (`xgameruntime_pe.c` atomic `XGameSave`/`XUser`/auth broker/`XTaskQueue`/`XAsync`, `xsapi_xal_pe.c` `events.spool`/achievements/profile, WinHTTP-backed online `XCurl`/`libHttpClient`, GameInput v0–v4 physical controller + keyboard/mouse bridge, DirectStorage 1.2/1.3 `dstorage_pe.c` with 32-stream GDeflate/Zlib + D3D12 upload-buffer copies + custom decompression queue), `krait-gui`, `krait-inspect`, and `krait-play`. Console, ML, audio, and OS PE shims staged in Proton (`d3d12_xs`, `xg_xs`, `xaudio2_x`, `DirectML`, `console_os`) are offline or no-op stubs; normal launches preserve game-bundled DLLs by default. |
 | **Experimental R&D testbed** | **Native host `--runtime=native` / `krait-host` + Rust console crates** | In-process Vulkan 1.3, `io_uring`, audio, shader, and PE32+ prototypes under `crates/` validated exclusively against Krait's synthetic C/PE32+ suites (`tests/*`). Not bridged to Proton/Wine (no `__wine_unix_call` bridge exists) and cannot boot retail Scarlett or Xbox One console titles because `krait-host` registers only Krait/console symbols rather than the standard Win32 API surface. |
 | **Unsupported** | **Retail console packages & live multiplayer** | Retail encrypted `.xvc` console hypervisor packages, retail Xbox Series X\|S or Xbox One (ERA) console title execution, and live Xbox Live multiplayer, voice chat, or PlayFab backend services inside Proton PE shims. |
+
+## Runtime Showcase
+
+Both captures below were recorded live on Linux under `--runtime=proton --online` with read-only Xbox Live Connected Storage pull enabled. All images are cropped to the game viewport and stripped of PNG metadata chunks; no account identifiers or desktop chrome are shown.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/showcase-2d-action-cloud-save.png" alt="Brotato with synced cloud save loaded" width="100%" />
+      <br />
+      <sub><strong>Brotato</strong> — synced cloud save progress (unlocked roster and saved options) loaded live via <code>XGameSave</code></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/showcase-3d-survival-cloud-save.png" alt="Palworld with synced cloud save worlds loaded" width="100%" />
+      <br />
+      <sub><strong>Palworld</strong> — multi-container cloud-synced save worlds (world names masked) loaded live through Proton and Connected Storage</sub>
+    </td>
+  </tr>
+</table>
 
 ## Key Capabilities
 
@@ -351,6 +370,18 @@ cargo build -p krait-gui --features x11
 | `KRAIT_XBL_PRESENCE_URL` | `https://userpresence.xboxlive.com` | Override Xbox Live User Presence endpoint |
 | `KRAIT_XBL_RTA_URL` | *(optional)* | Optional WebSocket endpoint (`ws://` or `wss://`) for `XblRealTimeActivityActivate` |
 | `KRAIT_WS_HANDSHAKE_TIMEOUT_MS` | `5000` | WebSocket handshake timeout in milliseconds for `krait-libhttpclient` |
+| `KRAIT_AUDIO_OUTPUT` | `0` (default) / `1` | Enable optional runtime-loaded (`dlopen`) PulseAudio/ALSA playback sink in `krait-xaudio2` |
+| `KRAIT_AUDIO_SINK` | `auto` (default) / `pulse` / `alsa` / `null` | Select playback sink backend in `krait-xaudio2` (`output_sink.rs`) |
+| `KRAIT_PACKAGE_NAME` | *(manifest)* | Package name propagated from `MicrosoftGame.config` or `AppxManifest.xml` |
+| `KRAIT_PACKAGE_FAMILY_NAME` | *(manifest)* | Package Family Name (`PFN`) propagated to AppModel shims and Connected Storage |
+| `KRAIT_PACKAGE_FULL_NAME` | *(manifest)* | Package Full Name propagated to AppModel Package Identity shims |
+| `KRAIT_PACKAGE_PUBLISHER` | *(manifest)* | Package publisher distinguished name propagated to AppModel shims |
+| `KRAIT_PACKAGE_PUBLISHER_ID` | *(manifest)* | Package publisher hash ID propagated to AppModel shims |
+| `KRAIT_PACKAGE_VERSION` | *(manifest)* | Package version string propagated to AppModel shims |
+| `KRAIT_PACKAGE_PATH` | *(game dir)* | Mapped Windows package root path (`Z:\...`) exposed to AppModel shims |
+| `KRAIT_PLAYFAB_ONLINE` | `0` (default) / `1` | Enable optional dynamic WinHTTP REST transport inside `playfab_pe.c` |
+| `KRAIT_PLAYFAB_ENDPOINT` | *(optional)* | Custom PlayFab endpoint URL used when `KRAIT_PLAYFAB_ONLINE=1` |
+| `KRAIT_PARTY_LAN_PORT` | *(unset)* | Optional UDP port enabling `KPF1` LAN framing via `ws2_32.dll` inside `playfab_pe.c` |
 | `KRAIT_GUI_START_VIEW` | `home` | Optional initial view for `krait-gui` (`home`, `guide`, `library`, `store`, `downloads`, `accounts`, `settings`, `logs`) |
 | `KRAIT_GUI_SKIP_DESKTOP_INSTALL` | *(unset)* | Set to `1` to skip auto-installing the user XDG desktop entry and hicolor icon on `krait-gui` startup |
 | `KRAIT_GUI_LANG` | *(auto)* | Override `krait-gui` UI language (`auto`, `en`, `zh-CN`, `zh-TW`) |
@@ -359,14 +390,14 @@ cargo build -p krait-gui --features x11
 
 | Path | Description |
 | :--- | :--- |
-| `assets/` | Project emblem (`krait-icon.png`, `krait-icon.svg`) |
+| `assets/` | Project emblem (`krait-icon.png`, `krait-icon.svg`) and metadata-stripped runtime showcase captures (`assets/screenshots/`) |
 | `crates/` | Rust compatibility crates: `krait-abi`, `krait-xmem`, `krait-telemetry`, `krait-kernelx`, `krait-xgameruntime`, `krait-gameinput`, `krait-xcurl`, `krait-libhttpclient`, `krait-xsapi`, `krait-xal`, `krait-playfab`, `krait-gamingservices`, `krait-directml`, `krait-console-os`, `krait-cloud`, `krait-xg`, `krait-d3d12`, `krait-xaudio2` (with minimal C11 FFmpeg ABI bridge `src/xma2_ffi.c`), `krait-dstorage`, `krait-shader` (`krait-shader-bake`), and `krait-pe-loader` (`krait-host`) |
 | `tools/krait-inspect/` | Pure-Rust PE32/PE32+ analyzer, manifest parser, export diffing, and stub generator |
 | `tools/krait-play/` | Zero-device-permission gameplay automation CLI, daemon, PNG/`P6` PPM capture and downscaling, and playbook runner |
 | `launcher/` | `krait-run` CLI, overlay prefix manager, `MSIXVC` inspector, and Steam/Heroic/Lutris installers |
 | `gui/` | Native GPUI `0.3.0` Xbox Series X\|S-style console dashboard (`krait-gui`) with Linux game controller support (`evdev`/`jsdev`/`KPG1`), app icon/desktop integration, EN/`zh-CN`/`zh-TW` i18n, Home hero/tile strip, slide-over Guide, library, Xbox account sync, downloads, and lifecycle management |
-| `runtime/gst_codec/` | GStreamer 1.x video decoder plugin (`libgstkraitavdec.so`) backed by host FFmpeg libraries (`H.264`, `HEVC`, `MPEG-1/2/4`, `WMV/VC-1`, `VP8`, `VP9`, `Theora`, `AV1`, `MJPEG`) |
-| `dlls/pe_shims/` | Cross-compiled freestanding C PE32+ overrides (103 `.dll` shims) and opt-in playtest PE binaries |
+| `runtime/gst_codec/` | 20-decoder GStreamer 1.x audio/video decoder plugin (`libgstkraitavdec.so`) backed by host FFmpeg libraries (10 video + 10 audio decoders) |
+| `dlls/pe_shims/` | Cross-compiled freestanding C PE32+ overrides (131 `.dll` shims) and opt-in playtest PE binaries |
 | `xodus-patches/` | `GPL-3.0-only` patches applied when building `third_party/xodus` via `scripts/build_xodus.sh` (non-interactive downloads and `xsts` token subcommand) |
 | `third_party/xodus/` | Optional `GPL-3.0` git submodule (`xodus-gaming/xodus`, initialize with `git submodule update --init --recursive`) |
 | `tests/` | Clean-room C11 GStreamer plugin test, C11 DirectStorage 1.2/1.3 & 32-stream GDeflate unit/COM test, C11 AppModel/WinRT/XAudio2_9Redist/XboxLive.Storage COM tests, and synthetic `IMAGE_SUBSYSTEM_XBOX` PE32+ suites (`gst_codec_unit`, `dstorage_gdeflate_unit`, `appmodel_winrt_unit`, `pe_subsystem`, `gdk_unit`, `d3d12x_smoke`, `dstorage_bench`, `scarlett_e2e`) |

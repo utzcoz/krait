@@ -6,7 +6,7 @@ Krait is a GPL-3.0 Linux compatibility layer for Xbox Series X|S (Scarlett / Gam
 
 - **Do not mention phases, milestones, roadmap steps, sprint labels, numbered/pipeline stage labels, or future/planned work anywhere in source code, code comments, documentation, or commit messages.**
 - Do not write `TODO`, `FIXME`, `XXX`, or similar deferred-work markers in code or comments.
-- Do not mention commercial game titles, game executable names, or store product IDs anywhere in source code, comments, test fixtures, documentation, or commit messages. Use generic placeholders such as `SampleTitle`, `SampleGame.exe`, and `12345678`.
+- Do not mention commercial game titles, game executable names, or store product IDs anywhere in source code, comments, test fixtures, documentation, or commit messages. Use generic placeholders such as `SampleTitle`, `SampleGame.exe`, and `12345678`. (Exception: `README.md` runtime showcase captions beneath curated, redacted, metadata-stripped PNGs under `assets/screenshots/` may display the title name.)
 - Comments must describe only current behavior, ABI contracts, and technical invariants.
 - This rule applies to all `.rs`, `.c`, `.cpp`, `.h`, `.hpp`, `.def`, `.sh`, `CMakeLists.txt`, and `Cargo.toml` files.
 - Enforce automatically with `bash scripts/check_hygiene.sh`.
@@ -98,7 +98,7 @@ bash scripts/check_hygiene.sh
 - Terminate any previously running test game instances (and their Wine/Proton `wineserver` processes) before launching a new test instance, and terminate the test instance immediately after verification completes so no lingering windows or processes remain.
 - Launch an available unpacked title through `krait-run` and confirm the process stays alive past graphics, swapchain, and audio initialization with zero unhandled exceptions or missing GDK/Win32 exports.
 - Confirm the title creates a visible window and renders valid, non-blank, non-corrupted frames by capturing a live screenshot to a temporary path outside the repository (for example, `spectacle` on Wayland or `import`/`xwd` on X11/XWayland) and visually inspecting the captured image to confirm real game UI and graphics are rendered.
-- Confirm ephemeral RAM overlays (`$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*`) are removed after exit, and never commit captured screenshots, runtime logs, or game assets into the repository.
+- Confirm ephemeral RAM overlays (`$XDG_RUNTIME_DIR/krait-mem-*` or `/dev/shm/krait-mem-*`) are removed after exit, and never commit raw unredacted captures, runtime logs, or game assets into the repository (curated, personally-redacted, metadata-stripped showcase PNGs under `assets/screenshots/` are permitted and enforced by `scripts/check_hygiene.sh`; their `README.md` captions may display the title name, while code, tests, design docs, filenames, and commit messages stay generic).
 
 ## Library Coverage Policy (Mandatory)
 

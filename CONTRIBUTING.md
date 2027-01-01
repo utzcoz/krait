@@ -4,7 +4,7 @@ Thank you for contributing to Krait. Before submitting a patch, review the clean
 
 ## Clean-Room & Legal Rules
 
-1. **No proprietary files:** Never commit Microsoft SDK headers, copyrighted DLLs, firmware images, encryption keys, `.xvc`/`.xvd`/`.msixvc`/`.msixvc2` packages, or extracted game assets. `scripts/check_hygiene.sh --staged` also blocks local playtest directories (`.krait-play/`, `playtest/`, `playbooks/`, `captures/`, `screenshots/`, `recordings/`) and media captures outside `assets/`.
+1. **No proprietary files:** Never commit Microsoft SDK headers, copyrighted DLLs, firmware images, encryption keys, `.xvc`/`.xvd`/`.msixvc`/`.msixvc2` packages, or extracted game assets. `scripts/check_hygiene.sh --staged` also blocks local playtest directories (`.krait-play/`, `playtest/`, `playbooks/`, `captures/`, `screenshots/`, `recordings/`) and media captures outside `assets/` (curated, personally-redacted, metadata-stripped showcase PNGs under `assets/screenshots/` are permitted, and their `README.md` captions may display the title name).
 2. **License separation:**
    - The Krait repository (`crates/`, `tools/`, `launcher/`, `gui/`, `dlls/`, `runtime/`, `tests/`, `scripts/`, `packaging/`, `xodus-patches/`): **`GPL-3.0-only`**.
    - Every new source file must begin with the `SPDX-License-Identifier: GPL-3.0-only` header.
@@ -15,7 +15,7 @@ Thank you for contributing to Krait. Before submitting a patch, review the clean
 - **Rust:** Follow standard `rustfmt` conventions; prefer minimal external dependencies and clean error handling without unwrapping untrusted binary input.
 - **C:** ISO C11 compiled with `-Wall -Wextra -Wpedantic` (and freestanding C for `dlls/pe_shims/`); fixed-width integers (`uint32_t`, `uint64_t`) across PE/Unix ABI boundaries.
 - **Comments:** Describe only current behavior, ABI contracts, and technical invariants. Do not put phase numbers, milestones, roadmap items, `TODO`, `FIXME`, or speculative future work in source files or comments.
-- **No commercial title names:** Never mention commercial game titles, game executable names, or store product IDs in source code, comments, test fixtures, documentation, or commit messages; use generic placeholders such as `SampleTitle`, `SampleGame.exe`, and `12345678`.
+- **No commercial title names:** Never mention commercial game titles, game executable names, or store product IDs in source code, comments, test fixtures, documentation, or commit messages; use generic placeholders such as `SampleTitle`, `SampleGame.exe`, and `12345678`. (Exception: `README.md` runtime showcase captions beneath curated, redacted, metadata-stripped PNGs under `assets/screenshots/` may display the title name.)
 
 ## Verification Checklist
 

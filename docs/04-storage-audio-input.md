@@ -60,7 +60,7 @@ flowchart LR
 ## 2. Offline Audio Mixer (`crates/krait-xaudio2/`, `crates/krait-console-os/src/acp.rs`)
 
 ### 2.1 `XAudio2`, `XMA2` & `Opus`
-- Offline float32 PCM mastering, submix, and source voice mixing (`XAudio2RenderFrames` / `KraitSpatialAudioStreamRenderStereo`) with `X3DAudio` spatial calculation and volume metering (`XAudio2GetLastVolumeMeterRms`). There is no PipeWire or ALSA playback output sink.
+- Float32 PCM mastering, submix, and source voice mixing (`XAudio2RenderFrames` / `KraitSpatialAudioStreamRenderStereo`) with `X3DAudio` spatial calculation, volume metering (`XAudio2GetLastVolumeMeterRms`), and an optional runtime-loaded `dlopen` PulseAudio/ALSA playback sink (`output_sink.rs`, enabled via `XAudio2SetAudioOutputEnabled` or `KRAIT_AUDIO_OUTPUT=1`, backend selectable via `KRAIT_AUDIO_SINK=auto|pulse|alsa|null` with headless null fallback).
 - **`XMA2` (`0x0166`):** Decoded via FFmpeg `libavcodec` (`AV_CODEC_ID_XMA2`, through the minimal C11 ABI bridge `src/xma2_ffi.c`) into float32 PCM.
 - **Xbox `Opus` (`0x704F`):** Decoded via `libopus` into float32 PCM.
 - Preserves sample-accurate **`PlayBegin`, `PlayLength`, `LoopBegin`, `LoopLength`, and `LoopCount`** windowing.
@@ -80,4 +80,4 @@ flowchart LR
 
 - **GameInput v0–v4 COM ABI:** Implements `IGameInput`, `IGameInputDevice` (including `GetPnpPath`), `IGameInputReading` (including `GetSystemButtonState`), `IGameInputDispatcher`, `IGameInputMapper`, `DllGetClassObject`/`DllCanUnloadNow`, and **16 legacy C exports** operating on virtual/injected or live `evdev` reading snapshots and callbacks.
 - **Linux `evdev` Polling (`src/evdev.rs`):** `GameInputPollEvdev` scans readable `/dev/input/event*` gamepads non-blockingly and normalizes axes, triggers, D-pad/HAT0, buttons, and Guide/Share system buttons through `EvdevGamepadMapper`.
-- **PE32+ Overrides:** Cross-compiled freestanding `GameInput.dll` and `GameInputRedist.dll` shims in `dlls/pe_shims/` read Krait's 64-byte `KPG1` virtual gamepad state file (`KRAIT_GAMEPAD_STATE_FILE`) when active and otherwise bridge live physical XInput controllers, rumble, keyboard, mouse, and UI navigation via dynamically loaded `xinput1_4.dll` (fallback `xinput1_3.dll`/`xinput9_1_0.dll`) and `user32.dll`.
+- **PE32+ Overrides:** Cross-compiled freestanding `GameInput.dll` and `GameInputRedist.dll` shims in `dlls/pe_shims/` support GameInput v0–v4 (including v3.1/v4 IIDs), read Krait's 64-byte `KPG1` virtual gamepad state file (`KRAIT_GAMEPAD_STATE_FILE`) when active, and otherwise bridge live physical XInput controllers, rumble, keyboard, mouse, and UI navigation via dynamically loaded `xinput1_4.dll` (fallback `xinput1_3.dll`/`xinput9_1_0.dll`) and `user32.dll`.

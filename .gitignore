@@ -48,6 +48,7 @@ playtest/
 playbooks/
 captures/
 screenshots/
+!assets/screenshots/
 recordings/
 
 # Clean-room safety guard — never commit game packages, dumps, keys, or firmware
