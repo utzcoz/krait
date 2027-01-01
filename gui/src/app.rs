@@ -935,11 +935,7 @@ impl KraitGuiApp {
                             g.cover_path = Some(path.clone());
                         }
                     }
-                    for g in &mut self.games {
-                        if g.id == game_id || g.product_id.as_deref() == Some(game_id.as_str()) {
-                            g.cover_path = Some(path.clone());
-                        }
-                    }
+                    self.rebuild_merged();
                     self.library_cache_dirty = true;
                 }
                 BgEvent::AchievementIconDownloaded {

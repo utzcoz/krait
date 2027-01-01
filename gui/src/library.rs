@@ -12,19 +12,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const COVER_CANDIDATES: &[&str] = &[
-    "SplashScreenImage.png",
     "Square480x480Logo.png",
     "StoreLogo.png",
     "Square150x150Logo.png",
+    "SplashScreenImage.png",
 ];
 
 fn find_cover_image(
     dir: &Path,
     manifest: &krait_inspect::manifest::GameManifest,
+    xml: &str,
 ) -> Option<PathBuf> {
+    let square_480 = extract_xml_attr(xml, "ShellVisuals", "Square480x480Logo");
+    let store_logo = extract_xml_attr(xml, "ShellVisuals", "StoreLogo");
     for rel in [
-        manifest.splash_screen_image.as_deref(),
+        square_480.as_deref(),
+        store_logo.as_deref(),
         manifest.square_150_logo.as_deref(),
+        manifest.splash_screen_image.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -216,7 +221,7 @@ pub fn scan_local_games(scan_dirs: &[PathBuf]) -> Vec<GameEntry> {
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| manifest.msa_app_id.as_deref().map(|_| folder_name.clone()))
                     .unwrap_or_else(|| folder_name.clone());
-                let cover_path = find_cover_image(&path, &manifest);
+                let cover_path = find_cover_image(&path, &manifest, &xml);
                 let disk_size_bytes = dir_size_bytes(&path, 5);
                 let base_id = product_id.clone().unwrap_or_else(|| {
                     if title_id != "00000000" {
@@ -456,10 +461,11 @@ pub fn merge_libraries(
             if loc.description.is_none() {
                 loc.description = rem.description;
             }
-            if loc.cover_url.is_none() {
+            if rem.cover_url.is_some() {
                 loc.cover_url = rem.cover_url;
             }
-            if loc.cover_path.is_none() {
+            let rem_cover_valid = rem.cover_path.as_ref().is_some_and(|p| p.is_file());
+            if rem_cover_valid || (loc.cover_path.is_none() && rem.cover_path.is_some()) {
                 loc.cover_path = rem.cover_path;
             }
             if rem.achievements_total > loc.achievements_total {
@@ -798,7 +804,7 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("krait_gui_cov_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        assert!(find_cover_image(&dir, &manifest).is_none());
+        assert!(find_cover_image(&dir, &manifest, "").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -936,6 +942,79 @@ mod tests {
         assert_eq!(
             filter_and_sort(&entries, "", FilterMode::Console, SortMode::TitleAsc).len(),
             1
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_remote_store_cover_and_local_logo_over_splash() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_gui_cover_prio_{nanos}"));
+        let game_dir = root.join("9SAMPLE00009");
+        let res_dir = game_dir.join("Resources");
+        fs::create_dir_all(&res_dir).unwrap();
+        let splash = res_dir.join("SplashScreen.png");
+        let square480 = res_dir.join("Square480x480Logo.png");
+        let remote_cover = root.join("remote_store_cover.jpg");
+        fs::write(&splash, b"splash").unwrap();
+        fs::write(&square480, b"logo480").unwrap();
+        fs::write(&remote_cover, b"store").unwrap();
+
+        let xml = r#"<Game configVersion="1"><Identity Name="Sample.Logo" Publisher="CN=Sample"/><TitleId>12345679</TitleId><ShellVisuals DefaultDisplayName="SampleLogoTitle" Square480x480Logo="Resources\Square480x480Logo.png" SplashScreenImage="Resources\SplashScreen.png"/></Game>"#;
+        fs::write(game_dir.join("MicrosoftGame.config"), xml).unwrap();
+
+        let local = scan_local_games(std::slice::from_ref(&root));
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].cover_path.as_deref(), Some(square480.as_path()));
+
+        let remote_with_file = vec![GameEntry {
+            id: "9SAMPLE00009".to_owned(),
+            title: "SampleLogoTitle".to_owned(),
+            title_id: "12345679".to_owned(),
+            product_id: Some("9SAMPLE00009".to_owned()),
+            cover_url: Some("https://store-images.s-microsoft.com/image/sample".to_owned()),
+            cover_path: Some(remote_cover.clone()),
+            source: GameSource::XboxAccount,
+            ..Default::default()
+        }];
+        let merged = merge_libraries(
+            local.clone(),
+            remote_with_file,
+            &HashSet::new(),
+            &PlaytimeMap::new(),
+            None,
+        );
+        assert_eq!(
+            merged[0].cover_path.as_deref(),
+            Some(remote_cover.as_path())
+        );
+        assert_eq!(
+            merged[0].cover_url.as_deref(),
+            Some("https://store-images.s-microsoft.com/image/sample")
+        );
+
+        let remote_missing_file = vec![GameEntry {
+            id: "9SAMPLE00009".to_owned(),
+            title: "SampleLogoTitle".to_owned(),
+            title_id: "12345679".to_owned(),
+            product_id: Some("9SAMPLE00009".to_owned()),
+            cover_path: Some(root.join("does_not_exist.jpg")),
+            source: GameSource::XboxAccount,
+            ..Default::default()
+        }];
+        let merged_fallback = merge_libraries(
+            local,
+            remote_missing_file,
+            &HashSet::new(),
+            &PlaytimeMap::new(),
+            None,
+        );
+        assert_eq!(
+            merged_fallback[0].cover_path.as_deref(),
+            Some(square480.as_path())
         );
         let _ = fs::remove_dir_all(&root);
     }
