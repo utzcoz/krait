@@ -6,6 +6,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/dist"
 CMAKE_BUILD_DIR="${REPO_ROOT}/build-release"
 SKIP_BUILD=0
+WITH_X11=0
 VERSION=""
 
 usage() {
@@ -16,6 +17,7 @@ Options:
   --version <ver>          Package version string (defaults to launcher/Cargo.toml version)
   --out-dir <dir>          Output directory for tarball and .sha256 (default: dist)
   --cmake-build-dir <dir>  CMake release build directory (default: build-release)
+  --with-x11               Build krait-gui with X11 support in addition to Wayland
   --skip-build             Reuse existing target/release and CMake release build artifacts
   -h, --help               Show this help message
 EOF
@@ -45,6 +47,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --cmake-build-dir=*)
       CMAKE_BUILD_DIR="${1#--cmake-build-dir=}"
+      shift
+      ;;
+    --with-x11)
+      WITH_X11=1
       shift
       ;;
     --skip-build)
@@ -77,6 +83,9 @@ TARBALL_NAME="${PKG_NAME}.tar.gz"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   cargo build --release --workspace --manifest-path "${REPO_ROOT}/Cargo.toml"
+  if [[ "$WITH_X11" -eq 1 ]] || { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists xkbcommon-x11; }; then
+    cargo build --release -p krait-gui --features x11 --manifest-path "${REPO_ROOT}/Cargo.toml"
+  fi
   cmake -S "${REPO_ROOT}" -B "$CMAKE_BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DKRAIT_INSPECT_BIN="${REPO_ROOT}/target/release/krait-inspect" \
@@ -96,6 +105,7 @@ mkdir -p \
   "${PKG_DIR}/lib/krait/pe-play-shims" \
   "${PKG_DIR}/lib/krait/gstreamer-1.0" \
   "${PKG_DIR}/share/applications" \
+  "${PKG_DIR}/share/metainfo" \
   "${PKG_DIR}/share/icons/hicolor/scalable/apps" \
   "${PKG_DIR}/share/icons/hicolor/512x512/apps" \
   "${PKG_DIR}/share/krait/scripts"
@@ -142,6 +152,8 @@ install -m 0755 "$gst_so" "${PKG_DIR}/lib/krait/gstreamer-1.0/libgstkraitavdec.s
 
 install -m 0644 "${REPO_ROOT}/packaging/io.github.krait.Krait.desktop" \
   "${PKG_DIR}/share/applications/io.github.krait.Krait.desktop"
+install -m 0644 "${REPO_ROOT}/packaging/io.github.krait.Krait.appdata.xml" \
+  "${PKG_DIR}/share/metainfo/io.github.krait.Krait.appdata.xml"
 install -m 0644 "${REPO_ROOT}/assets/krait-icon.svg" \
   "${PKG_DIR}/share/icons/hicolor/scalable/apps/krait-icon.svg"
 install -m 0644 "${REPO_ROOT}/assets/krait-icon.png" \
@@ -219,6 +231,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   done
   rm -rf "${PREFIX}/lib/krait" "${PREFIX}/share/krait"
   rm -f "${PREFIX}/share/applications/io.github.krait.Krait.desktop"
+  rm -f "${PREFIX}/share/metainfo/io.github.krait.Krait.appdata.xml"
   rm -f "${PREFIX}/share/icons/hicolor/scalable/apps/krait-icon.svg"
   rm -f "${PREFIX}/share/icons/hicolor/512x512/apps/krait-icon.png"
   if command -v update-desktop-database >/dev/null 2>&1; then
@@ -237,6 +250,7 @@ mkdir -p \
   "${PREFIX}/lib/krait/pe-play-shims" \
   "${PREFIX}/lib/krait/gstreamer-1.0" \
   "${PREFIX}/share/applications" \
+  "${PREFIX}/share/metainfo" \
   "${PREFIX}/share/icons/hicolor/scalable/apps" \
   "${PREFIX}/share/icons/hicolor/512x512/apps" \
   "${PREFIX}/share/krait/scripts"
@@ -249,6 +263,8 @@ rm -rf "${PREFIX}/lib/krait/pe-shims" "${PREFIX}/lib/krait/pe-play-shims"
 mkdir -p "${PREFIX}/lib/krait/pe-shims" "${PREFIX}/lib/krait/pe-play-shims"
 cp -a "${BUNDLE_ROOT}/lib/krait/." "${PREFIX}/lib/krait/"
 cp -a "${BUNDLE_ROOT}/share/krait/." "${PREFIX}/share/krait/"
+install -m 0644 "${BUNDLE_ROOT}/share/metainfo/io.github.krait.Krait.appdata.xml" \
+  "${PREFIX}/share/metainfo/io.github.krait.Krait.appdata.xml"
 install -m 0644 "${BUNDLE_ROOT}/share/icons/hicolor/scalable/apps/krait-icon.svg" \
   "${PREFIX}/share/icons/hicolor/scalable/apps/krait-icon.svg"
 install -m 0644 "${BUNDLE_ROOT}/share/icons/hicolor/512x512/apps/krait-icon.png" \

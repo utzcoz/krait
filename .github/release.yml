@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-only
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+  categories:
+    - title: Features
+      labels:
+        - enhancement
+        - feature
+    - title: Fixes
+      labels:
+        - bug
+        - fix
+    - title: Performance & Refactoring
+      labels:
+        - performance
+        - refactor
+    - title: Documentation
+      labels:
+        - documentation
+        - docs
+    - title: Build, Packaging & CI
+      labels:
+        - build
+        - ci
+        - packaging
+    - title: Other Changes
+      labels:
+        - '*'

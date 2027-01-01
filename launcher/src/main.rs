@@ -503,6 +503,15 @@ fn parse_runner_args(
     Ok((dest, preset))
 }
 
+fn resolve_persistent_self_exe() -> PathBuf {
+    if let Some(appimage) = env::var_os("APPIMAGE") {
+        if !appimage.is_empty() {
+            return PathBuf::from(appimage);
+        }
+    }
+    env::current_exe().unwrap_or_else(|_| PathBuf::from("krait-run"))
+}
+
 fn handle_install_steam(args: &[String]) -> Result<(), String> {
     let (dest, preset) = parse_runner_args(args, "install-steam-tool")?;
     let dest_root = dest.unwrap_or_else(|| {
@@ -511,7 +520,7 @@ fn handle_install_steam(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(".local/share/Steam/compatibilitytools.d")
     });
-    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("krait-run"));
+    let self_exe = resolve_persistent_self_exe();
     let installed = install_steam_compat_tool_with_preset(
         &dest_root,
         &self_exe,
@@ -532,7 +541,7 @@ fn handle_install_heroic(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(".config/heroic/tools/proton")
     });
-    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("krait-run"));
+    let self_exe = resolve_persistent_self_exe();
     let installed = install_heroic_tool(&dest_root, &self_exe, &preset)
         .map_err(|e| format!("failed to install Heroic runner: {e}"))?;
     println!(
@@ -550,7 +559,7 @@ fn handle_install_lutris(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(".local/share/lutris/runners")
     });
-    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("krait-run"));
+    let self_exe = resolve_persistent_self_exe();
     let installed = install_lutris_runner(&dest_root, &self_exe, &preset)
         .map_err(|e| format!("failed to install Lutris runner: {e}"))?;
     println!("Installed Lutris Krait runner to {}", installed.display());

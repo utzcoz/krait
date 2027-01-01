@@ -381,26 +381,40 @@ cargo build -p krait-gui --features x11
 | `third_party/xodus/` | Optional `GPL-3.0` submodule (`xodus-gaming/xodus`) |
 | `tests/` | C11 unit tests and synthetic `IMAGE_SUBSYSTEM_XBOX` PE32+ suites |
 | `scripts/` | Build, download, packaging, formatting, and hygiene scripts |
-| `packaging/` | Freedesktop desktop entry (`io.github.krait.Krait.desktop`) |
+| `packaging/` | Freedesktop desktop entry (`io.github.krait.Krait.desktop`) and AppStream metainfo (`io.github.krait.Krait.appdata.xml`) |
 | `.github/` | CI/release workflows and issue/PR templates |
 | `docs/` | Subsystem architecture docs ([docs/README.md](./docs/README.md)) |
 
 ## Release Packaging & Installation
 
+Run the portable AppImage (GUI by default, or pass a bundled CLI tool name):
+
 ```bash
-bash scripts/package_release.sh --version 0.1.0
-(cd dist && sha256sum -c krait-0.1.0-linux-x86_64.tar.gz.sha256)
-tar -xzf dist/krait-0.1.0-linux-x86_64.tar.gz
-./krait-0.1.0-linux-x86_64/install.sh --prefix "$HOME/.local"
+chmod +x Krait-0.1.0-x86_64.AppImage
+./Krait-0.1.0-x86_64.AppImage                  # launch krait-gui
+./Krait-0.1.0-x86_64.AppImage krait-run --help   # invoke krait-run, krait-inspect, krait-play, etc.
 ```
 
-Uninstall (preserves saves, achievements, and profiles):
+Build release artifacts locally:
 
 ```bash
+bash scripts/package_release.sh --version 0.1.0
+bash scripts/package_appimage.sh --version 0.1.0 --skip-build --fetch-appimagetool
+(cd dist && sha256sum -c krait-0.1.0-linux-x86_64.tar.gz.sha256)
+(cd dist && sha256sum -c Krait-0.1.0-x86_64.AppImage.sha256)
+```
+
+Install or uninstall from the tarball (uninstall preserves saves, achievements, and profiles):
+
+```bash
+tar -xzf dist/krait-0.1.0-linux-x86_64.tar.gz
+./krait-0.1.0-linux-x86_64/install.sh --prefix "$HOME/.local"
 ./krait-0.1.0-linux-x86_64/install.sh --prefix "$HOME/.local" --uninstall
 ```
 
-> Release archives are built on Ubuntu 24.04 (`glibc >= 2.39`, FFmpeg 6). On other FFmpeg SONAMEs, build from source or pass `--no-media-codec`.
+Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds and publishes `Krait-<ver>-x86_64.AppImage`, `krait-<ver>-linux-x86_64.tar.gz`, SHA-256 checksums, and auto-generated release notes (via `scripts/generate_release_notes.sh` and `.github/release.yml`).
+
+> Release archives and AppImages are built on Ubuntu 24.04 (`glibc >= 2.39`, FFmpeg 6). On other FFmpeg SONAMEs, build from source or pass `--no-media-codec`.
 
 ## Documentation & License
 

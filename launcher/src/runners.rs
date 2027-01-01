@@ -63,11 +63,17 @@ pub fn install_heroic_tool(
         format!("export {}\n", preset.env_prefix())
     };
     let bin_str = krait_run_bin.to_string_lossy();
+    let is_appimage = krait_run_bin
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"));
+    let subcmd = if is_appimage { " krait-run" } else { "" };
     let launcher = format!(
-        "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-only\nset -euo pipefail\n{}exec {}{} \"$@\"\n",
+        "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-only\nset -euo pipefail\n{}exec {}{}{} \"$@\"\n",
         env_line,
         preset.gamescope_prefix(),
-        shell_single_quote(&bin_str)
+        shell_single_quote(&bin_str),
+        subcmd
     );
     let wrapper_path = tool_dir.join("krait-heroic");
     fs::write(&wrapper_path, launcher)?;
@@ -167,6 +173,22 @@ mod tests {
         let lutris = install_lutris_runner(&root.join("lutris"), tricky_bin, &preset).unwrap();
         let yml = fs::read_to_string(lutris.join("krait.yml")).unwrap();
         assert!(yml.contains("executable: \"/opt/krait's $(id) `x` \\\"bin\\\"\\nline/krait-run\""));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn heroic_wrapper_dispatches_krait_run_for_appimage() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krait_runners_appimage_{stamp}"));
+        let appimage = Path::new("/opt/Krait-0.1.0-x86_64.AppImage");
+        let preset = RunnerPreset::default();
+
+        let heroic = install_heroic_tool(&root.join("heroic"), appimage, &preset).unwrap();
+        let script = fs::read_to_string(heroic.join("krait-heroic")).unwrap();
+        assert!(script.contains("exec '/opt/Krait-0.1.0-x86_64.AppImage' krait-run \"$@\""));
         let _ = fs::remove_dir_all(&root);
     }
 }

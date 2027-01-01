@@ -122,8 +122,14 @@ StartupWMClass={APP_ID}\n"
     Ok(changed)
 }
 
+fn should_skip_desktop_install(skip_env: Option<&str>, appimage_env: Option<&str>) -> bool {
+    skip_env == Some("1") || appimage_env.is_some_and(|v| !v.is_empty())
+}
+
 pub fn install_user_desktop_icon_best_effort() {
-    if env::var("KRAIT_GUI_SKIP_DESKTOP_INSTALL").ok().as_deref() == Some("1") {
+    let skip_env = env::var("KRAIT_GUI_SKIP_DESKTOP_INSTALL").ok();
+    let appimage_env = env::var("APPIMAGE").ok();
+    if should_skip_desktop_install(skip_env.as_deref(), appimage_env.as_deref()) {
         return;
     }
     let Some(xdg_data) = env::var_os("XDG_DATA_HOME")
@@ -2231,5 +2237,16 @@ mod tests {
         assert_eq!(parsed[0].product_kind, "Game");
         assert_eq!(parsed[1].product_id, "9SAMPLEAPP01");
         assert_eq!(parsed[1].product_kind, "Application");
+    }
+
+    #[test]
+    fn skips_desktop_install_when_explicit_or_running_in_appimage() {
+        assert!(!should_skip_desktop_install(None, None));
+        assert!(should_skip_desktop_install(Some("1"), None));
+        assert!(!should_skip_desktop_install(None, Some("")));
+        assert!(should_skip_desktop_install(
+            None,
+            Some("/opt/Krait.AppImage")
+        ));
     }
 }

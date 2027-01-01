@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<component type="desktop-application">
+  <id>io.github.krait.Krait</id>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Krait</name>
+  <summary>Linux compatibility launcher for Xbox PC (GDK / MSIXVC) software via Valve Proton</summary>
+  <description>
+    <p>
+      Krait is a GPL-3.0-only Linux compatibility layer and desktop launcher for user-owned Xbox PC
+      (GDK / MSIXVC) software running on Valve Proton, alongside a clean-room Vulkan 1.3 testbed for
+      Xbox Series X|S API research.
+    </p>
+    <p>
+      It provides isolated copy-on-write and ephemeral RAM overlays, freestanding PE32+ GDK shims,
+      a host-FFmpeg GStreamer media decoder plugin, cloud save synchronization, a native GPUI
+      desktop launcher, static package inspection, and gameplay automation tooling.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.krait.Krait.desktop</launchable>
+  <url type="homepage">https://github.com/utzcoz/krait</url>
+  <url type="bugtracker">https://github.com/utzcoz/krait/issues</url>
+  <developer id="io.github.krait">
+    <name>Krait Contributors</name>
+  </developer>
+  <provides>
+    <binary>krait-gui</binary>
+    <binary>krait-run</binary>
+    <binary>krait-inspect</binary>
+    <binary>krait-play</binary>
+    <binary>krait-host</binary>
+    <binary>krait-shader-bake</binary>
+  </provides>
+  <categories>
+    <category>Game</category>
+    <category>Emulator</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+</component>
