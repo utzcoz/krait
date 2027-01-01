@@ -3736,8 +3736,67 @@ void XGameSaveCloseUpdate(void* update) {
     }
 }
 
+static int32_t k_gs_measure_blobs_internal(KraitSaveContainer* c, const char* const* blob_names, uint32_t req_count,
+                                           size_t* out_required, uint32_t* out_found) {
+    size_t required = 0u;
+    uint32_t found = 0u;
+    uint32_t idx;
+    if (!c || c->magic != kMagicContainer || !out_required || !out_found) {
+        return kHrInvalidArg;
+    }
+    if (req_count == 0u) {
+        *out_required = 0u;
+        *out_found = 0u;
+        return kHrOk;
+    }
+    if (!blob_names) {
+        return kHrInvalidArg;
+    }
+    if ((size_t)req_count > ((size_t)-1) / sizeof(KraitGameSaveBlob)) {
+        return kHrOutOfMemory;
+    }
+    required = (size_t)req_count * sizeof(KraitGameSaveBlob);
+
+    for (idx = 0u; idx < req_count; ++idx) {
+        const char* bname = blob_names[idx];
+        char path[520];
+        void* fh;
+        int64_t fsz = 0;
+        size_t name_len;
+        if (!k_gs_valid_rel_name(bname)) {
+            continue;
+        }
+        k_path_join(path, sizeof(path), c->dir, bname);
+        fh = CreateFileA(path, kGenericRead, kFileShareRead, 0, kOpenExisting, kFileAttrNormal, 0);
+        if (fh == kInvalidHandle) {
+            continue;
+        }
+        if (!GetFileSizeEx(fh, &fsz) || fsz < 0) {
+            CloseHandle(fh);
+            continue;
+        }
+        CloseHandle(fh);
+        name_len = k_strlen(bname) + 1u;
+        if (!k_gs_check_add_overflow(required, name_len, &required) ||
+            !k_gs_check_add_overflow(required, (size_t)fsz, &required)) {
+            return kHrOutOfMemory;
+        }
+        ++found;
+    }
+
+    if (found == 0u) {
+        *out_required = 0u;
+        *out_found = 0u;
+        return kHrGsBlobNotFound;
+    }
+    *out_required = required;
+    *out_found = found;
+    return kHrOk;
+}
+
 static int32_t k_gs_read_blobs_internal(KraitSaveContainer* c, const char* const* blob_names, uint32_t req_count,
-                                        size_t blobs_size, void* blobs_data, uint32_t* out_count) {
+                                        size_t blobs_size, void* blobs_data, uint32_t* out_count,
+                                        int allow_caller_name_ptr) {
     uint32_t written_count = 0u;
     size_t cursor;
     KraitGameSaveBlob* out_blobs;
@@ -3766,6 +3825,7 @@ static int32_t k_gs_read_blobs_internal(KraitSaveContainer* c, const char* const
         void* fh;
         int64_t fsz = 0;
         size_t name_len;
+        size_t avail;
         char* name_dst;
         uint8_t* data_dst;
         if (!k_gs_valid_rel_name(bname)) {
@@ -3781,15 +3841,14 @@ static int32_t k_gs_read_blobs_internal(KraitSaveContainer* c, const char* const
             continue;
         }
         name_len = k_strlen(bname) + 1u;
-        if (cursor + name_len > blobs_size) {
-            CloseHandle(fh);
-            return kHrInsufficientBuffer;
-        }
-        name_dst = (char*)(pool + cursor);
-        k_copy(name_dst, bname, name_len);
-        cursor += name_len;
-
-        if ((uint64_t)fsz > (uint64_t)(blobs_size - cursor)) {
+        avail = blobs_size - cursor;
+        if ((uint64_t)fsz <= (uint64_t)avail && name_len <= avail - (size_t)fsz) {
+            name_dst = (char*)(pool + cursor);
+            k_copy(name_dst, bname, name_len);
+            cursor += name_len;
+        } else if (allow_caller_name_ptr && (uint64_t)fsz <= (uint64_t)avail) {
+            name_dst = (char*)bname;
+        } else {
             CloseHandle(fh);
             return kHrInsufficientBuffer;
         }
@@ -3821,7 +3880,7 @@ int32_t XGameSaveReadBlobData(void* container, const char** blob_names, uint32_t
         return kHrInvalidArg;
     }
     return k_gs_read_blobs_internal((KraitSaveContainer*)container, blob_names, *count_of_blobs, blobs_size, blobs_data,
-                                    count_of_blobs);
+                                    count_of_blobs, 1);
 }
 
 int32_t XGameSaveReadBlobDataAsync(void* container, const char** blob_names, uint32_t blob_count,
@@ -3830,8 +3889,11 @@ int32_t XGameSaveReadBlobDataAsync(void* container, const char** blob_names, uin
     size_t extra_bytes = sizeof(KraitSaveReadAsyncCtx);
     size_t str_bytes = 0u;
     size_t total_alloc = 0u;
+    size_t required_size = 0u;
+    uint32_t found_count = 0u;
     uint32_t i;
     int32_t hr;
+    int32_t measure_hr = kHrOk;
     KraitSaveReadAsyncCtx* rctx;
     char* str_cursor;
     if (!c || c->magic != kMagicContainer || !async) {
@@ -3880,9 +3942,13 @@ int32_t XGameSaveReadBlobDataAsync(void* container, const char** blob_names, uin
             rctx->names[i] = str_cursor;
             str_cursor += len;
         }
+        measure_hr = k_gs_measure_blobs_internal(c, rctx->names, rctx->count, &required_size, &found_count);
+        rctx->status = measure_hr;
         k_async_release(st);
     }
-    k_complete_async(async, kHrOk, (size_t)blob_count * sizeof(KraitGameSaveBlob));
+    k_trace_hex2("[krait:xgameruntime] XGameSaveReadBlobDataAsync", (uint64_t)(uint32_t)measure_hr,
+                 (uint64_t)required_size);
+    k_complete_async(async, measure_hr, (measure_hr == kHrOk) ? required_size : 0u);
     return kHrOk;
 }
 
@@ -3898,7 +3964,19 @@ int32_t XGameSaveReadBlobDataResult(KraitAsyncBlock* async, size_t blobs_size, v
         return kHrInvalidArg;
     }
     rctx = (KraitSaveReadAsyncCtx*)st->context;
-    hr = k_gs_read_blobs_internal(rctx->container, rctx->names, rctx->count, blobs_size, blobs_data, count);
+    if (rctx->status < 0) {
+        hr = rctx->status;
+        *count = 0u;
+        {
+            KraitAsyncState* det = k_async_detach_state(async);
+            if (det) {
+                k_async_release(det);
+            }
+        }
+        k_async_release(st);
+        return hr;
+    }
+    hr = k_gs_read_blobs_internal(rctx->container, rctx->names, rctx->count, blobs_size, blobs_data, count, 0);
     rctx->status = hr;
     if (hr >= 0) {
         KraitAsyncState* det = k_async_detach_state(async);
