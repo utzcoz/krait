@@ -12,9 +12,9 @@ use crate::lifecycle::{
     build_xodus_cli, clear_game_prefix, download_achievement_icon, fetch_account_multiplayer,
     fetch_account_social, fetch_xodus_collection, inspect_console_package, leave_active_session,
     list_checkpoints, list_save_backups, load_local_achievements, open_path_in_file_manager,
-    parse_axel_progress, probe_account, probe_or_refresh_account, refresh_account_session,
-    restore_save_backup, run_krait_subcommand, run_xodus_login, run_xodus_logout,
-    sanitize_title_id, send_friend_invite, spawn_download, spawn_game, stop_game,
+    parse_axel_progress, probe_account, probe_or_refresh_account, read_cr_lf_lines,
+    refresh_account_session, restore_save_backup, run_krait_subcommand, run_xodus_login,
+    run_xodus_logout, sanitize_title_id, send_friend_invite, spawn_download, spawn_game, stop_game,
     summarize_local_achievements, summarize_local_saves, uninstall_game, unix_now,
     unpack_console_package, verify_game_files, AccountMultiplayerSnapshot, AccountSocialSnapshot,
 };
@@ -281,6 +281,9 @@ pub struct KraitGuiApp {
     pending_title_sync: bool,
     last_clock_sec: u64,
     clock_text: String,
+    last_presence_refresh: Instant,
+    downloads_dirty: bool,
+    last_downloads_flush: Instant,
     app_icon: Arc<gpui::Image>,
     scan_seq: u64,
     library_cache_dirty: bool,
@@ -315,16 +318,16 @@ impl Drop for KraitGuiApp {
     }
 }
 
-fn current_clock_hhmm() -> String {
+fn current_clock_hhmmss() -> String {
     let mut now: libc::time_t = 0;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
         libc::time(&mut now);
         if libc::localtime_r(&now, &mut tm).is_null() {
-            return "--:--".to_owned();
+            return "--:--:--".to_owned();
         }
     }
-    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
 fn parse_start_view() -> (NavTab, bool) {
@@ -416,7 +419,7 @@ impl KraitGuiApp {
 
         let (start_tab, start_guide) = parse_start_view();
         let root_focus = cx.focus_handle();
-        let clock_text = current_clock_hhmm();
+        let clock_text = current_clock_hhmmss();
 
         let mut app = Self {
             paths,
@@ -487,6 +490,9 @@ impl KraitGuiApp {
             pending_title_sync: false,
             last_clock_sec: unix_now(),
             clock_text,
+            last_presence_refresh: Instant::now(),
+            downloads_dirty: false,
+            last_downloads_flush: Instant::now(),
             app_icon,
             scan_seq: 0,
             library_cache_dirty,
@@ -771,14 +777,33 @@ impl KraitGuiApp {
         let now_sec = unix_now();
         if now_sec != self.last_clock_sec {
             self.last_clock_sec = now_sec;
-            let now_clock = current_clock_hhmm();
+            let now_clock = current_clock_hhmmss();
             if now_clock != self.clock_text {
                 self.clock_text = now_clock;
                 changed = true;
             }
         }
+        if self.account.signed_in && self.last_presence_refresh.elapsed() >= Duration::from_secs(60)
+        {
+            self.last_presence_refresh = Instant::now();
+            if self
+                .account
+                .token_expires_epoch
+                .is_some_and(|exp| now_sec >= exp)
+            {
+                let tx_ref = self.tx.clone();
+                let data_dir = self.settings.data_dir.clone();
+                thread::spawn(move || {
+                    let _ =
+                        tx_ref.send(BgEvent::AccountUpdated(probe_or_refresh_account(&data_dir)));
+                });
+            } else {
+                self.spawn_account_social_fetch();
+                self.spawn_account_multiplayer_fetch();
+            }
+        }
         while let Ok(ev) = self.rx.try_recv() {
-            changed = true;
+            let mut ev_changed = true;
             match ev {
                 BgEvent::Toast(msg) => {
                     self.push_log(msg.clone());
@@ -1121,6 +1146,9 @@ impl KraitGuiApp {
                     if let Some(job) = self.downloads.iter_mut().find(|j| j.id == job_id) {
                         if job.active_run_id == run_id {
                             let prev_state = job.state;
+                            let prev_pct = job.percent;
+                            let prev_speed = job.speed_text.clone();
+                            let prev_eta = job.eta_text.clone();
                             let p = parse_axel_progress(&line);
                             if let Some(pct) = p.percent {
                                 job.percent = pct;
@@ -1138,6 +1166,13 @@ impl KraitGuiApp {
                             }
                             if p.extracting && job.state != DownloadState::Paused {
                                 job.state = DownloadState::Extracting;
+                            }
+                            if job.state != prev_state
+                                || (job.percent - prev_pct).abs() >= 0.1
+                                || job.speed_text != prev_speed
+                                || job.eta_text != prev_eta
+                            {
+                                self.downloads_dirty = true;
                             }
                             if !line.trim().is_empty() && !line.trim().starts_with('[') {
                                 job.logs.push(line);
@@ -1226,7 +1261,7 @@ impl KraitGuiApp {
                         list.drain(0..d);
                     }
                     if !viewing_logs {
-                        changed = false;
+                        ev_changed = false;
                     }
                 }
                 BgEvent::GameExited {
@@ -1357,6 +1392,12 @@ impl KraitGuiApp {
                     }
                 }
             }
+            changed |= ev_changed;
+        }
+        if self.downloads_dirty && self.last_downloads_flush.elapsed() >= Duration::from_secs(10) {
+            self.downloads_dirty = false;
+            self.last_downloads_flush = Instant::now();
+            self.persist_downloads();
         }
         if self.library_cache_dirty && self.last_cache_flush.elapsed() >= Duration::from_secs(1) {
             self.library_cache_dirty = false;
@@ -2060,12 +2101,43 @@ impl KraitGuiApp {
                 let tx_o = tx.clone();
                 let jid = job_id.clone();
                 thread::spawn(move || {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines().map_while(Result::ok) {
+                    let mut last_progress = Instant::now()
+                        .checked_sub(Duration::from_millis(100))
+                        .unwrap_or_else(Instant::now);
+                    let mut pending_progress: Option<String> = None;
+                    read_cr_lf_lines(stdout, 4096, |line| {
+                        if line.starts_with('[') {
+                            if last_progress.elapsed() >= Duration::from_millis(100) {
+                                last_progress = Instant::now();
+                                pending_progress = None;
+                                let _ = tx_o.send(BgEvent::DownloadLine {
+                                    job_id: jid.clone(),
+                                    run_id,
+                                    line,
+                                });
+                            } else {
+                                pending_progress = Some(line);
+                            }
+                        } else {
+                            if let Some(last) = pending_progress.take() {
+                                let _ = tx_o.send(BgEvent::DownloadLine {
+                                    job_id: jid.clone(),
+                                    run_id,
+                                    line: last,
+                                });
+                            }
+                            let _ = tx_o.send(BgEvent::DownloadLine {
+                                job_id: jid.clone(),
+                                run_id,
+                                line,
+                            });
+                        }
+                    });
+                    if let Some(last) = pending_progress.take() {
                         let _ = tx_o.send(BgEvent::DownloadLine {
-                            job_id: jid.clone(),
+                            job_id: jid,
                             run_id,
-                            line,
+                            line: last,
                         });
                     }
                 })
@@ -2074,14 +2146,13 @@ impl KraitGuiApp {
                 let tx_e = tx.clone();
                 let jid = job_id.clone();
                 thread::spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok) {
+                    read_cr_lf_lines(stderr, 4096, |line| {
                         let _ = tx_e.send(BgEvent::DownloadLine {
                             job_id: jid.clone(),
                             run_id,
                             line,
                         });
-                    }
+                    });
                 })
             });
             let mut killed = false;

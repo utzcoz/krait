@@ -411,6 +411,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+run_axel() {
+    local out_path="$1"
+    local url="$2"
+    if [[ -t 1 ]] || ! command -v script >/dev/null 2>&1; then
+        axel -a -n "$THREADS" -o "$out_path" "$url"
+    else
+        # Run axel inside a fixed-width PTY so piped stdout streams compact \r frames
+        # instead of buffering massive pipe-width padded lines.
+        local axel_cmd
+        axel_cmd="stty columns 100 2>/dev/null || true; axel -a -n $(posix_quote "$THREADS") -o $(posix_quote "$out_path") $(posix_quote "$url")"
+        COLUMNS=100 SHELL=/bin/sh script -q -e -c "$axel_cmd" /dev/null < /dev/null
+    fi
+}
+
 download_one_product() {
     local product_id="$1"
     local market="$2"
@@ -447,7 +461,12 @@ download_one_product() {
         done
 
         echo "Resolving CDN download URL(s)..."
-        if ! COLUMNS=1000 SHELL=/bin/sh script -q -e -c "stty columns 1000 2>/dev/null || true; ${cmd_str}" "$DRY_LOG"; then
+        local resolve_timeout="${KRAIT_RESOLVE_TIMEOUT_SECS:-120}"
+        local resolve_cmd=(script -q -e -c "stty columns 1000 2>/dev/null || true; ${cmd_str}" "$DRY_LOG")
+        if command -v timeout >/dev/null 2>&1; then
+            resolve_cmd=(timeout "$resolve_timeout" "${resolve_cmd[@]}")
+        fi
+        if ! COLUMNS=1000 SHELL=/bin/sh "${resolve_cmd[@]}" < /dev/null; then
             rm -f "$DRY_LOG"
             DRY_LOG=""
             echo "error: failed to resolve download URLs for ${product_id}" >&2
@@ -492,7 +511,7 @@ download_one_product() {
                     pkg_path="${OUT_REAL}/${folder_name}_${num}.msixvc"
                 fi
                 echo "Downloading package ${num}/${total} with ${THREADS} connection(s) -> ${pkg_path}"
-                if ! axel -a -n "$THREADS" -o "$pkg_path" "$url"; then
+                if ! run_axel "$pkg_path" "$url"; then
                     echo "error: axel download failed for ${product_id} (${pkg_path})" >&2
                     return 1
                 fi
@@ -514,7 +533,7 @@ download_one_product() {
                 fi
                 pkg_path="${dest_dir}/${base_name}"
                 echo "Downloading asset ${num}/${total} with ${THREADS} connection(s) -> ${pkg_path}"
-                if ! axel -a -n "$THREADS" -o "$pkg_path" "$url"; then
+                if ! run_axel "$pkg_path" "$url"; then
                     echo "error: axel download failed for ${product_id} (${pkg_path})" >&2
                     return 1
                 fi

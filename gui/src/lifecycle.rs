@@ -615,14 +615,109 @@ pub struct DownloadProgress {
     pub extracting: bool,
 }
 
+pub fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn read_cr_lf_lines<R: std::io::Read, F: FnMut(String)>(
+    mut reader: R,
+    max_line_bytes: usize,
+    mut on_line: F,
+) {
+    let cap = max_line_bytes.max(1);
+    let mut buf = [0u8; 4096];
+    let mut current: Vec<u8> = Vec::with_capacity(cap.min(1024));
+    let emit = |raw: &mut Vec<u8>, cb: &mut F| {
+        if raw.is_empty() {
+            return;
+        }
+        let lossy = String::from_utf8_lossy(raw);
+        let cleaned = strip_ansi_escapes(&lossy);
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            cb(trimmed.to_owned());
+        }
+        raw.clear();
+    };
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if b == b'\r' || b == b'\n' {
+                emit(&mut current, &mut on_line);
+            } else if current.len() < cap {
+                current.push(b);
+            }
+        }
+    }
+    emit(&mut current, &mut on_line);
+}
+
+fn is_axel_eta_token(token: &str) -> bool {
+    let b = token.trim();
+    if b.is_empty() || b.len() > 12 {
+        return false;
+    }
+    if b.contains(':') {
+        return b.bytes().all(|c| c.is_ascii_digit() || c == b':')
+            && b.bytes().any(|c| c.is_ascii_digit());
+    }
+    // Support axel >=1h formats such as "1h05", "12h30", "1h05m", "2d04", "2d04h".
+    let bytes = b.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() {
+        return false;
+    }
+    let sep = bytes[i];
+    if sep != b'h' && sep != b'd' {
+        return false;
+    }
+    i += 1;
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits_start {
+        return false;
+    }
+    let rest = &bytes[i..];
+    rest.is_empty() || (sep == b'h' && rest == b"m") || (sep == b'd' && rest == b"h")
+}
+
 pub fn parse_axel_progress(line: &str) -> DownloadProgress {
+    let latest = line
+        .split('\r')
+        .map(str::trim)
+        .rfind(|s| !s.is_empty())
+        .unwrap_or("");
+    let cleaned = strip_ansi_escapes(latest);
+    let trimmed = cleaned.trim();
     let mut p = DownloadProgress {
         percent: None,
         speed_text: None,
         eta_text: None,
-        extracting: line.contains("Extracting package") || line.contains("extracting"),
+        extracting: trimmed.contains("Extracting package") || trimmed.contains("extracting"),
     };
-    let trimmed = line.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some((pct_raw, _)) = rest.split_once('%') {
             if let Ok(v) = pct_raw.trim().parse::<f32>() {
@@ -644,7 +739,7 @@ pub fn parse_axel_progress(line: &str) -> DownloadProgress {
     for b in brackets {
         if b.ends_with("/s") {
             p.speed_text = Some(b.to_owned());
-        } else if b.contains(':') && b.len() <= 8 {
+        } else if is_axel_eta_token(b) {
             p.eta_text = Some(b.to_owned());
         }
     }
@@ -1606,8 +1701,62 @@ mod tests {
         assert_eq!(p.eta_text.as_deref(), Some("19:05"));
         assert!(!p.extracting);
 
+        let long_eta = parse_axel_progress("[ 12%] [....] [ 850.0KB/s] [1h05]");
+        assert_eq!(long_eta.percent, Some(12.0));
+        assert_eq!(long_eta.speed_text.as_deref(), Some("850.0KB/s"));
+        assert_eq!(long_eta.eta_text.as_deref(), Some("1h05"));
+
+        assert_eq!(
+            parse_axel_progress("[ 10%] [..] [ 1.2MB/s] [12h30]")
+                .eta_text
+                .as_deref(),
+            Some("12h30")
+        );
+        assert_eq!(
+            parse_axel_progress("[  5%] [..] [ 500KB/s] [2d04]")
+                .eta_text
+                .as_deref(),
+            Some("2d04")
+        );
+        assert_eq!(
+            parse_axel_progress("[ 50%] [..] [ 3.0MB/s] [01:02:03]")
+                .eta_text
+                .as_deref(),
+            Some("01:02:03")
+        );
+        assert_eq!(
+            parse_axel_progress("[  1%] [..] [   0.0B/s] [--:--]").eta_text,
+            None
+        );
+
+        let multi = "\x1b[2K[ 10%] [..] [ 1.0MB/s] [59:59]\r\x1b[2K[ 25%] [..] [ 2.5MB/s] [1h05m]";
+        let latest = parse_axel_progress(multi);
+        assert_eq!(latest.percent, Some(25.0));
+        assert_eq!(latest.speed_text.as_deref(), Some("2.5MB/s"));
+        assert_eq!(latest.eta_text.as_deref(), Some("1h05m"));
+
         let ex = parse_axel_progress("Extracting package 1/1 -> /path/to/game");
         assert!(ex.extracting);
+    }
+
+    #[test]
+    fn read_cr_lf_lines_splits_cr_lf_strips_ansi_and_caps_bytes() {
+        let input = b"line1\r\n\x1b[32m[ 10%]\x1b[0m [..] [1.0MB/s] [05:00]\r[ 20%] [..] [2.0MB/s] [04:00]\n\r\n";
+        let mut got = Vec::new();
+        read_cr_lf_lines(&input[..], 64, |l| got.push(l));
+        assert_eq!(
+            got,
+            vec![
+                "line1",
+                "[ 10%] [..] [1.0MB/s] [05:00]",
+                "[ 20%] [..] [2.0MB/s] [04:00]",
+            ]
+        );
+
+        let huge = format!("[ 42%] {}\rnext", " ".repeat(500));
+        let mut capped = Vec::new();
+        read_cr_lf_lines(huge.as_bytes(), 32, |l| capped.push(l));
+        assert_eq!(capped, vec!["[ 42%]", "next"]);
     }
 
     #[test]
