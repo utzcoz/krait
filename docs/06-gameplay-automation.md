@@ -24,7 +24,7 @@ krait-play CLI
               └── capture (spectacle -b -n -a -e -S, pure-Rust PNG & P6 PPM stats, downscaling, grid overlay)
 ```
 
-Opt-in playtest PE binaries build into a dedicated `${CMAKE_BINARY_DIR}/pe_play_dlls` directory so normal `krait-run` launches continue using Wine/Proton's native physical-controller `xinput*.dll` and `windows.gaming.input.dll`. `wgi_virtual_pe.c` implements WinRT activation factories, `IGamepad`/`IGamepad2`, `IGameController`, `IGameControllerBatteryInfo`, `IRawGameController`/`IRawGameController2`, and parameterized `IVectorView`/`IIterable`/`IIterator` collections over `KPG1` so titles using `Windows.Gaming.Input` receive virtual controller events and readings identically to XInput titles.
+Opt-in playtest PE binaries build into `${CMAKE_BINARY_DIR}/pe_play_dlls`, leaving normal `krait-run` launches on Wine/Proton's native controller DLLs. `wgi_virtual_pe.c` backs `Windows.Gaming.Input` (`IGamepad`/`2`, `IRawGameController`/`2`, collections) with the same `KPG1` state file.
 
 ---
 
@@ -66,7 +66,7 @@ Opt-in playtest PE binaries build into a dedicated `${CMAKE_BINARY_DIR}/pe_play_
 ## 4. Capture, Grid Overlay & Privacy
 
 - Captures default to **active-window mode** (`spectacle -b -n -a -e -S`) so unrelated desktop windows are excluded; pass `--mode=fullscreen` to capture the full display.
-- Pure-Rust image analysis supports both PNG (default, with `--grid` companion overlay) and fast uncompressed `P6` PPM (`--format=ppm --max-width 320`, used automatically by closed-loop policies and polling steps to avoid PNG encode/decode overhead), reporting dimensions, mean luma, luma standard deviation, `is_near_black`, thumbnail hash, and `motion_delta` relative to the previous frame.
+- Pure-Rust image stats support PNG (default) and `P6` PPM (`--format=ppm --max-width 320`, used by polling and auto-play policies). Output includes dimensions, mean luma, luma std-dev, `is_near_black`, thumbnail hash, and `motion_delta`.
 - `--grid` writes a companion `*_grid.png` with normalized `0.1..0.9` guide lines and coordinate labels for targeting UI buttons.
 - Local session state defaults to `$XDG_STATE_HOME/krait-play` (or `~/.local/state/krait-play`, override with `KRAIT_PLAY_DIR` or `--state-dir`). Repository-local `.krait-play/`, `playtest/`, `playbooks/`, `captures/`, `screenshots/`, and `recordings/` are gitignored and blocked from staging by `scripts/check_hygiene.sh --staged`.
 

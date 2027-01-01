@@ -60,7 +60,8 @@ flowchart LR
 ## 2. Offline Audio Mixer (`crates/krait-xaudio2/`, `crates/krait-console-os/src/acp.rs`)
 
 ### 2.1 `XAudio2`, `XMA2` & `Opus`
-- Float32 PCM mastering, submix, and source voice mixing (`XAudio2RenderFrames` / `KraitSpatialAudioStreamRenderStereo`) with `X3DAudio` spatial calculation, volume metering (`XAudio2GetLastVolumeMeterRms`), and an optional runtime-loaded `dlopen` PulseAudio/ALSA playback sink (`output_sink.rs`, enabled via `XAudio2SetAudioOutputEnabled` or `KRAIT_AUDIO_OUTPUT=1`, backend selectable via `KRAIT_AUDIO_SINK=auto|pulse|alsa|null` with headless null fallback).
+- Float32 PCM mastering, submix, and source voice mixing (`XAudio2RenderFrames` / `KraitSpatialAudioStreamRenderStereo`) with `X3DAudio` spatialization and RMS metering.
+- Optional runtime-loaded (`dlopen`) PulseAudio/ALSA sink in `output_sink.rs` (`KRAIT_AUDIO_OUTPUT=1`, `KRAIT_AUDIO_SINK=auto|pulse|alsa|null`), falling back to a headless null sink.
 - **`XMA2` (`0x0166`):** Decoded via FFmpeg `libavcodec` (`AV_CODEC_ID_XMA2`, through the minimal C11 ABI bridge `src/xma2_ffi.c`) into float32 PCM.
 - **Xbox `Opus` (`0x704F`):** Decoded via `libopus` into float32 PCM.
 - Preserves sample-accurate **`PlayBegin`, `PlayLength`, `LoopBegin`, `LoopLength`, and `LoopCount`** windowing.
