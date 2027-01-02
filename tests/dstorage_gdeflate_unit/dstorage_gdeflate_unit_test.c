@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../dlls/pe_shims/krait_winhttp_decompress_pe.h"
+
 /* ---- Mock kernel32 layer with allocation leak tracking ---- */
 typedef struct MockFile {
     const uint8_t* data;
@@ -858,9 +860,162 @@ static void test_dstorage_com_abi(void) {
     assert(g_live_allocs == 0);
 }
 
+static void test_gzip_and_winhttp_helpers(void) {
+    /* Stored RFC 1951 block for "hello" (5 bytes). */
+    static const uint8_t kRawHello[] = {0x01u, 0x05u, 0x00u, 0xFAu, 0xFFu, 'h', 'e', 'l', 'l', 'o'};
+    /* Stored RFC 1951 block for " world!" (7 bytes). */
+    static const uint8_t kRawWorld[] = {0x01u, 0x07u, 0x00u, 0xF8u, 0xFFu, ' ', 'w', 'o', 'r', 'l', 'd', '!'};
+    static const uint8_t kDigits[] = "123456789";
+    uint8_t gz[128];
+    uint8_t gz_bad[128];
+    uint8_t gz_multi[256];
+    uint8_t out[64];
+    uint64_t out_len = 0u;
+    uint64_t consumed = 0u;
+    uint64_t exp_len = 0u;
+    size_t pos = 0u;
+    size_t hdr_start = 0u;
+    uint32_t crc;
+    uint32_t hcrc;
+
+    assert(krait_crc32(kDigits, 9u) == 0xCBF43926u);
+
+    /* Raw inflate: buffer too small returns -1, exact buffer returns 1 and exact consumed bytes. */
+    assert(krait_inflate_raw(kRawHello, sizeof(kRawHello), out, 3u, &out_len, &consumed, ds_codec_alloc,
+                             ds_codec_free) == -1);
+    assert(krait_inflate_raw(kRawHello, sizeof(kRawHello), out, sizeof(out), &out_len, &consumed, ds_codec_alloc,
+                             ds_codec_free) == 1);
+    assert(out_len == 5u && consumed == sizeof(kRawHello));
+    assert(memcmp(out, "hello", 5u) == 0);
+
+    /* Standard gzip member for "hello". */
+    crc = krait_crc32((const uint8_t*)"hello", 5u);
+    pos = 0u;
+    gz[pos++] = 0x1Fu;
+    gz[pos++] = 0x8Bu;
+    gz[pos++] = 0x08u;
+    gz[pos++] = 0x00u;
+    gz[pos++] = 0u;
+    gz[pos++] = 0u;
+    gz[pos++] = 0u;
+    gz[pos++] = 0u;
+    gz[pos++] = 0u;
+    gz[pos++] = 0xFFu;
+    memcpy(gz + pos, kRawHello, sizeof(kRawHello));
+    pos += sizeof(kRawHello);
+    gz[pos++] = (uint8_t)(crc & 0xFFu);
+    gz[pos++] = (uint8_t)((crc >> 8) & 0xFFu);
+    gz[pos++] = (uint8_t)((crc >> 16) & 0xFFu);
+    gz[pos++] = (uint8_t)((crc >> 24) & 0xFFu);
+    gz[pos++] = 5u;
+    gz[pos++] = 0u;
+    gz[pos++] = 0u;
+    gz[pos++] = 0u;
+
+    assert(krait_gzip_expected_len(gz, pos, &exp_len) == 1 && exp_len == 5u);
+    assert(krait_gzip_decompress(gz, pos, out, 2u, &out_len, ds_codec_alloc, ds_codec_free) == -1);
+    assert(krait_gzip_decompress(gz, pos, out, sizeof(out), &out_len, ds_codec_alloc, ds_codec_free) == 1);
+    assert(out_len == 5u && memcmp(out, "hello", 5u) == 0);
+
+    /* Corrupt CRC rejected. */
+    memcpy(gz_bad, gz, pos);
+    gz_bad[pos - 8u] ^= 0x01u;
+    assert(krait_gzip_decompress(gz_bad, pos, out, sizeof(out), &out_len, ds_codec_alloc, ds_codec_free) == 0);
+
+    /* Gzip member with FEXTRA + FNAME + FCOMMENT + FHCRC. */
+    {
+        size_t pos2 = 0u;
+        uint32_t crc2 = krait_crc32((const uint8_t*)" world!", 7u);
+        uint8_t gz2[128];
+        hdr_start = 0u;
+        gz2[pos2++] = 0x1Fu;
+        gz2[pos2++] = 0x8Bu;
+        gz2[pos2++] = 0x08u;
+        gz2[pos2++] = 0x1Eu; /* FHCRC | FEXTRA | FNAME | FCOMMENT */
+        gz2[pos2++] = 0u;
+        gz2[pos2++] = 0u;
+        gz2[pos2++] = 0u;
+        gz2[pos2++] = 0u;
+        gz2[pos2++] = 0u;
+        gz2[pos2++] = 0x03u;
+        gz2[pos2++] = 2u; /* FEXTRA XLEN=2 */
+        gz2[pos2++] = 0u;
+        gz2[pos2++] = 'A';
+        gz2[pos2++] = 'B';
+        gz2[pos2++] = 't'; /* FNAME="t" */
+        gz2[pos2++] = 0u;
+        gz2[pos2++] = 'c'; /* FCOMMENT="c" */
+        gz2[pos2++] = 0u;
+        hcrc = krait_crc32(gz2 + hdr_start, pos2 - hdr_start) & 0xFFFFu;
+        gz2[pos2++] = (uint8_t)(hcrc & 0xFFu);
+        gz2[pos2++] = (uint8_t)((hcrc >> 8) & 0xFFu);
+        memcpy(gz2 + pos2, kRawWorld, sizeof(kRawWorld));
+        pos2 += sizeof(kRawWorld);
+        gz2[pos2++] = (uint8_t)(crc2 & 0xFFu);
+        gz2[pos2++] = (uint8_t)((crc2 >> 8) & 0xFFu);
+        gz2[pos2++] = (uint8_t)((crc2 >> 16) & 0xFFu);
+        gz2[pos2++] = (uint8_t)((crc2 >> 24) & 0xFFu);
+        gz2[pos2++] = 7u;
+        gz2[pos2++] = 0u;
+        gz2[pos2++] = 0u;
+        gz2[pos2++] = 0u;
+
+        assert(krait_gzip_decompress(gz2, pos2, out, sizeof(out), &out_len, ds_codec_alloc, ds_codec_free) == 1);
+        assert(out_len == 7u && memcmp(out, " world!", 7u) == 0);
+
+        /* Multi-member concatenated gzip stream. */
+        memcpy(gz_multi, gz, pos);
+        memcpy(gz_multi + pos, gz2, pos2);
+        assert(krait_gzip_decompress(gz_multi, pos + pos2, out, sizeof(out), &out_len, ds_codec_alloc, ds_codec_free) ==
+               1);
+        assert(out_len == 12u && memcmp(out, "hello world!", 12u) == 0);
+    }
+
+    /* WinHTTP Content-Encoding parser. */
+    {
+        static const uint16_t kGz[] = {' ', 'G', 'Z', 'i', 'p', '\t', 0};
+        static const uint16_t kDef[] = {'d', 'e', 'f', 'l', 'a', 't', 'e', 0};
+        static const uint16_t kBr[] = {'b', 'r', 0};
+        assert(krait_winhttp_parse_encoding_w(kGz) == 1);
+        assert(krait_winhttp_parse_encoding_w(kDef) == 2);
+        assert(krait_winhttp_parse_encoding_w(kBr) == 0);
+        assert(krait_winhttp_parse_encoding_w(NULL) == 0);
+    }
+
+    /* WinHTTP raw header stripping (CRLF and double-NUL). */
+    {
+        static const uint16_t kCrlf[] = {
+            'H',  'T',  'T',  'P',  '/', '1', '.', '1', ' ', '2', '0', '0', '\r', '\n', 'C',  'o',  'n',  't',
+            'e',  'n',  't',  '-',  'E', 'n', 'c', 'o', 'd', 'i', 'n', 'g', ':',  ' ',  'g',  'z',  'i',  'p',
+            '\r', '\n', 'c',  'o',  'n', 't', 'e', 'n', 't', '-', 'l', 'e', 'n',  'g',  't',  'h',  ':',  ' ',
+            '9',  '9',  '\r', '\n', 'X', '-', 'T', 'e', 's', 't', ':', ' ', '1',  '\r', '\n', '\r', '\n', 0};
+        static const uint16_t kWantCrlf[] = {'H', 'T', 'T', 'P', '/', '1', '.', '1', ' ', '2',  '0',  '0',  '\r', '\n',
+                                             'X', '-', 'T', 'e', 's', 't', ':', ' ', '1', '\r', '\n', '\r', '\n', 0};
+        static const uint16_t kNul[] = {'H', 'T', 'T', 'P', '/', '1', '.', '1', ' ', '2', '0', '0', 0,   'C', 'o', 'n',
+                                        't', 'e', 'n', 't', '-', 'E', 'n', 'c', 'o', 'd', 'i', 'n', 'g', ':', ' ', 'g',
+                                        'z', 'i', 'p', 0,   'C', 'o', 'n', 't', 'e', 'n', 't', '-', 'L', 'e', 'n', 'g',
+                                        't', 'h', ':', ' ', '1', '2', 0,   'A', ':', ' ', 'b', 0,   0};
+        static const uint16_t kWantNul[] = {'H', 'T', 'T', 'P', '/', '1', '.', '1', ' ', '2',
+                                            '0', '0', 0,   'A', ':', ' ', 'b', 0,   0};
+        uint16_t dst[128];
+        size_t n;
+        memset(dst, 0xAA, sizeof(dst));
+        n = krait_winhttp_strip_headers_w(kCrlf, sizeof(kCrlf) / 2u, dst, 128u, 1);
+        assert(n == (sizeof(kWantCrlf) / 2u) - 1u);
+        assert(memcmp(dst, kWantCrlf, sizeof(kWantCrlf)) == 0);
+
+        memset(dst, 0xAA, sizeof(dst));
+        n = krait_winhttp_strip_headers_w(kNul, sizeof(kNul) / 2u, dst, 128u, 0);
+        assert(n == (sizeof(kWantNul) / 2u) - 1u);
+        assert(memcmp(dst, kWantNul, sizeof(kWantNul)) == 0);
+    }
+    assert(g_live_allocs == 0);
+}
+
 int main(void) {
     test_gdeflate_codec();
     test_dstorage_com_abi();
+    test_gzip_and_winhttp_helpers();
     printf("dstorage_gdeflate_unit_test: ALL PASSED\n");
     return 0;
 }

@@ -977,22 +977,14 @@ typedef struct KraitZlibScratch {
     uint8_t code_lens[320];
 } KraitZlibScratch;
 
-static inline int krait_zlib_decompress(const uint8_t* src, uint64_t src_sz, uint8_t* dst, uint64_t dst_sz,
-                                        uint64_t* out_sz, KraitCodecAllocFn alloc_fn, KraitCodecFreeFn free_fn) {
+/* Returns 1 on success, 0 on corrupt/invalid input, -1 if dst_sz is too small. */
+static inline int krait_inflate_raw(const uint8_t* src, uint64_t src_sz, uint8_t* dst, uint64_t dst_sz,
+                                    uint64_t* out_sz, uint64_t* in_consumed, KraitCodecAllocFn alloc_fn,
+                                    KraitCodecFreeFn free_fn) {
     KraitZlibReader zr;
     KraitZlibScratch* sc;
     uint64_t out_pos = 0u;
-    uint32_t cmf;
-    uint32_t flg;
-    uint32_t expected_adler;
-    uint32_t actual_adler;
-    uint64_t trail_pos;
-    if (!src || src_sz < 6u || !alloc_fn || !free_fn) {
-        return 0;
-    }
-    cmf = src[0];
-    flg = src[1];
-    if ((cmf & 0x0Fu) != 8u || ((cmf >> 4) & 0x0Fu) > 7u || (((cmf << 8) | flg) % 31u) != 0u || (flg & 0x20u) != 0u) {
+    if (!src || !alloc_fn || !free_fn) {
         return 0;
     }
     sc = (KraitZlibScratch*)alloc_fn((uint64_t)sizeof(KraitZlibScratch));
@@ -1000,8 +992,8 @@ static inline int krait_zlib_decompress(const uint8_t* src, uint64_t src_sz, uin
         return 0;
     }
     krait_fill_static_tables(&sc->static_ll, &sc->static_d);
-    zr.data = src + 2u;
-    zr.len = src_sz - 6u;
+    zr.data = src;
+    zr.len = src_sz;
     zr.pos = 0u;
     zr.bits = 0u;
     zr.bit_count = 0u;
@@ -1022,10 +1014,13 @@ static inline int krait_zlib_decompress(const uint8_t* src, uint64_t src_sz, uin
                 uint32_t ign = 0u;
                 krait_zr_take(&zr, drop, &ign);
             }
-            if (!krait_zr_take(&zr, 16u, &len) || !krait_zr_take(&zr, 16u, &nlen) || ((len ^ 0xFFFFu) != nlen) ||
-                out_pos + len > dst_sz) {
+            if (!krait_zr_take(&zr, 16u, &len) || !krait_zr_take(&zr, 16u, &nlen) || ((len ^ 0xFFFFu) != nlen)) {
                 free_fn(sc);
                 return 0;
+            }
+            if (out_pos + len > dst_sz) {
+                free_fn(sc);
+                return -1;
             }
             for (i = 0u; i < len; ++i) {
                 uint32_t b = 0u;
@@ -1154,7 +1149,7 @@ static inline int krait_zlib_decompress(const uint8_t* src, uint64_t src_sz, uin
                 if (sym < 256u) {
                     if (out_pos >= dst_sz) {
                         free_fn(sc);
-                        return 0;
+                        return -1;
                     }
                     dst[out_pos++] = (uint8_t)sym;
                 } else if (sym == 256u) {
@@ -1182,9 +1177,13 @@ static inline int krait_zlib_decompress(const uint8_t* src, uint64_t src_sz, uin
                         return 0;
                     }
                     dist = krait_gd_dist_base[dsym] + dex;
-                    if (dist == 0u || (uint64_t)dist > out_pos || out_pos + (uint64_t)mlen > dst_sz) {
+                    if (dist == 0u || (uint64_t)dist > out_pos) {
                         free_fn(sc);
                         return 0;
+                    }
+                    if (out_pos + (uint64_t)mlen > dst_sz) {
+                        free_fn(sc);
+                        return -1;
                     }
                     for (r = 0u; r < mlen; ++r) {
                         dst[out_pos] = dst[out_pos - dist];
@@ -1201,6 +1200,161 @@ static inline int krait_zlib_decompress(const uint8_t* src, uint64_t src_sz, uin
         }
     }
     free_fn(sc);
+    if (in_consumed) {
+        uint64_t unread_bytes = (uint64_t)(zr.bit_count / 8u);
+        *in_consumed = (zr.pos >= unread_bytes) ? (zr.pos - unread_bytes) : 0u;
+    }
+    if (out_sz) {
+        *out_sz = out_pos;
+    }
+    return 1;
+}
+
+static inline uint32_t krait_crc32(const uint8_t* data, uint64_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    uint64_t i;
+    for (i = 0u; i < len; ++i) {
+        uint32_t bit;
+        crc ^= (uint32_t)data[i];
+        for (bit = 0u; bit < 8u; ++bit) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static inline int krait_gzip_expected_len(const uint8_t* src, uint64_t src_sz, uint64_t* out_len) {
+    uint64_t pos;
+    if (!src || src_sz < 18u || src[0] != 0x1Fu || src[1] != 0x8Bu || src[2] != 0x08u) {
+        return 0;
+    }
+    if (out_len) {
+        pos = src_sz - 4u;
+        *out_len = (uint64_t)src[pos] | ((uint64_t)src[pos + 1u] << 8) | ((uint64_t)src[pos + 2u] << 16) |
+                   ((uint64_t)src[pos + 3u] << 24);
+    }
+    return 1;
+}
+
+/* Returns 1 on success, 0 on corrupt/invalid input, -1 if dst_sz is too small. */
+static inline int krait_gzip_decompress(const uint8_t* src, uint64_t src_sz, uint8_t* dst, uint64_t dst_sz,
+                                        uint64_t* out_sz, KraitCodecAllocFn alloc_fn, KraitCodecFreeFn free_fn) {
+    uint64_t pos = 0u;
+    uint64_t out_pos = 0u;
+    if (!src || src_sz < 18u || !alloc_fn || !free_fn) {
+        return 0;
+    }
+    while (pos < src_sz) {
+        uint8_t flg;
+        uint64_t hdr_start = pos;
+        uint64_t hdr_end;
+        uint64_t member_out = 0u;
+        uint64_t consumed = 0u;
+        uint32_t expected_crc;
+        uint32_t actual_crc;
+        uint32_t expected_isize;
+        int rc;
+        if (src_sz - pos < 18u || src[pos] != 0x1Fu || src[pos + 1u] != 0x8Bu || src[pos + 2u] != 0x08u) {
+            return 0;
+        }
+        flg = src[pos + 3u];
+        if ((flg & 0xE0u) != 0u) {
+            return 0;
+        }
+        pos += 10u;
+        if ((flg & 0x04u) != 0u) {
+            uint32_t xlen;
+            if (src_sz - pos < 2u) {
+                return 0;
+            }
+            xlen = (uint32_t)src[pos] | ((uint32_t)src[pos + 1u] << 8);
+            pos += 2u;
+            if (src_sz - pos < xlen) {
+                return 0;
+            }
+            pos += xlen;
+        }
+        if ((flg & 0x08u) != 0u) {
+            while (pos < src_sz && src[pos] != 0u) {
+                pos++;
+            }
+            if (pos >= src_sz) {
+                return 0;
+            }
+            pos++;
+        }
+        if ((flg & 0x10u) != 0u) {
+            while (pos < src_sz && src[pos] != 0u) {
+                pos++;
+            }
+            if (pos >= src_sz) {
+                return 0;
+            }
+            pos++;
+        }
+        if ((flg & 0x02u) != 0u) {
+            uint32_t want_hcrc;
+            uint32_t got_hcrc;
+            if (src_sz - pos < 2u) {
+                return 0;
+            }
+            want_hcrc = (uint32_t)src[pos] | ((uint32_t)src[pos + 1u] << 8);
+            got_hcrc = krait_crc32(src + hdr_start, pos - hdr_start) & 0xFFFFu;
+            if (want_hcrc != got_hcrc) {
+                return 0;
+            }
+            pos += 2u;
+        }
+        hdr_end = pos;
+        if (src_sz - hdr_end < 8u) {
+            return 0;
+        }
+        rc = krait_inflate_raw(src + hdr_end, (src_sz - hdr_end) - 8u, dst + out_pos, dst_sz - out_pos, &member_out,
+                               &consumed, alloc_fn, free_fn);
+        if (rc != 1) {
+            return rc;
+        }
+        pos = hdr_end + consumed;
+        if (src_sz - pos < 8u) {
+            return 0;
+        }
+        expected_crc = (uint32_t)src[pos] | ((uint32_t)src[pos + 1u] << 8) | ((uint32_t)src[pos + 2u] << 16) |
+                       ((uint32_t)src[pos + 3u] << 24);
+        expected_isize = (uint32_t)src[pos + 4u] | ((uint32_t)src[pos + 5u] << 8) | ((uint32_t)src[pos + 6u] << 16) |
+                         ((uint32_t)src[pos + 7u] << 24);
+        actual_crc = krait_crc32(dst + out_pos, member_out);
+        if (actual_crc != expected_crc || (uint32_t)(member_out & 0xFFFFFFFFu) != expected_isize) {
+            return 0;
+        }
+        out_pos += member_out;
+        pos += 8u;
+    }
+    if (out_sz) {
+        *out_sz = out_pos;
+    }
+    return 1;
+}
+
+static inline int krait_zlib_decompress(const uint8_t* src, uint64_t src_sz, uint8_t* dst, uint64_t dst_sz,
+                                        uint64_t* out_sz, KraitCodecAllocFn alloc_fn, KraitCodecFreeFn free_fn) {
+    uint64_t out_pos = 0u;
+    uint32_t cmf;
+    uint32_t flg;
+    uint32_t expected_adler;
+    uint32_t actual_adler;
+    uint64_t trail_pos;
+    if (!src || src_sz < 6u || !alloc_fn || !free_fn) {
+        return 0;
+    }
+    cmf = src[0];
+    flg = src[1];
+    if ((cmf & 0x0Fu) != 8u || ((cmf >> 4) & 0x0Fu) > 7u || (((cmf << 8) | flg) % 31u) != 0u || (flg & 0x20u) != 0u) {
+        return 0;
+    }
+    if (krait_inflate_raw(src + 2u, src_sz - 6u, dst, dst_sz, &out_pos, (uint64_t*)0, alloc_fn, free_fn) != 1) {
+        return 0;
+    }
     trail_pos = src_sz - 4u;
     expected_adler = ((uint32_t)src[trail_pos] << 24) | ((uint32_t)src[trail_pos + 1u] << 16) |
                      ((uint32_t)src[trail_pos + 2u] << 8) | (uint32_t)src[trail_pos + 3u];

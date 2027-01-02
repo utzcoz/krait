@@ -297,6 +297,7 @@ cargo build -p krait-gui --features x11
 | `KRAIT_MSA_APP_ID` | *(manifest)* | Microsoft account app ID |
 | `KRAIT_SCID` | *(manifest)* | Xbox Live Service Configuration ID |
 | `KRAIT_GDK_TRACE` | `0` / `1` | Verbose `OutputDebugStringA` traces in `xgameruntime.dll` |
+| `KRAIT_NO_WINHTTP_DECOMPRESS` | `0` / `1` | Disable transparent WinHTTP gzip/deflate decompression bridge |
 | `KRAIT_INVITE_URI` | *(unset)* | URI delivered to `XGameInvite` callbacks |
 | `KRAIT_LAUNCH_URI` | *(unset)* | URI delivered to `XGameProtocol` callbacks |
 | `KRAIT_XODUS_TOKEN` | *(unset)* | Online session token from `xodus-cli` |

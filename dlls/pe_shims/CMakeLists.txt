@@ -39,6 +39,7 @@ function(krait_add_pe_shim SHIM_NAME DEF_FILE)
                     -c "${SRC_FILE}" -o "${OBJ_FILE}"
                 DEPENDS "${SRC_FILE}" "${CMAKE_CURRENT_SOURCE_DIR}/krait_async_pe.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/krait_gdeflate_pe.h"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/krait_winhttp_decompress_pe.h"
                 COMMENT "Compiling freestanding PE32+ shim object ${SRC_BASE}.obj"
                 VERBATIM
             )

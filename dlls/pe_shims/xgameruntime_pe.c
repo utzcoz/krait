@@ -42,6 +42,8 @@ extern uint32_t WaitForMultipleObjects(uint32_t count, const void* const* handle
 extern void* CreateThread(void* sec, size_t stack, uint32_t (*start)(void*), void* param, uint32_t flags,
                           uint32_t* tid);
 
+#include "krait_winhttp_decompress_pe.h"
+
 typedef struct KraitFileTime {
     uint32_t low;
     uint32_t high;
@@ -1689,6 +1691,7 @@ int32_t DllMain(void* hinst, uint32_t reason, void* reserved) {
 int32_t XGameRuntimeInitialize(void) {
     g_initialized = 1u;
     k_ensure_save_root();
+    krait_winhttp_decompress_install();
     OutputDebugStringA("[krait:xgameruntime] XGameRuntimeInitialize ok\n");
     return kHrOk;
 }
@@ -4804,6 +4807,8 @@ static const KraitGuid kIidXSystemAnalytics = {
     0xb884675du, 0xb738u, 0x4a9cu, {0x81u, 0x5du, 0x9au, 0x9au, 0x1eu, 0x0cu, 0x6cu, 0x9bu}};
 static const KraitGuid kIidXPackageClsid = {
     0xaf406016u, 0xe850u, 0x4aa8u, {0xa8u, 0x8du, 0x2fu, 0x3du, 0xcbu, 0x9du, 0xacu, 0x7eu}};
+static const KraitGuid kIidXPackage0 = {
+    0xbe3f3e9fu, 0xc4b3u, 0x424du, {0x9au, 0x95u, 0xd1u, 0xafu, 0x06u, 0x05u, 0x59u, 0xa5u}};
 static const KraitGuid kIidXPackage1 = {
     0x3720de07u, 0xe8e4u, 0x44a3u, {0xadu, 0x32u, 0xb3u, 0x59u, 0xe8u, 0xadu, 0xbeu, 0x55u}};
 static const KraitGuid kIidXPackage2 = {
@@ -6102,8 +6107,9 @@ static int32_t k_pkg_qi(void* this_, const KraitGuid* iid, void** out) {
     if (!out) {
         return kHrInvalidArg;
     }
-    if (k_guid_eq(iid, &kIidUnknown) || k_guid_eq(iid, &kIidXPackageClsid) || k_guid_eq(iid, &kIidXPackage1) ||
-        k_guid_eq(iid, &kIidXPackage2) || k_guid_eq(iid, &kIidXPackage3) || k_guid_eq(iid, &kIidXPackage4)) {
+    if (k_guid_eq(iid, &kIidUnknown) || k_guid_eq(iid, &kIidXPackageClsid) || k_guid_eq(iid, &kIidXPackage0) ||
+        k_guid_eq(iid, &kIidXPackage1) || k_guid_eq(iid, &kIidXPackage2) || k_guid_eq(iid, &kIidXPackage3) ||
+        k_guid_eq(iid, &kIidXPackage4)) {
         *out = this_;
         return kHrOk;
     }
@@ -6753,6 +6759,7 @@ int32_t InitializeApiImplEx(uint32_t gdk_ver, uint32_t gs_ver, char mode) {
     (void)mode;
     g_initialized = 1u;
     k_ensure_save_root();
+    krait_winhttp_decompress_install();
     OutputDebugStringA("[krait:xgameruntime] InitializeApiImplEx ok\n");
     k_trace_hex2("[krait:xgameruntime] OBJ user/store", (uint64_t)(uintptr_t)&g_user_obj,
                  (uint64_t)(uintptr_t)&g_store_obj);
@@ -6770,6 +6777,7 @@ int32_t InitializeApiImplEx2(uint32_t gdk_ver, uint32_t gs_ver, char mode, const
     (void)options;
     g_initialized = 1u;
     k_ensure_save_root();
+    krait_winhttp_decompress_install();
     OutputDebugStringA("[krait:xgameruntime] InitializeApiImplEx2 ok\n");
     return kHrOk;
 }

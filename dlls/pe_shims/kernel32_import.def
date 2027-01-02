@@ -51,6 +51,7 @@ EXPORTS
     DuplicateHandle
     GetCurrentProcess
     LoadLibraryA
+    GetModuleHandleA
     FreeLibrary
     GetProcAddress
     MultiByteToWideChar

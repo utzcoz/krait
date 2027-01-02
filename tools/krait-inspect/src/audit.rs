@@ -2920,6 +2920,7 @@ pub fn classify_dll(dll_lower: &str, bundled: &HashSet<String>) -> DllCategory {
                 | "msvcp140.dll"
                 | "msvcp140_1.dll"
                 | "msvcp140_2.dll"
+                | "msvcp_win.dll"
                 | "concrt140.dll"
                 | "vcomp140.dll"
                 | "wintrust.dll"
@@ -3715,5 +3716,14 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 131);
+    }
+
+    #[test]
+    fn classifies_msvcp_win_as_wine_win32() {
+        let empty = HashSet::new();
+        assert_eq!(
+            classify_dll("msvcp_win.dll", &empty),
+            DllCategory::WineWin32
+        );
     }
 }
