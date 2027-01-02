@@ -11,6 +11,7 @@ Patches in this directory target the `third_party/xodus` submodule (`xodus-gamin
 | `0003-xodus-cli-title-scoped-sisu-xsts.patch` | `crates/xodus/src/auth.rs`, `crates/xodus-cli/src/main.rs`, `crates/xodus-cli/src/commands/xsts.rs` | Improve SISU diagnostics, add Windows title-token fallback via `get_title_token_win`, and add `--msa-app-id`, `--title-id`, and `--device-bound` to `xodus-cli xsts` |
 | `0004-xodus-desktop-aware-scoped-keyring.patch` | `crates/xodus/Cargo.toml`, `crates/xodus/src/secrets.rs` | Remove `key-chain-file` / `.xodus-keyring.ron`, require KDE KWallet (`kwalletd6`/`kwalletd5`) or GNOME Secret Service (`org.freedesktop.secrets`), return an error on unsupported desktops or unavailable keyrings, restrict access to `"Xodus Service"` and the four Xodus keys, and disable wildcard `search()` |
 | `0005-xodus-cli-add-collection-subcommand.patch` | `crates/xodus-cli/src/commands.rs`, `crates/xodus-cli/src/commands/collection.rs`, `crates/xodus-cli/src/main.rs` | Add `xodus-cli collection [--market <CODE>] [--json]` using the MSA Store token flow (`service::www.microsoft.com::mbi_ssl`) to list owned Microsoft Store games and applications |
+| `0006-xodus-cli-streaming-propagate-exit-code.patch` | `crates/xodus-cli/src/commands/streaming.rs` | Validate the license before opening streaming HTTP downloads (when given a product ID or content UUID) and return `ExitCode::FAILURE` from `xodus-cli streaming` when license lookup, content key unpacking, or disk-space checks fail |
 
 ## Building Patched `xodus-cli`
 

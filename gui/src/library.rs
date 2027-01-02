@@ -179,6 +179,35 @@ pub fn count_cik_files(path: &Path) -> usize {
         .count()
 }
 
+pub fn has_extracted_game_files(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if find_game_config(dir).is_some() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with('.')
+            || name == ".xodus-streaming-tmp.msixvc"
+            || name == ".xodus-streaming.msixvc"
+            || name.ends_with(".msixvc.st")
+        {
+            continue;
+        }
+        if entry
+            .file_type()
+            .is_ok_and(|ft| ft.is_file() || ft.is_dir())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn scan_local_games(scan_dirs: &[PathBuf]) -> Vec<GameEntry> {
     let mut found = Vec::new();
     let mut seen_paths = HashSet::new();
@@ -1016,6 +1045,39 @@ mod tests {
             merged_fallback[0].cover_path.as_deref(),
             Some(square480.as_path())
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn has_extracted_game_files_filters_streaming_temp_artifacts() {
+        let root = std::env::temp_dir().join(format!(
+            "krait_gui_extracted_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        assert!(!has_extracted_game_files(&root));
+
+        fs::create_dir_all(&root).unwrap();
+        assert!(!has_extracted_game_files(&root));
+
+        fs::write(root.join(".xodus-streaming-tmp.msixvc"), b"partial").unwrap();
+        fs::write(root.join(".xodus-streaming.msixvc"), b"cache").unwrap();
+        fs::write(root.join("pkg.msixvc.st"), b"state").unwrap();
+        assert!(!has_extracted_game_files(&root));
+
+        let sub = root.join("Content");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(has_extracted_game_files(&root));
+
+        let _ = fs::remove_dir_all(&sub);
+        assert!(!has_extracted_game_files(&root));
+
+        fs::write(root.join("MicrosoftGame.config"), b"<Game/>").unwrap();
+        assert!(has_extracted_game_files(&root));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

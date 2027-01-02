@@ -425,6 +425,24 @@ run_axel() {
     fi
 }
 
+has_extracted_files() {
+    local dir="$1"
+    [[ -d "$dir" ]] || return 1
+    local entry base lower
+    for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [[ -e "$entry" || -L "$entry" ]] || continue
+        base="${entry##*/}"
+        lower="${base,,}"
+        case "$lower" in
+            .xodus-streaming-tmp.msixvc|.xodus-streaming.msixvc|*.msixvc.st)
+                continue
+                ;;
+        esac
+        return 0
+    done
+    return 1
+}
+
 download_one_product() {
     local product_id="$1"
     local market="$2"
@@ -521,6 +539,10 @@ download_one_product() {
                     echo "error: extraction failed for ${product_id} (${pkg_path})" >&2
                     return 1
                 fi
+                if ! has_extracted_files "$dest_dir"; then
+                    echo "error: no game files were extracted into ${dest_dir} (missing license/entitlement or extraction error)" >&2
+                    return 1
+                fi
 
                 if [[ "$KEEP_PKG" -eq 0 ]]; then
                     rm -f "$pkg_path"
@@ -542,6 +564,10 @@ download_one_product() {
     else
         if ! "$KRAIT_RUN" xodus-streaming "$product_id" "$dest_dir" --market "$market" --parallel "$THREADS"; then
             echo "error: streaming download failed for ${product_id}" >&2
+            return 1
+        fi
+        if ! has_extracted_files "$dest_dir"; then
+            echo "error: no game files were extracted into ${dest_dir} (missing license/entitlement or extraction error)" >&2
             return 1
         fi
     fi

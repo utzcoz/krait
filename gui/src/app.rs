@@ -6,7 +6,7 @@ use crate::controller::{
 use crate::i18n::{Language, ResolvedLanguage};
 use crate::library::{
     build_home_recent_strip, count_cik_files, discover_partial_archives, filter_and_sort,
-    merge_libraries, scan_local_games, total_library_gamerscore,
+    has_extracted_game_files, merge_libraries, scan_local_games, total_library_gamerscore,
 };
 use crate::lifecycle::{
     build_xodus_cli, clear_game_prefix, download_achievement_icon, fetch_account_multiplayer,
@@ -85,6 +85,21 @@ fn format_queue_button_label(job: &DownloadJob, t: &crate::i18n::Strings) -> Str
         DownloadState::Failed => t.retry.to_owned(),
         DownloadState::Completed => t.dl_completed.to_owned(),
     }
+}
+
+fn reconcile_incomplete_completed_jobs(downloads: &mut [DownloadJob]) -> bool {
+    let mut changed = false;
+    for job in downloads {
+        if job.state == DownloadState::Completed && !has_extracted_game_files(&job.dest_dir) {
+            job.state = DownloadState::Failed;
+            job.percent = 0.0;
+            job.speed_text.clear();
+            job.eta_text.clear();
+            job.error = Some("Incomplete download: no extracted game files found".to_owned());
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn step_download_threads(current: u32, forward: bool) -> u32 {
@@ -742,6 +757,9 @@ impl KraitGuiApp {
                 job.eta_text = done_word.clone();
                 changed = true;
             }
+        }
+        if reconcile_incomplete_completed_jobs(&mut self.downloads) {
+            changed = true;
         }
         if changed {
             self.persist_downloads();
@@ -2145,11 +2163,21 @@ impl KraitGuiApp {
                     }
                 })
             });
+            let dest_dir = games_dir.join(&pid);
+            let last_stderr: Arc<std::sync::Mutex<Option<String>>> =
+                Arc::new(std::sync::Mutex::new(None));
             let err_handle = child.stderr.take().map(|stderr| {
                 let tx_e = tx.clone();
                 let jid = job_id.clone();
+                let last_stderr_c = Arc::clone(&last_stderr);
                 thread::spawn(move || {
                     read_cr_lf_lines(stderr, 4096, |line| {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            if let Ok(mut g) = last_stderr_c.lock() {
+                                *g = Some(trimmed.to_owned());
+                            }
+                        }
                         let _ = tx_e.send(BgEvent::DownloadLine {
                             job_id: jid.clone(),
                             run_id,
@@ -2178,21 +2206,39 @@ impl KraitGuiApp {
             if let Some(h) = err_handle {
                 let _ = h.join();
             }
+            let last_err_msg = last_stderr.lock().ok().and_then(|mut g| g.take());
             match wait_res {
                 Ok(st) if st.success() => {
-                    let _ = tx.send(BgEvent::DownloadFinished {
-                        job_id,
-                        run_id,
-                        ok: true,
-                        error: None,
-                    });
+                    if has_extracted_game_files(&dest_dir) {
+                        let _ = tx.send(BgEvent::DownloadFinished {
+                            job_id,
+                            run_id,
+                            ok: true,
+                            error: None,
+                        });
+                    } else {
+                        let msg = last_err_msg.unwrap_or_else(|| {
+                            "No game files were extracted (check account entitlement or logs)"
+                                .to_owned()
+                        });
+                        let _ = tx.send(BgEvent::DownloadFinished {
+                            job_id,
+                            run_id,
+                            ok: false,
+                            error: Some(msg),
+                        });
+                    }
                 }
                 Ok(st) => {
+                    let msg = match last_err_msg {
+                        Some(m) => format!("{m} ({st})"),
+                        None => format!("exited with {st}"),
+                    };
                     let _ = tx.send(BgEvent::DownloadFinished {
                         job_id,
                         run_id,
                         ok: false,
-                        error: Some(format!("exited with {st}")),
+                        error: Some(msg),
                     });
                 }
                 Err(e) => {
@@ -8708,7 +8754,9 @@ impl Render for KraitGuiApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_queue_button_label, step_download_threads};
+    use super::{
+        format_queue_button_label, reconcile_incomplete_completed_jobs, step_download_threads,
+    };
     use crate::i18n::EN;
     use crate::models::{DownloadJob, DownloadState};
     use std::path::PathBuf;
@@ -8806,5 +8854,61 @@ mod tests {
         down.reverse();
         assert_eq!(down, up);
         assert_eq!(step_download_threads(1, false), 1);
+    }
+
+    #[test]
+    fn reconcile_incomplete_completed_jobs_marks_empty_dest_failed() {
+        let base = std::env::temp_dir().join(format!(
+            "krait_gui_reconcile_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let incomplete_dir = base.join("incomplete");
+        let complete_dir = base.join("complete");
+        std::fs::create_dir_all(&incomplete_dir).unwrap();
+        std::fs::create_dir_all(&complete_dir).unwrap();
+        std::fs::write(incomplete_dir.join(".xodus-streaming-tmp.msixvc"), b"tmp").unwrap();
+        std::fs::write(complete_dir.join("MicrosoftGame.config"), b"<Game/>").unwrap();
+
+        let make_job = |id: &str, dir: std::path::PathBuf, state: DownloadState| DownloadJob {
+            id: id.to_owned(),
+            product_id: "9SAMPLE00001".to_owned(),
+            title: "SampleTitle".to_owned(),
+            market: "US".to_owned(),
+            dest_dir: dir,
+            threads: 4,
+            state,
+            percent: 100.0,
+            speed_text: "10 MiB/s".to_owned(),
+            eta_text: "Done".to_owned(),
+            pid: None,
+            active_run_id: 0,
+            logs: Vec::new(),
+            error: None,
+        };
+
+        let mut jobs = vec![
+            make_job("j1", incomplete_dir, DownloadState::Completed),
+            make_job("j2", complete_dir, DownloadState::Completed),
+            make_job("j3", base.join("missing"), DownloadState::Paused),
+        ];
+
+        assert!(reconcile_incomplete_completed_jobs(&mut jobs));
+        assert_eq!(jobs[0].state, DownloadState::Failed);
+        assert_eq!(jobs[0].percent, 0.0);
+        assert!(jobs[0].speed_text.is_empty());
+        assert!(jobs[0].eta_text.is_empty());
+        assert_eq!(
+            jobs[0].error.as_deref(),
+            Some("Incomplete download: no extracted game files found")
+        );
+        assert_eq!(jobs[1].state, DownloadState::Completed);
+        assert_eq!(jobs[2].state, DownloadState::Paused);
+        assert!(!reconcile_incomplete_completed_jobs(&mut jobs));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

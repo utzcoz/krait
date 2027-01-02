@@ -1,0 +1,219 @@
+From 1515aa62ed07669c5a854c532f597cca8871cdc3 Mon Sep 17 00:00:00 2001
+From: Krait Contributors <krait@example.org>
+Date: Sat, 2 Jan 2027 14:19:12 +0800
+Subject: [PATCH] xodus-cli: check license before streaming and propagate
+ ExitCode
+
+---
+ crates/xodus-cli/src/commands/streaming.rs | 107 ++++++++++++++-------
+ 1 file changed, 70 insertions(+), 37 deletions(-)
+
+diff --git a/crates/xodus-cli/src/commands/streaming.rs b/crates/xodus-cli/src/commands/streaming.rs
+index 6d6640c..b2fbf0e 100644
+--- a/crates/xodus-cli/src/commands/streaming.rs
++++ b/crates/xodus-cli/src/commands/streaming.rs
+@@ -30,6 +30,31 @@ enum ProgressEvent {
+     UpdateStatus { name: String },
+ }
+ 
++async fn fetch_content_key(
++    client: &reqwest::Client,
++    tokens: &TokenManager,
++    content_id: String,
++    market: String,
++) -> Result<xodus::licensing::splicense::ContentKey, ExitCode> {
++    let license = get_license(client, tokens, content_id, market).await;
++    if let Err(err) = license {
++        eprintln!("{}", err);
++        return Err(ExitCode::FAILURE);
++    }
++    let (key, game_splicense) = license.unwrap();
++    if game_splicense.content_keys.len() != 1 {
++        eprintln!(
++            "unexpected number of content keys {}",
++            game_splicense.content_keys.len()
++        );
++        return Err(ExitCode::FAILURE);
++    }
++    let Some((_, content_key)) = game_splicense.content_keys.into_iter().next() else {
++        return Err(ExitCode::FAILURE);
++    };
++    Ok(content_key.unpack(&key).expect("failed to unpack"))
++}
++
+ pub async fn run(
+     client: &reqwest::Client,
+     tokens: &TokenManager,
+@@ -66,13 +91,14 @@ pub async fn run(
+             f,
+             l,
+             &source,
++            None,
+             &tx,
+             rx,
+         )
+-        .await;
++        .await
+     } else {
+-        let vurl = if source.starts_with("http://") || source.starts_with("https://") {
+-            source
++        let (vurl, prefetched_key) = if source.starts_with("http://") || source.starts_with("https://") {
++            (source, None)
+         } else {
+             let content_id = if Uuid::try_parse(&source).is_err() {
+                 let content_id_task = get_content_id(client, source, market.clone()).await;
+@@ -88,6 +114,17 @@ pub async fn run(
+             } else {
+                 source
+             };
++            let key = match fetch_content_key(
++                client,
++                tokens,
++                content_id.clone(),
++                market.clone().unwrap_or_else(|| "neutral".to_string()),
++            )
++            .await
++            {
++                Ok(key) => key,
++                Err(code) => return code,
++            };
+             let package_result = get_packages(client, tokens, content_id.clone()).await;
+             let Ok(package) = package_result else {
+                 let Err(err) = package_result else {
+@@ -105,10 +142,13 @@ pub async fn run(
+                 eprintln!("No .msixvc file found");
+                 return ExitCode::FAILURE;
+             };
+-            format!(
+-                "{}{}",
+-                file.cdn_root_paths.first().unwrap(),
+-                file.relative_url
++            (
++                format!(
++                    "{}{}",
++                    file.cdn_root_paths.first().unwrap(),
++                    file.relative_url
++                ),
++                Some(key),
+             )
+         };
+         let url = &vurl;
+@@ -142,13 +182,12 @@ pub async fn run(
+             http_file,
+             l,
+             url,
++            prefetched_key,
+             &tx,
+             rx,
+         )
+-        .await;
++        .await
+     }
+-
+-    ExitCode::SUCCESS
+ }
+ 
+ async fn run_cli_reader<Reader>(
+@@ -161,9 +200,10 @@ async fn run_cli_reader<Reader>(
+     reader: Reader,
+     l: u64,
+     url: &str,
++    prefetched_key: Option<xodus::licensing::splicense::ContentKey>,
+     tx: &Sender<ProgressEvent>,
+     mut rx: Receiver<ProgressEvent>,
+-) -> ()
++) -> ExitCode
+ where
+     Reader: AsyncRead + Unpin,
+ {
+@@ -220,6 +260,7 @@ where
+         reader,
+         l,
+         url,
++        prefetched_key,
+         tx,
+     )
+     .await
+@@ -235,8 +276,9 @@ async fn run_reader<Reader>(
+     reader: Reader,
+     l: u64,
+     url: &str,
++    prefetched_key: Option<xodus::licensing::splicense::ContentKey>,
+     tx: &Sender<ProgressEvent>,
+-) -> ()
++) -> ExitCode
+ where
+     Reader: AsyncRead + Unpin,
+ {
+@@ -306,31 +348,21 @@ where
+         }
+     }
+ 
+-    let license = get_license(
+-        client,
+-        tokens,
+-        remote_xvd.content_id().to_string(),
+-        market.unwrap_or("neutral".to_string()),
+-    )
+-    .await;
+-    if let Err(err) = license {
+-        eprintln!("{}", err);
+-        return;
+-    }
+-    let (key, game_splicense) = license.unwrap();
+-    if game_splicense.content_keys.len() != 1 {
+-        eprintln!(
+-            "unexpected number of content keys {}",
+-            game_splicense.content_keys.len()
+-        );
+-        return;
+-    }
+-    let Some((_, content_key)) = game_splicense.content_keys.into_iter().next() else {
+-        return;
++    let full_key = match prefetched_key {
++        Some(key) => key,
++        None => match fetch_content_key(
++            client,
++            tokens,
++            remote_xvd.content_id().to_string(),
++            market.unwrap_or_else(|| "neutral".to_string()),
++        )
++        .await
++        {
++            Ok(key) => key,
++            Err(code) => return code,
++        },
+     };
+ 
+-    let full_key = content_key.unpack(&key).expect("failed to unpack");
+-
+     let total_size = rfiles
+         .iter()
+         .filter(|(k, v1)| {
+@@ -352,7 +384,7 @@ where
+                 out.display(),
+                 err
+             );
+-            return;
++            return ExitCode::FAILURE;
+         }
+     };
+ 
+@@ -364,7 +396,7 @@ where
+             available_free_space,
+             total_size
+         );
+-        return;
++        return ExitCode::FAILURE;
+     }
+ 
+     tx.send(ProgressEvent::UpdateRemaining {
+@@ -458,4 +490,5 @@ where
+ 
+     std::fs::remove_file(&final_path).ok();
+     std::fs::rename(&cache_path, &final_path).expect("ok");
++    ExitCode::SUCCESS
+ }
+-- 
+2.55.0
+
